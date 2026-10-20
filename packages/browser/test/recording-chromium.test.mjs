@@ -216,3 +216,83 @@ test('an over-limit recording stops and keeps the recorded part as degraded', as
     await host.close();
   }
 });
+
+test('recording keeps the images, fonts and stylesheets the page loaded', async () => {
+  // 1x1 PNG, served under two names: stored once.
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  const css =
+    '.bg{width:8px;height:8px;background:url(bg.png)}' +
+    '@font-face{font-family:Icons;src:url(icons.woff2?t=1) format("woff2")}' +
+    '.i{font-family:Icons}';
+  const host = await listen((req, res) => {
+    const path = req.url ?? '/';
+    if (path === '/assets/logo.png' || path === '/assets/bg.png') {
+      res.setHeader('Content-Type', 'image/png');
+      res.end(png);
+      return;
+    }
+    if (path === '/assets/app.css') {
+      res.setHeader('Content-Type', 'text/css; charset=utf-8');
+      res.end(css);
+      return;
+    }
+    if (path.startsWith('/assets/icons.woff2')) {
+      // Like 114: fonts labelled as generic bytes.
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.end(Buffer.from('wOF2-not-really-a-font'));
+      return;
+    }
+    if (path.startsWith('/api/')) {
+      res.setHeader('Content-Type', 'application/json');
+      res.end('{"ok":true}');
+      return;
+    }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.end(`<!doctype html><html><head>
+      <link rel="stylesheet" href="/assets/app.css"></head><body>
+      <img src="/assets/logo.png" alt="logo"><div class="bg"></div><i class="i">x</i>
+      <script>fetch('/api/data').catch(() => {});</script></body></html>`);
+  });
+  const manager = new BrowserManager();
+  try {
+    const browser = await session(manager, host.origin);
+    await browser.executeTool({
+      name: 'navigate',
+      args: { url: `${host.origin}/home` },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await browser.flushRecording();
+    const { assets } = browser.getRecording();
+    const byUrl = new Map(
+      assets.urls.map((entry) => [entry.url, entry.sha256]),
+    );
+    const mediaType = (url) =>
+      assets.files.find((file) => file.sha256 === byUrl.get(url))?.mediaType;
+    assert.equal(mediaType(`${host.origin}/assets/logo.png`), 'image/png');
+    assert.equal(mediaType(`${host.origin}/assets/bg.png`), 'image/png');
+    assert.equal(mediaType(`${host.origin}/assets/app.css`), 'text/css');
+    assert.equal(
+      mediaType(`${host.origin}/assets/icons.woff2?t=1`),
+      'font/woff2',
+    );
+    assert.equal(
+      byUrl.get(`${host.origin}/assets/logo.png`),
+      byUrl.get(`${host.origin}/assets/bg.png`),
+    );
+    assert.equal(assets.files.length, 3, 'same bytes stored once');
+    assert.equal(
+      [...byUrl.keys()].some(
+        (url) => url.includes('/api/') || url.endsWith('/home'),
+      ),
+      false,
+      'no documents or XHR',
+    );
+    await browser.close();
+  } finally {
+    await manager.close();
+    await host.close();
+  }
+});

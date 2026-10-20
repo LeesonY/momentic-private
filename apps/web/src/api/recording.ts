@@ -171,12 +171,13 @@ async function applySavedAssets(
   const lookup = assetLookup(manifest, (entry) =>
     replayAssetUrl(artifact.projectId, entry.sha256),
   );
-  const shaByUrl = new Map(manifest.map((entry) => [entry.url, entry.sha256]));
   const stylesheets = new Map<string, string>();
   await Promise.all(
     stylesheetsToInline(events, lookup).map(async (href) => {
-      const sha256 =
-        shaByUrl.get(href) ?? shaByUrl.get(href.replace(/#.*$/, ''));
+      // The lookup already matched the href (exactly or normalized).
+      const sha256 = /\/replay-assets\/([a-f0-9]{64})/.exec(
+        lookup(href) ?? '',
+      )?.[1];
       if (!sha256) return;
       try {
         const css = await defaultApiClient.getReplayAsset(
