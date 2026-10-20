@@ -342,18 +342,18 @@ export function registerExecutionRoutes(router: Router): void {
       const sha256 = ctx.params.sha256!;
       if (!/^[a-f0-9]{64}$/.test(sha256) || !/^[a-f0-9-]{36}$/i.test(projectId))
         throw new ApiError('NOT_FOUND', 'Replay asset not found', 404);
-      const asset = await ctx.api.db.actor(ctx.actor!, async (client) => {
-        const row = (
-          await client.query<{ media_type: string; bytes: number }>(
-            'SELECT media_type,bytes FROM replay_assets WHERE project_id=$1 AND sha256=$2',
-            [projectId, sha256],
-          )
-        ).rows[0];
-        if (!row)
-          throw new ApiError('NOT_FOUND', 'Replay asset not found', 404);
-        return row;
-      });
-      if (!REPLAY_ASSET_MEDIA_TYPES.has(asset.media_type))
+      // Row-level security hides another project's rows: not found either way.
+      const asset = await ctx.api.db.actor(
+        ctx.actor!,
+        async (client) =>
+          (
+            await client.query<{ media_type: string; bytes: number }>(
+              'SELECT media_type,bytes FROM replay_assets WHERE project_id=$1 AND sha256=$2',
+              [projectId, sha256],
+            )
+          ).rows[0] ?? null,
+      );
+      if (!asset || !REPLAY_ASSET_MEDIA_TYPES.has(asset.media_type))
         throw new ApiError('NOT_FOUND', 'Replay asset not found', 404);
       let bytes: Buffer;
       try {
