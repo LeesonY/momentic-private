@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -43,7 +43,7 @@ const recording = {
   viewport: { width: 1280, height: 720 },
 };
 
-async function runAbort({ flushNever = false } = {}) {
+async function runAbort({ flushNever = false, assets = undefined } = {}) {
   const ids = {
     project: randomUUID(),
     run: randomUUID(),
@@ -55,6 +55,7 @@ async function runAbort({ flushNever = false } = {}) {
   const order = [];
   const uploads = [];
   const stopped = [];
+  const savedAssets = [];
   let abortController;
   const definition = parseContract('CaseDefinition', {
     id: ids.case,
@@ -125,6 +126,11 @@ async function runAbort({ flushNever = false } = {}) {
     async stop() {
       order.push('stop');
     },
+    async saveReplayAssets(_proof, files, wasStopped) {
+      order.push('saveAssets');
+      savedAssets.push({ files, stopped: wasStopped });
+      return files.map((file) => file.sha256);
+    },
     async saveStoppedRecording(_proof, artifacts, taskRecording) {
       order.push('saveStopped');
       stopped.push({ artifacts, taskRecording });
@@ -167,7 +173,7 @@ async function runAbort({ flushNever = false } = {}) {
         },
         getRecording() {
           order.push('getRecording');
-          return recording;
+          return assets ? { ...recording, assets } : recording;
         },
         async close() {
           order.push('close');
@@ -185,7 +191,7 @@ async function runAbort({ flushNever = false } = {}) {
   });
   try {
     await worker.once(abortController.signal);
-    return { order, uploads, stopped };
+    return { order, uploads, stopped, savedAssets };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -222,4 +228,44 @@ test('a stuck flush still saves the events already returned to Node', async () =
   assert.ok(order.indexOf('saveStopped') < order.indexOf('close'));
   assert.equal(stopped[0].taskRecording.status, 'degraded');
   assert.equal(stopped[0].artifacts.length, 3);
+});
+
+test('a stopped task saves its replay assets and names their manifest', async () => {
+  const icon = Buffer.from('icon-font-bytes');
+  const sha256 = createHash('sha256').update(icon).digest('hex');
+  const { order, stopped, savedAssets } = await runAbort({
+    assets: {
+      urls: [
+        { url: 'http://fixture.local/assets/icons.woff2', sha256 },
+        { url: 'http://fixture.local/assets/icons-old.woff2', sha256 },
+      ],
+      files: [{ sha256, mediaType: 'font/woff2', data: icon }],
+    },
+  });
+  assert.equal(savedAssets.length, 1);
+  assert.equal(savedAssets[0].stopped, true, 'fenced by the stopped lease');
+  assert.deepEqual(
+    savedAssets[0].files.map((file) => file.sha256),
+    [sha256],
+  );
+  assert.ok(order.indexOf('saveAssets') < order.indexOf('saveStopped'));
+  const manifest = stopped[0].artifacts.find(
+    ({ artifact }) => artifact.kind === 'rrweb_assets',
+  );
+  assert.ok(manifest, 'the URL map is saved with the recording');
+  assert.equal(stopped[0].taskRecording.assetsArtifactId, manifest.artifact.id);
+  assert.deepEqual(JSON.parse(Buffer.from(manifest.bytes).toString()), [
+    {
+      url: 'http://fixture.local/assets/icons.woff2',
+      sha256,
+      mediaType: 'font/woff2',
+      bytes: icon.byteLength,
+    },
+    {
+      url: 'http://fixture.local/assets/icons-old.woff2',
+      sha256,
+      mediaType: 'font/woff2',
+      bytes: icon.byteLength,
+    },
+  ]);
 });

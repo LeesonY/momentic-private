@@ -5,6 +5,7 @@ export * from './port.js';
 export * from './redaction.js';
 export * from './policy.js';
 export * from './recorder.js';
+export * from './replay-assets.js';
 export * from './action-audit.js';
 export * from './snapshot.js';
 export * from './resolver.js';

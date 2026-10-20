@@ -52,8 +52,8 @@ for (const [path, methods] of Object.entries(openApi.paths)) {
   }
 }
 
-if (operations.length !== 99) {
-  throw new Error(`Expected 99 public operations, found ${operations.length}`);
+if (operations.length !== 100) {
+  throw new Error(`Expected 100 public operations, found ${operations.length}`);
 }
 
 const opNames = operations.map((op) => op.operationId);
@@ -404,6 +404,7 @@ export interface ApiClient {
   listRunTasks(runId: string, query?: PaginationQuery): Promise<TaskPage>;
   listTaskSteps(taskId: string, query?: PaginationQuery): Promise<StepPage>;
   getTaskRecording(taskId: string): Promise<TaskRecording>;
+  getReplayAsset(projectId: string, sha256: string): Promise<Blob>;
   getStep(stepId: string): Promise<Step>;
   listEventHistory(runId: string, query?: ListEventHistoryQuery): Promise<RunEventPage>;
 
@@ -1211,6 +1212,23 @@ export class HttpApiClient implements ApiClient {
       { method: \x27GET\x27 },
       \x27TaskRecording\x27,
     );
+  }
+
+  /** A replay asset saved with a recording; the player loads it by URL. */
+  public async getReplayAsset(projectId: string, sha256: string): Promise<Blob> {
+    const url = \`\${this.baseUrl}/projects/\${encodeURIComponent(projectId)}/replay-assets/\${encodeURIComponent(sha256)}\`;
+    const res = await fetch(url, {
+      method: 'GET',
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      const err = new Error(
+        \`HTTP \${res.status} \${res.statusText}\`,
+      ) as Error & { status: number };
+      err.status = res.status;
+      throw err;
+    }
+    return res.blob();
   }
 
   // 41. getStep

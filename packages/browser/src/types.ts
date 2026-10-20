@@ -103,6 +103,11 @@ export interface SessionRecording {
   startedAt: string | null;
   endedAt: string | null;
   viewport: ViewportSize;
+  /** Images, fonts and stylesheets the pages loaded, by URL and content. */
+  assets?: {
+    urls: Array<{ url: string; sha256: string }>;
+    files: Array<{ sha256: string; mediaType: string; data: Uint8Array }>;
+  };
 }
 
 export interface ActionTargetMetadata {

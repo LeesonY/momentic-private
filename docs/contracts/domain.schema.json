@@ -2240,6 +2240,7 @@
             "screenshot",
             "trace",
             "rrweb",
+            "rrweb_assets",
             "network",
             "console",
             "export",
@@ -5627,6 +5628,17 @@
               "type": "null"
             }
           ]
+        },
+        "assetsArtifactId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -5641,6 +5653,46 @@
         "error"
       ],
       "additionalProperties": false
+    },
+    "ReplayAssetEntry": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 8192,
+          "pattern": "^https?://"
+        },
+        "sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "mediaType": {
+          "type": "string",
+          "maxLength": 100,
+          "minLength": 1
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "url",
+        "sha256",
+        "mediaType",
+        "bytes"
+      ],
+      "additionalProperties": false
+    },
+    "ReplayAssetManifest": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ReplayAssetEntry"
+      },
+      "maxItems": 2000,
+      "minItems": 0
     },
     "BrowserSnapshot": {
       "type": "object",

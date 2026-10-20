@@ -53,11 +53,30 @@ export async function reproductionRecordingIn(
     anchors: input.anchors,
     reproStepCount: input.finding.reproSteps.length,
   });
-  if (result)
+  if (result) {
     await client.query(
       `INSERT INTO artifact_references(project_id,artifact_id,ref_kind,ref_id)
      VALUES($1,$2,'finding',$3) ON CONFLICT DO NOTHING`,
       [input.projectId, recording.rrwebArtifactId, input.finding.id],
     );
+    // The asset manifest is part of the same replay; keep it with the defect.
+    if (recording.assetsArtifactId)
+      await client.query(
+        `INSERT INTO artifact_references(project_id,artifact_id,ref_kind,ref_id)
+         SELECT $1,id,'finding',$5 FROM artifacts
+          WHERE project_id=$1 AND run_id=$2 AND task_id=$3 AND id=$4
+            AND document->>'kind'='rrweb_assets'
+            AND document->>'status' IN ('available','degraded')
+            AND document->>'redaction'='applied'
+         ON CONFLICT DO NOTHING`,
+        [
+          input.projectId,
+          input.runId,
+          input.taskId,
+          recording.assetsArtifactId,
+          input.finding.id,
+        ],
+      );
+  }
   return result;
 }

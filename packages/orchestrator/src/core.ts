@@ -5,7 +5,11 @@ import { SessionAgent, type SessionContext } from './session-agent.js';
 import { parseSessionDecision } from './session-planning.js';
 import { linkMergedFindingEvidence } from './session-findings.js';
 import { parseAgentReport, verdictFromReport } from './agent-report.js';
-import { graceDeadline, graceEligibleRun, REPRODUCTION_BUDGET_GRACE_SECONDS } from './reproduction-grace.js';
+import {
+  graceDeadline,
+  graceEligibleRun,
+  REPRODUCTION_BUDGET_GRACE_SECONDS,
+} from './reproduction-grace.js';
 import { cleanDecisionNote } from './decision-note.js';
 import { reproductionRecordingIn } from './reproduction-recording-store.js';
 import { settledStep } from './step-settlement.js';
@@ -782,9 +786,11 @@ export class Coordinator {
     let run = await runDTO(client, scope.projectId, job.run_id);
     if (!allowStopping && job.role === 'reproducer' && graceEligibleRun(run))
       run = await this.checkTimeBudget(client, run);
-    const grace = !allowStopping && await this.inReproductionGrace(client, run, job);
+    const grace =
+      !allowStopping && (await this.inReproductionGrace(client, run, job));
     if (
-      !allowStopping && !grace &&
+      !allowStopping &&
+      !grace &&
       run.budgetUsed.activeSeconds >=
         run.effectiveConfig.budget.maxActiveSeconds &&
       !['recover', 'finalize'].includes(
@@ -796,9 +802,10 @@ export class Coordinator {
       run.contextVersion !== proof.contextVersion ||
       (!allowStopping &&
         (run.status !== 'running' ||
-          (!grace && ['budget_limit', 'model_failure', 'setup_failure'].includes(
-            run.terminationReason ?? '',
-          ) &&
+          (!grace &&
+            ['budget_limit', 'model_failure', 'setup_failure'].includes(
+              run.terminationReason ?? '',
+            ) &&
             !['recover', 'finalize'].includes(
               String(job.result?.['stage'] ?? job.document.summary),
             ))))
@@ -2408,10 +2415,14 @@ export class Coordinator {
     // budget_limit alone does not mean this reproducer is stopped: it may
     // still hold its original lease inside the bounded time-budget grace.
     // Do not poison its normal finish with a premature degraded recording.
-    if (job.status === 'running' && job.run_status === 'running' &&
+    if (
+      job.status === 'running' &&
+      job.run_status === 'running' &&
       job.run_termination_reason === 'budget_limit' &&
       proof.contextVersion === job.context_version &&
-      leaseUntil !== null && leaseUntil > now) {
+      leaseUntil !== null &&
+      leaseUntil > now
+    ) {
       const run = await runDTO(client, scope.projectId, job.run_id);
       if (await this.inReproductionGrace(client, run, job))
         throw new StorageError('POLICY_DENIED');
@@ -2431,6 +2442,39 @@ export class Coordinator {
           leaseUntil >= now - windowMs));
     if (!aborting) throw new StorageError('POLICY_DENIED');
     return job;
+  }
+
+  /**
+   * Register replay assets (the images, fonts and stylesheets a recorded page
+   * loaded) whose bytes the artifact store already wrote under the project's
+   * content-addressed directory. Rows are per project and sha256 and never
+   * change, so a later task that saw the same bytes inserts nothing. Allowed
+   * like the recording they belong to: under the live lease, or under the last
+   * fenced lease of a stopped task.
+   */
+  async saveReplayAssets(
+    scope: WorkerScope,
+    proof: LeaseProof,
+    assets: readonly { sha256: string; mediaType: string; bytes: number }[],
+    stopped = false,
+  ): Promise<void> {
+    if (assets.length === 0) return;
+    await this.tx(async (client) => {
+      if (stopped) await this.lockStoppedRecordingJob(client, scope, proof);
+      else await this.validateLease(client, scope, proof);
+      await client.query(
+        `INSERT INTO replay_assets(project_id,sha256,media_type,bytes)
+         SELECT $1,sha256,media_type,bytes
+           FROM unnest($2::text[],$3::text[],$4::integer[]) AS a(sha256,media_type,bytes)
+         ON CONFLICT (project_id,sha256) DO NOTHING`,
+        [
+          scope.projectId,
+          assets.map((asset) => asset.sha256),
+          assets.map((asset) => asset.mediaType),
+          assets.map((asset) => asset.bytes),
+        ],
+      );
+    });
   }
 
   /** Resolve the run directory for a stopped recording before writing bytes. */
@@ -2471,7 +2515,9 @@ export class Coordinator {
           input.projectId !== scope.projectId ||
           input.runId !== job.run_id ||
           input.taskId !== job.id ||
-          !['rrweb', 'console', 'network'].includes(input.kind) ||
+          !['rrweb', 'rrweb_assets', 'console', 'network'].includes(
+            input.kind,
+          ) ||
           !['available', 'degraded'].includes(input.status) ||
           input.redaction !== 'applied' ||
           entry.bytes.byteLength > 25 * 1024 * 1024 ||
@@ -2512,6 +2558,7 @@ export class Coordinator {
         [parsedRecording.rrwebArtifactId, 'rrweb'],
         [parsedRecording.consoleArtifactId, 'console'],
         [parsedRecording.networkArtifactId, 'network'],
+        [parsedRecording.assetsArtifactId ?? null, 'rrweb_assets'],
       ] as const) {
         if (id !== null && inserted.get(id) !== kind)
           throw new StorageError('VALIDATION_ERROR');
@@ -2530,7 +2577,11 @@ export class Coordinator {
     reason?: string,
   ): Promise<void> {
     // Hash the submitted payload, not the server-normalized diagnostics.
-    const resultHash = hashPayload({ result, results: results ?? null, reason: reason ?? null });
+    const resultHash = hashPayload({
+      result,
+      results: results ?? null,
+      reason: reason ?? null,
+    });
     await this.tx(async (client) => {
       const existing = (
         await client.query<JobRow>(
@@ -2547,9 +2598,7 @@ export class Coordinator {
       if (existing?.document.summary === 'auth')
         throw new StorageError('POLICY_DENIED');
       if (existing && ['succeeded', 'failed'].includes(existing.status)) {
-        if (
-          existing.result_hash !== resultHash
-        )
+        if (existing.result_hash !== resultHash)
           throw new StorageError('IDEMPOTENCY_CONFLICT');
         return;
       }
@@ -2559,13 +2608,27 @@ export class Coordinator {
       const supplied = result['failure'] as { detail?: unknown } | undefined;
       result = { ...result };
       delete result['failure'];
-      if (reason && parseAgentReport(result['agentReport'])?.status === 'blocked') {
-        const outcome = typeof supplied?.detail === 'string'
-          ? supplied.detail.split(':')[0] : undefined;
+      if (
+        reason &&
+        parseAgentReport(result['agentReport'])?.status === 'blocked'
+      ) {
+        const outcome =
+          typeof supplied?.detail === 'string'
+            ? supplied.detail.split(':')[0]
+            : undefined;
         const failure = taskFailure(reason, outcome);
-        result = { ...result, failure,
-          ...(supplied ? { agentReport: { ...parseAgentReport(result['agentReport'])!,
-            summary: failure.detail, gaps: [failure.detail] } } : {}),
+        result = {
+          ...result,
+          failure,
+          ...(supplied
+            ? {
+                agentReport: {
+                  ...parseAgentReport(result['agentReport'])!,
+                  summary: failure.detail,
+                  gaps: [failure.detail],
+                },
+              }
+            : {}),
         };
       }
       if (result['stage'] !== job.result?.['stage'])
@@ -2948,23 +3011,36 @@ export class Coordinator {
               : status === 'passed' && independentEvidence
                 ? 'not_reproduced'
                 : 'blocked';
-          const failure = result['failure'] as { code: string; detail: string } | undefined;
-          const retry = outcome === 'blocked' && failure
-            ? await this.retryReproduction(client, run, job, failure) : false;
+          const failure = result['failure'] as
+            { code: string; detail: string } | undefined;
+          const retry =
+            outcome === 'blocked' && failure
+              ? await this.retryReproduction(client, run, job, failure)
+              : false;
           // A deterministic blocked verdict on attempt two must still retain
           // the first transient failure; its own report explains the blocker.
-          const blockedFailure = outcome === 'blocked'
-            ? failure ?? taskFailure('REPRODUCTION_BLOCKED') : undefined;
+          const blockedFailure =
+            outcome === 'blocked'
+              ? (failure ?? taskFailure('REPRODUCTION_BLOCKED'))
+              : undefined;
           const failureSummary = blockedFailure
-            ? (await this.reproductionFailureSummary(client, run, job, blockedFailure)) +
-              (!failure && report?.summary ? `\n${report.summary}` : '') : null;
+            ? (await this.reproductionFailureSummary(
+                client,
+                run,
+                job,
+                blockedFailure,
+              )) + (!failure && report?.summary ? `\n${report.summary}` : '')
+            : null;
           const reproduction = parseContract('Reproduction', {
             id: randomUUID(),
             findingId,
             taskId: job.id,
             outcome,
             freshContext: true,
-            summary: failureSummary || report?.summary || `Independent reproduction: ${outcome}`,
+            summary:
+              failureSummary ||
+              report?.summary ||
+              `Independent reproduction: ${outcome}`,
             evidenceRefs: refs,
             createdAt: new Date().toISOString(),
           });
@@ -3001,14 +3077,18 @@ export class Coordinator {
           const updated = {
             ...f,
             recording,
-            ...(failureSummary && !retry ? { actual: `${f.actual}\n${failureSummary}` } : {}),
+            ...(failureSummary && !retry
+              ? { actual: `${f.actual}\n${failureSummary}` }
+              : {}),
             // Reproduced by an independent agent from a clean start: confirmed.
             status:
               outcome === 'reproduced' && independentEvidence
                 ? 'confirmed'
                 : outcome === 'not_reproduced'
                   ? 'unconfirmed'
-                  : retry ? 'suspected' : 'blocked',
+                  : retry
+                    ? 'suspected'
+                    : 'blocked',
             reproductionRef: reproduction.id,
             version: f.version + 1,
           };
@@ -3054,11 +3134,7 @@ export class Coordinator {
           finished_at: Date | null;
         }>(
           "UPDATE jobs SET status='succeeded',result=$2,result_hash=$3,finished_at=clock_timestamp() WHERE id=$1 RETURNING started_at,finished_at",
-          [
-            job.id,
-            { ...job.result, ...result },
-            resultHash,
-          ],
+          [job.id, { ...job.result, ...result }, resultHash],
         )
       ).rows[0];
       await client.query(
@@ -3120,23 +3196,40 @@ export class Coordinator {
   /** Caller holds the run lock. Persist the one cutoff window in immutable
    * audit_log, not a new migration or a worker-supplied result field. */
   async checkTimeBudget(client: PoolClient, run: Run): Promise<Run> {
-    if (run.status !== 'running' || (run.terminationReason && run.terminationReason !== 'worker_failure') ||
-      run.budgetUsed.activeSeconds < run.effectiveConfig.budget.maxActiveSeconds) return run;
-    if (graceEligibleRun(run) && await this.sessions.read(client, run)) {
-      const clock = (await client.query<{ now: Date; sample: { sampleAt: number; carry: number } | null }>(
-        `SELECT clock_timestamp() AS now,(SELECT redacted_summary FROM audit_log
+    if (
+      run.status !== 'running' ||
+      (run.terminationReason && run.terminationReason !== 'worker_failure') ||
+      run.budgetUsed.activeSeconds < run.effectiveConfig.budget.maxActiveSeconds
+    )
+      return run;
+    if (graceEligibleRun(run) && (await this.sessions.read(client, run))) {
+      const clock = (
+        await client.query<{
+          now: Date;
+          sample: { sampleAt: number; carry: number } | null;
+        }>(
+          `SELECT clock_timestamp() AS now,(SELECT redacted_summary FROM audit_log
          WHERE project_id=$1 AND object_id=$2 AND action='active.sample'
-         ORDER BY created_at DESC,id DESC LIMIT 1) AS sample`, [run.projectId, run.id],
-      )).rows[0]!;
-      const deadline = graceDeadline(run.budgetUsed.activeSeconds + (clock.sample?.carry ?? 0),
-        run.effectiveConfig.budget.maxActiveSeconds, new Date(clock.sample?.sampleAt ?? clock.now));
-      const cutoff = new Date(Date.parse(deadline) - REPRODUCTION_BUDGET_GRACE_SECONDS * 1000).toISOString();
-      const eligible = (await client.query<{ id: string; fencing_token: string }>(
-        `SELECT id,fencing_token FROM jobs WHERE project_id=$1 AND run_id=$2
+         ORDER BY created_at DESC,id DESC LIMIT 1) AS sample`,
+          [run.projectId, run.id],
+        )
+      ).rows[0]!;
+      const deadline = graceDeadline(
+        run.budgetUsed.activeSeconds + (clock.sample?.carry ?? 0),
+        run.effectiveConfig.budget.maxActiveSeconds,
+        new Date(clock.sample?.sampleAt ?? clock.now),
+      );
+      const cutoff = new Date(
+        Date.parse(deadline) - REPRODUCTION_BUDGET_GRACE_SECONDS * 1000,
+      ).toISOString();
+      const eligible = (
+        await client.query<{ id: string; fencing_token: string }>(
+          `SELECT id,fencing_token FROM jobs WHERE project_id=$1 AND run_id=$2
          AND role='reproducer' AND document->>'summary'='reproduce'
          AND status='running' AND started_at<=$3::timestamptz AND lease_until>clock_timestamp()`,
-        [run.projectId, run.id, cutoff],
-      )).rows;
+          [run.projectId, run.id, cutoff],
+        )
+      ).rows;
       await client.query(
         `INSERT INTO audit_log(project_id,actor_id,action,object_id,result,redacted_summary,created_at)
          VALUES($1,actor_id(),'reproduction.grace',$2,'ok',$3,clock_timestamp())`,
@@ -3145,19 +3238,42 @@ export class Coordinator {
     }
     return this.change(client, run, 'running', run.phase, 'budget_limit');
   }
-  async inReproductionGrace(client: PoolClient, run: Run, job: JobRow): Promise<boolean> {
-    if (run.status !== 'running' || run.terminationReason !== 'budget_limit' ||
-      job.status !== 'running' || job.role !== 'reproducer' ||
-      job.document.summary !== 'reproduce') return false;
-    const row = (await client.query<{
-      redacted_summary: { deadline: string; tasks: { id: string; fencing_token: string }[] };
-      now: Date;
-    }>(`SELECT redacted_summary,clock_timestamp() AS now FROM audit_log
+  async inReproductionGrace(
+    client: PoolClient,
+    run: Run,
+    job: JobRow,
+  ): Promise<boolean> {
+    if (
+      run.status !== 'running' ||
+      run.terminationReason !== 'budget_limit' ||
+      job.status !== 'running' ||
+      job.role !== 'reproducer' ||
+      job.document.summary !== 'reproduce'
+    )
+      return false;
+    const row = (
+      await client.query<{
+        redacted_summary: {
+          deadline: string;
+          tasks: { id: string; fencing_token: string }[];
+        };
+        now: Date;
+      }>(
+        `SELECT redacted_summary,clock_timestamp() AS now FROM audit_log
          WHERE project_id=$1 AND object_id=$2 AND action='reproduction.grace'
-         ORDER BY created_at DESC,id DESC LIMIT 1`, [run.projectId, run.id])).rows[0];
-    return Boolean(row && Date.parse(row.redacted_summary.deadline) > row.now.getTime() &&
-      row.redacted_summary.tasks.some((task) => task.id === job.id &&
-        String(task.fencing_token) === String(job.fencing_token)));
+         ORDER BY created_at DESC,id DESC LIMIT 1`,
+        [run.projectId, run.id],
+      )
+    ).rows[0];
+    return Boolean(
+      row &&
+      Date.parse(row.redacted_summary.deadline) > row.now.getTime() &&
+      row.redacted_summary.tasks.some(
+        (task) =>
+          task.id === job.id &&
+          String(task.fencing_token) === String(job.fencing_token),
+      ),
+    );
   }
   async pulse(
     client: PoolClient,
@@ -3504,9 +3620,10 @@ export class Coordinator {
           for (const j of jobs.filter(
             (j) =>
               ['queued', 'running', 'waiting'].includes(j.status) &&
-              (run.terminationReason === 'budget_limit' || !['recover', 'finalize'].includes(
-                String(j.result?.['stage'] ?? j.document.summary),
-              )),
+              (run.terminationReason === 'budget_limit' ||
+                !['recover', 'finalize'].includes(
+                  String(j.result?.['stage'] ?? j.document.summary),
+                )),
           )) {
             if (await this.inReproductionGrace(client, run, j)) continue;
             await this.interrupt(client, run, j, 'cancelled');
@@ -3563,16 +3680,21 @@ export class Coordinator {
           continue;
         }
         for (const j of jobs.filter(
-          (j) => j.status === 'interrupted' && j.case_id &&
-            (j.role === 'reproducer' || run.terminationReason !== 'budget_limit'),
+          (j) =>
+            j.status === 'interrupted' &&
+            j.case_id &&
+            (j.role === 'reproducer' ||
+              run.terminationReason !== 'budget_limit'),
         )) {
           if (j.role === 'reproducer') {
-            const pending = (await client.query(
-              `SELECT 1 FROM findings f WHERE f.id=$1 AND f.project_id=$2 AND f.status='suspected'
+            const pending = (
+              await client.query(
+                `SELECT 1 FROM findings f WHERE f.id=$1 AND f.project_id=$2 AND f.status='suspected'
                AND NOT EXISTS (SELECT 1 FROM jobs n WHERE n.project_id=f.project_id AND n.run_id=f.run_id
                  AND n.role='reproducer' AND n.result->>'findingId'=f.id::text AND n.attempt>$3)`,
-              [j.result?.['findingId'], projectId, j.document.attempt],
-            )).rowCount;
+                [j.result?.['findingId'], projectId, j.document.attempt],
+              )
+            ).rowCount;
             if (pending) await this.interrupt(client, run, j, 'interrupted');
             continue;
           }
@@ -3806,9 +3928,12 @@ export class Coordinator {
         f.document.triageDisposition !== 'duplicate' &&
         !f.document.duplicateOf &&
         (!reviewed || reviewed.has(f.original_task_id)) &&
-        (retryFindingId ? f.id === retryFindingId : !jobs.some(
-          (j) => j.role === 'reproducer' && j.result?.['findingId'] === f.id,
-        )),
+        (retryFindingId
+          ? f.id === retryFindingId
+          : !jobs.some(
+              (j) =>
+                j.role === 'reproducer' && j.result?.['findingId'] === f.id,
+            )),
     );
     let created = 0;
     for (const f of candidates) {
@@ -3859,36 +3984,79 @@ export class Coordinator {
     return created;
   }
   private async reproductionFailureSummary(
-    client: PoolClient, run: Run, job: JobRow, failure: { code: string; detail: string },
+    client: PoolClient,
+    run: Run,
+    job: JobRow,
+    failure: { code: string; detail: string },
   ): Promise<string> {
-    const previous = (await client.query<JobRow>(
-      "SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2 AND role='reproducer' AND result->>'findingId'=$3 AND id<>$4 ORDER BY attempt,id",
-      [run.projectId, run.id, job.result?.['findingId'], job.id],
-    )).rows;
-    return [...previous.map((j) => ({ attempt: j.document.attempt, failure: j.result?.['failure'] as typeof failure | undefined })),
-      { attempt: job.document.attempt, failure }]
+    const previous = (
+      await client.query<JobRow>(
+        "SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2 AND role='reproducer' AND result->>'findingId'=$3 AND id<>$4 ORDER BY attempt,id",
+        [run.projectId, run.id, job.result?.['findingId'], job.id],
+      )
+    ).rows;
+    return [
+      ...previous.map((j) => ({
+        attempt: j.document.attempt,
+        failure: j.result?.['failure'] as typeof failure | undefined,
+      })),
+      { attempt: job.document.attempt, failure },
+    ]
       .filter((a) => a.failure)
-      .map((a) => `复现尝试 ${a.attempt}：${a.failure!.code} — ${a.failure!.detail}`).join('\n');
+      .map(
+        (a) =>
+          `复现尝试 ${a.attempt}：${a.failure!.code} — ${a.failure!.detail}`,
+      )
+      .join('\n');
   }
   private async retryReproduction(
-    client: PoolClient, run: Run, job: JobRow, failure: { code: string; detail: string },
+    client: PoolClient,
+    run: Run,
+    job: JobRow,
+    failure: { code: string; detail: string },
   ): Promise<boolean> {
     await this.pulse(client, run.projectId, run.id);
     const current = await runDTO(client, run.projectId, run.id);
-    if (current.status !== 'running' || current.terminationReason ||
-      !['execute', 'reproduce'].includes(current.phase) || graceEligibleRun(current) ||
+    if (
+      current.status !== 'running' ||
+      current.terminationReason ||
+      !['execute', 'reproduce'].includes(current.phase) ||
+      graceEligibleRun(current) ||
       !TRANSIENT_REPRODUCTION_FAILURES.has(failure.code) ||
-      failure.detail.startsWith('refused:') || job.result?.['interruptionReason'] === 'user_input') return false;
-    const jobs = (await client.query<JobRow>(
-      'SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2', [run.projectId, run.id],
-    )).rows;
-    const attempts = jobs.filter((j) => j.role === 'reproducer' &&
-      j.result?.['findingId'] === job.result?.['findingId']);
-    if (attempts.some((j) => j.id !== job.id && j.document.attempt > job.document.attempt &&
-      ['queued', 'running', 'waiting'].includes(j.status))) return true;
+      failure.detail.startsWith('refused:') ||
+      job.result?.['interruptionReason'] === 'user_input'
+    )
+      return false;
+    const jobs = (
+      await client.query<JobRow>(
+        'SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2',
+        [run.projectId, run.id],
+      )
+    ).rows;
+    const attempts = jobs.filter(
+      (j) =>
+        j.role === 'reproducer' &&
+        j.result?.['findingId'] === job.result?.['findingId'],
+    );
+    if (
+      attempts.some(
+        (j) =>
+          j.id !== job.id &&
+          j.document.attempt > job.document.attempt &&
+          ['queued', 'running', 'waiting'].includes(j.status),
+      )
+    )
+      return true;
     if (attempts.length >= 2) return false;
-    return (await this.enqueueReproductions(client, current, jobs, undefined,
-      String(job.result?.['findingId']))) > 0;
+    return (
+      (await this.enqueueReproductions(
+        client,
+        current,
+        jobs,
+        undefined,
+        String(job.result?.['findingId']),
+      )) > 0
+    );
   }
   async interrupt(
     client: PoolClient,
@@ -3896,11 +4064,21 @@ export class Coordinator {
     job: JobRow,
     status: 'cancelled' | 'interrupted',
   ): Promise<void> {
-    if (job.role === 'reproducer' && !['interrupted', 'cancelled'].includes(job.status)) {
-      const failure = (job.result?.['failure'] as { code: string; detail: string } | undefined)
-        ?? taskFailure(status === 'interrupted' ? 'TASK_INTERRUPTED' : 'CANCELLED');
+    if (
+      job.role === 'reproducer' &&
+      !['interrupted', 'cancelled'].includes(job.status)
+    ) {
+      const failure =
+        (job.result?.['failure'] as
+          { code: string; detail: string } | undefined) ??
+        taskFailure(
+          status === 'interrupted' ? 'TASK_INTERRUPTED' : 'CANCELLED',
+        );
       job.result = { ...job.result, failure };
-      await client.query("UPDATE jobs SET result=result||$2::jsonb WHERE id=$1", [job.id, { failure }]);
+      await client.query(
+        'UPDATE jobs SET result=result||$2::jsonb WHERE id=$1',
+        [job.id, { failure }],
+      );
     }
     await client.query(
       `UPDATE auth_otp_challenges SET status='expired',
@@ -4004,10 +4182,19 @@ export class Coordinator {
       job.role === 'reproducer' &&
       typeof job.result?.['findingId'] === 'string'
     ) {
-      const failure = (job.result?.['failure'] as { code: string; detail: string } | undefined)
-        ?? taskFailure(status === 'interrupted' ? 'TASK_INTERRUPTED' : 'CANCELLED');
+      const failure =
+        (job.result?.['failure'] as
+          { code: string; detail: string } | undefined) ??
+        taskFailure(
+          status === 'interrupted' ? 'TASK_INTERRUPTED' : 'CANCELLED',
+        );
       const retry = await this.retryReproduction(client, run, job, failure);
-      const failureSummary = await this.reproductionFailureSummary(client, run, job, failure);
+      const failureSummary = await this.reproductionFailureSummary(
+        client,
+        run,
+        job,
+        failure,
+      );
       const row = (
         await client.query<{
           id: string;
@@ -4060,23 +4247,42 @@ export class Coordinator {
     await this.tx(async (client) => {
       const { job, run } = await this.validateLease(client, scope, proof, true);
       if (run.status === 'cancelling' || TERMINAL.has(run.status)) return;
-      const current = reason === 'budget_limit' && job.role !== 'reproducer'
-        ? await this.checkTimeBudget(client, run) : run;
+      const current =
+        reason === 'budget_limit' && job.role !== 'reproducer'
+          ? await this.checkTimeBudget(client, run)
+          : run;
       if (job.role === 'reproducer') {
-        job.result = { ...job.result, failure: taskFailure(
-          failure?.code ?? (reason === 'budget_limit' ? 'BUDGET_EXCEEDED' :
-          reason === 'model_failure' ? 'MODEL_FAILURE' :
-          reason === 'worker_failure' ? 'TASK_INTERRUPTED' : 'SETUP_FAILURE'),
-          failure?.outcome,
-        ) };
+        job.result = {
+          ...job.result,
+          failure: taskFailure(
+            failure?.code ??
+              (reason === 'budget_limit'
+                ? 'BUDGET_EXCEEDED'
+                : reason === 'model_failure'
+                  ? 'MODEL_FAILURE'
+                  : reason === 'worker_failure'
+                    ? 'TASK_INTERRUPTED'
+                    : 'SETUP_FAILURE'),
+            failure?.outcome,
+          ),
+        };
       }
       await this.interrupt(client, current, job, 'interrupted');
-      if (job.role === 'reproducer' && !current.terminationReason &&
-        ['worker_failure', 'model_failure'].includes(reason)) return;
+      if (
+        job.role === 'reproducer' &&
+        !current.terminationReason &&
+        ['worker_failure', 'model_failure'].includes(reason)
+      )
+        return;
       // Heartbeat cancellation of other agents must not turn a budget stop
       // into worker_failure while its already-running reproduction drains.
-      await this.change(client, current, 'running', current.phase,
-        current.terminationReason === 'budget_limit' ? 'budget_limit' : reason);
+      await this.change(
+        client,
+        current,
+        'running',
+        current.phase,
+        current.terminationReason === 'budget_limit' ? 'budget_limit' : reason,
+      );
     });
   }
   /**

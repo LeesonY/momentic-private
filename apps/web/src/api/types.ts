@@ -278,6 +278,7 @@ export type PublicOperationName =
   | 'listCaseAttempts'
   | 'listTaskSteps'
   | 'getTaskRecording'
+  | 'getReplayAsset'
   | 'getStep'
   | 'listEventHistory'
   | 'getFinding'
@@ -441,6 +442,7 @@ export interface ApiClient {
   listRunTasks(runId: string, query?: PaginationQuery): Promise<TaskPage>;
   listTaskSteps(taskId: string, query?: PaginationQuery): Promise<StepPage>;
   getTaskRecording(taskId: string): Promise<TaskRecording>;
+  getReplayAsset(projectId: string, sha256: string): Promise<Blob>;
   getStep(stepId: string): Promise<Step>;
   listEventHistory(runId: string, query?: ListEventHistoryQuery): Promise<RunEventPage>;
 

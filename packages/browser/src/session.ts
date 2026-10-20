@@ -18,6 +18,7 @@ import type { BrowserSessionOptions, SessionRecording } from './types.js';
 import { getRrwebScript } from './rrweb-script.js';
 import { PolicyInterceptor } from './policy.js';
 import { SessionRecorder, isValidUuid } from './recorder.js';
+import { ReplayAssetCollector } from './replay-assets.js';
 import { WaitAndRecoveryManager } from './waiter.js';
 import { ToolExecutor } from './executor.js';
 import { captureBrowserSnapshot } from './snapshot.js';
@@ -93,6 +94,8 @@ export class BrowserSessionImpl implements BrowserSession {
   private recordingStartedAt: number | null = null;
   private recordingEndedAt: number | null = null;
   private recordingStopped = false;
+  /** Images/fonts/stylesheets the recorded pages loaded (replay needs them). */
+  private readonly replayAssets: ReplayAssetCollector | null;
   private readonly policy: PolicyInterceptor;
   private readonly waiter: WaitAndRecoveryManager;
   private readonly executor: ToolExecutor;
@@ -157,6 +160,14 @@ export class BrowserSessionImpl implements BrowserSession {
       artifactsDir: options.artifactsDir,
     });
     this.recorder.attachToPage(page);
+
+    if (this.recordingEnabled) {
+      this.replayAssets = new ReplayAssetCollector({
+        isSensitiveUrl: (url) =>
+          this.recorder.redactAuthenticationText(url) !== url,
+      });
+      this.replayAssets.attach(context);
+    } else this.replayAssets = null;
 
     this.waiter = new WaitAndRecoveryManager({
       defaultActionTimeoutMs: options.defaultActionTimeoutMs,
@@ -225,6 +236,7 @@ export class BrowserSessionImpl implements BrowserSession {
   private stopRrwebRecording(): void {
     if (!this.recordingEnabled || this.recordingStopped) return;
     this.recordingStopped = true;
+    this.replayAssets?.stop();
     for (const page of this.pages.values()) {
       void page
         .evaluate(() => {
@@ -236,23 +248,26 @@ export class BrowserSessionImpl implements BrowserSession {
     }
   }
 
-  /** Ask every page to flush its pending rrweb batch before snapshotting. */
+  /** Ask every page to flush its pending rrweb batch before snapshotting,
+   * and let the asset bodies being read finish. */
   public async flushRecording(): Promise<void> {
-    if (!this.recordingEnabled || this.recordingStopped) return;
+    if (!this.recordingEnabled) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        Promise.all(
-          [...this.pages.values()].map((page) =>
-            page
-              .evaluate(() => {
-                const flush = (window as { __localqa_rrweb_flush?: unknown })
-                  .__localqa_rrweb_flush;
-                if (typeof flush === 'function') return flush();
-              })
-              .catch(() => {}),
+        Promise.all([
+          ...(this.recordingStopped ? [] : [...this.pages.values()]).map(
+            (page) =>
+              page
+                .evaluate(() => {
+                  const flush = (window as { __localqa_rrweb_flush?: unknown })
+                    .__localqa_rrweb_flush;
+                  if (typeof flush === 'function') return flush();
+                })
+                .catch(() => {}),
           ),
-        ),
+          this.replayAssets?.settle(),
+        ]),
         // A crashed or wedged page must not hold the task finish open.
         new Promise<void>((resolve) => {
           timer = setTimeout(resolve, 2000);
@@ -265,13 +280,26 @@ export class BrowserSessionImpl implements BrowserSession {
 
   public getRecording(): SessionRecording | null {
     if (!this.recordingEnabled) return null;
+    const assets = this.replayAssets?.snapshot() ?? {
+      urls: [],
+      files: [],
+      skipped: 0,
+    };
     return {
       events: this.rrwebEvents.map((event) => ({ ...(event as object) })),
       consoleEntries: this.recorder.getRecordingConsoleEntries(),
       networkEntries: this.recorder.getRecordingNetworkEntries(),
       status: this.recordingStatus,
       error: this.recordingError,
-      notes: this.recorder.getRecordingNotes(),
+      notes: [
+        ...this.recorder.getRecordingNotes(),
+        ...(assets.skipped > 0
+          ? [
+              `${assets.skipped} replay asset(s) over the size limits were not saved; the replay loads them from the target.`,
+            ]
+          : []),
+      ],
+      assets: { urls: assets.urls, files: assets.files },
       startedAt: this.recordingStartedAt
         ? new Date(this.recordingStartedAt).toISOString()
         : null,

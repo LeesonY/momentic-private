@@ -1243,6 +1243,18 @@ export class MockApiClient implements ApiClient {
     };
   }
 
+  /** The mock recordings carry no saved assets. */
+  public async getReplayAsset(
+    _projectId: string,
+    _sha256: string,
+  ): Promise<Blob> {
+    const error = new Error('Replay asset not found') as Error & {
+      status: number;
+    };
+    error.status = 404;
+    throw error;
+  }
+
   public async downloadArtifact(artifactId: string): Promise<Blob> {
     if (
       artifactId === MOCK_RRWEB_ARTIFACT_ID ||

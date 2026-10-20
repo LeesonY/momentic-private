@@ -11,6 +11,33 @@ import {
 } from '@localqa/storage';
 import type { Coordinator, StoppedRecordingArtifact } from './core.js';
 const IMAGE_BYTE_LIMIT = 25 * 1024 * 1024;
+/** One replay asset (packages/browser keeps nothing larger). */
+export const REPLAY_ASSET_BYTE_LIMIT = 10 * 1024 * 1024;
+/** Media types a replay asset may be stored and served as (migration 038). */
+export const REPLAY_ASSET_MEDIA_TYPES: ReadonlySet<string> = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+  'image/svg+xml',
+  'image/x-icon',
+  'image/bmp',
+  'font/woff',
+  'font/woff2',
+  'font/ttf',
+  'font/otf',
+  'application/vnd.ms-fontobject',
+  'text/css',
+]);
+const SHA256 = /^[a-f0-9]{64}$/;
+const UUID_ID = /^[a-f0-9-]{36}$/i;
+
+export interface ReplayAssetUpload {
+  sha256: string;
+  mediaType: string;
+  data: Uint8Array;
+}
 /** Uncompressed scanlines. Larger claims are rejected before inflate. */
 const PNG_DECODED_LIMIT = 32 * 1024 * 1024;
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -335,7 +362,7 @@ export class ArtifactStore {
       if (
         input.projectId !== scope.projectId ||
         input.taskId !== proof.taskId ||
-        !['rrweb', 'console', 'network'].includes(input.kind) ||
+        !['rrweb', 'rrweb_assets', 'console', 'network'].includes(input.kind) ||
         !['available', 'degraded'].includes(input.status) ||
         input.redaction !== 'applied' ||
         bytes.byteLength > 25 * 1024 * 1024 ||
@@ -384,6 +411,103 @@ export class ArtifactStore {
       validated.map(({ input, bytes }) => ({ artifact: input, bytes })),
       parsedRecording,
     );
+  }
+
+  /**
+   * Replay assets are content-addressed per project:
+   * <root>/<project>/replay-assets/<sha256>. A file already there with the
+   * same length is kept (its name is its hash); anything else is replaced by
+   * an atomic rename. Returns the hashes that are now stored and registered.
+   */
+  async saveReplayAssets(
+    coordinator: Coordinator,
+    scope: WorkerScope,
+    proof: LeaseProof,
+    files: readonly ReplayAssetUpload[],
+    stopped = false,
+  ): Promise<string[]> {
+    if (!UUID_ID.test(scope.projectId))
+      throw new StorageError('VALIDATION_ERROR');
+    const unique = new Map<string, ReplayAssetUpload>();
+    for (const file of files) {
+      if (
+        !SHA256.test(file.sha256) ||
+        !REPLAY_ASSET_MEDIA_TYPES.has(file.mediaType) ||
+        file.data.byteLength < 1 ||
+        file.data.byteLength > REPLAY_ASSET_BYTE_LIMIT ||
+        createHash('sha256').update(file.data).digest('hex') !== file.sha256
+      )
+        throw new StorageError('VALIDATION_ERROR');
+      if (!unique.has(file.sha256)) unique.set(file.sha256, file);
+    }
+    if (unique.size === 0) return [];
+    // Authorize before touching the disk.
+    if (stopped) await coordinator.stoppedRecordingTarget(scope, proof);
+    else await coordinator.work(scope, proof);
+    const directory = resolve(this.root, scope.projectId, 'replay-assets');
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    for (const file of unique.values()) {
+      const path = resolve(directory, file.sha256);
+      try {
+        const info = await lstat(path);
+        if (info.isFile() && info.size === file.data.byteLength) continue;
+      } catch {
+        // Not written yet.
+      }
+      const temporary = resolve(directory, `.${randomUUID()}`);
+      const handle = await open(temporary, 'wx', 0o600);
+      try {
+        await handle.writeFile(file.data);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      try {
+        await rename(temporary, path);
+      } catch (error) {
+        await rm(temporary, { force: true });
+        throw error;
+      }
+    }
+    await coordinator.saveReplayAssets(
+      scope,
+      proof,
+      [...unique.values()].map((file) => ({
+        sha256: file.sha256,
+        mediaType: file.mediaType,
+        bytes: file.data.byteLength,
+      })),
+      stopped,
+    );
+    return [...unique.keys()];
+  }
+
+  /**
+   * Bytes of one registered replay asset. The caller has read its row (project
+   * access, length); this refuses symlinks and a file whose hash or length
+   * does not match its name.
+   */
+  async readReplayAsset(input: {
+    projectId: string;
+    sha256: string;
+    byteLength: number;
+  }): Promise<Buffer> {
+    if (!UUID_ID.test(input.projectId) || !SHA256.test(input.sha256))
+      throw new StorageError('VALIDATION_ERROR');
+    const directory = resolve(this.root, input.projectId, 'replay-assets');
+    const path = resolve(directory, input.sha256);
+    if (!path.startsWith(`${directory}${sep}`))
+      throw new StorageError('VALIDATION_ERROR');
+    const info = await lstat(path);
+    if (!info.isFile() || info.size !== input.byteLength)
+      throw new StorageError('NOT_FOUND');
+    const bytes = await readFile(path);
+    if (
+      bytes.byteLength !== input.byteLength ||
+      createHash('sha256').update(bytes).digest('hex') !== input.sha256
+    )
+      throw new StorageError('NOT_FOUND');
+    return bytes;
   }
 
   async get(

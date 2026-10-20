@@ -29,7 +29,7 @@ import {
   type ModelOptions,
   type AgentRoleName,
 } from './model.js';
-import { ArtifactStore } from './artifacts.js';
+import { ArtifactStore, type ReplayAssetUpload } from './artifacts.js';
 import {
   authRecognitionPayload,
   type AuthRecognitionResult,
@@ -114,16 +114,21 @@ export class RuntimeClient {
       await this.#coordinator.pulse(client, this.#scope.projectId, previous.id);
       const current = await runDTO(client, this.#scope.projectId, previous.id);
       const run = await this.#coordinator.checkTimeBudget(client, current);
-      const grace = await this.#coordinator.inReproductionGrace(client, run, job);
+      const grace = await this.#coordinator.inReproductionGrace(
+        client,
+        run,
+        job,
+      );
       // A session outlives the initial 45s lease only while this exact Worker
       // keeps a valid fenced heartbeat. Never renew on stop/cancel/scope
       // changes; the browser's authority must be re-fetched privately.
       if (
         !heartbeat.cancelRequested &&
         run.status === 'running' &&
-        (grace || !['budget_limit', 'model_failure', 'setup_failure'].includes(
-          run.terminationReason ?? '',
-        ))
+        (grace ||
+          !['budget_limit', 'model_failure', 'setup_failure'].includes(
+            run.terminationReason ?? '',
+          ))
       )
         await this.#coordinator.authExecution.renewForHeartbeat(
           client,
@@ -134,9 +139,10 @@ export class RuntimeClient {
         ...heartbeat,
         cancelRequested:
           heartbeat.cancelRequested ||
-          (!grace && ['budget_limit', 'model_failure', 'setup_failure'].includes(
-            run.terminationReason ?? '',
-          )),
+          (!grace &&
+            ['budget_limit', 'model_failure', 'setup_failure'].includes(
+              run.terminationReason ?? '',
+            )),
       };
     });
   }
@@ -208,6 +214,20 @@ export class RuntimeClient {
       proof,
       artifact,
       bytes,
+    );
+  }
+  /** Store the images/fonts/stylesheets a recording needs, once per project. */
+  saveReplayAssets(
+    proof: LeaseProof,
+    files: readonly ReplayAssetUpload[],
+    stopped = false,
+  ): Promise<string[]> {
+    return this.#artifacts.saveReplayAssets(
+      this.#coordinator,
+      this.#scope,
+      proof,
+      files,
+      stopped,
     );
   }
   /** Attach evidence captured before a cancelled/expired browser task. */

@@ -20,7 +20,13 @@ import {
   type Artifact,
   type TaskRecording,
 } from '@localqa/contracts';
-import { evaluateTechnical, PageGraph, DomainError, taskFailure, TRANSIENT_REPRODUCTION_FAILURES } from '@localqa/domain';
+import {
+  evaluateTechnical,
+  PageGraph,
+  DomainError,
+  taskFailure,
+  TRANSIENT_REPRODUCTION_FAILURES,
+} from '@localqa/domain';
 import {
   RuntimeClient,
   DECISION_SCHEMA,
@@ -147,7 +153,12 @@ function denialGuidance(reasonCode: string): string {
 }
 
 class ModelTaskFailure extends DomainError {
-  constructor(code: string, readonly outcome: string) { super(code); }
+  constructor(
+    code: string,
+    readonly outcome: string,
+  ) {
+    super(code);
+  }
 }
 
 /** Why an agent's work stopped, in words for the user and the session agent. */
@@ -1978,10 +1989,14 @@ export class Worker {
               work,
               code,
               error instanceof ModelTaskFailure
-                ? taskFailure(code, error.outcome).detail : blockedDetail(code),
+                ? taskFailure(code, error.outcome).detail
+                : blockedDetail(code),
               undefined,
               await recordingForFinish(),
-              taskFailure(code, error instanceof ModelTaskFailure ? error.outcome : undefined),
+              taskFailure(
+                code,
+                error instanceof ModelTaskFailure ? error.outcome : undefined,
+              ),
             );
             reported = true;
             return true;
@@ -2101,11 +2116,17 @@ export class Worker {
             await this.reportBlocked(
               proof,
               work,
-              work.task.role === 'reproducer' && TRANSIENT_REPRODUCTION_FAILURES.has(outcome.reasonCode) ? outcome.reasonCode : 'AUTH_FAILED',
+              work.task.role === 'reproducer' &&
+                TRANSIENT_REPRODUCTION_FAILURES.has(outcome.reasonCode)
+                ? outcome.reasonCode
+                : 'AUTH_FAILED',
               `登录未成功，没有执行：${reason}`,
               { reasonCode: outcome.reasonCode, text: reason },
               await recordingForFinish(),
-              work.task.role === 'reproducer' && TRANSIENT_REPRODUCTION_FAILURES.has(outcome.reasonCode) ? taskFailure(outcome.reasonCode) : undefined,
+              work.task.role === 'reproducer' &&
+                TRANSIENT_REPRODUCTION_FAILURES.has(outcome.reasonCode)
+                ? taskFailure(outcome.reasonCode)
+                : undefined,
             );
             return true;
           }
@@ -2122,11 +2143,17 @@ export class Worker {
           await this.reportBlocked(
             proof,
             work,
-            work.task.role === 'reproducer' && TRANSIENT_REPRODUCTION_FAILURES.has(code) ? code : 'AUTH_FAILED',
+            work.task.role === 'reproducer' &&
+              TRANSIENT_REPRODUCTION_FAILURES.has(code)
+              ? code
+              : 'AUTH_FAILED',
             `登录未成功，没有执行：${reason}`,
             { reasonCode: code, text: reason },
             await recordingForFinish(),
-            work.task.role === 'reproducer' && TRANSIENT_REPRODUCTION_FAILURES.has(code) ? taskFailure(code) : undefined,
+            work.task.role === 'reproducer' &&
+              TRANSIENT_REPRODUCTION_FAILURES.has(code)
+              ? taskFailure(code)
+              : undefined,
           );
           return true;
         }
@@ -2247,8 +2274,10 @@ export class Worker {
                 'RATE_LIMITED',
               ].includes(code)
             ? 'model_failure'
-            : code === 'LEASE_EXPIRED' || code === 'CANCELLED' ||
-                (lease.task.role === 'reproducer' && TRANSIENT_REPRODUCTION_FAILURES.has(code))
+            : code === 'LEASE_EXPIRED' ||
+                code === 'CANCELLED' ||
+                (lease.task.role === 'reproducer' &&
+                  TRANSIENT_REPRODUCTION_FAILURES.has(code))
               ? 'worker_failure'
               : 'setup_failure';
       // Constant codes only: never page text, model output or credentials.
@@ -2260,9 +2289,14 @@ export class Worker {
           reason,
         }),
       );
-      await this.runtime.stop(proof, reason, {
-        code, ...(error instanceof ModelTaskFailure ? { outcome: error.outcome } : {}),
-      }).catch(() => {});
+      await this.runtime
+        .stop(proof, reason, {
+          code,
+          ...(error instanceof ModelTaskFailure
+            ? { outcome: error.outcome }
+            : {}),
+        })
+        .catch(() => {});
       // A stopped task has no finish transaction. Persist the recording now,
       // after stop() so a normal cancellation is already terminal, and while
       // the last fenced lease is still the authority.
@@ -2322,7 +2356,7 @@ export class Worker {
     let status: TaskRecording['status'] =
       data.status === 'degraded' ? 'degraded' : 'available';
     const upload = async (
-      kind: 'rrweb' | 'console' | 'network',
+      kind: 'rrweb' | 'rrweb_assets' | 'console' | 'network',
       bytes: Uint8Array,
       artifactStatus: 'available' | 'degraded',
       error: string | null,
@@ -2379,6 +2413,53 @@ export class Worker {
       'available',
       null,
     );
+    // The images/fonts/stylesheets the replay needs: bytes once per project,
+    // then this task's URL → sha256 map. Losing them leaves a replay with
+    // broken images, not a broken recording, so the status is unchanged.
+    let assetsArtifactId: string | null = null;
+    if (rrwebArtifactId && data.assets && data.assets.urls.length > 0) {
+      try {
+        const referenced = new Set(
+          data.assets.urls.map((entry) => entry.sha256),
+        );
+        const files = data.assets.files.filter((file) =>
+          referenced.has(file.sha256),
+        );
+        const stored = new Set(
+          await this.runtime.saveReplayAssets(proof, files, stopped),
+        );
+        const byHash = new Map(files.map((file) => [file.sha256, file]));
+        // One odd URL must not cost the whole map.
+        const entries = data.assets.urls.flatMap((entry) => {
+          const file = byHash.get(entry.sha256);
+          if (!file || !stored.has(entry.sha256)) return [];
+          try {
+            return [
+              parseContract('ReplayAssetEntry', {
+                url: entry.url,
+                sha256: entry.sha256,
+                mediaType: file.mediaType,
+                bytes: file.data.byteLength,
+              }),
+            ];
+          } catch {
+            return [];
+          }
+        });
+        const manifest = parseContract('ReplayAssetManifest', entries);
+        if (manifest.length > 0)
+          assetsArtifactId = await upload(
+            'rrweb_assets',
+            Buffer.from(JSON.stringify(manifest)),
+            'available',
+            null,
+          );
+      } catch (assetError) {
+        notes.push(
+          `Replay assets were not saved: ${(assetError as Error).message || 'unknown error'}`,
+        );
+      }
+    }
     if (rrwebArtifactId && (!consoleArtifactId || !networkArtifactId))
       status = 'degraded';
     if (!rrwebArtifactId) status = 'missing';
@@ -2395,6 +2476,7 @@ export class Worker {
       rrwebArtifactId,
       consoleArtifactId,
       networkArtifactId,
+      assetsArtifactId,
       startedAt: data.startedAt,
       endedAt,
       viewport: data.viewport,
@@ -2544,18 +2626,23 @@ export class Worker {
           ? error.code
           : null;
       if (signal.aborted || (code && RUN_LEVEL_STOPS.has(code))) throw error;
-      if (role === 'reproducer') throw new DomainError(code ?? 'WORKER_FAILURE');
+      if (role === 'reproducer')
+        throw new DomainError(code ?? 'WORKER_FAILURE');
       return null;
     }
     if (!['ok', 'repaired'].includes(record.requestResult)) {
-      if (role === 'reproducer') throw new ModelTaskFailure(
-        record.errorCode === 'VALIDATION_ERROR' ? 'MODEL_FAILURE' : (record.errorCode ?? 'MODEL_FAILURE'),
-        record.requestResult,
-      );
+      if (role === 'reproducer')
+        throw new ModelTaskFailure(
+          record.errorCode === 'VALIDATION_ERROR'
+            ? 'MODEL_FAILURE'
+            : (record.errorCode ?? 'MODEL_FAILURE'),
+          record.requestResult,
+        );
       return null;
     }
     const report = parseAgentReport(record.data);
-    if (!report && role === 'reproducer') throw new ModelTaskFailure('MODEL_FAILURE', 'malformed');
+    if (!report && role === 'reproducer')
+      throw new ModelTaskFailure('MODEL_FAILURE', 'malformed');
     return report;
   }
   async decide(

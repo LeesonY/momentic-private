@@ -2321,6 +2321,7 @@
             "screenshot",
             "trace",
             "rrweb",
+            "rrweb_assets",
             "network",
             "console",
             "export",

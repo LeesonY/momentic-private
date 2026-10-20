@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "sourceHashes": {
-    "domain.schema.json": "0a5a9b567ad9d2e343b1e71744bfd6dd331a59521fba983fa54b96d8c32f1de0",
-    "events.schema.json": "a9bc1ccf96130609339f369f90c3c3ad027499468eac9e2cdbfb7cda3aabe1d9",
-    "openapi.json": "e4f5054f7d670e3fef304d07e8b68370c34b81d553886bd40112a04d9807cc91",
+    "domain.schema.json": "3c9a520c61c093645a6fd580fd5e08fbe936721c299976890cca4f55de8821ff",
+    "events.schema.json": "b199c11ef7528aa6b5176051b6239033c4bb0cf8102a7690e03d3983a1afd9c4",
+    "openapi.json": "3ad836b1a2aa1f1fa58da49255598fe5c2c01f9f633dca77e34c09f5ca6b98de",
     "regression.schema.json": "3311ab392986b0253fc833e5eb97eecefd6f612b767ed308fd8edd75a086b39f",
-    "report.schema.json": "3a02e8b47c9007e7f43232ca1b5f7f1e2f664605f7f2951ea58880acea74c2fb",
-    "tools.schema.json": "6cab88575b7d4631fdb5b52b48372569f6ef17bb3851dcd196ca492a7ec11003"
+    "report.schema.json": "aa47fa7ba2d71764829b1dfa1e8eed7071733ab53a9c3b173daa71945a20a043",
+    "tools.schema.json": "92a68871775f3788c5c88b2171dcf6c1a4ca8c91d46b0647d7355d59193ce92a"
   },
   "definitions": [
     "ActionPermit",
@@ -116,6 +116,8 @@
     "RepairProposalPage",
     "RepairProposalReviewInput",
     "RepairSuggestionRecord",
+    "ReplayAssetEntry",
+    "ReplayAssetManifest",
     "ReplayStep",
     "Report",
     "Reproduction",

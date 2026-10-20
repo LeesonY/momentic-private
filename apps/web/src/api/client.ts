@@ -726,6 +726,23 @@ export class HttpApiClient implements ApiClient {
     );
   }
 
+  /** A replay asset saved with a recording; the player loads it by URL. */
+  public async getReplayAsset(projectId: string, sha256: string): Promise<Blob> {
+    const url = `${this.baseUrl}/projects/${encodeURIComponent(projectId)}/replay-assets/${encodeURIComponent(sha256)}`;
+    const res = await fetch(url, {
+      method: 'GET',
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      const err = new Error(
+        `HTTP ${res.status} ${res.statusText}`,
+      ) as Error & { status: number };
+      err.status = res.status;
+      throw err;
+    }
+    return res.blob();
+  }
+
   // 41. getStep
   public async getStep(stepId: string): Promise<Step> {
     return this.request<Step>(

@@ -90,7 +90,7 @@ export function recordingArtifact(input: {
   runId: string;
   taskId: string;
   caseId: string | null;
-  kind: 'rrweb' | 'console' | 'network';
+  kind: 'rrweb' | 'rrweb_assets' | 'console' | 'network';
   bytes: Uint8Array;
   status: 'available' | 'degraded';
   error: string | null;

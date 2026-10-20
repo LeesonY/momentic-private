@@ -108,6 +108,8 @@ export type Contract =
   | RepairProposalPage
   | RepairProposalReviewInput
   | RepairSuggestionRecord
+  | ReplayAssetEntry
+  | ReplayAssetManifest
   | ReplayStep
   | Report
   | Reproduction
@@ -449,6 +451,11 @@ export type ModelPart =
       type: "image";
       artifactId: string;
     };
+/**
+ * @minItems 0
+ * @maxItems 2000
+ */
+export type ReplayAssetManifest = ReplayAssetEntry[];
 export type TaskIntent = "flow" | "explore" | "reproduce" | "plan" | "changes" | "spec";
 export type RunEvent = {
   schemaVersion: 1;
@@ -597,7 +604,7 @@ export interface Artifact {
   id: string;
   projectId: string;
   runId: string;
-  kind: "screenshot" | "trace" | "rrweb" | "network" | "console" | "export" | "other";
+  kind: "screenshot" | "trace" | "rrweb" | "rrweb_assets" | "network" | "console" | "export" | "other";
   status: "available" | "degraded" | "missing" | "failed";
   bytes: number | null;
   sha256: string | null;
@@ -1467,6 +1474,12 @@ export interface RepairProposalReviewInput {
   decision: "approve" | "reject";
   reason: string;
 }
+export interface ReplayAssetEntry {
+  url: string;
+  sha256: string;
+  mediaType: string;
+  bytes: number;
+}
 export interface Report {
   schemaVersion: 1;
   example: boolean;
@@ -2030,6 +2043,7 @@ export interface TaskRecording {
     height: number;
   } | null;
   error: string | null;
+  assetsArtifactId?: string | null;
 }
 export interface ToolResult {
   requestId: string;
@@ -2200,6 +2214,8 @@ export interface ContractTypes {
   RepairProposalPage: RepairProposalPage;
   RepairProposalReviewInput: RepairProposalReviewInput;
   RepairSuggestionRecord: RepairSuggestionRecord;
+  ReplayAssetEntry: ReplayAssetEntry;
+  ReplayAssetManifest: ReplayAssetManifest;
   ReplayStep: ReplayStep;
   Report: Report;
   Reproduction: Reproduction;

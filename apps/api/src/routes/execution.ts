@@ -27,6 +27,7 @@ import {
   audit,
   runDTO,
 } from '@localqa/storage';
+import { REPLAY_ASSET_MEDIA_TYPES } from '@localqa/orchestrator';
 import { requireAuth } from '../auth.js';
 import { ApiError } from '../errors.js';
 import { parsePagination, paginate, type Router } from '../router.js';
@@ -266,7 +267,7 @@ export function registerExecutionRoutes(router: Router): void {
           await client.query<{ id: string; document: unknown }>(
             `SELECT id,document FROM artifacts
            WHERE project_id=$1 AND run_id=$2 AND task_id=$3
-             AND document->>'kind' IN ('rrweb','console','network')
+             AND document->>'kind' IN ('rrweb','rrweb_assets','console','network')
              AND document->>'status' IN ('available','degraded')
              AND document->>'redaction' IN ('applied','not_needed')
            ORDER BY document->>'createdAt' DESC,id DESC`,
@@ -299,6 +300,7 @@ export function registerExecutionRoutes(router: Router): void {
         const rrweb = byKind.get('rrweb') ?? null;
         const consoleArtifact = byKind.get('console') ?? null;
         const network = byKind.get('network') ?? null;
+        const assets = byKind.get('rrweb_assets') ?? null;
         const running = ['queued', 'running', 'waiting'].includes(job.status);
         const status = rrweb
           ? stored?.status === 'degraded' || rrweb.status === 'degraded'
@@ -313,6 +315,7 @@ export function registerExecutionRoutes(router: Router): void {
           rrwebArtifactId: rrweb?.id ?? null,
           consoleArtifactId: consoleArtifact?.id ?? null,
           networkArtifactId: network?.id ?? null,
+          assetsArtifactId: rrweb ? (assets?.id ?? null) : null,
           startedAt: stored?.startedAt ?? null,
           endedAt: stored?.endedAt ?? null,
           viewport: stored?.viewport ?? null,
@@ -323,6 +326,64 @@ export function registerExecutionRoutes(router: Router): void {
       });
       ctx.res.statusCode = 200;
       return recording;
+    },
+  );
+
+  // GET /api/v1/projects/{projectId}/replay-assets/{sha256}
+  // An image/font/stylesheet a recorded page loaded, saved by content. The
+  // replay iframe loads it from here (same origin, so the app CSP allows it
+  // and fonts need no CORS). The bytes came from the target site, so they are
+  // never rendered as a document of this origin: sandboxed, nosniff.
+  router.get(
+    '/api/v1/projects/{projectId}/replay-assets/{sha256}',
+    async (ctx: RequestContext) => {
+      await requireAuth(ctx);
+      const projectId = ctx.params.projectId!;
+      const sha256 = ctx.params.sha256!;
+      if (!/^[a-f0-9]{64}$/.test(sha256) || !/^[a-f0-9-]{36}$/i.test(projectId))
+        throw new ApiError('NOT_FOUND', 'Replay asset not found', 404);
+      const asset = await ctx.api.db.actor(ctx.actor!, async (client) => {
+        const row = (
+          await client.query<{ media_type: string; bytes: number }>(
+            'SELECT media_type,bytes FROM replay_assets WHERE project_id=$1 AND sha256=$2',
+            [projectId, sha256],
+          )
+        ).rows[0];
+        if (!row)
+          throw new ApiError('NOT_FOUND', 'Replay asset not found', 404);
+        return row;
+      });
+      if (!REPLAY_ASSET_MEDIA_TYPES.has(asset.media_type))
+        throw new ApiError('NOT_FOUND', 'Replay asset not found', 404);
+      let bytes: Buffer;
+      try {
+        bytes = await ctx.api.artifacts.readReplayAsset({
+          projectId,
+          sha256,
+          byteLength: asset.bytes,
+        });
+      } catch {
+        throw new ApiError(
+          'NOT_FOUND',
+          'Replay asset content unavailable',
+          404,
+        );
+      }
+      ctx.res.writeHead(200, {
+        'Content-Type':
+          asset.media_type === 'text/css'
+            ? 'text/css; charset=utf-8'
+            : asset.media_type,
+        'Content-Length': bytes.length,
+        'Cache-Control': 'private, max-age=31536000, immutable',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy':
+          "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        'Cross-Origin-Resource-Policy': 'same-origin',
+        'Content-Disposition': `inline; filename="${sha256}"`,
+      });
+      ctx.res.end(bytes);
+      return undefined;
     },
   );
 
@@ -1111,7 +1172,9 @@ export function registerExecutionRoutes(router: Router): void {
           ? 'image/png'
           : artifact.kind === 'rrweb'
             ? 'application/gzip'
-            : artifact.kind === 'network' || artifact.kind === 'console'
+            : artifact.kind === 'network' ||
+                artifact.kind === 'console' ||
+                artifact.kind === 'rrweb_assets'
               ? 'application/json'
               : artifact.kind === 'export'
                 ? exportFormat === 'json'

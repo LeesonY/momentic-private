@@ -1,7 +1,14 @@
 import type { Artifact } from '@localqa/contracts';
 
 export type ArtifactKind =
-  'screenshot' | 'trace' | 'rrweb' | 'network' | 'console' | 'export' | 'other';
+  | 'screenshot'
+  | 'trace'
+  | 'rrweb'
+  | 'rrweb_assets'
+  | 'network'
+  | 'console'
+  | 'export'
+  | 'other';
 
 export type ArtifactRedaction = 'applied' | 'not_needed' | 'failed';
 

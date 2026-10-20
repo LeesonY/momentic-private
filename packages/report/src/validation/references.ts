@@ -30,6 +30,7 @@ function getFileExtension(kind: ArtifactKind): string {
       return '.zip';
     case 'rrweb':
       return '.json';
+    case 'rrweb_assets':
     case 'network':
     case 'console':
       return '.json';

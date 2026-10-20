@@ -6,6 +6,12 @@ import type {
   RecordingInfo,
   RecordingStatus,
 } from '../utils/recording.ts';
+import {
+  assetLookup,
+  rewriteReplayAssets,
+  stylesheetsToInline,
+  type ReplayAssetEntry,
+} from '../utils/replayAssets.ts';
 
 /**
  * Loading a task's replay evidence.
@@ -56,6 +62,7 @@ export function normalizeRecording(
     rrwebArtifactId: stringOrNull(value?.rrwebArtifactId),
     consoleArtifactId: stringOrNull(value?.consoleArtifactId),
     networkArtifactId: stringOrNull(value?.networkArtifactId),
+    assetsArtifactId: stringOrNull(value?.assetsArtifactId),
     startedAt: stringOrNull(value?.startedAt),
     endedAt: stringOrNull(value?.endedAt),
     viewport,
@@ -118,7 +125,7 @@ export function evidencePolicy(
 async function downloadEvidence(
   artifactId: string,
   runId: string | null,
-): Promise<{ blob: Blob; warning: string | null }> {
+): Promise<{ blob: Blob; warning: string | null; artifact: Artifact }> {
   const artifact = await defaultApiClient.getArtifact(artifactId);
   if (runId && artifact.runId !== runId)
     throw new Error('录像证据不属于这个会话');
@@ -126,7 +133,63 @@ async function downloadEvidence(
   if (!decision.download) throw new Error(decision.reason);
   const blob = await defaultApiClient.downloadArtifact(artifactId);
   if (!blob.size) throw new Error('录像证据是空的');
-  return { blob, warning: decision.warning };
+  return { blob, warning: decision.warning, artifact };
+}
+
+/** Where this app serves a saved replay asset (same origin, so CSP allows it). */
+export const replayAssetUrl = (projectId: string, sha256: string): string =>
+  new URL(
+    `/api/v1/projects/${encodeURIComponent(projectId)}/replay-assets/${encodeURIComponent(sha256)}`,
+    window.location.href,
+  ).href;
+
+const isAssetEntry = (value: unknown): value is ReplayAssetEntry => {
+  const entry = value as Partial<ReplayAssetEntry> | null;
+  return (
+    !!entry &&
+    typeof entry.url === 'string' &&
+    typeof entry.sha256 === 'string' &&
+    /^[a-f0-9]{64}$/.test(entry.sha256) &&
+    typeof entry.mediaType === 'string'
+  );
+};
+
+/**
+ * Point the recorded images/fonts/stylesheets at the copies saved with the
+ * recording. Without a manifest (older recordings) the events stay as they
+ * are; a failure here costs images, not the replay, so it is only a warning.
+ */
+async function applySavedAssets(
+  events: unknown[],
+  assetsArtifactId: string,
+  runId: string | null,
+): Promise<void> {
+  const { blob, artifact } = await downloadEvidence(assetsArtifactId, runId);
+  const parsed = await readJsonBlob<unknown[]>(blob);
+  const manifest = Array.isArray(parsed) ? parsed.filter(isAssetEntry) : [];
+  if (!manifest.length) return;
+  const lookup = assetLookup(manifest, (entry) =>
+    replayAssetUrl(artifact.projectId, entry.sha256),
+  );
+  const shaByUrl = new Map(manifest.map((entry) => [entry.url, entry.sha256]));
+  const stylesheets = new Map<string, string>();
+  await Promise.all(
+    stylesheetsToInline(events, lookup).map(async (href) => {
+      const sha256 =
+        shaByUrl.get(href) ?? shaByUrl.get(href.replace(/#.*$/, ''));
+      if (!sha256) return;
+      try {
+        const css = await defaultApiClient.getReplayAsset(
+          artifact.projectId,
+          sha256,
+        );
+        stylesheets.set(href, await css.text());
+      } catch {
+        // That stylesheet keeps its target URL.
+      }
+    }),
+  );
+  rewriteReplayAssets(events, lookup, stylesheets);
 }
 
 const GZIP_MAGIC = [0x1f, 0x8b];
@@ -180,5 +243,11 @@ export async function loadRecordingPayload(
   ]);
   if (!events.length && recording.rrwebArtifactId)
     throw new Error('录像里没有可回放的事件');
+  if (recording.assetsArtifactId)
+    try {
+      await applySavedAssets(events, recording.assetsArtifactId, runId);
+    } catch {
+      warnings.push('录像的图片和字体读取失败，画面可能显示不全');
+    }
   return { events, consoleLines, networkLines, warnings };
 }

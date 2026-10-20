@@ -92,7 +92,7 @@ D["Verdict"] = obj({"id": UUID, "caseId": UUID, "attemptId": UUID, "status": enu
 D["Verdict"]["properties"]["verified"] = arr(text(2000), 30)
 D["CaseRecord"] = obj({"definition": ref("CaseDefinition"), "outcome": enum("passed", "issue_found", "blocked", "inconclusive", "not_run"), "verdict": nullable(ref("Verdict"))})
 D["Task"] = obj({"id": UUID, "runId": UUID, "role": enum("coordinator", "explorer", "executor", "reproducer", "finalizer"), "status": enum("queued", "running", "waiting", "succeeded", "failed", "cancelled", "interrupted"), "caseId": nullable(UUID), "attempt": VER, "summary": text(), "elapsedSeconds": integer()})
-D["Artifact"] = obj({"id": UUID, "projectId": UUID, "runId": UUID, "kind": enum("screenshot", "trace", "rrweb", "network", "console", "export", "other"), "status": enum("available", "degraded", "missing", "failed"), "bytes": nullable(integer()), "sha256": nullable(text(64, pattern="^[0-9a-f]{64}$")), "contentUrl": nullable({"type": "string", "format": "uri-reference"}), "redaction": enum("applied", "not_needed", "failed"), "error": nullable(text(1000)), "createdAt": DATE})
+D["Artifact"] = obj({"id": UUID, "projectId": UUID, "runId": UUID, "kind": enum("screenshot", "trace", "rrweb", "rrweb_assets", "network", "console", "export", "other"), "status": enum("available", "degraded", "missing", "failed"), "bytes": nullable(integer()), "sha256": nullable(text(64, pattern="^[0-9a-f]{64}$")), "contentUrl": nullable({"type": "string", "format": "uri-reference"}), "redaction": enum("applied", "not_needed", "failed"), "error": nullable(text(1000)), "createdAt": DATE})
 D["Finding"] = obj({"id": UUID, "runId": UUID, "caseIds": arr(UUID, 30), "kind": enum("functional", "static"), "status": enum("suspected", "confirmed", "unconfirmed", "blocked"), "title": text(200), "severity": enum("critical", "high", "medium", "low", "info"), "expected": text(), "actual": text(), "expectedSource": enum("generic_smoke", "user_spec", "project_knowledge", "saved_case", "inferred"), "reproSteps": arr(text(1500), 30), "evidenceRefs": arr(UUID, 1000), "reproductionRef": nullable(UUID), "triageDisposition": enum("open", "accepted", "duplicate", "works_as_intended", "cannot_reproduce", "closed"), "version": VER})
 D["Finding"]["properties"]["duplicateOf"] = nullable(UUID)
 # Reproduction recording metadata for replay and step mapping in Mo.
@@ -258,6 +258,12 @@ D["TaskRecording"] = obj({
     "viewport": nullable(obj({"width": integer(), "height": integer()})),
     "error": nullable(text(1000)),
 })
+# Optional so TaskRecording snapshots stored before replay assets stay valid.
+# Names the task's `rrweb_assets` manifest: the images, fonts and stylesheets
+# the page loaded, saved by content so a replay does not depend on the target.
+D["TaskRecording"]["properties"]["assetsArtifactId"] = nullable(UUID)
+D["ReplayAssetEntry"] = obj({"url": URI, "sha256": text(64, pattern="^[0-9a-f]{64}$"), "mediaType": text(100, minLength=1), "bytes": integer(1)})
+D["ReplayAssetManifest"] = arr(ref("ReplayAssetEntry"), 2000)
 D["BrowserSnapshot"] = obj({"snapshotId": UUID, "pageId": UUID, "frameIds": arr(text(120), 100), "displayUrl": text(8192), "title": text(500), "responseStatus": nullable(integer(100, 599)), "capturedAt": DATE, "stateVersion": VER, "viewport": obj({"width": integer(100, 10000), "height": integer(100, 10000)}), "nodes": arr(ref("SnapshotNode"), 1000), "screenshotRef": nullable(UUID), "networkSummary": ref("NetworkEntries"), "consoleSummary": arr(text(1000), 50), "truncated": BOOL, "redacted": BOOL})
 # Optional and only set when false: the page was still changing when the
 # observation was captured (the settle cap was reached).
@@ -492,6 +498,7 @@ operation(P+"/cases/{caseId}", "get", "getCase", "CaseRecord")
 operation(P+"/cases/{caseId}/attempts", "get", "listCaseAttempts", "CaseAttemptPage", queries=[("cursor", False, text(2000)), ("limit", False, integer(1, 100))])
 operation(P+"/tasks/{taskId}/steps", "get", "listTaskSteps", "StepPage", queries=[("cursor", False, text(2000)), ("limit", False, integer(1, 100))])
 operation(P+"/tasks/{taskId}/recording", "get", "getTaskRecording", "TaskRecording")
+operation(P+"/projects/{projectId}/replay-assets/{sha256}", "get", "getReplayAsset", "Binary", media="application/octet-stream", path_schemas={"sha256": text(64, pattern="^[0-9a-f]{64}$")})
 operation(P+"/steps/{stepId}", "get", "getStep", "Step")
 operation(P+"/runs/{runId}/event-history", "get", "listEventHistory", "RunEventPage", queries=[("afterSeq", False, integer()), ("limit", False, integer(1, 100))])
 operation(P+"/findings/{findingId}", "get", "getFinding", "Finding")
