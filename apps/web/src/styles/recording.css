@@ -168,6 +168,25 @@
   border-radius: 999px;
   background: var(--color-bg-muted);
   cursor: pointer;
+  touch-action: none;
+  user-select: none;
+}
+
+/* A 6px bar is hard to grab; the hit area reaches past it. */
+.lqa-recording-scrub-track::before {
+  content: '';
+  position: absolute;
+  inset: -7px 0;
+}
+
+.lqa-recording-scrub-track.is-scrubbing {
+  cursor: grabbing;
+}
+
+.lqa-recording-scrub-track.is-scrubbing .lqa-recording-scrub-thumb {
+  width: 14px;
+  height: 14px;
+  margin-left: -7px;
 }
 
 .lqa-recording-scrub-track:focus-visible {

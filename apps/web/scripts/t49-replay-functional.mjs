@@ -107,6 +107,48 @@ try {
     '0:01 (0:01)',
   );
 
+  // The scrub bar drags: the thumb follows the pointer, and play goes on from
+  // where it was dropped (rrweb's bare play() restarts from the first event).
+  const scrub = page.getByTestId('finding-recording-player-scrub');
+  const playButton = page.getByTestId('finding-recording-player-play');
+  const scrubPct = async () =>
+    Number(await scrub.getAttribute('aria-valuenow'));
+  const scrubBox = await scrub.boundingBox();
+  const scrubY = scrubBox.y + scrubBox.height / 2;
+  const scrubX = (ratio) => scrubBox.x + scrubBox.width * ratio;
+  await page.mouse.move(scrubX(0.1), scrubY);
+  await page.mouse.down();
+  await page.mouse.move(scrubX(0.3), scrubY, { steps: 4 });
+  assert.ok(
+    Math.abs((await scrubPct()) - 30) <= 2,
+    'the thumb follows the pointer while dragging',
+  );
+  await page.mouse.move(scrubX(0.6), scrubY, { steps: 4 });
+  await page.mouse.up();
+  assert.ok(Math.abs((await scrubPct()) - 60) <= 2, 'dropped at 60%');
+  await playButton.click();
+  await page.waitForTimeout(300);
+  await playButton.click();
+  assert.ok(
+    (await scrubPct()) > 60,
+    'playback resumed from the drop point, not from the start',
+  );
+  // Dragging while playing keeps playing from the new place.
+  await playButton.click();
+  await page.mouse.move(scrubX(0.5), scrubY);
+  await page.mouse.down();
+  await page.mouse.move(scrubX(0.2), scrubY, { steps: 4 });
+  await page.mouse.up();
+  assert.equal(await playButton.getAttribute('aria-label'), '暂停');
+  await page.waitForTimeout(200);
+  await playButton.click();
+  const afterDrop = await scrubPct();
+  assert.ok(
+    afterDrop > 20 && afterDrop < 50,
+    `played on from the drop point (${afterDrop}%)`,
+  );
+  await replayFrame.locator('h1').waitFor();
+
   // Activity rows: actions and the agent's thoughts, page-read within the
   // contract's 100-step limit (a 422 there used to empty this list silently).
   const activity = page.getByTestId('finding-recording-player-activity');

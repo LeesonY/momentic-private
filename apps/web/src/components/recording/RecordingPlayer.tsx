@@ -247,16 +247,16 @@ export const RecordingPlayer: React.FC<RecordingPlayerProps> = ({
     return () => observer.disconnect();
   }, [viewport.width]);
 
+  // A seek keeps the player in the state it was in: playing goes on from the
+  // new place, paused shows the frame there.
   const seek = useCallback(
     (atMs: number) => {
       const replayer = replayerRef.current;
       if (!replayer || !meta) return;
       const offset = Math.max(0, Math.min(meta.totalMs, atMs - meta.startMs));
-      const wasPlaying = playing;
-      if (wasPlaying) replayer.pause();
-      replayer.pause(offset);
+      if (playing) replayer.play(offset);
+      else replayer.pause(offset);
       setPlayhead(meta.startMs + offset);
-      setPlaying(false);
     },
     [meta, playing],
   );
@@ -267,17 +267,90 @@ export const RecordingPlayer: React.FC<RecordingPlayerProps> = ({
     if (playing) {
       replayer.pause();
       setPlaying(false);
+      setPlayhead(meta.startMs + replayer.getCurrentTime());
       return;
     }
-    // Restart from the window start when the previous run already finished.
-    if (replayer.getCurrentTime() >= meta.totalMs - 40) {
+    // rrweb's play() without an offset starts over from the first event, so a
+    // resume passes where the player stands; a finished run restarts from the
+    // window start.
+    const current = replayer.getCurrentTime();
+    if (current >= meta.totalMs - 40) {
       const initial = range ? Math.max(0, range.startMs - meta.startMs) : 0;
       replayer.play(initial);
     } else {
-      replayer.play();
+      replayer.play(current);
     }
     setPlaying(true);
   }, [playing, meta, range]);
+
+  // Dragging the scrub bar: the thumb and the clock follow the pointer at once,
+  // the frame is redrawn at most once per animation frame (a seek casts every
+  // event up to the offset again), and playback resumes on release.
+  const dragRef = useRef<{
+    wasPlaying: boolean;
+    targetMs: number;
+    frame: number;
+  } | null>(null);
+  const [scrubbing, setScrubbing] = useState(false);
+
+  useEffect(
+    () => () => {
+      const drag = dragRef.current;
+      if (drag?.frame) window.cancelAnimationFrame(drag.frame);
+      dragRef.current = null;
+    },
+    [],
+  );
+
+  const scrubTarget = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!range) return null;
+    const box = event.currentTarget.getBoundingClientRect();
+    const ratio = Math.max(
+      0,
+      Math.min(1, (event.clientX - box.left) / Math.max(1, box.width)),
+    );
+    return range.startMs + ratio * range.spanMs;
+  };
+
+  const previewScrub = (targetMs: number) => {
+    const drag = dragRef.current;
+    if (!drag || !meta) return;
+    drag.targetMs = targetMs;
+    setPlayhead(
+      meta.startMs +
+        Math.max(0, Math.min(meta.totalMs, targetMs - meta.startMs)),
+    );
+    if (drag.frame) return;
+    drag.frame = window.requestAnimationFrame(() => {
+      drag.frame = 0;
+      const replayer = replayerRef.current;
+      if (!replayer || dragRef.current !== drag) return;
+      replayer.pause(
+        Math.max(0, Math.min(meta.totalMs, drag.targetMs - meta.startMs)),
+      );
+    });
+  };
+
+  const endScrub = () => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    dragRef.current = null;
+    if (drag.frame) window.cancelAnimationFrame(drag.frame);
+    setScrubbing(false);
+    const replayer = replayerRef.current;
+    if (!replayer || !meta) return;
+    const offset = Math.max(
+      0,
+      Math.min(meta.totalMs, drag.targetMs - meta.startMs),
+    );
+    setPlayhead(meta.startMs + offset);
+    if (drag.wasPlaying && offset < meta.totalMs) {
+      replayer.play(offset);
+      setPlaying(true);
+    } else {
+      replayer.pause(offset);
+    }
+  };
 
   useEffect(() => {
     replayerRef.current?.setConfig({ speed });
@@ -481,7 +554,7 @@ export const RecordingPlayer: React.FC<RecordingPlayerProps> = ({
           >
             <div ref={stageRef} data-testid={`${testId}-stage`} />
           </div>
-          {!playing && (
+          {!playing && !scrubbing && (
             <button
               type="button"
               className="lqa-recording-bigplay"
@@ -498,25 +571,35 @@ export const RecordingPlayer: React.FC<RecordingPlayerProps> = ({
       <div className="lqa-recording-controls">
         <div className="lqa-recording-scrub">
           <div
-            className="lqa-recording-scrub-track"
+            className={`lqa-recording-scrub-track${scrubbing ? ' is-scrubbing' : ''}`}
             role="slider"
             tabIndex={0}
             aria-label="回放进度"
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={Math.round(progressPct)}
-            onClick={(event) => {
-              if (!range) return;
-              const box = event.currentTarget.getBoundingClientRect();
-              const ratio = Math.max(
-                0,
-                Math.min(
-                  1,
-                  (event.clientX - box.left) / Math.max(1, box.width),
-                ),
-              );
-              seek(range.startMs + ratio * range.spanMs);
+            onPointerDown={(event) => {
+              if (event.button !== 0 || dragRef.current) return;
+              const replayer = replayerRef.current;
+              const targetMs = scrubTarget(event);
+              if (!replayer || !meta || targetMs === null) return;
+              event.currentTarget.setPointerCapture?.(event.pointerId);
+              if (playing) {
+                replayer.pause();
+                setPlaying(false);
+              }
+              dragRef.current = { wasPlaying: playing, targetMs, frame: 0 };
+              setScrubbing(true);
+              previewScrub(targetMs);
             }}
+            onPointerMove={(event) => {
+              if (!dragRef.current) return;
+              const targetMs = scrubTarget(event);
+              if (targetMs !== null) previewScrub(targetMs);
+            }}
+            onPointerUp={endScrub}
+            onPointerCancel={endScrub}
+            onLostPointerCapture={endScrub}
             onKeyDown={(event) => {
               if (!range) return;
               if (event.key === 'ArrowRight') seek(playhead + 5000);
