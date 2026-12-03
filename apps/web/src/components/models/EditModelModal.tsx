@@ -1,10 +1,15 @@
 import React, { useState } from 'react';
-import type { ModelProfile, ModelProfilePatch } from '@localqa/contracts';
+import type {
+  ModelProfile,
+  ModelProfilePatch,
+  ModelReasoningEffort,
+} from '@localqa/contracts';
 import { defaultApiClient } from '../../api/index.ts';
 import { Modal } from '../ui/Modal.tsx';
 import { Field } from '../ui/Field.tsx';
 import { Alert } from '../ui/Alert.tsx';
 import { ContextWindowField } from './ContextWindowField.tsx';
+import { ReasoningEffortField } from './ReasoningEffortField.tsx';
 import {
   DEFAULT_OUTPUT_TOKENS,
   MAX_OUTPUT_TOKENS,
@@ -37,6 +42,9 @@ export const EditModelModal: React.FC<{
       ? ''
       : String(model.contextWindowTokens),
   );
+  const [reasoningEffort, setReasoningEffort] = useState<
+    ModelReasoningEffort | ''
+  >(model.reasoningEffort ?? '');
   const [error, setError] = useState<string | null>(null);
 
   const nameChanged = name.trim() !== model.name;
@@ -52,8 +60,12 @@ export const EditModelModal: React.FC<{
     (model.contextWindowTokens === undefined
       ? ''
       : String(model.contextWindowTokens));
+  // Only OpenAI-compatible profiles carry it; switching away drops it server-side.
+  const effortChanged =
+    adapter === 'openai_compatible' &&
+    reasoningEffort !== (model.reasoningEffort ?? '');
   const changed =
-    nameChanged || modelIdChanged || adapterChanged || endpointChanged || keyChanged || capChanged || contextChanged;
+    nameChanged || modelIdChanged || adapterChanged || endpointChanged || keyChanged || capChanged || contextChanged || effortChanged;
 
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -98,6 +110,7 @@ export const EditModelModal: React.FC<{
       return;
     }
     if (contextChanged) patch.contextWindowTokens = window ?? null;
+    if (effortChanged) patch.reasoningEffort = reasoningEffort || null;
     setSaving(true);
     setError(null);
     try {
@@ -250,6 +263,14 @@ export const EditModelModal: React.FC<{
           maxOutputTokens={parseOutputTokens(outputTokens) ?? undefined}
           disabled={saving}
         />
+        {adapter === 'openai_compatible' && (
+          <ReasoningEffortField
+            id="edit-model-reasoning-effort"
+            value={reasoningEffort}
+            onChange={setReasoningEffort}
+            disabled={saving}
+          />
+        )}
         {error && (
           <Alert tone="danger" role="alert">
             {error}

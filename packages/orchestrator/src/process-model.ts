@@ -72,6 +72,9 @@ export function createWorkerModelOptions(input: {
         ...(document.contextWindowTokens !== undefined
           ? { contextWindowTokens: document.contextWindowTokens }
           : {}),
+        ...(document.reasoningEffort !== undefined
+          ? { reasoningEffort: document.reasoningEffort }
+          : {}),
         encryptedApiKey: loaded.apiKey ? slot : null,
         approvedFallbackIds: [],
       };

@@ -44,6 +44,9 @@ export function createFrozenGateway(
         ...(document.contextWindowTokens !== undefined
           ? { contextWindowTokens: document.contextWindowTokens }
           : {}),
+        ...(document.reasoningEffort !== undefined
+          ? { reasoningEffort: document.reasoningEffort }
+          : {}),
         encryptedApiKey: frozen.apiKey ? 'set' : null,
         approvedFallbackIds: [],
       },

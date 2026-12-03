@@ -5,6 +5,19 @@ export const MODEL_MIN_OUTPUT_TOKENS = 256;
 export const MODEL_MAX_OUTPUT_TOKENS = 32_000;
 export const MODEL_MIN_CONTEXT_TOKENS = 1_024;
 export const MODEL_MAX_CONTEXT_TOKENS = 2_000_000;
+/**
+ * OpenAI-compatible reasoning_effort values, weakest first. A profile without
+ * one sends no reasoning_effort, so the provider default applies.
+ */
+export const MODEL_REASONING_EFFORTS = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+] as const;
+export type ModelReasoningEffort = (typeof MODEL_REASONING_EFFORTS)[number];
 
 export interface ModelTokenConfig {
   contextWindowTokens?: number;

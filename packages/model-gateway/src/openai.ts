@@ -1,4 +1,4 @@
-import type { ModelMessage } from '@localqa/contracts';
+import type { ModelMessage, ModelReasoningEffort } from '@localqa/contracts';
 import type {
   ProviderAdapter,
   ProviderResponse,
@@ -30,6 +30,7 @@ export interface OpenAICallShape {
   outputSchema: Record<string, unknown>;
   tools: readonly OpenAIToolSchema[];
   responseFormat?: StructuredOutputMode;
+  reasoningEffort?: ModelReasoningEffort;
   imageUrls?: Readonly<Record<string, string>>;
 }
 
@@ -89,6 +90,7 @@ export function toOpenAIChatRequest(
     })),
     max_completion_tokens: input.maxOutputTokens,
   };
+  if (input.reasoningEffort) body['reasoning_effort'] = input.reasoningEffort;
   if (mode === 'json_schema') {
     body['response_format'] = {
       type: 'json_schema',

@@ -77,6 +77,11 @@ export async function probeProviderCapability(
       ...(anthropic
         ? { max_tokens: input.maxOutputTokens }
         : { max_completion_tokens: input.maxOutputTokens }),
+      // Anthropic Messages has no reasoning_effort; the profile value is
+      // OpenAI-compatible only.
+      ...(!anthropic && input.reasoningEffort
+        ? { reasoning_effort: input.reasoningEffort }
+        : {}),
       messages: [{ role: 'user', content }],
       ...(native
         ? anthropic

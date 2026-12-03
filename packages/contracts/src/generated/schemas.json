@@ -1494,6 +1494,17 @@
             "type": "integer",
             "minimum": 1024,
             "maximum": 2000000
+          },
+          "reasoningEffort": {
+            "type": "string",
+            "enum": [
+              "none",
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ]
           }
         },
         "required": [
@@ -1564,6 +1575,17 @@
             "type": "integer",
             "minimum": 1024,
             "maximum": 2000000
+          },
+          "reasoningEffort": {
+            "type": "string",
+            "enum": [
+              "none",
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ]
           }
         },
         "required": [
@@ -5065,6 +5087,24 @@
                 "type": "integer",
                 "minimum": 1024,
                 "maximum": 2000000
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reasoningEffort": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "minimal",
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh"
+                ]
               },
               {
                 "type": "null"
@@ -19159,6 +19199,17 @@
               "type": "integer",
               "minimum": 1024,
               "maximum": 2000000
+            },
+            "reasoningEffort": {
+              "type": "string",
+              "enum": [
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh"
+              ]
             }
           },
           "required": [
@@ -19229,6 +19280,17 @@
               "type": "integer",
               "minimum": 1024,
               "maximum": 2000000
+            },
+            "reasoningEffort": {
+              "type": "string",
+              "enum": [
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh"
+              ]
             }
           },
           "required": [
@@ -22730,6 +22792,24 @@
                   "type": "integer",
                   "minimum": 1024,
                   "maximum": 2000000
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "reasoningEffort": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "none",
+                    "minimal",
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh"
+                  ]
                 },
                 {
                   "type": "null"

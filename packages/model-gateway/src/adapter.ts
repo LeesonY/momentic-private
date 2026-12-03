@@ -1,4 +1,4 @@
-import type { ModelMessage } from '@localqa/contracts';
+import type { ModelMessage, ModelReasoningEffort } from '@localqa/contracts';
 import {
   MODEL_DEFAULT_INPUT_TOKENS,
   MODEL_DEFAULT_OUTPUT_TOKENS,
@@ -64,6 +64,8 @@ export interface NormalizedCall {
   maxOutputTokens: number;
   /** Declared on the profile. Omitted means the adapter keeps json_schema. */
   responseFormat?: StructuredOutputMode;
+  /** OpenAI-compatible reasoning_effort; omitted sends none (provider default). */
+  reasoningEffort?: ModelReasoningEffort;
   /** Approved artifact id → https or data:image URL. Never artifact://. */
   imageUrls?: Readonly<Record<string, string>>;
 }
@@ -92,6 +94,8 @@ export interface CapabilityProbeInput {
   capability: 'nativeTools' | 'imageInput';
   maxOutputTokens: number;
   maxInputTokens?: number;
+  /** Probes use the profile's reasoning_effort so they test the real call. */
+  reasoningEffort?: ModelReasoningEffort;
 }
 
 export interface CapabilityProbeResponse {

@@ -66,10 +66,13 @@ D["ModelProfileCreate"] = obj({"name": text(120, minLength=1), "endpoint": URI, 
 # that reason before answering need room; unset means the gateway default.
 MODEL_OUTPUT_TOKENS = integer(256, 32000)
 MODEL_CONTEXT_TOKENS = integer(1024, 2000000)
+# OpenAI-compatible reasoning_effort. Unset sends nothing (provider default).
+MODEL_REASONING_EFFORT = enum("none", "minimal", "low", "medium", "high", "xhigh")
 for model_schema in ["ModelProfile", "ModelProfileCreate"]:
     D[model_schema]["properties"]["responseFormat"] = enum("json_schema", "json_object", "native_tools")
     D[model_schema]["properties"]["maxOutputTokens"] = copy.deepcopy(MODEL_OUTPUT_TOKENS)
     D[model_schema]["properties"]["contextWindowTokens"] = copy.deepcopy(MODEL_CONTEXT_TOKENS)
+    D[model_schema]["properties"]["reasoningEffort"] = copy.deepcopy(MODEL_REASONING_EFFORT)
 D["ModelProbeResult"] = obj({"profileId": UUID, "capabilities": ref("ModelCapabilities"), "status": enum("ready", "degraded", "disabled"), "notes": arr(text(1000), 20)})
 D["ModelGrantCreate"] = obj({"modelProfileId": UUID}, ["modelProfileId"])
 D["RunCreate"] = obj({"projectId": UUID, "targetUrl": URI, "brief": text(4000), "environmentId": UUID, "authProfileId": UUID, "modelProfileId": UUID, "mode": enum("smoke"), "budget": ref("BudgetOverrides")}, ["projectId", "targetUrl"])
@@ -206,6 +209,7 @@ D["ModelProfilePatch"] = obj({"expectedVersion": VER, "adapter": enum("openai_co
 D["ModelProfilePatch"]["properties"]["responseFormat"] = enum("json_schema", "json_object", "native_tools")
 D["ModelProfilePatch"]["properties"]["maxOutputTokens"] = copy.deepcopy(MODEL_OUTPUT_TOKENS)
 D["ModelProfilePatch"]["properties"]["contextWindowTokens"] = nullable(copy.deepcopy(MODEL_CONTEXT_TOKENS))
+D["ModelProfilePatch"]["properties"]["reasoningEffort"] = nullable(copy.deepcopy(MODEL_REASONING_EFFORT))
 D["ModelBinding"] = obj({"profileId": UUID, "version": VER})
 D["RoleModels"] = obj({role: ref("ModelBinding") for role in ["coordinator", "explorer", "executor", "assertion", "reproducer"]})
 D["RunConfig"]["properties"].pop("modelProfileIds")

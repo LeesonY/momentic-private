@@ -791,6 +791,9 @@ export class MockApiClient implements ApiClient {
       ...(input.contextWindowTokens === undefined
         ? {}
         : { contextWindowTokens: input.contextWindowTokens }),
+      ...(input.reasoningEffort === undefined
+        ? {}
+        : { reasoningEffort: input.reasoningEffort }),
       adapter: input.adapter || 'openai_compatible',
       dataBoundary: input.dataBoundary || 'internal',
       capabilities: {
@@ -817,7 +820,13 @@ export class MockApiClient implements ApiClient {
     if (!found) throw new Error('模型配置未找到');
     if (found.version !== input.expectedVersion)
       throw new Error('模型配置已更新，请刷新后重试');
-    const { expectedVersion, apiKey, contextWindowTokens, ...patch } = input;
+    const {
+      expectedVersion,
+      apiKey,
+      contextWindowTokens,
+      reasoningEffort,
+      ...patch
+    } = input;
     const connectionChanged =
       apiKey !== undefined ||
       (patch.configuredModelId !== undefined &&
@@ -831,6 +840,7 @@ export class MockApiClient implements ApiClient {
       ...(typeof contextWindowTokens === 'number'
         ? { contextWindowTokens }
         : {}),
+      ...(typeof reasoningEffort === 'string' ? { reasoningEffort } : {}),
       ...(connectionChanged
         ? {
             capabilities: {
@@ -846,6 +856,11 @@ export class MockApiClient implements ApiClient {
       version: expectedVersion + 1,
     };
     if (contextWindowTokens === null) delete updated.contextWindowTokens;
+    if (
+      reasoningEffort === null ||
+      (patch.adapter !== undefined && patch.adapter !== 'openai_compatible')
+    )
+      delete updated.reasoningEffort;
     this.models = this.models.map((m) => (m.id === updated.id ? updated : m));
     return updated;
   }

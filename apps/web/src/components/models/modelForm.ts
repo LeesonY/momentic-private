@@ -1,4 +1,4 @@
-import type { ModelProfile } from '@localqa/contracts';
+import type { ModelProfile, ModelReasoningEffort } from '@localqa/contracts';
 import {
   MODEL_DEFAULT_OUTPUT_TOKENS,
   MODEL_MIN_OUTPUT_TOKENS,
@@ -7,7 +7,20 @@ import {
   MODEL_MAX_CONTEXT_TOKENS,
   validModelTokenBudget,
 } from '@localqa/contracts';
-export { modelContextTokenLimit } from '@localqa/contracts';
+export {
+  modelContextTokenLimit,
+  MODEL_REASONING_EFFORTS,
+} from '@localqa/contracts';
+
+/** Sent as OpenAI-compatible reasoning_effort; unset sends nothing. */
+export const reasoningEffortLabels: Record<ModelReasoningEffort, string> = {
+  none: '关闭（none）',
+  minimal: '极低（minimal）',
+  low: '低（low）',
+  medium: '中（medium）',
+  high: '高（high）',
+  xhigh: '极高（xhigh）',
+};
 
 /** Mirrors the gateway default and contract bounds for a per-call output cap. */
 export const DEFAULT_OUTPUT_TOKENS = MODEL_DEFAULT_OUTPUT_TOKENS;

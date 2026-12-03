@@ -1,10 +1,15 @@
 import React, { useState } from 'react';
-import type { ModelProfile, ModelProfileCreate } from '@localqa/contracts';
+import type {
+  ModelProfile,
+  ModelProfileCreate,
+  ModelReasoningEffort,
+} from '@localqa/contracts';
 import { defaultApiClient } from '../../api/index.ts';
 import { Modal } from '../ui/Modal.tsx';
 import { Field } from '../ui/Field.tsx';
 import { Alert } from '../ui/Alert.tsx';
 import { ContextWindowField } from './ContextWindowField.tsx';
+import { ReasoningEffortField } from './ReasoningEffortField.tsx';
 import {
   DEFAULT_OUTPUT_TOKENS,
   MAX_OUTPUT_TOKENS,
@@ -34,6 +39,9 @@ export const CreateModelModal: React.FC<{
   const [draft, setDraft] = useState<ModelProfileCreate>(emptyModel);
   const [outputTokens, setOutputTokens] = useState('');
   const [contextTokens, setContextTokens] = useState('');
+  const [reasoningEffort, setReasoningEffort] = useState<
+    ModelReasoningEffort | ''
+  >('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -70,6 +78,9 @@ export const CreateModelModal: React.FC<{
         ...draft,
         ...(cap !== undefined ? { maxOutputTokens: cap } : {}),
         ...(window !== undefined ? { contextWindowTokens: window } : {}),
+        ...(draft.adapter === 'openai_compatible' && reasoningEffort
+          ? { reasoningEffort }
+          : {}),
         name: draft.name.trim(),
         endpoint,
         configuredModelId: draft.configuredModelId.trim(),
@@ -246,6 +257,14 @@ export const CreateModelModal: React.FC<{
           maxOutputTokens={parseOutputTokens(outputTokens) ?? undefined}
           disabled={saving}
         />
+        {draft.adapter === 'openai_compatible' && (
+          <ReasoningEffortField
+            id="model-reasoning-effort"
+            value={reasoningEffort}
+            onChange={setReasoningEffort}
+            disabled={saving}
+          />
+        )}
         {error && (
           <Alert tone="danger" role="alert" className="is-wide">
             {error}

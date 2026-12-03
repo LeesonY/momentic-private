@@ -8,6 +8,7 @@ import {
   modelContextTokenLimit,
   validModelTokenBudget,
   type ModelMessage,
+  type ModelReasoningEffort,
   type ModelProbeResult,
   type Criterion,
   type ModelRequest,
@@ -190,6 +191,8 @@ export interface GatewayProfile {
   maxOutputTokens?: number;
   /** Total input + reserved output tokens for this frozen model version. */
   contextWindowTokens?: number;
+  /** OpenAI-compatible reasoning_effort; omitted sends none. */
+  reasoningEffort?: ModelReasoningEffort;
   encryptedApiKey: string | null;
   approvedFallbackIds: readonly string[];
 }
@@ -994,6 +997,9 @@ export function createGateway(options: {
         tools: input.toolSchemas,
         maxOutputTokens: maxOutput,
         ...(outputMode === 'unsupported' ? {} : { responseFormat: outputMode }),
+        ...(profile.reasoningEffort
+          ? { reasoningEffort: profile.reasoningEffort }
+          : {}),
         imageUrls,
       };
       let built = options.adapter.build(normalized);
@@ -1450,6 +1456,9 @@ export function createGateway(options: {
                 apiKey,
                 capability,
                 maxOutputTokens: outputTokenLimit(profile),
+                ...(profile.reasoningEffort
+                  ? { reasoningEffort: profile.reasoningEffort }
+                  : {}),
                 ...(profile.contextWindowTokens === undefined
                   ? {}
                   : {

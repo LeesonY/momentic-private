@@ -1208,6 +1208,7 @@ export interface ModelProfile {
   responseFormat?: "json_schema" | "json_object" | "native_tools";
   maxOutputTokens?: number;
   contextWindowTokens?: number;
+  reasoningEffort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
 }
 export interface ModelProfileCreate {
   name: string;
@@ -1219,6 +1220,7 @@ export interface ModelProfileCreate {
   responseFormat?: "json_schema" | "json_object" | "native_tools";
   maxOutputTokens?: number;
   contextWindowTokens?: number;
+  reasoningEffort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
 }
 export interface ModelProfilePage {
   /**
@@ -1239,6 +1241,7 @@ export interface ModelProfilePatch {
   responseFormat?: "json_schema" | "json_object" | "native_tools";
   maxOutputTokens?: number;
   contextWindowTokens?: number | null;
+  reasoningEffort?: ("none" | "minimal" | "low" | "medium" | "high" | "xhigh") | null;
 }
 export interface ModelRequest {
   taskId: string;

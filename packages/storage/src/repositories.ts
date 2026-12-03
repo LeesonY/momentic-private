@@ -1113,6 +1113,14 @@ function modelEndpoint(profile: ModelProfileCreate | ModelProfile): void {
       'VALIDATION_ERROR',
       '上下文窗口必须大于单次输出上限',
     );
+  if (
+    profile.reasoningEffort !== undefined &&
+    profile.adapter !== 'openai_compatible'
+  )
+    throw new StorageError(
+      'VALIDATION_ERROR',
+      '思考强度只适用于 OpenAI 兼容接口',
+    );
   const url = new URL(profile.endpoint);
   if (
     url.username ||
@@ -1165,6 +1173,9 @@ export class ModelRepository {
         ...(data.contextWindowTokens === undefined
           ? {}
           : { contextWindowTokens: data.contextWindowTokens }),
+        ...(data.reasoningEffort === undefined
+          ? {}
+          : { reasoningEffort: data.reasoningEffort }),
         adapter: data.adapter,
         dataBoundary: data.dataBoundary,
         capabilities: {
@@ -1323,8 +1334,13 @@ export class ModelRepository {
     id: string,
     input: ModelProfilePatch,
   ): Promise<ModelProfile> {
-    const { expectedVersion, apiKey, contextWindowTokens, ...patch } =
-      parseContract('ModelProfilePatch', input);
+    const {
+      expectedVersion,
+      apiKey,
+      contextWindowTokens,
+      reasoningEffort,
+      ...patch
+    } = parseContract('ModelProfilePatch', input);
     return this.db.actor(actor, async (client) => {
       const row = (
         await client.query<{
@@ -1343,6 +1359,13 @@ export class ModelRepository {
       const adapterChanged =
         patch.adapter !== undefined && patch.adapter !== row.document.adapter;
       if (contextWindowTokens === null) delete previous.contextWindowTokens;
+      // null clears it; leaving OpenAI-compatible drops a value that no longer
+      // applies (an explicit one is still rejected by modelEndpoint).
+      if (
+        reasoningEffort === null ||
+        (adapterChanged && patch.adapter !== 'openai_compatible')
+      )
+        delete previous.reasoningEffort;
       const dto = parseContract('ModelProfile', {
         ...previous,
         ...patch,
@@ -1355,6 +1378,7 @@ export class ModelRepository {
         ...(typeof contextWindowTokens === 'number'
           ? { contextWindowTokens }
           : {}),
+        ...(typeof reasoningEffort === 'string' ? { reasoningEffort } : {}),
         ...(adapterChanged ||
         apiKey !== undefined ||
         (patch.configuredModelId !== undefined &&

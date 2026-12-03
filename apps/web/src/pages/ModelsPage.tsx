@@ -14,6 +14,7 @@ import {
   DEFAULT_OUTPUT_TOKENS,
   modelContextTokenLimit,
   adapterLabels,
+  reasoningEffortLabels,
   statusMeta,
 } from '../components/models/modelForm.ts';
 
@@ -550,6 +551,17 @@ export const ModelsPage: React.FC = () => {
                         {modelContextTokenLimit(m).toLocaleString('en-US')}
                         {m.contextWindowTokens === undefined ? '（默认）' : ''}
                       </span>
+                      {m.adapter === 'openai_compatible' && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span data-testid={`model-reasoning-effort-${m.id}`}>
+                            思考强度{' '}
+                            {m.reasoningEffort
+                              ? reasoningEffortLabels[m.reasoningEffort]
+                              : '默认'}
+                          </span>
+                        </>
+                      )}
                     </div>
                   </div>
 
