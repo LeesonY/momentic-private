@@ -247,13 +247,13 @@
           "maxCases": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 30,
+            "maximum": 500,
             "default": 8
           },
           "maxPages": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 30,
+            "maximum": 300,
             "default": 6
           },
           "maxDepth": {
@@ -265,31 +265,31 @@
           "maxActiveSeconds": {
             "type": "integer",
             "minimum": 60,
-            "maximum": 3600,
+            "maximum": 86400,
             "default": 600
           },
           "maxActionsPerCase": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 30,
+            "maximum": 100,
             "default": 12
           },
           "maxActions": {
             "type": "integer",
             "minimum": 10,
-            "maximum": 1000,
+            "maximum": 20000,
             "default": 120
           },
           "maxModelCalls": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 500,
+            "maximum": 30000,
             "default": 100
           },
           "maxReproductions": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 10,
+            "maximum": 300,
             "default": 3
           },
           "concurrency": {
@@ -301,7 +301,7 @@
           "maxTotalTokens": {
             "type": "integer",
             "minimum": 1000,
-            "maximum": 5000000,
+            "maximum": 500000000,
             "default": 300000
           }
         },
@@ -325,13 +325,13 @@
           "maxCases": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 30,
+            "maximum": 500,
             "default": 8
           },
           "maxPages": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 30,
+            "maximum": 300,
             "default": 6
           },
           "maxDepth": {
@@ -343,31 +343,31 @@
           "maxActiveSeconds": {
             "type": "integer",
             "minimum": 60,
-            "maximum": 3600,
+            "maximum": 86400,
             "default": 600
           },
           "maxActionsPerCase": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 30,
+            "maximum": 100,
             "default": 12
           },
           "maxActions": {
             "type": "integer",
             "minimum": 10,
-            "maximum": 1000,
+            "maximum": 20000,
             "default": 120
           },
           "maxModelCalls": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 500,
+            "maximum": 30000,
             "default": 100
           },
           "maxReproductions": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 10,
+            "maximum": 300,
             "default": 3
           },
           "concurrency": {
@@ -379,7 +379,7 @@
           "maxTotalTokens": {
             "type": "integer",
             "minimum": 1000,
-            "maximum": 5000000,
+            "maximum": 500000000,
             "default": 300000
           }
         },
@@ -3299,7 +3299,7 @@
           "round": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 64
+            "maximum": 1000
           },
           "reason": {
             "type": "string",
@@ -3344,7 +3344,7 @@
           "round": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 64
+            "maximum": 1000
           },
           "status": {
             "type": "string",
@@ -3366,7 +3366,7 @@
               "type": "string",
               "format": "uuid"
             },
-            "maxItems": 30,
+            "maxItems": 500,
             "minItems": 0
           },
           "exploredUrls": {
@@ -3377,7 +3377,7 @@
               "maxLength": 8192,
               "pattern": "^https?://"
             },
-            "maxItems": 30,
+            "maxItems": 300,
             "minItems": 0
           },
           "coverageGaps": {
@@ -3418,7 +3418,7 @@
               "type": "string",
               "format": "uuid"
             },
-            "maxItems": 200,
+            "maxItems": 5000,
             "minItems": 0
           },
           "signedOutExploredUrls": {
@@ -3429,7 +3429,7 @@
               "maxLength": 8192,
               "pattern": "^https?://"
             },
-            "maxItems": 30,
+            "maxItems": 300,
             "minItems": 0
           },
           "planningStopped": {
@@ -9725,7 +9725,7 @@
           "round": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 64
+            "maximum": 1000
           },
           "status": {
             "type": "string",
@@ -9747,7 +9747,7 @@
               "type": "string",
               "format": "uuid"
             },
-            "maxItems": 30,
+            "maxItems": 500,
             "minItems": 0
           },
           "exploredUrls": {
@@ -9758,7 +9758,7 @@
               "maxLength": 8192,
               "pattern": "^https?://"
             },
-            "maxItems": 30,
+            "maxItems": 300,
             "minItems": 0
           },
           "coverageGaps": {
@@ -9799,7 +9799,7 @@
               "type": "string",
               "format": "uuid"
             },
-            "maxItems": 200,
+            "maxItems": 5000,
             "minItems": 0
           },
           "signedOutExploredUrls": {
@@ -9810,7 +9810,7 @@
               "maxLength": 8192,
               "pattern": "^https?://"
             },
-            "maxItems": 30,
+            "maxItems": 300,
             "minItems": 0
           },
           "planningStopped": {
@@ -9887,7 +9887,7 @@
           "round": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 64
+            "maximum": 1000
           },
           "reason": {
             "type": "string",
@@ -10193,13 +10193,13 @@
           "maxCases": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 30,
+            "maximum": 500,
             "default": 8
           },
           "maxPages": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 30,
+            "maximum": 300,
             "default": 6
           },
           "maxDepth": {
@@ -10211,31 +10211,31 @@
           "maxActiveSeconds": {
             "type": "integer",
             "minimum": 60,
-            "maximum": 3600,
+            "maximum": 86400,
             "default": 600
           },
           "maxActionsPerCase": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 30,
+            "maximum": 100,
             "default": 12
           },
           "maxActions": {
             "type": "integer",
             "minimum": 10,
-            "maximum": 1000,
+            "maximum": 20000,
             "default": 120
           },
           "maxModelCalls": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 500,
+            "maximum": 30000,
             "default": 100
           },
           "maxReproductions": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 10,
+            "maximum": 300,
             "default": 3
           },
           "concurrency": {
@@ -10247,7 +10247,7 @@
           "maxTotalTokens": {
             "type": "integer",
             "minimum": 1000,
-            "maximum": 5000000,
+            "maximum": 500000000,
             "default": 300000
           }
         },
@@ -17955,13 +17955,13 @@
             "maxCases": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 30,
+              "maximum": 500,
               "default": 8
             },
             "maxPages": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 30,
+              "maximum": 300,
               "default": 6
             },
             "maxDepth": {
@@ -17973,31 +17973,31 @@
             "maxActiveSeconds": {
               "type": "integer",
               "minimum": 60,
-              "maximum": 3600,
+              "maximum": 86400,
               "default": 600
             },
             "maxActionsPerCase": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 30,
+              "maximum": 100,
               "default": 12
             },
             "maxActions": {
               "type": "integer",
               "minimum": 10,
-              "maximum": 1000,
+              "maximum": 20000,
               "default": 120
             },
             "maxModelCalls": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 500,
+              "maximum": 30000,
               "default": 100
             },
             "maxReproductions": {
               "type": "integer",
               "minimum": 0,
-              "maximum": 10,
+              "maximum": 300,
               "default": 3
             },
             "concurrency": {
@@ -18009,7 +18009,7 @@
             "maxTotalTokens": {
               "type": "integer",
               "minimum": 1000,
-              "maximum": 5000000,
+              "maximum": 500000000,
               "default": 300000
             }
           },
@@ -18033,13 +18033,13 @@
             "maxCases": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 30,
+              "maximum": 500,
               "default": 8
             },
             "maxPages": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 30,
+              "maximum": 300,
               "default": 6
             },
             "maxDepth": {
@@ -18051,31 +18051,31 @@
             "maxActiveSeconds": {
               "type": "integer",
               "minimum": 60,
-              "maximum": 3600,
+              "maximum": 86400,
               "default": 600
             },
             "maxActionsPerCase": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 30,
+              "maximum": 100,
               "default": 12
             },
             "maxActions": {
               "type": "integer",
               "minimum": 10,
-              "maximum": 1000,
+              "maximum": 20000,
               "default": 120
             },
             "maxModelCalls": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 500,
+              "maximum": 30000,
               "default": 100
             },
             "maxReproductions": {
               "type": "integer",
               "minimum": 0,
-              "maximum": 10,
+              "maximum": 300,
               "default": 3
             },
             "concurrency": {
@@ -18087,7 +18087,7 @@
             "maxTotalTokens": {
               "type": "integer",
               "minimum": 1000,
-              "maximum": 5000000,
+              "maximum": 500000000,
               "default": 300000
             }
           },
@@ -21007,7 +21007,7 @@
             "round": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 64
+              "maximum": 1000
             },
             "reason": {
               "type": "string",
@@ -21052,7 +21052,7 @@
             "round": {
               "type": "integer",
               "minimum": 0,
-              "maximum": 64
+              "maximum": 1000
             },
             "status": {
               "type": "string",
@@ -21074,7 +21074,7 @@
                 "type": "string",
                 "format": "uuid"
               },
-              "maxItems": 30,
+              "maxItems": 500,
               "minItems": 0
             },
             "exploredUrls": {
@@ -21085,7 +21085,7 @@
                 "maxLength": 8192,
                 "pattern": "^https?://"
               },
-              "maxItems": 30,
+              "maxItems": 300,
               "minItems": 0
             },
             "coverageGaps": {
@@ -21126,7 +21126,7 @@
                 "type": "string",
                 "format": "uuid"
               },
-              "maxItems": 200,
+              "maxItems": 5000,
               "minItems": 0
             },
             "signedOutExploredUrls": {
@@ -21137,7 +21137,7 @@
                 "maxLength": 8192,
                 "pattern": "^https?://"
               },
-              "maxItems": 30,
+              "maxItems": 300,
               "minItems": 0
             },
             "planningStopped": {
@@ -27752,13 +27752,13 @@
           "maxCases": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 30,
+            "maximum": 500,
             "default": 8
           },
           "maxPages": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 30,
+            "maximum": 300,
             "default": 6
           },
           "maxDepth": {
@@ -27770,31 +27770,31 @@
           "maxActiveSeconds": {
             "type": "integer",
             "minimum": 60,
-            "maximum": 3600,
+            "maximum": 86400,
             "default": 600
           },
           "maxActionsPerCase": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 30,
+            "maximum": 100,
             "default": 12
           },
           "maxActions": {
             "type": "integer",
             "minimum": 10,
-            "maximum": 1000,
+            "maximum": 20000,
             "default": 120
           },
           "maxModelCalls": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 500,
+            "maximum": 30000,
             "default": 100
           },
           "maxReproductions": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 10,
+            "maximum": 300,
             "default": 3
           },
           "concurrency": {
@@ -27806,7 +27806,7 @@
           "maxTotalTokens": {
             "type": "integer",
             "minimum": 1000,
-            "maximum": 5000000,
+            "maximum": 500000000,
             "default": 300000
           }
         },
@@ -29208,7 +29208,7 @@
           "round": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 64
+            "maximum": 1000
           },
           "status": {
             "type": "string",
@@ -29230,7 +29230,7 @@
               "type": "string",
               "format": "uuid"
             },
-            "maxItems": 30,
+            "maxItems": 500,
             "minItems": 0
           },
           "exploredUrls": {
@@ -29241,7 +29241,7 @@
               "maxLength": 8192,
               "pattern": "^https?://"
             },
-            "maxItems": 30,
+            "maxItems": 300,
             "minItems": 0
           },
           "coverageGaps": {
@@ -29282,7 +29282,7 @@
               "type": "string",
               "format": "uuid"
             },
-            "maxItems": 200,
+            "maxItems": 5000,
             "minItems": 0
           },
           "signedOutExploredUrls": {
@@ -29293,7 +29293,7 @@
               "maxLength": 8192,
               "pattern": "^https?://"
             },
-            "maxItems": 30,
+            "maxItems": 300,
             "minItems": 0
           },
           "planningStopped": {
@@ -29370,7 +29370,7 @@
           "round": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 64
+            "maximum": 1000
           },
           "reason": {
             "type": "string",

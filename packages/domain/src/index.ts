@@ -1,4 +1,7 @@
-export { taskFailure, TRANSIENT_REPRODUCTION_FAILURES } from './task-failure.js';
+export {
+  taskFailure,
+  TRANSIENT_REPRODUCTION_FAILURES,
+} from './task-failure.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import {
@@ -103,17 +106,25 @@ export const DEFAULT_LIMITS: BudgetLimits = Object.freeze({
  * tokens, so sessions get a longer wall clock, more actions and more tokens
  * while regression keeps DEFAULT_LIMITS.
  */
+/**
+ * 2026-12-03: a release is usually 100+ cases, and the user asked for session
+ * defaults that cover one without budget worries. Four 8-case sessions on 66
+ * under the former defaults spent 16-24 actions, 24-32 model calls and
+ * 205k-316k tokens per case (planning included) and 12-15 agent-minutes per
+ * case; one stopped on the hour. Defaults below size 150 cases with headroom.
+ */
 export const SESSION_DEFAULT_LIMITS: BudgetLimits = Object.freeze({
   ...DEFAULT_LIMITS,
-  // The contract ceiling; the measured session needed more than 1800s.
-  maxActiveSeconds: 3600,
-  // Mo-style agents also handle post-login landings and their own retries.
-  maxActionsPerCase: 24,
-  maxModelCalls: 300,
-  maxTotalTokens: 3000000,
-  // 104 actions were already spent when the cancelled reproduction and the
-  // retry were cut off: finishing both would have gone past 120.
-  maxActions: 200,
+  maxCases: 150,
+  maxPages: 50,
+  // 150 cases x ~13 agent-minutes / 8 agents is ~4h; allow 8h.
+  maxActiveSeconds: 28800,
+  maxActionsPerCase: 30,
+  maxActions: 6000,
+  maxModelCalls: 10000,
+  maxTotalTokens: 100000000,
+  maxReproductions: 60,
+  concurrency: 8,
 });
 export const EMPTY_USED: BudgetUsed = {
   activeSeconds: 0,

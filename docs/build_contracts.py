@@ -29,11 +29,12 @@ D["ProjectCreate"] = obj({"name": text(120, minLength=1)})
 D["Member"] = obj({"userId": UUID, "role": enum("owner", "operator", "viewer")})
 D["MemberUpdate"] = obj({"expectedVersion": VER, "members": arr(ref("Member"), 100, 1)})
 limits = {
-    "maxCases": integer(1, 30, default=8), "maxPages": integer(1, 30, default=6),
-    "maxDepth": integer(0, 5, default=2), "maxActiveSeconds": integer(60, 3600, default=600),
-    "maxActionsPerCase": integer(1, 30, default=12), "maxActions": integer(10, 1000, default=120),
-    "maxModelCalls": integer(1, 500, default=100), "maxReproductions": integer(0, 10, default=3),
-    "concurrency": integer(1, 25, default=2), "maxTotalTokens": integer(1000, 5000000, default=300000),
+    # Ceilings fit a whole release in one session (100+ cases, hours of agents).
+    "maxCases": integer(1, 500, default=8), "maxPages": integer(1, 300, default=6),
+    "maxDepth": integer(0, 5, default=2), "maxActiveSeconds": integer(60, 86400, default=600),
+    "maxActionsPerCase": integer(1, 100, default=12), "maxActions": integer(10, 20000, default=120),
+    "maxModelCalls": integer(1, 30000, default=100), "maxReproductions": integer(0, 300, default=3),
+    "concurrency": integer(1, 25, default=2), "maxTotalTokens": integer(1000, 500000000, default=300000),
 }
 D["BudgetLimits"] = obj(limits)
 D["BudgetOverrides"] = obj(copy.deepcopy(limits), [])
@@ -129,13 +130,13 @@ D["SessionDecision"]["properties"]["retryCaseIds"] = arr(UUID, 30)
 # signed-out guard). Everything in exploreTargets is explored signed in.
 D["SessionDecision"]["properties"]["signedOutExploreTargets"] = arr(URI, 2)
 D["SessionConclusion"] = obj({"overview": text(4000, minLength=1), "caseComments": arr(obj({"caseId": UUID, "comment": text(1000)}), 30), "coverageGaps": arr(text(1000), 20)})
-D["SessionRound"] = obj({"round": integer(1, 64), "reason": text(2000), "caseIds": arr(UUID, 30), "exploreTargets": arr(URI, 30)})
-D["SessionReport"] = obj({"objective": text(4000), "round": integer(0, 64), "status": enum("planning", "working", "reviewing", "finalizing", "complete"), "plan": text(2000), "caseIds": arr(UUID, 30), "exploredUrls": arr(URI, 30), "coverageGaps": arr(text(2000), 100), "summary": text(4000), "history": arr(ref("SessionRound"), 64)})
+D["SessionRound"] = obj({"round": integer(1, 1000), "reason": text(2000), "caseIds": arr(UUID, 30), "exploreTargets": arr(URI, 30)})
+D["SessionReport"] = obj({"objective": text(4000), "round": integer(0, 1000), "status": enum("planning", "working", "reviewing", "finalizing", "complete"), "plan": text(2000), "caseIds": arr(UUID, 500), "exploredUrls": arr(URI, 300), "coverageGaps": arr(text(2000), 100), "summary": text(4000), "history": arr(ref("SessionRound"), 64)})
 D["SessionReport"]["properties"]["messageCursor"] = nullable(UUID)
-D["SessionReport"]["properties"]["reviewedTaskIds"] = arr(UUID, 200)
+D["SessionReport"]["properties"]["reviewedTaskIds"] = arr(UUID, 5000)
 # Explored while signed out. Kept apart from exploredUrls so the same address
 # can still be explored signed in (and vice versa).
-D["SessionReport"]["properties"]["signedOutExploredUrls"] = arr(URI, 30)
+D["SessionReport"]["properties"]["signedOutExploredUrls"] = arr(URI, 300)
 D["SessionReport"]["properties"]["planningStopped"] = BOOL
 # A malformed/unauthorized planner round keeps the session reviewable; only a
 # short consecutive streak stops planning. Hints are schema paths only.

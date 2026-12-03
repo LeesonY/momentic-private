@@ -1626,12 +1626,12 @@ export interface SessionReport {
   plan: string;
   /**
    * @minItems 0
-   * @maxItems 30
+   * @maxItems 500
    */
   caseIds: string[];
   /**
    * @minItems 0
-   * @maxItems 30
+   * @maxItems 300
    */
   exploredUrls: string[];
   /**
@@ -1648,12 +1648,12 @@ export interface SessionReport {
   messageCursor?: string | null;
   /**
    * @minItems 0
-   * @maxItems 200
+   * @maxItems 5000
    */
   reviewedTaskIds?: string[];
   /**
    * @minItems 0
-   * @maxItems 30
+   * @maxItems 300
    */
   signedOutExploredUrls?: string[];
   planningStopped?: boolean;

@@ -24,7 +24,7 @@ import {
   evaluateAgentLogin,
   evaluateAuthCriterion,
 } from '../dist/index.js';
-import { parseContract } from '@localqa/contracts';
+import { parseContract, validateContract } from '@localqa/contracts';
 const statuses = [
   'draft',
   'queued',
@@ -75,31 +75,31 @@ test('all phase ordering and saved waiting phase', () => {
     transition({ status: 'running', phase: 'execute' }, 'completed'),
   );
 });
-test('session defaults widen wall-clock, actions, tokens and per-case actions; regression keeps the old limits', () => {
+test('session defaults cover a 100+ case release; regression keeps the old limits', () => {
   assert.deepEqual(SESSION_DEFAULT_LIMITS, {
     ...DEFAULT_LIMITS,
-    maxActiveSeconds: 3600,
-    maxActions: 200,
-    maxActionsPerCase: 24,
-    maxModelCalls: 300,
-    maxTotalTokens: 3000000,
+    maxCases: 150,
+    maxPages: 50,
+    maxActiveSeconds: 28800,
+    maxActions: 6000,
+    maxActionsPerCase: 30,
+    maxModelCalls: 10000,
+    maxTotalTokens: 100000000,
+    maxReproductions: 60,
+    concurrency: 8,
   });
-  for (const key of Object.keys(DEFAULT_LIMITS))
-    if (
-      ![
-        'maxActiveSeconds',
-        'maxActions',
-        'maxActionsPerCase',
-        'maxModelCalls',
-        'maxTotalTokens',
-      ].includes(key)
-    )
-      assert.equal(SESSION_DEFAULT_LIMITS[key], DEFAULT_LIMITS[key], key);
+  assert.equal(SESSION_DEFAULT_LIMITS.maxDepth, DEFAULT_LIMITS.maxDepth);
+  // Per-case allowances stay above what 8-case sessions measured.
+  const perCase = (key) =>
+    SESSION_DEFAULT_LIMITS[key] / SESSION_DEFAULT_LIMITS.maxCases;
+  assert.ok(perCase('maxActions') >= 24);
+  assert.ok(perCase('maxModelCalls') >= 32);
+  assert.ok(perCase('maxTotalTokens') >= 316000);
   // The widened values still fit the shared contract ceilings.
-  assert.ok(SESSION_DEFAULT_LIMITS.maxTotalTokens <= 5000000);
-  assert.ok(SESSION_DEFAULT_LIMITS.maxModelCalls <= 500);
-  assert.ok(SESSION_DEFAULT_LIMITS.maxActiveSeconds <= 3600);
-  assert.ok(SESSION_DEFAULT_LIMITS.maxActions <= 1000);
+  assert.equal(
+    validateContract('BudgetLimits', SESSION_DEFAULT_LIMITS).success,
+    true,
+  );
   // Regression is untouched: 120 actions and the original wall clock.
   assert.equal(DEFAULT_LIMITS.maxActions, 120);
   assert.equal(DEFAULT_LIMITS.maxActiveSeconds, 600);

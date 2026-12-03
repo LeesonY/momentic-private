@@ -120,21 +120,21 @@ const startForm = (harness) =>
   harness.nodes().find((node) => node.type === 'form');
 
 test('editable session defaults mirror the server session defaults', () => {
-  assert.equal(SESSION_BUDGET_DEFAULTS.maxActiveSeconds, 3600);
-  assert.equal(SESSION_BUDGET_DEFAULTS.maxCases, 8);
-  assert.equal(SESSION_BUDGET_DEFAULTS.maxPages, 6);
+  assert.equal(SESSION_BUDGET_DEFAULTS.maxActiveSeconds, 28800);
+  assert.equal(SESSION_BUDGET_DEFAULTS.maxCases, 150);
+  assert.equal(SESSION_BUDGET_DEFAULTS.maxPages, 50);
   assert.equal(SESSION_BUDGET_DEFAULTS.maxDepth, 2);
-  assert.equal(SESSION_BUDGET_DEFAULTS.maxActions, 200);
-  assert.equal(SESSION_BUDGET_DEFAULTS.maxActionsPerCase, 24);
-  assert.equal(SESSION_BUDGET_DEFAULTS.concurrency, 2);
+  assert.equal(SESSION_BUDGET_DEFAULTS.maxActions, 6000);
+  assert.equal(SESSION_BUDGET_DEFAULTS.maxActionsPerCase, 30);
+  assert.equal(SESSION_BUDGET_DEFAULTS.concurrency, 8);
 });
 
 test('defaults stay within the contract ceilings shown in the inputs', async () => {
   const harness = homeHarness();
   const secondsInput = harness
     .nodes()
-    .find((node) => node.props.max === 3600 && node.props.type === 'number');
-  assert.ok(secondsInput, 'maxActiveSeconds input with max=3600');
+    .find((node) => node.props.max === 86400 && node.props.type === 'number');
+  assert.ok(secondsInput, 'maxActiveSeconds input with max=86400');
   assert.ok(secondsInput.props.max >= SESSION_BUDGET_DEFAULTS.maxActiveSeconds);
   const perCaseInput = harness
     .nodes()
@@ -150,7 +150,7 @@ test('defaults stay within the contract ceilings shown in the inputs', async () 
   );
 });
 
-test('new session sends only user-editable budget fields with 3600s default', async () => {
+test('new session sends only user-editable budget fields with the 8h default', async () => {
   const harness = homeHarness();
   textarea(harness).props.onChange({
     target: { value: '测试 https://demo.example.com/checkout 的下单流程' },
@@ -171,9 +171,9 @@ test('new session sends only user-editable budget fields with 3600s default', as
     'maxDepth',
     'maxPages',
   ]);
-  assert.equal(budget.maxActiveSeconds, 3600);
-  assert.equal(budget.maxActions, 200);
-  assert.equal(budget.maxActionsPerCase, 24);
+  assert.equal(budget.maxActiveSeconds, 28800);
+  assert.equal(budget.maxActions, 6000);
+  assert.equal(budget.maxActionsPerCase, 30);
 });
 
 test('non-editable limits never reach the create request', async () => {
@@ -197,7 +197,7 @@ test('user-edited values are still sent as overrides', async () => {
   const harness = homeHarness();
   const secondsInput = harness
     .nodes()
-    .find((node) => node.props.max === 3600 && node.props.type === 'number');
+    .find((node) => node.props.max === 86400 && node.props.type === 'number');
   secondsInput.props.onChange({ target: { value: '3600' } });
   harness.render();
   textarea(harness).props.onChange({

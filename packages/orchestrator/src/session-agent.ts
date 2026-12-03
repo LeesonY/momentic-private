@@ -23,7 +23,10 @@ import {
   type CaseRetryState,
 } from './session-retries.js';
 
-export const SESSION_ROUND_LIMIT = 64;
+/** Each round adds at most 4 cases, so 100+ case sessions need many rounds;
+ * budgets bound the cost. History keeps only the latest rounds. */
+export const SESSION_ROUND_LIMIT = 1000;
+export const SESSION_HISTORY_LIMIT = 64;
 /**
  * A malformed/unauthorized planner round no longer ends the session: up to two
  * consecutive invalid rounds are retried. The third consecutive invalid round
@@ -686,7 +689,7 @@ export class SessionAgent {
           caseIds,
           exploreTargets: accepted.exploreTargets,
         },
-      ].slice(-SESSION_ROUND_LIMIT),
+      ].slice(-SESSION_HISTORY_LIMIT),
     };
     await this.write(client, run, document);
   }

@@ -510,17 +510,17 @@ export const ProjectHomePage: React.FC = () => {
                   <div className="mo-setting-grid">
                     {(
                       [
-                        ['最多用例', maxCases, setMaxCases, 1, 30],
-                        ['最多页面', maxPages, setMaxPages, 1, 30],
+                        ['最多用例', maxCases, setMaxCases, 1, 500],
+                        ['最多页面', maxPages, setMaxPages, 1, 300],
                         ['探索深度', maxDepth, setMaxDepth, 0, 5],
                         [
                           '最长秒数',
                           maxActiveSeconds,
                           setMaxActiveSeconds,
                           60,
-                          3600,
+                          86400,
                         ],
-                        ['最多步数', maxActions, setMaxActions, 10, 1000],
+                        ['最多步数', maxActions, setMaxActions, 10, 20000],
                         [
                           '单用例步数',
                           maxActionsPerCase,
