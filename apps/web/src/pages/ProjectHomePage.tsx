@@ -109,9 +109,13 @@ export const ProjectHomePage: React.FC = () => {
   const [prompt, setPrompt] = useState('');
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const [taskIntent, setTaskIntent] = useState<TaskIntent>('flow');
-  const [allowWrites, setAllowWrites] = useState(false);
+  // Business writes are on by default; they only take effect with a selected
+  // test environment and outside plan-only sessions.
+  const [allowWrites, setAllowWrites] = useState(true);
   const [environments, setEnvironments] = useState<Environment[]>([]);
   const [selectedEnvId, setSelectedEnvId] = useState<string>('');
+  const writesEnabled =
+    allowWrites && taskIntent !== 'plan' && Boolean(selectedEnvId);
   const [authProfiles, setAuthProfiles] = useState<AuthProfile[]>([]);
   const [selectedAuthId, setSelectedAuthId] = useState<string>('');
   const [models, setModels] = useState<ModelProfile[]>([]);
@@ -201,10 +205,6 @@ export const ProjectHomePage: React.FC = () => {
       setError('模型或项目配置尚未就绪，请先完成配置后再运行');
       return;
     }
-    if (allowWrites && taskIntent !== 'plan' && !selectedEnvId) {
-      setError('允许业务操作时，请选择测试环境');
-      return;
-    }
     const text = prompt.trim();
     if (/【[^】]*】/.test(text)) {
       setError('请把【】里的内容换成实际信息后再开始。');
@@ -234,10 +234,7 @@ export const ProjectHomePage: React.FC = () => {
         targetUrl,
         description: description || undefined,
         taskIntent,
-        actionPolicy:
-          allowWrites && taskIntent !== 'plan'
-            ? 'approved_workflows'
-            : 'non_submitting',
+        actionPolicy: writesEnabled ? 'approved_workflows' : 'non_submitting',
         environmentId: selectedEnvId || undefined,
         authProfileId: selectedAuthId || undefined,
         modelProfileId: selectedModelId || undefined,
@@ -255,7 +252,15 @@ export const ProjectHomePage: React.FC = () => {
       // Jump to workbench with runId
       setRoute('workbench', { runId: run.id });
     } catch (err) {
-      setError(err instanceof Error ? err.message : '启动运行失败');
+      const code =
+        err && typeof err === 'object' && 'code' in err ? err.code : undefined;
+      setError(
+        code === 'FORBIDDEN' && writesEnabled
+          ? '你在该项目没有业务操作权限（需要项目负责人或管理员）。可取消勾选“允许业务操作”后以只读方式运行。'
+          : err instanceof Error
+            ? err.message
+            : '启动运行失败',
+      );
     } finally {
       setStarting(false);
     }
@@ -380,7 +385,6 @@ export const ProjectHomePage: React.FC = () => {
     setSelectedEnvId(envId);
     const env = environments.find((item) => item.id === envId);
     setSelectedAuthId(configuredDefaultAuth(env, authProfiles));
-    if (!env) setAllowWrites(false);
   };
 
   return (
@@ -491,7 +495,7 @@ export const ProjectHomePage: React.FC = () => {
                   </span>
                   <input
                     type="checkbox"
-                    checked={allowWrites}
+                    checked={writesEnabled}
                     disabled={taskIntent === 'plan' || !selectedEnvId}
                     onChange={(e) => setAllowWrites(e.target.checked)}
                     data-testid="allow-business-writes"
@@ -501,9 +505,11 @@ export const ProjectHomePage: React.FC = () => {
                   className="mo-setting-hint"
                   data-testid="smoke-action-policy"
                 >
-                  {allowWrites
+                  {writesEnabled
                     ? '可以在所选测试环境中创建、修改和清理测试数据。'
-                    : '只浏览、填写和检查，不提交业务数据。'}
+                    : !selectedEnvId && taskIntent !== 'plan'
+                      ? '未选择测试环境，只浏览、填写和检查；选择测试环境后默认允许业务操作。'
+                      : '只浏览、填写和检查，不提交业务数据。'}
                 </p>
                 <details className="mo-setting-budget">
                   <summary>额度</summary>
@@ -703,14 +709,16 @@ export const ProjectHomePage: React.FC = () => {
           <label>
             <input
               type="checkbox"
-              checked={allowWrites && taskIntent !== 'plan' && !!selectedEnvId}
+              checked={writesEnabled}
               disabled={taskIntent === 'plan' || !selectedEnvId || starting}
               onChange={(event) => setAllowWrites(event.target.checked)}
               data-testid="allow-business-writes-visible"
             />{' '}
-            {allowWrites && taskIntent !== 'plan' && !!selectedEnvId
+            {writesEnabled
               ? '已启用业务写操作：仅在所选测试环境与授权范围内执行，可能产生测试数据。'
-              : '当前为只读测试：不能提交新建、修改或删除操作。需要测试提交时请明确勾选。'}
+              : !selectedEnvId && taskIntent !== 'plan'
+                ? '当前为只读测试：未选择测试环境。选择测试环境后默认允许业务操作。'
+                : '当前为只读测试：不能提交新建、修改或删除操作。需要测试提交时请勾选。'}
           </label>
         </div>
 
@@ -760,7 +768,6 @@ export const ProjectHomePage: React.FC = () => {
               data-testid={`task-intent-${item.intent}`}
               onClick={() => {
                 setTaskIntent(item.intent);
-                if (item.intent === 'plan') setAllowWrites(false);
                 setPrompt(item.prompt);
                 setError(null);
                 window.requestAnimationFrame(() => {

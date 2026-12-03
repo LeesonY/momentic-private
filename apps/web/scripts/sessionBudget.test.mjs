@@ -14,6 +14,7 @@ const { transformSync } = createRequire(require.resolve('vite'))('esbuild');
 /** Evaluate the real TSX with inert UI wrappers and deterministic hooks. */
 const componentHarness = (path, exportName, imports, props = {}) => {
   const hooks = [];
+  const effects = [];
   let cursor = 0;
   let root;
   const useState = (initial) => {
@@ -36,7 +37,10 @@ const componentHarness = (path, exportName, imports, props = {}) => {
     }),
     useState,
     useRef: (value) => ({ current: value }),
-    useEffect: () => {},
+    // Effects are collected, and run only when a test calls runEffects().
+    useEffect: (effect) => {
+      effects.push(effect);
+    },
   };
   const source = readFileSync(new URL(path, import.meta.url), 'utf8');
   const compiled = transformSync(source, { loader: 'tsx', format: 'cjs' }).code;
@@ -68,7 +72,8 @@ const componentHarness = (path, exportName, imports, props = {}) => {
     return result;
   };
   render();
-  return { render, nodes };
+  const runEffects = () => effects.splice(0).forEach((effect) => effect());
+  return { render, nodes, runEffects };
 };
 
 const createdRuns = [];
@@ -207,4 +212,54 @@ test('user-edited values are still sent as overrides', async () => {
   startForm(harness).props.onSubmit({ preventDefault() {} });
   await nextTurn();
   assert.equal(createdRuns.at(-1).budgetOverrides.maxActiveSeconds, 3600);
+});
+
+test('business writes are on by default once a test environment is selected', async () => {
+  const listEnvironments = stubClient.listEnvironments;
+  stubClient.listEnvironments = async () => ({
+    items: [
+      {
+        id: 'env-1',
+        name: '灰度环境',
+        baseUrl: 'https://gray.example.test/',
+        defaultAuthProfileId: null,
+      },
+    ],
+    nextCursor: null,
+  });
+  try {
+    const harness = homeHarness();
+    harness.runEffects();
+    for (let i = 0; i < 5; i++) await nextTurn();
+    harness.render();
+    const visible = harness
+      .nodes()
+      .find(
+        (node) => node.props['data-testid'] === 'allow-business-writes-visible',
+      );
+    assert.equal(visible.props.checked, true);
+    textarea(harness).props.onChange({ target: { value: '测试下单流程' } });
+    harness.render();
+    startForm(harness).props.onSubmit({ preventDefault() {} });
+    await nextTurn();
+    const run = createdRuns.at(-1);
+    assert.equal(run.environmentId, 'env-1');
+    assert.equal(run.actionPolicy, 'approved_workflows');
+  } finally {
+    stubClient.listEnvironments = listEnvironments;
+  }
+});
+
+test('without a test environment a session stays read-only and still starts', async () => {
+  const harness = homeHarness();
+  const before = createdRuns.length;
+  textarea(harness).props.onChange({
+    target: { value: '测试 https://demo.example.com/ 的首页' },
+  });
+  harness.render();
+  startForm(harness).props.onSubmit({ preventDefault() {} });
+  await nextTurn();
+  assert.equal(createdRuns.length, before + 1);
+  assert.equal(createdRuns.at(-1).actionPolicy, 'non_submitting');
+  assert.equal(createdRuns.at(-1).environmentId, undefined);
 });
