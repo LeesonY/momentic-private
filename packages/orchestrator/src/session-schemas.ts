@@ -161,6 +161,9 @@ export function sessionModelContext(
     signIn: context.signIn,
     remainingCases: context.remainingCases,
     remainingPages: context.remainingPages,
+    ...(context.maxActionsPerCase !== undefined
+      ? { maxActionsPerCase: context.maxActionsPerCase }
+      : {}),
     concurrency: context.concurrency,
     caseRetryLimit: CASE_RETRY_LIMIT,
     findingCount: findings.filter((f) => f.triageDisposition !== 'duplicate')

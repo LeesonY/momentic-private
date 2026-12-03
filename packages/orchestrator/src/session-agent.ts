@@ -102,6 +102,8 @@ export interface SessionContext {
   concurrency: number;
   remainingCases: number;
   remainingPages: number;
+  /** Per-case action cap the planner must fit each case into. */
+  maxActionsPerCase?: number;
   actionPolicy: Run['effectiveConfig']['actionPolicy'];
   taskIntent: Run['effectiveConfig']['taskIntent'];
   writeScope: readonly string[];
@@ -394,6 +396,7 @@ export class SessionAgent {
           session.exploredUrls.length -
           (session.signedOutExploredUrls?.length ?? 0),
       ),
+      maxActionsPerCase: run.effectiveConfig.budget.maxActionsPerCase,
       actionPolicy: run.effectiveConfig.actionPolicy,
       taskIntent: run.effectiveConfig.taskIntent ?? 'flow',
       writeScope: run.effectiveConfig.writeScope ?? [],

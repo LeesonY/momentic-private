@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { validateContract } from '@localqa/contracts';
 import { SESSION_DEFAULT_LIMITS } from '@localqa/domain';
+import { SESSION_AGENT_PROMPT } from '@localqa/agents';
+import { sessionModelContext } from '../dist/session-schemas.js';
 import {
   SESSION_HISTORY_LIMIT,
   SESSION_ROUND_LIMIT,
@@ -40,4 +42,54 @@ test('a session report holds a whole 100+ case release at the round limit', () =
     }).success,
     false,
   );
+});
+
+test('the planner treats remaining cases as a ceiling and sees the per-case cap', () => {
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /remainingCases[^\n]*只是剩余上限，不是要完成的数量/,
+  );
+  assert.match(SESSION_AGENT_PROMPT, /不要为了用满名额/);
+  assert.doesNotMatch(SESSION_AGENT_PROMPT, /默认 24 个动作/);
+  const context = sessionModelContext({
+    session: {
+      objective: '整版回归',
+      round: 1,
+      status: 'planning',
+      plan: '',
+      caseIds: [],
+      exploredUrls: [],
+      coverageGaps: [],
+      summary: '',
+      history: [],
+    },
+    targetUrl: 'https://app.example.test/',
+    sources: [],
+    observations: [],
+    cases: [],
+    findings: [],
+    activeTasks: [],
+    concurrency: SESSION_DEFAULT_LIMITS.concurrency,
+    remainingCases: SESSION_DEFAULT_LIMITS.maxCases,
+    remainingPages: SESSION_DEFAULT_LIMITS.maxPages,
+    maxActionsPerCase: SESSION_DEFAULT_LIMITS.maxActionsPerCase,
+    actionPolicy: 'non_submitting',
+    taskIntent: 'flow',
+    writeScope: [],
+    assertionCapabilities: {
+      structuredOutput: true,
+      nativeTools: true,
+      imageInput: true,
+    },
+    signIn: {
+      configured: false,
+      profileName: null,
+      sharingPolicy: null,
+      succeeded: 0,
+      failed: 0,
+      lastFailure: null,
+    },
+  });
+  assert.equal(context.remainingCases, 150);
+  assert.equal(context.maxActionsPerCase, 30);
 });
