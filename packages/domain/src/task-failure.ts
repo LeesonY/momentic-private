@@ -19,6 +19,8 @@ const outcomes: Record<string, string> = {
   refused: '模型拒绝了请求',
   timeout: '模型请求超时',
   provider_error: '模型服务返回错误',
+  provider_rejected:
+    '模型服务拒绝了请求（HTTP 4xx：请求格式或参数不被接受），没有得到模型输出',
   unavailable: '模型服务暂不可用',
   rate_limited: '模型服务请求被限流',
   not_configured: '模型服务配置缺失或不可用',

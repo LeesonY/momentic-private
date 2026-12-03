@@ -281,6 +281,12 @@ export interface CallRecord {
   outboundRedacted: string;
   data: unknown;
   errorCode: string | null;
+  /**
+   * HTTP status when the provider refused the request (non-2xx) and so
+   * produced no output. Lets callers say "the service rejected the request"
+   * instead of "the model output was malformed".
+   */
+  providerStatus?: number;
   /** Allowlisted classification only. No schema field/value or response text. */
   validationFailureKind?:
     'invalid_json' | 'schema_mismatch' | 'tool_contract_mismatch';
@@ -1151,7 +1157,15 @@ export function createGateway(options: {
       }
       if (!response.errorCode) return null;
       const outcome = mapProviderCode(response.errorCode);
-      return finish(outcome.requestResult, outcome.errorCode, null, null);
+      const record = finish(
+        outcome.requestResult,
+        outcome.errorCode,
+        null,
+        null,
+      );
+      return response.httpStatus >= 400
+        ? { ...record, providerStatus: response.httpStatus }
+        : record;
     };
 
     const present = (response: ProviderResponse): ProviderResponse =>
@@ -1344,6 +1358,9 @@ export function createGateway(options: {
         ],
         approvedImageIds: [],
         toolSchemas: [],
+        // Shaped like the real decision/plan schemas (optional fields,
+        // length limits, string formats): a provider that refuses those must
+        // fail this probe instead of passing it and rejecting real calls.
         outputSchema: {
           type: 'object',
           additionalProperties: false,
@@ -1352,6 +1369,13 @@ export function createGateway(options: {
             structuredOutput: { type: 'boolean' },
             nativeTools: { type: 'boolean' },
             imageInput: { type: 'boolean' },
+            note: { type: 'string', maxLength: 200 },
+            source: {
+              type: 'string',
+              format: 'uri',
+              maxLength: 2048,
+              pattern: '^https?://',
+            },
           },
         },
         timeoutMs,

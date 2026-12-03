@@ -548,6 +548,7 @@ export class BoundModel {
           modelId: record.modelId,
           repairCount: record.repairCount,
           validationFailureKind: record.validationFailureKind ?? null,
+          providerStatus: record.providerStatus ?? null,
           outputShapeTrace: record.outputShapeTrace ?? [],
           schemaErrorTrace: record.schemaErrorTrace ?? [],
         }),

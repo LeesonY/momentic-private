@@ -39,8 +39,9 @@ function rejectedPlanNotice(
   const streak = context.session.invalidPlanStreak ?? 0;
   const failure = context.session.lastPlanFailure ?? null;
   if (streak <= 0 || !failure) return null;
-  const reason =
-    failure.reasonCode === 'MODEL_OUTPUT_TRUNCATED'
+  const reason = failure.providerStatus
+    ? `上一轮规划请求被模型服务拒绝（HTTP ${failure.providerStatus}），没有得到输出，不是你的输出有误。`
+    : failure.reasonCode === 'MODEL_OUTPUT_TRUNCATED'
       ? '上一轮结构化输出被截断，没有通过格式校验。'
       : failure.reasonCode === 'TARGET_NOT_ALLOWED'
         ? '上一轮方案引用了未授权地址，没有通过服务端校验。'

@@ -107,7 +107,7 @@ test('uuid and uri formats reject not-valid and accept a real value', async () =
       assert.equal(rejected.outputTokens, 4);
       assert.equal(rejected.usageSource, 'reported');
       assert.equal(bad.bodies[0].response_format.type, 'json_schema');
-      assert.equal(bad.bodies[0].response_format.json_schema.strict, true);
+      assert.equal(bad.bodies[0].response_format.json_schema.strict, false);
 
       const goodValue = format === 'uuid' ? uuid : 'https://example.com/a';
       const good = harness('json_schema', [
@@ -274,7 +274,7 @@ test('json_schema and native_tools keep their request shapes and the same format
     assert.equal(bad.bodies[0].tools[0].function.name, 'observe');
     if (mode === 'json_schema') {
       assert.equal(bad.bodies[0].response_format.type, 'json_schema');
-      assert.equal(bad.bodies[0].response_format.json_schema.strict, true);
+      assert.equal(bad.bodies[0].response_format.json_schema.strict, false);
     } else {
       assert.equal(Object.hasOwn(bad.bodies[0], 'response_format'), false);
     }

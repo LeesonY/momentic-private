@@ -96,7 +96,12 @@ export function toOpenAIChatRequest(
       type: 'json_schema',
       json_schema: {
         name: 'localqa_output',
-        strict: true,
+        // Not strict: OpenAI strict mode requires every property to be
+        // required and rejects keywords such as format/maxLength, which our
+        // contract schemas use (optional fields, uri/uuid formats). Strict
+        // requests were refused outright (HTTP 400/502 via apikey.casa); the
+        // gateway validates every response against the schema itself.
+        strict: false,
         schema: input.outputSchema,
       },
     };
@@ -124,7 +129,10 @@ export function assertHttpsEndpoint(
     allowed =
       (url.protocol === 'https:' ||
         (url.protocol === 'http:' && dataBoundary === 'internal')) &&
-      !url.username && !url.password && !url.search && !url.hash;
+      !url.username &&
+      !url.password &&
+      !url.search &&
+      !url.hash;
   } catch {
     // Invalid provider URLs fail closed before any network request.
   }

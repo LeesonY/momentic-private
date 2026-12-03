@@ -58,6 +58,8 @@ function planFailure(
 export interface PlanFailure {
   reasonCode: PlanFailureCode;
   schemaErrors: string[];
+  /** The model service refused the request (HTTP 4xx); there was no output. */
+  providerStatus?: number;
 }
 const clean = (value: string) =>
   sanitizeText(value).replace(
@@ -422,6 +424,7 @@ export class SessionAgent {
     input: unknown,
     plannerFailureCode?: string,
     plannerFailureHint?: readonly string[],
+    plannerProviderStatus?: number,
   ): Promise<void> {
     if (job.role !== 'coordinator' || job.result?.['stage'] !== 'plan')
       throw new StorageError('FORBIDDEN');
@@ -438,6 +441,14 @@ export class SessionAgent {
     let invalidPlan: PlanFailure | null = null;
     // A hint is only meaningful together with a trusted failure code.
     if (plannerFailureCode === undefined && plannerFailureHint !== undefined)
+      throw new StorageError('VALIDATION_ERROR');
+    if (
+      plannerProviderStatus !== undefined &&
+      (plannerFailureCode === undefined ||
+        !Number.isInteger(plannerProviderStatus) ||
+        plannerProviderStatus < 400 ||
+        plannerProviderStatus > 499)
+    )
       throw new StorageError('VALIDATION_ERROR');
     if (plannerFailureCode !== undefined) {
       // Failure codes are emitted by the trusted model gateway, not inferred
@@ -459,6 +470,13 @@ export class SessionAgent {
           reasonCode: plannerFailureCode as PlanFailureCode,
           schemaErrors: [],
         };
+      if (invalidPlan && plannerProviderStatus !== undefined)
+        invalidPlan = { ...invalidPlan, providerStatus: plannerProviderStatus };
+      // Say what happened: a refused request had no output to be invalid.
+      const rejected =
+        plannerProviderStatus === undefined
+          ? null
+          : `模型服务拒绝了规划请求（HTTP ${plannerProviderStatus}），没有得到 AI 规划`;
       // Recover once by exploring the server-authorized entry URL.
       // A repeated planner failure still uses immutable technical smoke.
       const exploreBeforeFallback =
@@ -474,15 +492,23 @@ export class SessionAgent {
       accepted = {
         action: 'dispatch',
         rationale: exploreBeforeFallback
-          ? 'AI 规划输出无效；使用已授权入口的只读探索结果重新规划。'
-          : 'AI 规划输出被截断或格式不合法；服务端未采用该输出。',
+          ? rejected
+            ? `${rejected}；先只读探索已授权入口，再重新规划。`
+            : 'AI 规划输出无效；使用已授权入口的只读探索结果重新规划。'
+          : rejected
+            ? `${rejected}；本轮没有可执行的规划。`
+            : 'AI 规划输出被截断或格式不合法；服务端未采用该输出。',
         cases: [],
         exploreTargets: exploreBeforeFallback ? [run.targetUrl] : [],
         signedOutExploreTargets: [],
         coverageGaps: [
           exploreBeforeFallback
-            ? '首次 AI 规划无效；仅探索已授权入口，等待基于观察的下一轮规划。'
-            : 'AI 规划的结构化输出无效；业务用例未得到确认。',
+            ? rejected
+              ? `${rejected}；仅探索已授权入口，等待下一轮规划。`
+              : '首次 AI 规划无效；仅探索已授权入口，等待基于观察的下一轮规划。'
+            : rejected
+              ? `${rejected}；业务用例未得到确认。`
+              : 'AI 规划的结构化输出无效；业务用例未得到确认。',
           ...(fallbackToTechnicalSmoke
             ? ['仅执行服务端固定的入口 HTTP/可见性技术冒烟。']
             : []),

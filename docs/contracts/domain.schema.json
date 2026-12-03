@@ -3461,6 +3461,11 @@
                   },
                   "maxItems": 6,
                   "minItems": 0
+                },
+                "providerStatus": {
+                  "type": "integer",
+                  "minimum": 400,
+                  "maximum": 499
                 }
               },
               "required": [

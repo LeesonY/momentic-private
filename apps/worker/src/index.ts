@@ -152,6 +152,19 @@ function denialGuidance(reasonCode: string): string {
   return '这个动作没有执行。看 reasonCode 换一个可行的操作，或如实结束并说明。';
 }
 
+/** A provider 4xx is a refused request, not malformed model output. */
+function failureOutcome(record: {
+  requestResult: string;
+  providerStatus?: number;
+}): string {
+  return record.requestResult === 'malformed' &&
+    record.providerStatus !== undefined &&
+    record.providerStatus >= 400 &&
+    record.providerStatus < 500
+    ? 'provider_rejected'
+    : record.requestResult;
+}
+
 class ModelTaskFailure extends DomainError {
   constructor(
     code: string,
@@ -608,6 +621,9 @@ export class Worker {
                 stage: 'plan',
                 plannerFailureCode: record.errorCode,
                 ...(hint.length ? { plannerFailureHint: hint } : {}),
+                ...(failureOutcome(record) === 'provider_rejected'
+                  ? { plannerProviderStatus: record.providerStatus }
+                  : {}),
               });
               return true;
             }
@@ -2636,7 +2652,7 @@ export class Worker {
           record.errorCode === 'VALIDATION_ERROR'
             ? 'MODEL_FAILURE'
             : (record.errorCode ?? 'MODEL_FAILURE'),
-          record.requestResult,
+          failureOutcome(record),
         );
       return null;
     }
@@ -2692,7 +2708,7 @@ export class Worker {
         record.errorCode === 'VALIDATION_ERROR'
           ? 'MODEL_FAILURE'
           : (record.errorCode ?? 'MODEL_FAILURE'),
-        record.requestResult,
+        failureOutcome(record),
       );
     return record;
   }

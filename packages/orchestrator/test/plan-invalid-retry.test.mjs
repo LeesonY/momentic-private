@@ -308,3 +308,67 @@ test('unsafe failure hints are refused before any session write', async () => {
     (error) => error.code === 'VALIDATION_ERROR',
   );
 });
+
+test('a planning request refused by the model service says so instead of calling the output invalid', async () => {
+  const f = fixture({ round: 1, exploredUrls: [] });
+  await f.agent.applyPlan(
+    f.client,
+    f.run,
+    f.job,
+    undefined,
+    'VALIDATION_ERROR',
+    undefined,
+    400,
+  );
+  const written = f.events.find((event) => event.action === 'session').document;
+  assert.match(written.plan, /模型服务拒绝了规划请求（HTTP 400）/);
+  assert.doesNotMatch(written.plan, /输出无效/);
+  assert.match(written.coverageGaps.join(' '), /HTTP 400/);
+  assert.deepEqual(written.lastPlanFailure, {
+    reasonCode: 'VALIDATION_ERROR',
+    schemaErrors: [],
+    providerStatus: 400,
+  });
+  // The next round tells the planner its own output was not at fault.
+  const notice = sessionModelContext({
+    session: { ...f.state.session, invalidPlanStreak: 1 },
+    targetUrl: f.run.targetUrl,
+    sources: [],
+    observations: [],
+    cases: [],
+    findings: [],
+    activeTasks: [],
+    remainingCases: 4,
+    remainingPages: 1,
+    concurrency: 2,
+    actionPolicy: 'non_submitting',
+    taskIntent: 'flow',
+    writeScope: [],
+    assertionCapabilities: {
+      structuredOutput: true,
+      nativeTools: false,
+      imageInput: false,
+    },
+  }).previousPlanRejected;
+  assert.match(notice.instruction, /被模型服务拒绝（HTTP 400）/);
+  // A status needs a trusted failure code and must be a 4xx.
+  for (const [code, status] of [
+    [undefined, 400],
+    ['VALIDATION_ERROR', 502],
+    ['VALIDATION_ERROR', 400.5],
+  ]) {
+    const g = fixture({ round: 1, exploredUrls: [] });
+    await assert.rejects(
+      g.agent.applyPlan(
+        g.client,
+        g.run,
+        g.job,
+        undefined,
+        code,
+        undefined,
+        status,
+      ),
+      { code: 'VALIDATION_ERROR' },
+    );
+  }
+});

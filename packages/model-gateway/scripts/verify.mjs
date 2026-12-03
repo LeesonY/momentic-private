@@ -263,7 +263,7 @@ test('openai adapter keeps provider fields local', () => {
   assert.equal(body.max_completion_tokens, 32);
   assert.equal(Object.hasOwn(body, 'max_tokens'), false);
   assert.equal(body.response_format.type, 'json_schema');
-  assert.equal(body.response_format.json_schema.strict, true);
+  assert.equal(body.response_format.json_schema.strict, false);
   assert.equal(body.tools[0].type, 'function');
   assert.equal(body.tools[0].function.name, 'observe');
   const jsonObject = toOpenAIChatRequest({
@@ -898,7 +898,7 @@ test('gateway uses the declared format and validates the unwrapped decision', as
   );
   assert.equal(schemaCalls, 1);
   assert.equal(seen.response_format.type, 'json_schema');
-  assert.equal(seen.response_format.json_schema.strict, true);
+  assert.equal(seen.response_format.json_schema.strict, false);
   assert.equal(seen.model, configured);
   assert.equal(rejected.errorCode, 'VALIDATION_ERROR');
   assert.equal(rejected.requestResult, 'malformed');
@@ -2418,7 +2418,7 @@ test('write evidence', () => {
     handoff: {
       done: [
         'ModelPort：capabilityProbe、generateDecision、evaluateCriterion，以及内部 complete 的契约校验。',
-        'OpenAI-compatible adapter 按剖面的 responseFormat 发送 json_schema、json_object 或 native tools。未声明时仍是 strict json_schema，不会在 400 后改格式或换模型。',
+        'OpenAI-compatible adapter 按剖面的 responseFormat 发送 json_schema、json_object 或 native tools。未声明时仍是 json_schema（非 strict，响应由网关按 schema 校验），不会在 400 后改格式或换模型。',
         '供应商完成包会先解开 content 或 tool_calls，再做 JSON Schema 与 ToolCall 校验。图片只发送已解析的 https 或 data:image，否则能力缺失或未配置，不发送 artifact://。',
         'OpenAI adapter openai-compatible.2 在字符上限内解析完整响应。诊断日志先对保留正文脱敏，再取 2000 字符样本。超过上限的 2xx 正文记 BUDGET_EXCEEDED，不截断后当成功；超限保留段末尾的密钥前缀也会去掉。非 2xx 仍按状态码，不把正文当完成结果。',
         'stub 八类响应：正常、格式错误、不支持图片、超时、429、重复动作、假证据 ID、未授权工具。',

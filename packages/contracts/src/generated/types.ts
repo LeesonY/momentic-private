@@ -1665,6 +1665,7 @@ export interface SessionReport {
      * @maxItems 6
      */
     schemaErrors: string[];
+    providerStatus?: number;
   } | null;
   title?: string | null;
 }

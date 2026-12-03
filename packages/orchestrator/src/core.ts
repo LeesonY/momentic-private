@@ -2637,6 +2637,7 @@ export class Coordinator {
         if (result['stage'] === 'plan') {
           const failureCode = result['plannerFailureCode'];
           const failureHint = result['plannerFailureHint'];
+          const providerStatus = result['plannerProviderStatus'];
           await this.sessions.applyPlan(
             client,
             run,
@@ -2644,6 +2645,7 @@ export class Coordinator {
             result['decision'],
             typeof failureCode === 'string' ? failureCode : undefined,
             Array.isArray(failureHint) ? failureHint : undefined,
+            typeof providerStatus === 'number' ? providerStatus : undefined,
           );
         }
         if (result['stage'] === 'finalize')
