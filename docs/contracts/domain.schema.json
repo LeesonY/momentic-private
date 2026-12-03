@@ -1487,7 +1487,7 @@
         "maxOutputTokens": {
           "type": "integer",
           "minimum": 256,
-          "maximum": 32000
+          "maximum": 128000
         },
         "contextWindowTokens": {
           "type": "integer",
@@ -1502,7 +1502,8 @@
             "low",
             "medium",
             "high",
-            "xhigh"
+            "xhigh",
+            "max"
           ]
         }
       },
@@ -1568,7 +1569,7 @@
         "maxOutputTokens": {
           "type": "integer",
           "minimum": 256,
-          "maximum": 32000
+          "maximum": 128000
         },
         "contextWindowTokens": {
           "type": "integer",
@@ -1583,7 +1584,8 @@
             "low",
             "medium",
             "high",
-            "xhigh"
+            "xhigh",
+            "max"
           ]
         }
       },
@@ -5078,7 +5080,7 @@
         "maxOutputTokens": {
           "type": "integer",
           "minimum": 256,
-          "maximum": 32000
+          "maximum": 128000
         },
         "contextWindowTokens": {
           "anyOf": [
@@ -5102,7 +5104,8 @@
                 "low",
                 "medium",
                 "high",
-                "xhigh"
+                "xhigh",
+                "max"
               ]
             },
             {

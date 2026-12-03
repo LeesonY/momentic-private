@@ -64,10 +64,10 @@ D["ModelProfile"] = obj({"id": UUID, "name": text(120), "endpoint": URI, "config
 D["ModelProfileCreate"] = obj({"name": text(120, minLength=1), "endpoint": URI, "configuredModelId": text(200, minLength=1), "adapter": enum("openai_compatible", "anthropic_messages"), "dataBoundary": enum("internal", "external"), "apiKey": text(1000, writeOnly=True)}, ["name", "endpoint", "configuredModelId", "adapter", "dataBoundary"])
 # Per-model output cap for every call (decisions, assertions, probes). Models
 # that reason before answering need room; unset means the gateway default.
-MODEL_OUTPUT_TOKENS = integer(256, 32000)
+MODEL_OUTPUT_TOKENS = integer(256, 128000)
 MODEL_CONTEXT_TOKENS = integer(1024, 2000000)
 # OpenAI-compatible reasoning_effort. Unset sends nothing (provider default).
-MODEL_REASONING_EFFORT = enum("none", "minimal", "low", "medium", "high", "xhigh")
+MODEL_REASONING_EFFORT = enum("none", "minimal", "low", "medium", "high", "xhigh", "max")
 for model_schema in ["ModelProfile", "ModelProfileCreate"]:
     D[model_schema]["properties"]["responseFormat"] = enum("json_schema", "json_object", "native_tools")
     D[model_schema]["properties"]["maxOutputTokens"] = copy.deepcopy(MODEL_OUTPUT_TOKENS)

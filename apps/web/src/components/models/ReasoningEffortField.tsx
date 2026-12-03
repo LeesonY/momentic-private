@@ -20,7 +20,7 @@ export function ReasoningEffortField({
       label="思考强度"
       optional
       htmlFor={id}
-      hint="以 reasoning_effort 发给模型；越高越慢、消耗的输出 token 越多。服务不支持的档位会让调用失败，改完建议重新探测"
+      hint="以 reasoning_effort 发给模型；越高越慢、消耗的输出 token 越多。各模型支持的档位不同（如 GPT-6.2 不支持 none），不支持的档位会让调用失败，改完建议重新探测"
     >
       <select
         id={id}

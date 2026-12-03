@@ -84,7 +84,7 @@ const base = {
 test('contracts accept the OpenAI effort levels, reject others, and patch clears with null', () => {
   assert.deepEqual(
     [...MODEL_REASONING_EFFORTS],
-    ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+    ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
   );
   for (const reasoningEffort of MODEL_REASONING_EFFORTS)
     assert.equal(
@@ -92,7 +92,7 @@ test('contracts accept the OpenAI effort levels, reject others, and patch clears
         .success,
       true,
     );
-  for (const reasoningEffort of ['max', 'HIGH', '', 3, null])
+  for (const reasoningEffort of ['ultra', 'HIGH', '', 3, null])
     assert.equal(
       validateContract('ModelProfileCreate', { ...base, reasoningEffort })
         .success,
@@ -186,4 +186,19 @@ test('API frozen gateways and Worker bindings carry the frozen effort', async ()
     'reasoningEffort' in (await options.profile(profile.id, 2)),
     false,
   );
+});
+
+test('a profile can declare the 128k output ceiling of GPT-6.2 models', () => {
+  for (const [maxOutputTokens, ok] of [
+    [128000, true],
+    [128001, false],
+  ])
+    assert.equal(
+      validateContract('ModelProfileCreate', {
+        ...base,
+        maxOutputTokens,
+        contextWindowTokens: 1050000,
+      }).success,
+      ok,
+    );
 });

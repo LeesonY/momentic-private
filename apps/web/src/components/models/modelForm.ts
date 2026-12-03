@@ -20,6 +20,7 @@ export const reasoningEffortLabels: Record<ModelReasoningEffort, string> = {
   medium: '中（medium）',
   high: '高（high）',
   xhigh: '极高（xhigh）',
+  max: '最高（max）',
 };
 
 /** Mirrors the gateway default and contract bounds for a per-call output cap. */

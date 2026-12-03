@@ -2,7 +2,8 @@
 export const MODEL_DEFAULT_INPUT_TOKENS = 12_000;
 export const MODEL_DEFAULT_OUTPUT_TOKENS = 4_000;
 export const MODEL_MIN_OUTPUT_TOKENS = 256;
-export const MODEL_MAX_OUTPUT_TOKENS = 32_000;
+/** GPT-6.2 Sol/Astra document 128,000 max output tokens. */
+export const MODEL_MAX_OUTPUT_TOKENS = 128_000;
 export const MODEL_MIN_CONTEXT_TOKENS = 1_024;
 export const MODEL_MAX_CONTEXT_TOKENS = 2_000_000;
 /**
@@ -16,6 +17,7 @@ export const MODEL_REASONING_EFFORTS = [
   'medium',
   'high',
   'xhigh',
+  'max',
 ] as const;
 export type ModelReasoningEffort = (typeof MODEL_REASONING_EFFORTS)[number];
 
