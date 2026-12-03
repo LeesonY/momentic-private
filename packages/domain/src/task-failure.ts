@@ -27,6 +27,7 @@ const outcomes: Record<string, string> = {
   capability_missing: '模型缺少所需能力',
   billing_required: '模型服务余额或计费配置不可用',
   budget_exceeded: '模型调用预算已用完',
+  context_exceeded: '单次模型请求超出模型的上下文窗口或回复长度上限',
 };
 export function taskFailure(
   code: string,

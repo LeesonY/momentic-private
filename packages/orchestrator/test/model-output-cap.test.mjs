@@ -180,3 +180,47 @@ test('a 32k-output profile reserves only the purpose cap and sends it to the pro
   );
   assert.ok(planning.reservations.at(-1).totalTokens < 32000 + 32000);
 });
+
+test('a configured context window sizes input instead of the fixed 12k allowance', async () => {
+  const send = (profile) => {
+    const { coordinator } = harness();
+    const bodies = [];
+    const model = new BoundModel(
+      coordinator,
+      { workerId: 'mo-budget-worker', projectId },
+      {
+        adapter: createOpenAIAdapter(async (_url, init) => {
+          bodies.push(JSON.parse(init.body));
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'stop',
+                  message: { content: '{"done":true}' },
+                },
+              ],
+              usage: { prompt_tokens: 5, completion_tokens: 6 },
+            }),
+            { status: 200 },
+          );
+        }),
+        profile: async () => profile,
+        decryptKey: () => 'sim-key-mo-budget-0123456789abcdef',
+      },
+    );
+    // ~15k estimated tokens: above 12k, far below a 1M window.
+    return model
+      .call(proof, 'executor', {
+        purpose: 'decide',
+        ...body('x'.repeat(60000)),
+      })
+      .then((record) => ({ record, bodies }));
+  };
+  const wide = await send({ ...gatewayProfile, contextWindowTokens: 1050000 });
+  assert.equal(wide.record.requestResult, 'ok');
+  assert.equal(wide.bodies.length, 1);
+  // Without a configured window the old bounded 12k input still applies.
+  const fixed = await send(gatewayProfile);
+  assert.equal(fixed.record.errorCode, 'BUDGET_EXCEEDED');
+  assert.equal(fixed.bodies.length, 0);
+});

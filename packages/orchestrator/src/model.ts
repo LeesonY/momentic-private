@@ -635,8 +635,13 @@ export class BoundModel {
       timeoutMs: modelCallTimeoutMs(payload.purpose),
       // json_object mode appends the *canonical* output schema to the prompt;
       // 4k truncated otherwise valid coordinator/planner inputs before any
-      // provider call. Use the gateway's still-bounded 12k input allowance.
-      maxInputTokens: 12000,
+      // provider call. Use the gateway's still-bounded 12k input allowance,
+      // unless the model profile declares its own context window: then the
+      // gateway sizes input from that window (a fixed 12k here cut explorer
+      // calls on 1M-token models and ended the session as a budget limit).
+      ...(bound.profile.contextWindowTokens === undefined
+        ? { maxInputTokens: 12000 }
+        : {}),
       // Budget reservation is input estimate + this value; keep it per-purpose
       // instead of the whole profile ceiling.
       maxOutputTokens: reservedOutputTokens(
@@ -732,7 +737,9 @@ export class BoundModel {
       approvedImageIds: [],
       toolSchemas: [],
       timeoutMs: modelCallTimeoutMs(payload.purpose),
-      maxInputTokens: 12000,
+      ...(bound.profile.contextWindowTokens === undefined
+        ? { maxInputTokens: 12000 }
+        : {}),
       maxOutputTokens: reservedOutputTokens('decide'),
     });
     return this.finish(proof, budgetDenied, record);

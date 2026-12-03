@@ -153,16 +153,29 @@ function denialGuidance(reasonCode: string): string {
 }
 
 /** A provider 4xx is a refused request, not malformed model output. */
-function failureOutcome(record: {
+export function failureOutcome(record: {
   requestResult: string;
   providerStatus?: number;
 }): string {
+  if (record.requestResult === 'budget_exceeded') return 'context_exceeded';
   return record.requestResult === 'malformed' &&
     record.providerStatus !== undefined &&
     record.providerStatus >= 400 &&
     record.providerStatus < 500
     ? 'provider_rejected'
     : record.requestResult;
+}
+
+/**
+ * Task-level code for a failed model call record. The run budget denies a call
+ * by throwing (see the orchestrator's model service), so BUDGET_EXCEEDED on a
+ * returned record means one request did not fit the model's context window or
+ * reply cap. It must not read as the run budget, which ends the whole session.
+ */
+export function modelFailureCode(record: { errorCode: string | null }): string {
+  if (record.errorCode === 'VALIDATION_ERROR') return 'MODEL_FAILURE';
+  if (record.errorCode === 'BUDGET_EXCEEDED') return 'MODEL_CONTEXT_EXCEEDED';
+  return record.errorCode ?? 'MODEL_FAILURE';
 }
 
 class ModelTaskFailure extends DomainError {
@@ -627,7 +640,11 @@ export class Worker {
               });
               return true;
             }
-            throw new DomainError(record.errorCode ?? 'MODEL_FAILURE');
+            throw new DomainError(
+              record.errorCode === 'BUDGET_EXCEEDED'
+                ? 'MODEL_CONTEXT_EXCEEDED'
+                : (record.errorCode ?? 'MODEL_FAILURE'),
+            );
           }
           const { decision, notes: reviewNotes } = parseSessionDecision(
             record.data,
@@ -744,7 +761,11 @@ export class Worker {
                 record.errorCode ?? '',
               )
             )
-              throw new DomainError(record.errorCode ?? 'MODEL_FAILURE');
+              throw new DomainError(
+                record.errorCode === 'BUDGET_EXCEEDED'
+                  ? 'MODEL_CONTEXT_EXCEEDED'
+                  : (record.errorCode ?? 'MODEL_FAILURE'),
+              );
             await this.runtime.finish(proof, {
               stage: 'finalize',
               conclusion: {
@@ -2282,6 +2303,7 @@ export class Worker {
                 'MODEL_SCHEMA_MISMATCH',
                 'MODEL_TOOL_CONTRACT_INVALID',
                 'MODEL_OUTPUT_TRUNCATED',
+                'MODEL_CONTEXT_EXCEEDED',
                 'MODEL_TIMEOUT',
                 'MODEL_BILLING_REQUIRED',
                 'MODEL_NOT_CONFIGURED',
@@ -2649,9 +2671,7 @@ export class Worker {
     if (!['ok', 'repaired'].includes(record.requestResult)) {
       if (role === 'reproducer')
         throw new ModelTaskFailure(
-          record.errorCode === 'VALIDATION_ERROR'
-            ? 'MODEL_FAILURE'
-            : (record.errorCode ?? 'MODEL_FAILURE'),
+          modelFailureCode(record),
           failureOutcome(record),
         );
       return null;
@@ -2705,9 +2725,7 @@ export class Worker {
       !['ok', 'repaired'].includes(record.requestResult)
     )
       throw new ModelTaskFailure(
-        record.errorCode === 'VALIDATION_ERROR'
-          ? 'MODEL_FAILURE'
-          : (record.errorCode ?? 'MODEL_FAILURE'),
+        modelFailureCode(record),
         failureOutcome(record),
       );
     return record;
