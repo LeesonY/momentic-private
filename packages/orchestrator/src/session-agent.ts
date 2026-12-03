@@ -35,7 +35,11 @@ export const SESSION_HISTORY_LIMIT = 64;
  */
 export const INVALID_PLAN_STREAK_LIMIT = 3;
 type PlanFailureCode =
-  'MODEL_OUTPUT_TRUNCATED' | 'VALIDATION_ERROR' | 'TARGET_NOT_ALLOWED';
+  | 'MODEL_OUTPUT_TRUNCATED'
+  | 'VALIDATION_ERROR'
+  | 'TARGET_NOT_ALLOWED'
+  /** action=dispatch with nothing to dispatch; asked again once. */
+  | 'EMPTY_DISPATCH';
 /** Schema-path hints only; never model text, values or credentials. */
 const SCHEMA_PATH_HINT = /^[A-Za-z0-9_./*:-]{1,200}$/;
 
@@ -644,6 +648,21 @@ export class SessionAgent {
       caseIds.length > 0 ||
       accepted.exploreTargets.length > 0 ||
       accepted.signedOutExploreTargets.length > 0;
+    // A dispatch that sends nothing contradicts itself: the prompt says to
+    // finish when there is no new work. A rationale promising wrong-password
+    // cases next to an empty cases list ended a session without testing them.
+    // Ask once more, saying why; a second empty dispatch in a row stops as
+    // before. With tasks still running, their results bring a review anyway.
+    if (
+      !hasWork &&
+      !invalidPlan &&
+      accepted.action === 'dispatch' &&
+      !planningOnly &&
+      !context.activeTasks?.length &&
+      (context.remainingCases > 0 || context.remainingPages > 0) &&
+      context.session.lastPlanFailure?.reasonCode !== 'EMPTY_DISPATCH'
+    )
+      invalidPlan = { reasonCode: 'EMPTY_DISPATCH', schemaErrors: [] };
     const invalidPlanStreak = invalidPlan
       ? (context.session.invalidPlanStreak ?? 0) + 1
       : 0;
@@ -659,7 +678,9 @@ export class SessionAgent {
       gaps.push(
         planExhausted
           ? `主 AI 连续 ${INVALID_PLAN_STREAK_LIMIT} 轮规划输出不合格（${invalidPlan.reasonCode}），停止继续规划并进入收尾。`
-          : `主 AI 本轮规划输出不合格（${invalidPlan.reasonCode}），未采用其业务用例，稍后重试规划。`,
+          : invalidPlan.reasonCode === 'EMPTY_DISPATCH'
+            ? '主 AI 本轮说要继续派工，但没有给出任何用例或探索地址，已要求它重新规划一次。'
+            : `主 AI 本轮规划输出不合格（${invalidPlan.reasonCode}），未采用其业务用例，稍后重试规划。`,
       );
     }
     if (!hasWork && accepted.action === 'dispatch' && !invalidPlan)

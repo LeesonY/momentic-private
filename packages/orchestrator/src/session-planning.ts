@@ -299,7 +299,9 @@ export function reviewSessionProposal(
   }
   // A page explored without signing in is a different observation, so it is
   // deduped against its own list — asking for /login signed in afterwards is
-  // still allowed (and vice versa).
+  // still allowed (and vice versa), and so is asking for both in one round:
+  // signed in, /login usually redirects into the app, so only the signed-out
+  // run sees the login form itself. The two jobs have different keys.
   const signedOutExploreTargets: string[] = [];
   for (const target of proposal.signedOutExploreTargets ?? []) {
     const url = displayUrl(
@@ -311,12 +313,6 @@ export function reviewSessionProposal(
     );
     if (signedOutExplored.has(url) || signedOutExploreTargets.includes(url))
       continue;
-    if (exploreTargets.includes(url)) {
-      coverageGaps.push(
-        `同一地址同时要求登录与未登录探索，已按登录后探索：${url}`,
-      );
-      continue;
-    }
     if (
       exploreTargets.length + signedOutExploreTargets.length >=
       context.remainingPages

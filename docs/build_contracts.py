@@ -142,7 +142,8 @@ D["SessionReport"]["properties"]["planningStopped"] = BOOL
 # short consecutive streak stops planning. Hints are schema paths only.
 D["SessionReport"]["properties"]["invalidPlanStreak"] = integer(0, 64)
 # providerStatus: the model service refused the planning request (HTTP 4xx), so there was no output to be invalid.
-D["SessionReport"]["properties"]["lastPlanFailure"] = nullable(obj({"reasonCode": enum("MODEL_OUTPUT_TRUNCATED", "VALIDATION_ERROR", "TARGET_NOT_ALLOWED"), "schemaErrors": arr(text(200, pattern="^[A-Za-z0-9_./*:-]{1,200}$"), 6), "providerStatus": integer(400, 499)}, ["reasonCode", "schemaErrors"]))
+# EMPTY_DISPATCH: action=dispatch with nothing to dispatch; the planner is asked once more.
+D["SessionReport"]["properties"]["lastPlanFailure"] = nullable(obj({"reasonCode": enum("MODEL_OUTPUT_TRUNCATED", "VALIDATION_ERROR", "TARGET_NOT_ALLOWED", "EMPTY_DISPATCH"), "schemaErrors": arr(text(200, pattern="^[A-Za-z0-9_./*:-]{1,200}$"), 6), "providerStatus": integer(400, 499)}, ["reasonCode", "schemaErrors"]))
 D["SessionReport"]["properties"]["title"] = nullable(text(60))
 D["Report"]["properties"]["session"] = ref("SessionReport")
 D["InputRequest"] = obj({"id": UUID, "runId": UUID, "kind": enum("auth_profile", "one_time_code", "clarification", "scope_extension", "write_action"), "status": enum("pending", "resolved", "rejected", "expired"), "prompt": text(2000), "expiresAt": DATE, "version": VER})

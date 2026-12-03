@@ -3450,7 +3450,8 @@
                     "enum": [
                       "MODEL_OUTPUT_TRUNCATED",
                       "VALIDATION_ERROR",
-                      "TARGET_NOT_ALLOWED"
+                      "TARGET_NOT_ALLOWED",
+                      "EMPTY_DISPATCH"
                     ]
                   },
                   "schemaErrors": {
@@ -9836,7 +9837,8 @@
                     "enum": [
                       "MODEL_OUTPUT_TRUNCATED",
                       "VALIDATION_ERROR",
-                      "TARGET_NOT_ALLOWED"
+                      "TARGET_NOT_ALLOWED",
+                      "EMPTY_DISPATCH"
                     ]
                   },
                   "schemaErrors": {
@@ -21168,7 +21170,8 @@
                       "enum": [
                         "MODEL_OUTPUT_TRUNCATED",
                         "VALIDATION_ERROR",
-                        "TARGET_NOT_ALLOWED"
+                        "TARGET_NOT_ALLOWED",
+                        "EMPTY_DISPATCH"
                       ]
                     },
                     "schemaErrors": {
@@ -29329,7 +29332,8 @@
                     "enum": [
                       "MODEL_OUTPUT_TRUNCATED",
                       "VALIDATION_ERROR",
-                      "TARGET_NOT_ALLOWED"
+                      "TARGET_NOT_ALLOWED",
+                      "EMPTY_DISPATCH"
                     ]
                   },
                   "schemaErrors": {

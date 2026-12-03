@@ -57,7 +57,7 @@ test('the two lists dedupe against their own history, not each other', () => {
   assert.deepEqual(signedIn.exploreTargets, ['https://fixture.test/login']);
 });
 
-test('one URL cannot be both, and the page budget covers both lists', () => {
+test('one URL can be explored both ways, and the page budget covers both lists', () => {
   const both = reviewSessionProposal(
     decision({ signedOutExploreTargets: ['https://fixture.test/login'] }),
     context({ exploreTargets: [] }),
@@ -65,19 +65,20 @@ test('one URL cannot be both, and the page budget covers both lists', () => {
   assert.deepEqual(both.signedOutExploreTargets, [
     'https://fixture.test/login',
   ]);
-  const conflict = reviewSessionProposal(
+  // Signed in, /login redirects into the app; only the signed-out run sees
+  // the login form. A smoke run that asked for both used to lose that one.
+  const twice = reviewSessionProposal(
     decision({
       exploreTargets: ['https://fixture.test/login'],
       signedOutExploreTargets: ['https://fixture.test/login'],
     }),
     context(),
   );
-  assert.deepEqual(conflict.exploreTargets, ['https://fixture.test/login']);
-  assert.deepEqual(conflict.signedOutExploreTargets, []);
-  assert.ok(
-    conflict.coverageGaps.some((gap) => gap.includes('未登录探索')),
-    JSON.stringify(conflict.coverageGaps),
-  );
+  assert.deepEqual(twice.exploreTargets, ['https://fixture.test/login']);
+  assert.deepEqual(twice.signedOutExploreTargets, [
+    'https://fixture.test/login',
+  ]);
+  assert.deepEqual(twice.coverageGaps, []);
   const overBudget = reviewSessionProposal(
     decision({
       exploreTargets: ['https://fixture.test/a'],

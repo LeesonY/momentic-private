@@ -5,7 +5,9 @@ import { test } from 'node:test';
 import { createOpenAIAdapter } from '@localqa/model-gateway';
 import {
   BoundModel,
+  INPUT_TOKEN_ALLOWANCE,
   OUTPUT_TOKEN_RESERVE,
+  inputTokenAllowance,
   reservedOutputTokens,
 } from '../dist/index.js';
 
@@ -223,4 +225,73 @@ test('a configured context window sizes input instead of the fixed 12k allowance
   const fixed = await send(gatewayProfile);
   assert.equal(fixed.record.errorCode, 'BUDGET_EXCEEDED');
   assert.equal(fixed.bodies.length, 0);
+});
+
+test('a configured window is a ceiling: agent steps keep a bounded input', async () => {
+  assert.deepEqual(INPUT_TOKEN_ALLOWANCE, {
+    plan: 96000,
+    summarize: 96000,
+    decide: 32000,
+  });
+  assert.deepEqual(inputTokenAllowance('decide', undefined), {
+    maxInputTokens: 12000,
+  });
+  assert.deepEqual(inputTokenAllowance('assert', undefined), {
+    maxInputTokens: 12000,
+  });
+  assert.deepEqual(inputTokenAllowance('decide', 1050000), {
+    maxInputTokens: 32000,
+  });
+  assert.deepEqual(inputTokenAllowance('plan', 1050000), {
+    maxInputTokens: 96000,
+  });
+  // A single assertion may carry a screenshot: only the window bounds it.
+  assert.deepEqual(inputTokenAllowance('assert', 1050000), {});
+
+  // An explorer on a 1M-window model appended one page per step and reached
+  // 63k input tokens before timing out. Old steps are now dropped; the task
+  // and the newest page stay.
+  const { coordinator } = harness('explorer');
+  const bodies = [];
+  const model = new BoundModel(
+    coordinator,
+    { workerId: 'mo-budget-worker', projectId },
+    {
+      adapter: createOpenAIAdapter(async (_url, init) => {
+        bodies.push(JSON.parse(init.body));
+        return new Response(
+          JSON.stringify({
+            choices: [
+              { finish_reason: 'stop', message: { content: '{"done":true}' } },
+            ],
+            usage: { prompt_tokens: 5, completion_tokens: 6 },
+          }),
+          { status: 200 },
+        );
+      }),
+      profile: async () => ({
+        ...gatewayProfile,
+        contextWindowTokens: 1050000,
+      }),
+      decryptKey: () => 'sim-key-mo-budget-0123456789abcdef',
+    },
+  );
+  const step = (n) => ({
+    role: 'tool',
+    content: [{ type: 'text', text: `STEP${n} ` + 'x'.repeat(16000) }],
+  });
+  const record = await model.call(proof, 'explorer', {
+    ...body('TASK 探索该区域'),
+    purpose: 'decide',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'TASK 探索该区域' }] },
+      ...Array.from({ length: 12 }, (_, i) => step(i + 1)),
+    ],
+  });
+  assert.equal(record.requestResult, 'ok');
+  const sent = JSON.stringify(bodies.at(-1));
+  assert.ok(sent.includes('TASK'));
+  assert.ok(sent.includes('STEP12'));
+  assert.equal(sent.includes('STEP1 '), false);
+  assert.ok(sent.length / 4 <= 32000, String(sent.length));
 });

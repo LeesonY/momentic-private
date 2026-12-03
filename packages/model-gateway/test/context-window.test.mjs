@@ -140,6 +140,40 @@ test('small window trims old messages while retaining instructions and newest ta
   }
 });
 
+test('an agent loop keeps its opening task and drops the oldest tool results first', async () => {
+  const send = async (messages) => {
+    let body;
+    const result = await wire(
+      { contextWindowTokens: 8192, maxOutputTokens: 1024 },
+      async (_url, init) => {
+        body = JSON.parse(init.body);
+        return response();
+      },
+    ).generateDecision(input(messages));
+    return { result, sent: JSON.stringify(body) };
+  };
+  const loop = await send([
+    text('system', 'SYSTEM'),
+    text('user', 'TASK'),
+    text('tool', 'OLD1 ' + 'x'.repeat(16000)),
+    text('tool', 'OLD2 ' + 'x'.repeat(16000)),
+    text('tool', 'LATEST'),
+  ]);
+  assert.equal(loop.result.requestResult, 'ok');
+  for (const kept of ['SYSTEM', 'TASK', 'OLD2', 'LATEST'])
+    assert.ok(loop.sent.includes(kept), kept);
+  assert.equal(loop.sent.includes('OLD1'), false);
+  // When only the opening task is left to drop, it goes rather than failing.
+  const last = await send([
+    text('system', 'SYSTEM'),
+    text('user', 'TASK ' + 'x'.repeat(16000)),
+    text('tool', 'LATEST ' + 'x'.repeat(16000)),
+  ]);
+  assert.equal(last.result.requestResult, 'ok');
+  assert.ok(last.sent.includes('LATEST'));
+  assert.equal(last.sent.includes('TASK'), false);
+});
+
 test('caller cannot bypass a profile window or silently discard the newest task', async () => {
   let calls = 0;
   const result = await wire({ contextWindowTokens: 8192 }, async () => {

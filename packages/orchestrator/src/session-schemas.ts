@@ -39,6 +39,15 @@ function rejectedPlanNotice(
   const streak = context.session.invalidPlanStreak ?? 0;
   const failure = context.session.lastPlanFailure ?? null;
   if (streak <= 0 || !failure) return null;
+  if (failure.reasonCode === 'EMPTY_DISPATCH')
+    return {
+      attempt: streak,
+      limit: INVALID_PLAN_STREAK_LIMIT,
+      reasonCode: failure.reasonCode,
+      schemaErrors: [],
+      instruction:
+        '上一轮 action=dispatch，但 cases、exploreTargets、signedOutExploreTargets 和 retryCaseIds 都是空的（或全部被平台按重复、上限规则去掉，原因见 coverageGaps），没有派出任何任务。上一轮 rationale 里打算补测的内容，如果还需要测，请写成 cases（或先用 exploreTargets / signedOutExploreTargets 探索）；确实不再需要测试时用 action=finish。再次空派工将直接收尾。',
+    };
   const reason = failure.providerStatus
     ? `上一轮规划请求被模型服务拒绝（HTTP ${failure.providerStatus}），没有得到输出，不是你的输出有误。`
     : failure.reasonCode === 'MODEL_OUTPUT_TRUNCATED'

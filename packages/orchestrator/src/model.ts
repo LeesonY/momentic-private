@@ -74,6 +74,32 @@ export function reservedOutputTokens(
   return requested === undefined ? cap : Math.min(requested, cap);
 }
 
+/**
+ * Input allowance per purpose for a profile that declares its context window.
+ * The window stays the hard ceiling; this keeps an agent loop from growing to
+ * it. Explorer/executor calls append one page observation (about 4k estimated
+ * tokens on a 200-node page) per step: unbounded, a 1M-window explorer reached
+ * 63k input tokens by step 20, slowed past the call deadline and lost its
+ * report. The gateway trims the oldest tool turns to fit, keeping the task.
+ * Assertions are left to the window: they are single calls and may carry a
+ * screenshot. Without a configured window the old 12k input still applies.
+ */
+export const INPUT_TOKEN_ALLOWANCE: Partial<
+  Record<CallInput['purpose'], number>
+> = {
+  plan: 96000,
+  summarize: 96000,
+  decide: 32000,
+};
+export function inputTokenAllowance(
+  purpose: CallInput['purpose'],
+  contextWindowTokens: number | undefined,
+): { maxInputTokens: number } | Record<string, never> {
+  if (contextWindowTokens === undefined) return { maxInputTokens: 12000 };
+  const allowance = INPUT_TOKEN_ALLOWANCE[purpose];
+  return allowance === undefined ? {} : { maxInputTokens: allowance };
+}
+
 export function modelCallTimeoutMs(
   purpose: DecisionPayload['purpose'],
 ): number {
@@ -636,12 +662,13 @@ export class BoundModel {
       // json_object mode appends the *canonical* output schema to the prompt;
       // 4k truncated otherwise valid coordinator/planner inputs before any
       // provider call. Use the gateway's still-bounded 12k input allowance,
-      // unless the model profile declares its own context window: then the
-      // gateway sizes input from that window (a fixed 12k here cut explorer
-      // calls on 1M-token models and ended the session as a budget limit).
-      ...(bound.profile.contextWindowTokens === undefined
-        ? { maxInputTokens: 12000 }
-        : {}),
+      // unless the model profile declares its own context window: then a
+      // per-purpose allowance bounds it (a fixed 12k cut explorer calls on
+      // 1M-token models; no bound let them grow until they timed out).
+      ...inputTokenAllowance(
+        payload.purpose,
+        bound.profile.contextWindowTokens,
+      ),
       // Budget reservation is input estimate + this value; keep it per-purpose
       // instead of the whole profile ceiling.
       maxOutputTokens: reservedOutputTokens(
@@ -737,9 +764,7 @@ export class BoundModel {
       approvedImageIds: [],
       toolSchemas: [],
       timeoutMs: modelCallTimeoutMs(payload.purpose),
-      ...(bound.profile.contextWindowTokens === undefined
-        ? { maxInputTokens: 12000 }
-        : {}),
+      ...inputTokenAllowance('decide', bound.profile.contextWindowTokens),
       maxOutputTokens: reservedOutputTokens('decide'),
     });
     return this.finish(proof, budgetDenied, record);

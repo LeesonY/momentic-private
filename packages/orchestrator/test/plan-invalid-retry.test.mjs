@@ -372,3 +372,72 @@ test('a planning request refused by the model service says so instead of calling
     );
   }
 });
+
+test('a dispatch with nothing to dispatch is asked once more, then stops', async () => {
+  // A smoke run's round 3 said it would add wrong-password checks but sent
+  // cases: []; the session ended without testing them.
+  const f = fixture(
+    {},
+    { cases: [{ definition: candidate() }], activeTasks: [] },
+  );
+  await f.agent.applyPlan(
+    f.client,
+    f.run,
+    f.job,
+    proposal({ rationale: '补充错误凭据的拒绝与失败反馈检查' }),
+  );
+  assert.equal(f.state.session.status, 'reviewing');
+  assert.equal(f.state.session.planningStopped, false);
+  assert.equal(f.state.session.invalidPlanStreak, 1);
+  assert.deepEqual(f.state.session.lastPlanFailure, {
+    reasonCode: 'EMPTY_DISPATCH',
+    schemaErrors: [],
+  });
+  assert.match(
+    f.state.session.coverageGaps.join(' '),
+    /没有给出任何用例或探索地址/,
+  );
+  assert.ok(
+    !f.state.session.coverageGaps.some((gap) => gap.includes('停止重复派工')),
+  );
+  // Nothing in flight: the next round starts right away and says why.
+  await f.agent.advance(f.client, f.run, [f.plannerJob()]);
+  assert.deepEqual(
+    f.enqueued('coordinator').map((event) => event.stage),
+    ['plan'],
+  );
+  const notice = sessionModelContext(
+    await f.agent.context(f.client, f.run),
+  ).previousPlanRejected;
+  assert.equal(notice.reasonCode, 'EMPTY_DISPATCH');
+  assert.match(notice.instruction, /写成 cases/);
+  assert.doesNotMatch(notice.instruction, /outputSchema/);
+  // A second empty dispatch in a row stops planning as before.
+  f.job.result.sessionRound = f.state.session.round;
+  await f.agent.applyPlan(f.client, f.run, f.job, proposal());
+  assert.equal(f.state.session.status, 'finalizing');
+  assert.equal(f.state.session.invalidPlanStreak, 0);
+  assert.equal(f.state.session.lastPlanFailure, null);
+  assert.match(f.state.session.coverageGaps.join(' '), /停止重复派工/);
+});
+
+test('an empty dispatch while tasks still run waits for their results instead', async () => {
+  const f = fixture(
+    {},
+    {
+      cases: [{ definition: candidate() }],
+      activeTasks: [
+        {
+          id: randomUUID(),
+          role: 'executor',
+          status: 'running',
+          caseId: null,
+          summary: 'execute',
+        },
+      ],
+    },
+  );
+  await f.agent.applyPlan(f.client, f.run, f.job, proposal());
+  assert.equal(f.state.session.invalidPlanStreak, 0);
+  assert.equal(f.state.session.lastPlanFailure, null);
+});

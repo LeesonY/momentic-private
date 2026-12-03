@@ -1659,7 +1659,7 @@ export interface SessionReport {
   planningStopped?: boolean;
   invalidPlanStreak?: number;
   lastPlanFailure?: {
-    reasonCode: "MODEL_OUTPUT_TRUNCATED" | "VALIDATION_ERROR" | "TARGET_NOT_ALLOWED";
+    reasonCode: "MODEL_OUTPUT_TRUNCATED" | "VALIDATION_ERROR" | "TARGET_NOT_ALLOWED" | "EMPTY_DISPATCH";
     /**
      * @minItems 0
      * @maxItems 6

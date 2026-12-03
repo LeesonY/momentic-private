@@ -777,8 +777,21 @@ export function createGateway(options: {
     // Preserve the instruction and newest task. A small configured window must
     // fail explicitly instead of silently removing the request being tested.
     const pinned = new Set([messages[0], messages.at(-1)]);
+    // An agent loop opens with its task (assignment, policy, first page) and
+    // continues with tool results. Drop the oldest tool results first and the
+    // opening task only when nothing else is left, so a trimmed agent still
+    // knows what it was asked to do.
+    const opening =
+      messages[1]?.role === 'user' &&
+      messages.slice(2).some((message) => message.role === 'tool')
+        ? messages[1]
+        : undefined;
     const dropHistory = (current: typeof messages) => {
-      const index = current.findIndex((message) => !pinned.has(message));
+      let index = current.findIndex(
+        (message) => !pinned.has(message) && message !== opening,
+      );
+      if (index < 0)
+        index = current.findIndex((message) => !pinned.has(message));
       return index < 0 ? null : current.filter((_, i) => i !== index);
     };
     let inputEstimate = estimateTokens(JSON.stringify(messages)) ?? 1;
