@@ -56,7 +56,7 @@ for p in ${pids[@]+"${pids[@]}"}; do
     failed=1
   fi
 done
-kill "$watcher" 2>/dev/null || true
+{ kill "$watcher" && wait "$watcher"; } 2>/dev/null || true
 [ $failed = 0 ] || fail "build failed; nothing was deployed"
 # Unchanged services keep their image; tag it so the release names all four.
 for s in api orchestrator worker web; do

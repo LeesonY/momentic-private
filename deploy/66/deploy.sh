@@ -106,7 +106,7 @@ else
   changes=$(git --no-pager log --format='%h %s' --no-decorate "$BASE..HEAD" 2>/dev/null | head -20 || true)
   git archive --format=tar HEAD | remote "set -e
     d=$ROOT/releases/$TAG
-    rm -rf \$d.part && mkdir -p \$d.part && tar -x -C \$d.part
+    rm -rf \$d.part && mkdir -p \$d.part && tar -x -m -C \$d.part
     echo $SHA > \$d.part/.deployment-revision
     cat > \$d.part/.deployment-changes <<'CHANGES'
 $changes
