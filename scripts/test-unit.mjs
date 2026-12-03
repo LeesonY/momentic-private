@@ -18,6 +18,7 @@ const files = [
   'packages/model-gateway/test/reasoning-effort.test.mjs',
   'packages/model-gateway/test/probe-image.test.mjs',
   'packages/model-gateway/test/provider-rejection.test.mjs',
+  'packages/model-gateway/test/optional-fields.test.mjs',
   'packages/orchestrator/test/session-capacity.test.mjs',
   'packages/orchestrator/test/continuous-scheduling.test.mjs',
   'packages/orchestrator/test/agent-report.test.mjs',

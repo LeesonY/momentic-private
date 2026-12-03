@@ -1760,6 +1760,87 @@ function fillMissingRequiredAnnotation(
   return { ...record, note: null };
 }
 
+type JsonSchema = Record<string, unknown>;
+
+function resolveSchema(schema: unknown, root: JsonSchema): JsonSchema | null {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema))
+    return null;
+  const ref = (schema as JsonSchema)['$ref'];
+  if (typeof ref !== 'string') return schema as JsonSchema;
+  const match = /^#\/(\$defs|definitions)\/([^/]+)$/.exec(ref);
+  const defs = match ? root[match[1]!] : null;
+  const target =
+    defs && typeof defs === 'object'
+      ? (defs as Record<string, unknown>)[match![2]!]
+      : null;
+  return target && typeof target === 'object' ? (target as JsonSchema) : null;
+}
+
+function allowsNull(schema: JsonSchema): boolean {
+  const type = schema['type'];
+  if (Array.isArray(type)) return type.includes('null');
+  if (type !== undefined) return type === 'null';
+  const branches = schema['anyOf'] ?? schema['oneOf'];
+  return Array.isArray(branches)
+    ? branches.some(
+        (branch) =>
+          branch &&
+          typeof branch === 'object' &&
+          allowsNull(branch as JsonSchema),
+      )
+    : true;
+}
+
+/**
+ * Non-strict json_schema lets a model fill every property it was shown, so an
+ * unused optional field arrives empty (`"question": ""` on a dispatch decision
+ * from gpt-6.2-astra) and fails minLength, twice, losing the whole plan. An
+ * optional property whose value is null where null is not allowed, or "" where
+ * minLength >= 1, means "absent": drop it before validating. Required fields
+ * are never touched, so an empty required value still fails.
+ */
+function dropEmptyOptionalFields(
+  value: unknown,
+  schema: unknown,
+  root: JsonSchema,
+  depth = 0,
+): unknown {
+  const resolved = resolveSchema(schema, root);
+  if (!resolved || depth > 32) return value;
+  if (Array.isArray(value)) {
+    const items = resolved['items'];
+    return items
+      ? value.map((item) =>
+          dropEmptyOptionalFields(item, items, root, depth + 1),
+        )
+      : value;
+  }
+  if (!value || typeof value !== 'object') return value;
+  const properties = resolved['properties'];
+  if (!properties || typeof properties !== 'object') return value;
+  const required = new Set(
+    Array.isArray(resolved['required']) ? resolved['required'] : [],
+  );
+  const result: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    const childSchema = Object.hasOwn(properties, key)
+      ? resolveSchema((properties as Record<string, unknown>)[key], root)
+      : null;
+    if (childSchema && !required.has(key)) {
+      const minLength = childSchema['minLength'];
+      if (
+        (child === null && !allowsNull(childSchema)) ||
+        (child === '' && typeof minLength === 'number' && minLength >= 1)
+      )
+        continue;
+    }
+    result[key] = childSchema
+      ? dropEmptyOptionalFields(child, childSchema, root, depth + 1)
+      : child;
+  }
+  return result;
+}
+
 function parseWithSchema(
   raw: string,
   validator: ReturnType<typeof ajv.compile> | null,
@@ -1783,6 +1864,7 @@ function parseWithSchema(
   }
   if (value === null) return { ok: false, kind: 'invalid_json', errors: [] };
   value = fillMissingRequiredAnnotation(value, schema);
+  if (schema) value = dropEmptyOptionalFields(value, schema, schema);
   if (!validator || !validator(value))
     return {
       ok: false,
