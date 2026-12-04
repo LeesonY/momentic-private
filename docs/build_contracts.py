@@ -99,6 +99,13 @@ D["Task"] = obj({"id": UUID, "runId": UUID, "role": enum("coordinator", "explore
 D["Artifact"] = obj({"id": UUID, "projectId": UUID, "runId": UUID, "kind": enum("screenshot", "trace", "rrweb", "rrweb_assets", "network", "console", "export", "other"), "status": enum("available", "degraded", "missing", "failed"), "bytes": nullable(integer()), "sha256": nullable(text(64, pattern="^[0-9a-f]{64}$")), "contentUrl": nullable({"type": "string", "format": "uri-reference"}), "redaction": enum("applied", "not_needed", "failed"), "error": nullable(text(1000)), "createdAt": DATE})
 D["Finding"] = obj({"id": UUID, "runId": UUID, "caseIds": arr(UUID, 30), "kind": enum("functional", "static"), "status": enum("suspected", "confirmed", "unconfirmed", "blocked"), "title": text(200), "severity": enum("critical", "high", "medium", "low", "info"), "expected": text(), "actual": text(), "expectedSource": enum("generic_smoke", "user_spec", "project_knowledge", "saved_case", "inferred"), "reproSteps": arr(text(1500), 30), "evidenceRefs": arr(UUID, 1000), "reproductionRef": nullable(UUID), "triageDisposition": enum("open", "accepted", "duplicate", "works_as_intended", "cannot_reproduce", "closed"), "version": VER})
 D["Finding"]["properties"]["duplicateOf"] = nullable(UUID)
+# Cross-run links, set by the server from the planner's duplicate review:
+# knownFindingId = the same problem as an earlier run's finding that is still
+# awaiting review, accepted or dismissed (this is another occurrence of it);
+# recurrenceOf = the same problem as an earlier finding that was closed or could
+# not be reproduced, so this one is reviewed again as a new problem.
+D["Finding"]["properties"]["knownFindingId"] = nullable(UUID)
+D["Finding"]["properties"]["recurrenceOf"] = nullable(UUID)
 # Reproduction recording metadata for replay and step mapping in Mo.
 D["Finding"]["properties"]["recording"] = nullable(obj({
     "reproductionId": UUID,
@@ -129,6 +136,8 @@ D["SessionDecision"]["properties"]["retryCaseIds"] = arr(UUID, 30)
 # Pages the planner wants to see *without* signing in (the login page itself, a
 # signed-out guard). Everything in exploreTargets is explored signed in.
 D["SessionDecision"]["properties"]["signedOutExploreTargets"] = arr(URI, 2)
+# Sensible defaults the planner chose instead of asking (one sentence each).
+D["SessionDecision"]["properties"]["assumptions"] = arr(text(300, minLength=1), 5)
 D["SessionConclusion"] = obj({"overview": text(4000, minLength=1), "caseComments": arr(obj({"caseId": UUID, "comment": text(1000)}), 30), "coverageGaps": arr(text(1000), 20)})
 D["SessionRound"] = obj({"round": integer(1, 1000), "reason": text(2000), "caseIds": arr(UUID, 30), "exploreTargets": arr(URI, 30)})
 D["SessionReport"] = obj({"objective": text(4000), "round": integer(0, 1000), "status": enum("planning", "working", "reviewing", "finalizing", "complete"), "plan": text(2000), "caseIds": arr(UUID, 500), "exploredUrls": arr(URI, 300), "coverageGaps": arr(text(2000), 100), "summary": text(4000), "history": arr(ref("SessionRound"), 64)})
@@ -138,6 +147,8 @@ D["SessionReport"]["properties"]["reviewedTaskIds"] = arr(UUID, 5000)
 # can still be explored signed in (and vice versa).
 D["SessionReport"]["properties"]["signedOutExploredUrls"] = arr(URI, 300)
 D["SessionReport"]["properties"]["planningStopped"] = BOOL
+# Every assumption the planner made instead of asking, oldest first.
+D["SessionReport"]["properties"]["assumptions"] = arr(text(300), 30)
 # A malformed/unauthorized planner round keeps the session reviewable; only a
 # short consecutive streak stops planning. Hints are schema paths only.
 D["SessionReport"]["properties"]["invalidPlanStreak"] = integer(0, 64)
@@ -152,6 +163,13 @@ D["InputRequestPage"] = obj({"items": arr(ref("InputRequest"), 100)})
 D["InputResponse"] = obj({"expectedVersion": VER, "decision": enum("provide", "approve", "reject"), "authProfileId": UUID, "text": text(4000), "oneTimeCode": text(32, minLength=4, writeOnly=True), "allowedOrigins": arr(URI, 30)}, ["expectedVersion", "decision"])
 D["MessageInput"] = obj({"text": text(4000, minLength=1), "expectedContextVersion": VER})
 D["RunMessage"] = obj({"id": UUID, "runId": UUID, "actorId": UUID, "contextVersion": VER, "redactedText": text(4000), "createdAt": DATE})
+# One unique problem across a project's runs: an original finding plus the later
+# runs that saw it again (knownFindingId). reviewState folds triageDisposition
+# into the four review buckets: open -> needs_review, accepted -> open,
+# closed -> fixed, works_as_intended / cannot_reproduce -> dismissed.
+PROJECT_FINDING_STATES = ("needs_review", "open", "fixed", "dismissed")
+D["ProjectFindingRow"] = obj({"finding": ref("Finding"), "reviewState": enum(*PROJECT_FINDING_STATES), "occurrences": integer(1), "firstSeenAt": DATE, "lastSeenAt": DATE, "lastSeenRunId": UUID, "lastSeenRunTitle": nullable(text(200))})
+D["ProjectFindingPage"] = obj({"items": arr(ref("ProjectFindingRow"), 100), "nextCursor": nullable(text(2000)), "counts": obj({state: integer() for state in PROJECT_FINDING_STATES})})
 D["TriageInput"] = obj({"expectedVersion": VER, "disposition": enum("accepted", "duplicate", "works_as_intended", "cannot_reproduce", "closed"), "reason": text(2000, minLength=1)})
 D["TriagePreview"] = obj({"findingId": UUID, "expectedVersion": VER, "disposition": D["TriageInput"]["properties"]["disposition"], "reason": text(2000), "confirmationToken": text(1000), "expiresAt": DATE})
 D["TriageCommit"] = obj({**copy.deepcopy(D["TriageInput"]["properties"]), "confirmationToken": text(1000, minLength=1)})
@@ -511,6 +529,7 @@ operation(P+"/runs/{runId}/event-history", "get", "listEventHistory", "RunEventP
 operation(P+"/findings/{findingId}", "get", "getFinding", "Finding")
 operation(P+"/findings/{findingId}/triage-preview", "post", "previewTriage", "TriagePreview", "TriageInput")
 operation(P+"/findings/{findingId}/triage", "post", "commitTriage", "Finding", "TriageCommit")
+operation(P+"/projects/{projectId}/findings", "get", "listProjectFindings", "ProjectFindingPage", queries=[("state", False, enum(*PROJECT_FINDING_STATES, "all")), ("cursor", False, text(2000)), ("limit", False, integer(1, 100))])
 operation(P+"/runs/{runId}/report", "get", "getReport", "Report")
 operation(P+"/runs/{runId}/exports", "post", "createExport", "Export", "ExportInput", 202)
 operation(P+"/exports/{exportId}", "get", "getExport", "Export")

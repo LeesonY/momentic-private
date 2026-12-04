@@ -1430,6 +1430,28 @@
             }
           ]
         },
+        "knownFindingId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recurrenceOf": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "recording": {
           "anyOf": [
             {
@@ -1927,6 +1949,15 @@
         },
         "planningStopped": {
           "type": "boolean"
+        },
+        "assumptions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "maxItems": 30,
+          "minItems": 0
         },
         "invalidPlanStreak": {
           "type": "integer",

@@ -158,6 +158,14 @@ export function renderMarkdownReport(
       lines.push(`- **Status**: \`${f.status}\``);
       lines.push(`- **Severity**: \`${f.severity}\``);
       lines.push(`- **Triage**: \`${f.triageDisposition}\``);
+      if (f.knownFindingId)
+        lines.push(
+          `- **Known issue**: same problem as \`${f.knownFindingId}\` from an earlier run`,
+        );
+      if (f.recurrenceOf)
+        lines.push(
+          `- **Recurrence**: same problem as \`${f.recurrenceOf}\`, which had been closed or could not be reproduced`,
+        );
       lines.push(
         `- **Related Cases**: ${f.caseIds.map((id) => `\`${id}\``).join(', ')}`,
       );
@@ -230,6 +238,13 @@ export function renderMarkdownReport(
     lines.push(`- ${gap}`);
   }
   lines.push('');
+  const assumptions = report.session?.assumptions ?? [];
+  if (assumptions.length) {
+    lines.push(`### Assumptions made instead of asking`);
+    lines.push('');
+    for (const item of assumptions) lines.push(`- ${item}`);
+    lines.push('');
+  }
 
   // Section 7: Warnings & Environment Notes
   lines.push(`## 7. Warnings & Environment Notes`);

@@ -52,6 +52,7 @@ import type {
   RunEventPage,
   Finding,
   FindingPage,
+  ProjectFindingPage,
   TriageInput,
   TriagePreview,
   TriageCommit,
@@ -69,6 +70,7 @@ import type {
   PaginationQuery,
   ListRunsQuery,
   ListEventHistoryQuery,
+  ListProjectFindingsQuery,
   CreateRunInput,
   SavedCase,
   SavedCaseCreate,
@@ -811,6 +813,19 @@ export class HttpApiClient implements ApiClient {
         body: JSON.stringify(input),
       },
       'Finding',
+    );
+  }
+
+  // 45a. listProjectFindings
+  public async listProjectFindings(
+    projectId: string,
+    query?: ListProjectFindingsQuery,
+  ): Promise<ProjectFindingPage> {
+    const qs = this.buildQuery(query as Record<string, string | number>);
+    return this.request<ProjectFindingPage>(
+      `/projects/${encodeURIComponent(projectId)}/findings${qs}`,
+      { method: 'GET' },
+      'ProjectFindingPage',
     );
   }
 

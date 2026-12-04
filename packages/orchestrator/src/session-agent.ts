@@ -34,6 +34,10 @@ export const SESSION_HISTORY_LIMIT = 64;
  * forever. Any accepted round clears the streak.
  */
 export const INVALID_PLAN_STREAK_LIMIT = 3;
+/** Earlier runs' findings offered to the planner for cross-run linking. */
+export const KNOWN_FINDING_LIMIT = 30;
+/** Assumptions kept on the session report, newest last. */
+const SESSION_ASSUMPTION_LIMIT = 30;
 type PlanFailureCode =
   | 'MODEL_OUTPUT_TRUNCATED'
   | 'VALIDATION_ERROR'
@@ -98,6 +102,9 @@ export interface SessionContext {
   cases: CaseRecord[];
   caseRetries?: CaseRetryState;
   findings: Finding[];
+  /** Unique problems reported by earlier runs of this project, newest first.
+   * Loaded only while this run has a finding not yet merged or linked. */
+  knownFindings?: Finding[];
   activeTasks: Array<{
     id: string;
     role: JobRow['role'];
@@ -312,6 +319,30 @@ export class SessionAgent {
         [run.projectId, run.id],
       )
     ).rows.map((row) => parseContract('Finding', row.document));
+    // Earlier runs' unique problems, so a finding seen again is linked instead
+    // of being reviewed again every release. Nothing to compare while every
+    // finding of this run is already merged or linked.
+    const unlinked = findings.some(
+      (finding) =>
+        finding.triageDisposition !== 'duplicate' &&
+        !finding.duplicateOf &&
+        !finding.knownFindingId &&
+        !finding.recurrenceOf,
+    );
+    const knownFindings = unlinked
+      ? (
+          await client.query<{ document: unknown }>(
+            `SELECT f.document FROM findings f
+             JOIN runs r ON r.project_id=f.project_id AND r.id=f.run_id
+             WHERE f.project_id=$1 AND f.run_id<>$2
+               AND COALESCE(f.document->>'triageDisposition','open')<>'duplicate'
+               AND f.document->>'duplicateOf' IS NULL
+               AND f.document->>'knownFindingId' IS NULL
+             ORDER BY r.created_at DESC,f.id LIMIT $3`,
+            [run.projectId, run.id, KNOWN_FINDING_LIMIT],
+          )
+        ).rows.map((row) => parseContract('Finding', row.document))
+      : [];
     const activeTasks = (
       await client.query<JobRow>(
         "SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2 AND role IN ('explorer','executor','reproducer') AND status IN ('queued','running','waiting') ORDER BY available_at,id",
@@ -390,6 +421,7 @@ export class SessionAgent {
       cases,
       caseRetries: await readCaseRetries(client, run),
       findings,
+      ...(knownFindings.length ? { knownFindings } : {}),
       activeTasks,
       concurrency: run.effectiveConfig.budget.concurrency,
       remainingCases: Math.max(
@@ -731,6 +763,21 @@ export class SessionAgent {
           }
         : {}),
       coverageGaps: [...new Set(gaps.map(clean))].slice(-100),
+      // Defaults the planner chose instead of asking, shown with the report.
+      ...(context.session.assumptions?.length || accepted.assumptions?.length
+        ? {
+            assumptions: [
+              ...new Set([
+                ...(context.session.assumptions ?? []),
+                ...(accepted.assumptions ?? []).map((item) =>
+                  clean(item).slice(0, 300),
+                ),
+              ]),
+            ]
+              .filter(Boolean)
+              .slice(-SESSION_ASSUMPTION_LIMIT),
+          }
+        : {}),
       history: [
         ...context.session.history,
         {

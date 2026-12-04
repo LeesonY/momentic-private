@@ -558,6 +558,15 @@
         "planningStopped": {
           "type": "boolean"
         },
+        "assumptions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "maxItems": 30,
+          "minItems": 0
+        },
         "invalidPlanStreak": {
           "type": "integer",
           "minimum": 0,
@@ -1947,6 +1956,28 @@
           "minimum": 1
         },
         "duplicateOf": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "knownFindingId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recurrenceOf": {
           "anyOf": [
             {
               "type": "string",

@@ -289,6 +289,19 @@ export function sessionFixture(extra = {}, options = {}) {
   const client = {
     async query(sql, params = []) {
       state.queries.push({ sql, params });
+      // Earlier runs of the same project: a fixture finding with another runId.
+      if (sql.includes('AND id=$2 AND run_id<>$3'))
+        return rows(
+          [...state.findings.values()]
+            .filter((f) => f.id === params[1] && f.document.runId !== params[2])
+            .map((f) => ({ document: f.document })),
+        );
+      if (sql.includes('JOIN runs r ON r.project_id=f.project_id'))
+        return rows(
+          [...state.findings.values()]
+            .filter((f) => f.document.runId !== params[1])
+            .map((f) => ({ document: f.document })),
+        );
       if (sql.includes('SELECT event_seq FROM runs'))
         return rows([{ event_seq: String(state.seq) }]);
       if (sql.includes('SELECT id FROM runs')) return rows([{ id: run.id }]);

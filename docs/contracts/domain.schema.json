@@ -2524,6 +2524,28 @@
             }
           ]
         },
+        "knownFindingId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recurrenceOf": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "recording": {
           "anyOf": [
             {
@@ -3209,6 +3231,16 @@
           },
           "maxItems": 2,
           "minItems": 0
+        },
+        "assumptions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 300,
+            "minLength": 1
+          },
+          "maxItems": 5,
+          "minItems": 0
         }
       },
       "required": [
@@ -3433,6 +3465,15 @@
         },
         "planningStopped": {
           "type": "boolean"
+        },
+        "assumptions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "maxItems": 30,
+          "minItems": 0
         },
         "invalidPlanStreak": {
           "type": "integer",
@@ -3687,6 +3728,118 @@
         "contextVersion",
         "redactedText",
         "createdAt"
+      ],
+      "additionalProperties": false
+    },
+    "ProjectFindingRow": {
+      "type": "object",
+      "properties": {
+        "finding": {
+          "$ref": "#/$defs/Finding"
+        },
+        "reviewState": {
+          "type": "string",
+          "enum": [
+            "needs_review",
+            "open",
+            "fixed",
+            "dismissed"
+          ]
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "firstSeenAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastSeenRunId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "lastSeenRunTitle": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 200
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "finding",
+        "reviewState",
+        "occurrences",
+        "firstSeenAt",
+        "lastSeenAt",
+        "lastSeenRunId",
+        "lastSeenRunTitle"
+      ],
+      "additionalProperties": false
+    },
+    "ProjectFindingPage": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProjectFindingRow"
+          },
+          "maxItems": 100,
+          "minItems": 0
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 2000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "counts": {
+          "type": "object",
+          "properties": {
+            "needs_review": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "open": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "fixed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "dismissed": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "needs_review",
+            "open",
+            "fixed",
+            "dismissed"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "items",
+        "nextCursor",
+        "counts"
       ],
       "additionalProperties": false
     },

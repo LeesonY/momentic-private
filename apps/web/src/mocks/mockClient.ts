@@ -3,6 +3,7 @@ import type {
   PaginationQuery,
   ListRunsQuery,
   ListEventHistoryQuery,
+  ListProjectFindingsQuery,
   CreateRunInput,
 } from '../api/types.ts';
 import {
@@ -61,6 +62,8 @@ import type {
   CaseAttemptPage,
   Finding,
   FindingPage,
+  ProjectFindingPage,
+  ProjectFindingRow,
   Step,
   StepPage,
   TaskRecording,
@@ -1176,6 +1179,48 @@ export class MockApiClient implements ApiClient {
     query?: PaginationQuery,
   ): Promise<FindingPage> {
     return paginateMock(this.findings, query);
+  }
+
+  public async listProjectFindings(
+    _projectId: string,
+    query?: ListProjectFindingsQuery,
+  ): Promise<ProjectFindingPage> {
+    const state = (finding: Finding): ProjectFindingRow['reviewState'] =>
+      finding.triageDisposition === 'accepted'
+        ? 'open'
+        : finding.triageDisposition === 'closed'
+          ? 'fixed'
+          : finding.triageDisposition === 'works_as_intended' ||
+              finding.triageDisposition === 'cannot_reproduce'
+            ? 'dismissed'
+            : 'needs_review';
+    const now = new Date().toISOString();
+    const rows: ProjectFindingRow[] = this.findings
+      .filter(
+        (finding) =>
+          finding.triageDisposition !== 'duplicate' &&
+          !finding.duplicateOf &&
+          !finding.knownFindingId,
+      )
+      .map((finding) => ({
+        finding,
+        reviewState: state(finding),
+        occurrences: 1,
+        firstSeenAt: now,
+        lastSeenAt: now,
+        lastSeenRunId: finding.runId,
+        lastSeenRunTitle: null,
+      }));
+    const counts = { needs_review: 0, open: 0, fixed: 0, dismissed: 0 };
+    for (const row of rows) counts[row.reviewState] += 1;
+    const wanted = query?.state ?? 'all';
+    const page = paginateMock(
+      wanted === 'all'
+        ? rows
+        : rows.filter((row) => row.reviewState === wanted),
+      query,
+    );
+    return { ...page, counts };
   }
 
   public async getFinding(findingId: string): Promise<Finding> {

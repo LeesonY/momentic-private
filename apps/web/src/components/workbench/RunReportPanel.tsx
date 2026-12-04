@@ -8,6 +8,7 @@ import { ReportExportPanel } from './ReportExportPanel.tsx';
 import { useApp } from '../../state/AppContext.tsx';
 import { getRegressionProvenanceStatus } from '../../utils/provenance.ts';
 import { countFindings, groupFindings } from '../session/findingDedup.ts';
+import { earlierLink } from '../session/findingLabels.ts';
 
 const cleanupLabels: Record<string, string> = {
   not_required: '无需清理',
@@ -171,6 +172,16 @@ export const RunReportPanel: React.FC<{
                 </ul>
               </div>
             )}
+            {(report.session?.assumptions?.length ?? 0) > 0 && (
+              <div data-testid="report-assumptions">
+                <div className="section-label">测试假设（请核对）</div>
+                <ul className="lqa-bullets">
+                  {report.session!.assumptions!.map((item, i) => (
+                    <li key={i}>{item}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
             {report.warnings.length > 0 && (
               <div>
                 <div className="section-label">运行警告</div>
@@ -205,6 +216,15 @@ export const RunReportPanel: React.FC<{
                         {group.orphan && (
                           <span className="badge badge-neutral badge-sm">
                             重复
+                          </span>
+                        )}
+                        {earlierLink(group.finding) && (
+                          <span
+                            className="badge badge-info badge-sm"
+                            title="之前的运行报告过同一个问题"
+                            data-testid={`report-finding-earlier-${group.finding.id}`}
+                          >
+                            {earlierLink(group.finding)!.label}
                           </span>
                         )}
                       </span>

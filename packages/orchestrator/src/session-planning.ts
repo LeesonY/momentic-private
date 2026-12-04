@@ -77,6 +77,8 @@ export interface AcceptedSessionDecision {
   duplicateFindings?: NonNullable<SessionDecision['duplicateFindings']>;
   retryCaseIds?: string[];
   title?: string;
+  /** Sensible defaults the planner chose instead of asking. */
+  assumptions?: string[];
 }
 /** Invalid review/retry entries are recorded independently of the rest of the plan. */
 export function parseSessionDecision(input: unknown): {
@@ -85,9 +87,28 @@ export function parseSessionDecision(input: unknown): {
 } {
   if (!input || typeof input !== 'object' || Array.isArray(input))
     return { decision: parseContract('SessionDecision', input), notes: [] };
-  const { duplicateFindings, retryCaseIds, signedOutExploreTargets, ...base } =
-    input as Record<string, unknown>;
+  const {
+    duplicateFindings,
+    retryCaseIds,
+    signedOutExploreTargets,
+    assumptions,
+    ...base
+  } = input as Record<string, unknown>;
   const notes: string[] = [];
+  // An over-long or malformed assumption is clipped or dropped with a note; it
+  // never invalidates the plan it explains.
+  const assumed: string[] = [];
+  if (assumptions !== undefined) {
+    if (Array.isArray(assumptions)) {
+      if (assumptions.length > 5)
+        notes.push('assumptions 超过 5 条，超出的条目已忽略。');
+      for (const item of assumptions.slice(0, 5))
+        if (typeof item === 'string' && item.trim())
+          assumed.push(item.trim().slice(0, 300));
+    } else {
+      notes.push('assumptions 格式无效，已忽略。');
+    }
+  }
   const entries = (value: unknown, field: string): unknown[] => {
     if (value === undefined) return [];
     if (!Array.isArray(value)) {
@@ -152,6 +173,7 @@ export function parseSessionDecision(input: unknown): {
     decision: parseContract('SessionDecision', {
       ...base,
       ...(signedOut.length ? { signedOutExploreTargets: signedOut } : {}),
+      ...(assumed.length ? { assumptions: assumed } : {}),
       duplicateFindings: duplicates,
       retryCaseIds: retries,
     }),
@@ -330,6 +352,7 @@ export function reviewSessionProposal(
     signedOutExploreTargets,
     coverageGaps: [...new Set(coverageGaps)].slice(0, 100),
     duplicateFindings: proposal.duplicateFindings ?? [],
+    assumptions: proposal.assumptions ?? [],
     retryCaseIds:
       proposal.action === 'dispatch' ? (proposal.retryCaseIds ?? []) : [],
     ...(typeof proposal.title === 'string' && proposal.title.trim()

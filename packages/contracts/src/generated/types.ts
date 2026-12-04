@@ -86,6 +86,8 @@ export type Contract =
   | ProjectCreate
   | ProjectDeleteConfirm
   | ProjectDeletionPreview
+  | ProjectFindingPage
+  | ProjectFindingRow
   | ProjectPage
   | ProjectPatch
   | RegressionBinding
@@ -427,6 +429,8 @@ export type Finding = {
   triageDisposition: "open" | "accepted" | "duplicate" | "works_as_intended" | "cannot_reproduce" | "closed";
   version: number;
   duplicateOf?: string | null;
+  knownFindingId?: string | null;
+  recurrenceOf?: string | null;
   recording?: {
     reproductionId: string;
     taskId: string;
@@ -1311,6 +1315,29 @@ export interface ProjectDeletionPreview {
     activeApiKeys: number;
   };
 }
+export interface ProjectFindingPage {
+  /**
+   * @minItems 0
+   * @maxItems 100
+   */
+  items: ProjectFindingRow[];
+  nextCursor: string | null;
+  counts: {
+    needs_review: number;
+    open: number;
+    fixed: number;
+    dismissed: number;
+  };
+}
+export interface ProjectFindingRow {
+  finding: Finding;
+  reviewState: "needs_review" | "open" | "fixed" | "dismissed";
+  occurrences: number;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  lastSeenRunId: string;
+  lastSeenRunTitle: string | null;
+}
 export interface ProjectPage {
   /**
    * @minItems 0
@@ -1657,6 +1684,11 @@ export interface SessionReport {
    */
   signedOutExploredUrls?: string[];
   planningStopped?: boolean;
+  /**
+   * @minItems 0
+   * @maxItems 30
+   */
+  assumptions?: string[];
   invalidPlanStreak?: number;
   lastPlanFailure?: {
     reasonCode: "MODEL_OUTPUT_TRUNCATED" | "VALIDATION_ERROR" | "TARGET_NOT_ALLOWED" | "EMPTY_DISPATCH";
@@ -1985,6 +2017,11 @@ export interface SessionDecision {
    * @maxItems 2
    */
   signedOutExploreTargets?: string[];
+  /**
+   * @minItems 0
+   * @maxItems 5
+   */
+  assumptions?: string[];
 }
 export interface SessionDuplicateFinding {
   findingId: string;
@@ -2196,6 +2233,8 @@ export interface ContractTypes {
   ProjectCreate: ProjectCreate;
   ProjectDeleteConfirm: ProjectDeleteConfirm;
   ProjectDeletionPreview: ProjectDeletionPreview;
+  ProjectFindingPage: ProjectFindingPage;
+  ProjectFindingRow: ProjectFindingRow;
   ProjectPage: ProjectPage;
   ProjectPatch: ProjectPatch;
   RegressionBinding: RegressionBinding;

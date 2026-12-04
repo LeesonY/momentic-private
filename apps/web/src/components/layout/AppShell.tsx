@@ -18,6 +18,7 @@ type NavItem = {
 const mainNav: NavItem[] = [
   { key: 'home', label: '新建会话', icon: 'plus' },
   { key: 'sessions', label: '会话', icon: 'activity' },
+  { key: 'findings', label: '问题', icon: 'bug' },
   { key: 'schedules', label: '定时回归', icon: 'calendar' },
   { key: 'saved-cases', label: '用例库', icon: 'layers' },
   { key: 'modules', label: '模块库', icon: 'boxes' },

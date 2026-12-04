@@ -53,6 +53,7 @@ import type {
   RunEventPage,
   Finding,
   FindingPage,
+  ProjectFindingPage,
   TriageInput,
   TriagePreview,
   TriageCommit,
@@ -167,6 +168,7 @@ export type {
   RunEventPage,
   Finding,
   FindingPage,
+  ProjectFindingPage,
   TriageInput,
   TriagePreview,
   TriageCommit,
@@ -284,6 +286,7 @@ export type PublicOperationName =
   | 'getFinding'
   | 'previewTriage'
   | 'commitTriage'
+  | 'listProjectFindings'
   | 'getReport'
   | 'createExport'
   | 'getExport'
@@ -344,6 +347,12 @@ export interface ListRunsQuery extends PaginationQuery {
 
 export interface ListEventHistoryQuery {
   afterSeq?: number;
+  limit?: number;
+}
+
+export interface ListProjectFindingsQuery {
+  state?: 'needs_review' | 'open' | 'fixed' | 'dismissed' | 'all';
+  cursor?: string;
   limit?: number;
 }
 
@@ -462,6 +471,10 @@ export interface ApiClient {
     expectedVersion?: number,
   ): Promise<TriagePreview>;
   commitTriage(findingId: string, input: TriageCommit): Promise<Finding>;
+  listProjectFindings(
+    projectId: string,
+    query?: ListProjectFindingsQuery,
+  ): Promise<ProjectFindingPage>;
 
   // Reports, Exports, Artifacts & Health
   getReport(runId: string): Promise<Report>;

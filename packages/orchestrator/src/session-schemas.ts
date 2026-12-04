@@ -1,4 +1,8 @@
-import { getValidator, type ContractName } from '@localqa/contracts';
+import {
+  getValidator,
+  type ContractName,
+  type Finding,
+} from '@localqa/contracts';
 import {
   INVALID_PLAN_STREAK_LIMIT,
   type SessionContext,
@@ -144,11 +148,25 @@ export function sessionModelContext(
     status: f.status,
     triageDisposition: f.triageDisposition,
     duplicateOf: f.duplicateOf ?? null,
+    ...(f.knownFindingId ? { knownFindingId: f.knownFindingId } : {}),
+    ...(f.recurrenceOf ? { recurrenceOf: f.recurrenceOf } : {}),
     caseIds: f.caseIds,
     expected: f.expected.slice(0, compact === 2 ? 64 : compact ? 80 : 200),
     actual: f.actual.slice(0, compact === 2 ? 64 : compact ? 80 : 200),
   });
   const rejectedPlan = purpose === 'plan' ? rejectedPlanNotice(context) : null;
+  // Earlier runs' problems, only for planning (linking happens there).
+  const knownFinding = (f: Finding, compact = false) => ({
+    id: f.id,
+    title: f.title.slice(0, compact ? 60 : 100),
+    severity: f.severity,
+    status: f.status,
+    triageDisposition: f.triageDisposition,
+    ...(compact
+      ? {}
+      : { expected: f.expected.slice(0, 100), actual: f.actual.slice(0, 120) }),
+  });
+  const known = purpose === 'plan' ? (context.knownFindings ?? []) : [];
   const result: Record<string, unknown> = {
     session: {
       ...context.session,
@@ -192,11 +210,18 @@ export function sessionModelContext(
     })),
     cases: context.cases.map((c) => caseContext(c)),
     findings: findings.map((f) => findingContext(f)),
+    ...(known.length
+      ? { knownFindings: known.map((f) => knownFinding(f)) }
+      : {}),
     contextNote:
-      '上下文包含全部用例/缺陷标识、最近执行结果、重跑次数及合并关系；长文本、部分验收描述、旧观察和旧规划轮次经过裁剪。cases[].report 仅是最近一次非复现的执行尝试；新尝试无有效报告时为 null，不得套用旧报告。activeTasks 是尚未完成的任务，不要把它们判为失败、重复派工或提前报告完成。duplicate 缺陷仅供追溯，不作为独立缺陷计数或 sameAs 目标。',
+      '上下文包含全部用例/缺陷标识、最近执行结果、重跑次数及合并关系；长文本、部分验收描述、旧观察和旧规划轮次经过裁剪。cases[].report 仅是最近一次非复现的执行尝试；新尝试无有效报告时为 null，不得套用旧报告。activeTasks 是尚未完成的任务，不要把它们判为失败、重复派工或提前报告完成。duplicate 缺陷仅供追溯，不作为独立缺陷计数或 sameAs 目标。knownFindings 是本项目之前运行报告过的问题（只读），用于判断本运行的缺陷是不是老问题。',
   };
   const size = () => Buffer.byteLength(JSON.stringify(result), 'utf8');
   if (size() > 24000) result['observations'] = [];
+  if (size() > 24000 && known.length)
+    result['knownFindings'] = known
+      .slice(0, 15)
+      .map((f) => knownFinding(f, true));
   if (size() > 24000)
     result['sources'] = context.sources
       .slice(0, 4)

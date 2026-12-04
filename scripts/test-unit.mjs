@@ -21,6 +21,8 @@ const files = [
   'packages/model-gateway/test/optional-fields.test.mjs',
   'apps/worker/test/model-failure-code.test.mjs',
   'packages/orchestrator/test/session-capacity.test.mjs',
+  'packages/orchestrator/test/cross-run-findings.test.mjs',
+  'apps/api/test/project-findings.test.mjs',
   'packages/orchestrator/test/continuous-scheduling.test.mjs',
   'packages/orchestrator/test/agent-report.test.mjs',
   'packages/orchestrator/test/reproduction-grace.test.mjs',

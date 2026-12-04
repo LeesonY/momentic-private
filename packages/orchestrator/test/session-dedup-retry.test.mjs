@@ -325,7 +325,13 @@ test('illegal merge entries are ignored independently while legal merges and unr
     fixture.state.findings.get(source.id).document.duplicateOf,
     root.id,
   );
+  // Another run's finding is never merged or changed; the same problem seen
+  // again is only linked to it (cross-run-findings.test.mjs covers that).
   assert.equal(fixture.state.findings.get(foreign.id).document.version, 1);
+  assert.equal(
+    fixture.state.findings.get(source.id).document.knownFindingId,
+    foreign.id,
+  );
   assert.equal(
     fixture.state.enqueued.filter((job) => job.role === 'executor').length,
     1,
@@ -334,7 +340,7 @@ test('illegal merge entries are ignored independently while legal merges and unr
     fixture.state.session.coverageGaps.filter((gap) =>
       gap.includes('缺陷合并已忽略'),
     ).length,
-    5,
+    4,
   );
   assert.ok(
     fixture.state.session.coverageGaps.some((gap) =>

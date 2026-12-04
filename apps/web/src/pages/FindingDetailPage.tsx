@@ -16,6 +16,10 @@ import {
   findingDuplicateOf,
   isDuplicateFinding,
 } from '../components/session/findingDedup.ts';
+import {
+  earlierLink,
+  triageLabel,
+} from '../components/session/findingLabels.ts';
 
 /** Older findings carry no reproduction recording (`Finding.recording`). */
 const recordingOf = (finding: Finding) =>
@@ -38,6 +42,7 @@ export const FindingDetailPage: React.FC = () => {
     runId,
   );
   const [retainedTarget, setRetainedTarget] = useState<Finding | null>(null);
+  const [earlier, setEarlier] = useState<Finding | null>(null);
   const [loading, setLoading] = useState(true);
   const [isTriageOpen, setIsTriageOpen] = useState(false);
 
@@ -45,9 +50,18 @@ export const FindingDetailPage: React.FC = () => {
     async function load() {
       setLoading(true);
       setRetainedTarget(null);
+      setEarlier(null);
       try {
         const f = await defaultApiClient.getFinding(findingId);
         setFinding(f);
+        // The earlier run's finding this one repeats, for the banner link.
+        const link = earlierLink(f);
+        if (link) {
+          const original = await defaultApiClient
+            .getFinding(link.findingId)
+            .catch(() => null);
+          if (original?.id === link.findingId) setEarlier(original);
+        }
         // Newer backends point a merged finding at the retained one; load
         // it for the banner link when it is a different record.
         const targetId = findingDuplicateOf(f);
@@ -66,11 +80,19 @@ export const FindingDetailPage: React.FC = () => {
     load();
   }, [findingId]);
 
-  const back = {
-    label: `返回运行工作台`,
-    onClick: () => setRoute('workbench', { runId }),
-    testId: 'btn-back-workbench',
-  };
+  const back =
+    routeParams.from === 'findings'
+      ? {
+          label: '返回问题列表',
+          onClick: () => setRoute('findings'),
+          testId: 'btn-back-findings',
+        }
+      : {
+          label: `返回运行工作台`,
+          onClick: () => setRoute('workbench', { runId }),
+          testId: 'btn-back-workbench',
+        };
+  const link = finding ? earlierLink(finding) : null;
 
   if (loading) {
     return (
@@ -115,8 +137,16 @@ export const FindingDetailPage: React.FC = () => {
           {finding.kind === 'functional' ? '功能缺陷' : '静态缺陷'}
         </span>
         <span className="badge badge-info">
-          审查状态 {finding.triageDisposition}
+          审查状态 {triageLabel[finding.triageDisposition]}
         </span>
+        {link && (
+          <span
+            className="badge badge-info"
+            data-testid="badge-finding-earlier"
+          >
+            {link.label}
+          </span>
+        )}
         {isDuplicateFinding(finding) && (
           <span
             className="badge badge-neutral"
@@ -153,6 +183,35 @@ export const FindingDetailPage: React.FC = () => {
             ' 另一条报告 '
           )}
           是同一个问题，已合并；后续统计与列表都以保留的那条为准。
+        </Alert>
+      )}
+
+      {link && (
+        <Alert tone="info" testId="finding-earlier-banner">
+          {link.kind === 'recurrence'
+            ? '之前的运行报告过同一个问题，当时已关闭或无法复现，这次又出现了，请重新审核：'
+            : '之前的运行已经报告过同一个问题，这是它再次出现：'}
+          {earlier ? (
+            <>
+              {' '}
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() =>
+                  setRoute('finding-detail', {
+                    findingId: earlier.id,
+                    runId: earlier.runId,
+                  })
+                }
+                data-testid="btn-open-earlier-finding"
+              >
+                {earlier.title}（{triageLabel[earlier.triageDisposition]}）
+                <AppIcon name="arrow-right" size={12} />
+              </button>
+            </>
+          ) : (
+            <code> {link.findingId}</code>
+          )}
         </Alert>
       )}
 

@@ -31,6 +31,11 @@ import { REPLAY_ASSET_MEDIA_TYPES } from '@localqa/orchestrator';
 import { requireAuth } from '../auth.js';
 import { ApiError } from '../errors.js';
 import { parsePagination, paginate, type Router } from '../router.js';
+import {
+  PROJECT_FINDING_STATES,
+  projectFindingCounts,
+  projectFindingRows,
+} from '../projectFindings.js';
 import type { RequestContext } from '../types.js';
 
 export function registerExecutionRoutes(router: Router): void {
@@ -519,6 +524,67 @@ export function registerExecutionRoutes(router: Router): void {
     ctx.res.statusCode = 200;
     return parseContract('FindingPage', page);
   });
+
+  // GET /api/v1/projects/{projectId}/findings
+  // Unique problems across the project's runs, in review buckets.
+  router.get(
+    '/api/v1/projects/{projectId}/findings',
+    async (ctx: RequestContext) => {
+      await requireAuth(ctx);
+      const projectId = ctx.params.projectId!;
+      const state = ctx.query['state'] ?? 'all';
+      if (
+        state !== 'all' &&
+        !(PROJECT_FINDING_STATES as readonly string[]).includes(state)
+      )
+        throw new ApiError('VALIDATION_ERROR', 'Invalid state', 422);
+      const { limit, offset } = parsePagination(ctx.query);
+      const sources = await ctx.api.db.actor(ctx.actor!, async (client) => {
+        if (
+          !(
+            await client.query('SELECT 1 FROM projects WHERE id=$1', [
+              projectId,
+            ])
+          ).rowCount
+        )
+          throw new StorageError('NOT_FOUND');
+        const rows = await client.query<{
+          document: unknown;
+          run_id: string;
+          created_at: Date;
+          title: string | null;
+        }>(
+          `SELECT f.document, f.run_id, r.created_at, s.document->>'title' AS title
+           FROM findings f
+           JOIN runs r ON r.project_id=f.project_id AND r.id=f.run_id
+           LEFT JOIN run_sessions s ON s.project_id=f.project_id AND s.run_id=f.run_id
+           WHERE f.project_id=$1
+           ORDER BY r.created_at DESC, f.id
+           LIMIT 5000`,
+          [projectId],
+        );
+        return rows.rows.map((row) => ({
+          finding: parseContract('Finding', row.document),
+          runId: row.run_id,
+          runCreatedAt: row.created_at.toISOString(),
+          runTitle: row.title ? row.title.slice(0, 200) : null,
+        }));
+      });
+      const rows = projectFindingRows(sources);
+      const page = paginate(
+        state === 'all'
+          ? rows
+          : rows.filter((row) => row.reviewState === state),
+        limit,
+        offset,
+      );
+      ctx.res.statusCode = 200;
+      return parseContract('ProjectFindingPage', {
+        ...page,
+        counts: projectFindingCounts(rows),
+      });
+    },
+  );
 
   // GET /api/v1/findings/{findingId}
   router.get('/api/v1/findings/{findingId}', async (ctx: RequestContext) => {

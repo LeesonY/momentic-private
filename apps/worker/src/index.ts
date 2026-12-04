@@ -374,6 +374,7 @@ const SESSION_SUMMARY_PROMPT = [
   'overview 用简体中文：逐条说明每个用例的结果（通过、发现问题、受阻）以及原因，受阻的说清缺什么；有缺陷时说明是否已被独立复现确认；最后一句说明还有什么需要用户处理。用例结果以最近一次执行尝试的报告（cases[].report）为准，重跑后不能套用旧结论。',
   '统计由服务端计算，不要自己写通过数、缺陷数或通过率。只有 finding.status=confirmed 且 triageDisposition 不是 duplicate 的才是独立的已复现确认缺陷；被合并的重复项不计数，也不要重复列成不同问题。',
   'caseComments 只能引用输入里已有的 caseId，不能改写任何结论。coverageGaps 列出没有执行、受阻、预期不明以及预算或权限限制的部分。',
+  'findings 里 knownFindingId 非空的是之前运行已报告过、这次又出现的已知问题，recurrenceOf 非空的是之前已关闭或无法复现、这次再次出现的问题；overview 里把它们和新发现的问题分开说。session.assumptions 是主 AI 测试时自己采用的假设，overview 里简要提一句有哪些假设，请用户核对。',
 ].join('\n');
 
 export function reportPrompt(reproducing: boolean): string {

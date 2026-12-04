@@ -52,8 +52,8 @@ for (const [path, methods] of Object.entries(openApi.paths)) {
   }
 }
 
-if (operations.length !== 100) {
-  throw new Error(`Expected 100 public operations, found ${operations.length}`);
+if (operations.length !== 101) {
+  throw new Error(`Expected 101 public operations, found ${operations.length}`);
 }
 
 const opNames = operations.map((op) => op.operationId);
@@ -114,6 +114,7 @@ import type {
   RunEventPage,
   Finding,
   FindingPage,
+  ProjectFindingPage,
   TriageInput,
   TriagePreview,
   TriageCommit,
@@ -228,6 +229,7 @@ export type {
   RunEventPage,
   Finding,
   FindingPage,
+  ProjectFindingPage,
   TriageInput,
   TriagePreview,
   TriageCommit,
@@ -306,6 +308,12 @@ export interface ListRunsQuery extends PaginationQuery {
 
 export interface ListEventHistoryQuery {
   afterSeq?: number;
+  limit?: number;
+}
+
+export interface ListProjectFindingsQuery {
+  state?: 'needs_review' | 'open' | 'fixed' | 'dismissed' | 'all';
+  cursor?: string;
   limit?: number;
 }
 
@@ -424,6 +432,10 @@ export interface ApiClient {
     expectedVersion?: number,
   ): Promise<TriagePreview>;
   commitTriage(findingId: string, input: TriageCommit): Promise<Finding>;
+  listProjectFindings(
+    projectId: string,
+    query?: ListProjectFindingsQuery,
+  ): Promise<ProjectFindingPage>;
 
   // Reports, Exports, Artifacts & Health
   getReport(runId: string): Promise<Report>;
@@ -540,6 +552,7 @@ import type {
   RunEventPage,
   Finding,
   FindingPage,
+  ProjectFindingPage,
   TriageInput,
   TriagePreview,
   TriageCommit,
@@ -557,6 +570,7 @@ import type {
   PaginationQuery,
   ListRunsQuery,
   ListEventHistoryQuery,
+  ListProjectFindingsQuery,
   CreateRunInput,
   SavedCase,
   SavedCaseCreate,
@@ -1299,6 +1313,19 @@ export class HttpApiClient implements ApiClient {
         body: JSON.stringify(input),
       },
       'Finding',
+    );
+  }
+
+  // 45a. listProjectFindings
+  public async listProjectFindings(
+    projectId: string,
+    query?: ListProjectFindingsQuery,
+  ): Promise<ProjectFindingPage> {
+    const qs = this.buildQuery(query as Record<string, string | number>);
+    return this.request<ProjectFindingPage>(
+      \`/projects/\${encodeURIComponent(projectId)}/findings\${qs}\`,
+      { method: 'GET' },
+      'ProjectFindingPage',
     );
   }
 

@@ -16,10 +16,12 @@ import { SavedCaseDetailPage } from './pages/SavedCaseDetailPage.tsx';
 import { ModulesPage } from './pages/ModulesPage.tsx';
 import { SchedulesPage } from './pages/SchedulesPage.tsx';
 import { SessionsPage } from './pages/SessionsPage.tsx';
+import { FindingsPage } from './pages/FindingsPage.tsx';
 
 const pages: Record<Exclude<AppRoute, 'login'>, React.FC> = {
   home: ProjectHomePage,
   sessions: SessionsPage,
+  findings: FindingsPage,
   workbench: WorkbenchPage,
   'case-detail': CaseDetailPage,
   'finding-detail': FindingDetailPage,

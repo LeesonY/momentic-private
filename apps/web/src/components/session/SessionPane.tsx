@@ -19,6 +19,11 @@ import {
 } from './SessionTimeline.tsx';
 import { agentKind, agentTitle, elapsedLabel } from './sessionFeed.ts';
 import { countFindings, groupFindings } from './findingDedup.ts';
+import {
+  earlierLink,
+  findingStatusLabel,
+  severityLabel,
+} from './findingLabels.ts';
 import { isRunActive } from '../sessions/sessionMeta.ts';
 import { latestTaskStepSignal } from './taskStepSignal.ts';
 
@@ -41,20 +46,6 @@ const caseStatusMeta: Record<
   issue_found: { label: '发现问题', icon: 'x-circle', tone: 'danger' },
   blocked: { label: '受阻', icon: 'alert-circle', tone: 'warning' },
   pending: { label: '暂无结果', icon: 'clock', tone: 'muted' },
-};
-
-const severityLabel: Record<Finding['severity'], string> = {
-  critical: '严重',
-  high: '高',
-  medium: '中',
-  low: '低',
-  info: '提示',
-};
-const findingStatusLabel: Record<Finding['status'], string> = {
-  suspected: '待复现',
-  confirmed: '已确认',
-  unconfirmed: '未复现',
-  blocked: '复现受阻',
 };
 
 function FilterBar<K extends string>({
@@ -327,6 +318,16 @@ const BugList: React.FC<{ findings: Finding[]; runId: string }> = ({
               <span className="mo-chip">
                 {severityLabel[group.finding.severity]}
               </span>
+              {earlierLink(group.finding) && (
+                <span
+                  className="mo-pill is-info"
+                  title="之前的运行报告过同一个问题"
+                  data-testid={`finding-earlier-${group.finding.id}`}
+                >
+                  <AppIcon name="rotate-ccw" size={11} />
+                  {earlierLink(group.finding)!.label}
+                </span>
+              )}
               {group.orphan && (
                 <span className="mo-pill is-muted">
                   <AppIcon name="link" size={11} />

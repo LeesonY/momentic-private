@@ -12,6 +12,7 @@ import { nextProjectAfterRemoval } from '../utils/projectAdmin.ts';
 export type AppRoute =
   | 'home'
   | 'sessions'
+  | 'findings'
   | 'workbench'
   | 'case-detail'
   | 'finding-detail'

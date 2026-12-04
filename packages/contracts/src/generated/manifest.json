@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "sourceHashes": {
-    "domain.schema.json": "99ce05c15872cfe518c8f7359422a1ffef2d249e75b0f7f30f55b789493365a1",
-    "events.schema.json": "cf88506f264c1215088516e7e0be3e8a6a293acd6890378082f2b6602f9af5ea",
-    "openapi.json": "981808df3598cfbedfc1601da715905e6628f3af63c4d57ef6b682acfbdb806c",
+    "domain.schema.json": "59549fc2da0467a46b36b351b6c15c6c4230ad2f456cf8f2804178e079c9fb18",
+    "events.schema.json": "938883265f1de75dc2bd2fc6adce235cea87c34a892791cf4ac54e53ce8e61df",
+    "openapi.json": "d9561eafa437b88c3a650b4a6c23f2912b8413b5ad707ad184ce57d240578775",
     "regression.schema.json": "3311ab392986b0253fc833e5eb97eecefd6f612b767ed308fd8edd75a086b39f",
-    "report.schema.json": "2df6e77e9633da015093e58acfa7cc3ab917605cc62030541013eef5968f8e63",
-    "tools.schema.json": "92a68871775f3788c5c88b2171dcf6c1a4ca8c91d46b0647d7355d59193ce92a"
+    "report.schema.json": "1786469fa0d706c9eee275d37f07f827437a7547843bd1b4b6c86c631087737c",
+    "tools.schema.json": "c5a7e0523e5a7c07bbbeeac1acf8f7a9f4d47f3ecc0acaa965cfc6f0ab102a92"
   },
   "definitions": [
     "ActionPermit",
@@ -94,6 +94,8 @@
     "ProjectCreate",
     "ProjectDeleteConfirm",
     "ProjectDeletionPreview",
+    "ProjectFindingPage",
+    "ProjectFindingRow",
     "ProjectPage",
     "ProjectPatch",
     "RegressionBinding",
