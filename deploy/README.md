@@ -4,6 +4,23 @@
 
 本指南针对 LocalQA 内网多用户生产环境（Linux 6.8+ / aarch64 & x86_64, Docker 27+, Docker Compose 2.30+）。
 
+### 在 66 上运行项目测试
+
+在本地仓库运行以下命令；测试由 SSH 交给 66 执行，本机不启动测试进程：
+
+```bash
+# 如本机直连 66，省略 DEPLOY_PROXY。
+export DEPLOY_PROXY='/usr/bin/nc -X 5 -x 127.0.0.1:6790 %h %p'
+deploy/66/test.sh                              # 当前部署，依次跑 unit、chromium
+deploy/66/test.sh --suite unit                 # scripts/test-unit.mjs
+deploy/66/test.sh --suite chromium             # 发布目录中所有 *-chromium.test.mjs
+deploy/66/test.sh --suite all --sha cb021d0     # 选择 66 上已存在的发布版本
+```
+
+默认使用 `/data/localqa-test/src` 所指发布目录及其 `.deployment-revision`；`--sha` 优先匹配同名发布标签，也接受已经上传的唯一 SHA 前缀（至少 7 位）。与部署脚本一样，SSH 可通过 `DEPLOY_HOST`（默认 `root@192.168.111.66`）和 `DEPLOY_PROXY` 配置。测试需要 66 上已有匹配的 `releases/mo-next-<短 SHA>` 和 `localqa-test-worker:mo-next-<短 SHA>`；`unit` 还从同版本 API 镜像取得 API 与 Report 编译产物。不构建或拉取镜像，也不上传本机改动。
+
+源码从发布目录只读挂载。测试容器用 `--rm --network none`，只允许容器内回环，不接入应用网络、不挂载服务数据或密钥，也不访问 LocalQA 数据库；`all` 不包含 PostgreSQL 集成测试。Chromium 使用 Worker 的用户 `1001:1001`、`SYS_ADMIN`、256 MiB 共享内存及 `--init`；各测试文件依次运行，时区固定为 `Asia/Shanghai`（与时间标签测试输入一致）。脚本汇报各组 `tests/pass/fail` 和失败用例，任一组失败会返回非零；退出或 SSH 连接中断时清理本次的临时资源。
+
 ---
 
 ## 1. 服务拓扑与架构
