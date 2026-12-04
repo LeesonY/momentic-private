@@ -105,6 +105,14 @@ export type Stage =
   | 'reproduce'
   | 'finalize'
   | 'recover';
+/** Provider failures worth asking a planner again for. */
+const TRANSIENT_PLAN_FAILURES = new Set([
+  'MODEL_TIMEOUT',
+  'SERVICE_UNAVAILABLE',
+  'RATE_LIMITED',
+]);
+/** Planner attempts per session round, the first included. */
+export const PLAN_ATTEMPT_LIMIT = 3;
 export interface JobRow {
   id: string;
   project_id: string;
@@ -4276,6 +4284,41 @@ export class Coordinator {
         ['worker_failure', 'model_failure'].includes(reason)
       )
         return;
+      // A planning call that failed for a passing provider reason (a timeout,
+      // a proxy's 524, a rate limit) is asked again for the same round instead
+      // of ending the whole session; the run budget still bounds the cost.
+      const round = Number(job.result?.['sessionRound']);
+      if (
+        job.role === 'coordinator' &&
+        job.result?.['stage'] === 'plan' &&
+        reason === 'model_failure' &&
+        TRANSIENT_PLAN_FAILURES.has(failure?.code ?? '') &&
+        !current.terminationReason &&
+        Number.isInteger(round)
+      ) {
+        const tries =
+          (
+            await client.query<{ n: number }>(
+              `SELECT count(*)::int AS n FROM jobs
+               WHERE project_id=$1 AND run_id=$2 AND role='coordinator'
+                 AND result->>'stage'='plan' AND result->>'sessionRound'=$3`,
+              [current.projectId, current.id, String(round)],
+            )
+          ).rows[0]?.n ?? 1;
+        if (tries < PLAN_ATTEMPT_LIMIT) {
+          await this.enqueue(
+            client,
+            current,
+            'coordinator',
+            'plan',
+            `session:${round}:retry:${tries}`,
+            null,
+            tries + 1,
+            { sessionRound: round },
+          );
+          return;
+        }
+      }
       // Heartbeat cancellation of other agents must not turn a budget stop
       // into worker_failure while its already-running reproduction drains.
       await this.change(

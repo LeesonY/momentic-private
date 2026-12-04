@@ -1063,9 +1063,16 @@ export class SessionAgent {
     const childrenPending = reproduced > 0 || children.some(pending);
     if (session.status === 'planning' || session.status === 'reviewing') {
       const round = session.round;
-      const manager = jobs.find(
-        (j) => j.result?.['sessionRound'] === round && j.role === 'coordinator',
-      );
+      // The latest planner of the round: an interrupted one may have been
+      // replaced by a retry (see Coordinator.stopTask).
+      const manager = jobs
+        .filter(
+          (j) =>
+            j.result?.['sessionRound'] === round && j.role === 'coordinator',
+        )
+        .sort(
+          (a, b) => (b.document.attempt ?? 1) - (a.document.attempt ?? 1),
+        )[0];
       if (
         manager &&
         ['interrupted', 'failed', 'cancelled'].includes(manager.status)
