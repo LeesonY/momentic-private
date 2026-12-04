@@ -296,6 +296,19 @@ export function sessionFixture(extra = {}, options = {}) {
             .filter((f) => f.id === params[1] && f.document.runId !== params[2])
             .map((f) => ({ document: f.document })),
         );
+      // Problems a retest session was started for, in any state.
+      if (sql.includes('f.id = ANY($3::uuid[])'))
+        return rows(
+          [...state.findings.values()]
+            .filter(
+              (f) =>
+                params[2].includes(f.id) && f.document.runId !== params[1],
+            )
+            .map((f) => ({
+              document: f.document,
+              first_case: state.cases.get(f.document.caseIds[0]) ?? null,
+            })),
+        );
       // Earlier problems marked fixed (closed, or resolved/closed in ZenTao),
       // not recurred and not verified by another session (state.otherRetests).
       if (sql.includes("document->'retests'")) {

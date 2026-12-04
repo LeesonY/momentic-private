@@ -312,3 +312,34 @@ test('concluding marks offered problems that were never retested', async () => {
     ),
   );
 });
+
+test('a retest session offers only the problems it was started for, in any state', async () => {
+  const { f, earlierCase } = withEarlier();
+  const named = f.addFinding(earlierCase, {
+    runId: randomUUID(),
+    title: '用户点名复测',
+    triageDisposition: 'accepted',
+  });
+  f.run.effectiveConfig = { ...f.run.effectiveConfig, retestFindingIds: [named.id] };
+  const context = await f.agent.context(f.client, f.run);
+  assert.deepEqual(
+    context.retestFindings.map((t) => [t.finding.title, t.requested]),
+    [['用户点名复测', true]],
+  );
+  const plan = sessionModelContext(context, 'plan');
+  assert.equal(plan.retestFindings[0].requested, true);
+  assert.equal(plan.retestFindings[0].fixedBy, 'not_yet');
+
+  // Its retest case is recorded; a pass reads as fixed.
+  await f.agent.applyPlan(
+    f.client,
+    f.run,
+    f.manager,
+    proposal({ cases: [{ ...candidate('复测：点名问题', 'https://fixture.test/orders', '重走一遍'), retestOf: named.id }] }),
+  );
+  const [retest] = f.state.session.retests;
+  assert.equal(retest.findingId, named.id);
+  f.addAttempt(f.state.cases.get(retest.caseId), { outcome: 'passed' });
+  await f.agent.conclude(f.client, f.run, { overview: '完成', caseComments: [], coverageGaps: [] });
+  assert.deepEqual(f.state.session.retests.map((r) => r.outcome), ['fixed']);
+});

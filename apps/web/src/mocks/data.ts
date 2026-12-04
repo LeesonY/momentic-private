@@ -16,6 +16,8 @@ import type {
   TriagePreview,
   InputRequest,
   ZentaoSettings,
+  NotificationSettings,
+  FindingRetestRecord,
 } from '@localqa/contracts';
 import type {
   SavedCase,
@@ -63,6 +65,11 @@ export const mockViewerUser: User = {
 
 export const MOCK_PROJECT_ID = '00000000-0000-4000-8000-000000000001';
 export const LEGACY_MOCK_PROJECT_ID = 'proj_mock_ecommerce_01';
+export const MOCK_ADMIN_USER_UUID = '00000000-0000-4000-a000-000000000001';
+export const MOCK_OPERATOR_USER_UUID = '00000000-0000-4000-a000-000000000002';
+export const MOCK_VIEWER_USER_UUID = '00000000-0000-4000-a000-000000000003';
+export const MOCK_RETEST_RUN_1_ID = '00000000-0000-4000-8000-0000000000d1';
+export const MOCK_RETEST_RUN_2_ID = '00000000-0000-4000-8000-0000000000d2';
 
 export const mockProject: Project = {
   id: MOCK_PROJECT_ID,
@@ -262,6 +269,7 @@ export const mockRuns: Run[] = [
     projectId: 'proj_mock_ecommerce_01',
     creatorId: 'usr_mock_admin_001',
     targetUrl: 'http://localhost:8080/',
+    title: '核心电商首页与优惠结算冒烟测试',
     executionMode: 'smoke',
     status: 'completed',
     phase: 'finalize',
@@ -285,6 +293,7 @@ export const mockRuns: Run[] = [
     projectId: 'proj_mock_ecommerce_01',
     creatorId: 'usr_mock_admin_001',
     targetUrl: 'http://localhost:8080/fix-14-large.html',
+    title: '商品大列表分页与筛选边界探索',
     executionMode: 'smoke',
     status: 'completed',
     phase: 'finalize',
@@ -377,6 +386,7 @@ export const mockRuns: Run[] = [
     projectId: 'proj_mock_ecommerce_01',
     creatorId: 'usr_mock_admin_001',
     targetUrl: 'http://localhost:8080/fix-10-rules.html',
+    title: '结算页优惠叠加规则确认会话',
     executionMode: 'smoke',
     status: 'awaiting_input',
     phase: 'plan',
@@ -393,6 +403,62 @@ export const mockRuns: Run[] = [
     },
     createdAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
     updatedAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
+    version: 2,
+  },
+  {
+    id: MOCK_RETEST_RUN_1_ID,
+    projectId: 'proj_mock_ecommerce_01',
+    creatorId: 'usr_mock_admin_001',
+    targetUrl: 'http://localhost:8080/fix-10-rules.html',
+    title: '复测：订单优惠结算金额验证 #1',
+    executionMode: 'smoke',
+    status: 'completed',
+    phase: 'finalize',
+    completion: 'complete',
+    terminationReason: 'normal',
+    contextVersion: 1,
+    effectiveConfig: {
+      ...defaultRunConfig,
+      taskIntent: 'reproduce',
+      retestFindingIds: ['find_mock_01_calc_error'],
+    },
+    budgetUsed: {
+      activeSeconds: 36,
+      actions: 6,
+      modelCalls: 3,
+      totalTokens: 9800,
+      reproductions: 1,
+    },
+    createdAt: '2026-10-03T15:10:00.000Z',
+    updatedAt: '2026-10-03T15:10:36.000Z',
+    version: 4,
+  },
+  {
+    id: MOCK_RETEST_RUN_2_ID,
+    projectId: 'proj_mock_ecommerce_01',
+    creatorId: 'usr_mock_operator_002',
+    targetUrl: 'http://localhost:8080/fix-10-rules.html',
+    title: '复测：订单优惠结算金额验证 #2',
+    executionMode: 'smoke',
+    status: 'running',
+    phase: 'execute',
+    completion: 'none',
+    terminationReason: null,
+    contextVersion: 1,
+    effectiveConfig: {
+      ...defaultRunConfig,
+      taskIntent: 'reproduce',
+      retestFindingIds: ['find_mock_01_calc_error'],
+    },
+    budgetUsed: {
+      activeSeconds: 8,
+      actions: 2,
+      modelCalls: 1,
+      totalTokens: 3100,
+      reproductions: 0,
+    },
+    createdAt: '2026-10-04T11:20:00.000Z',
+    updatedAt: '2026-10-04T11:20:08.000Z',
     version: 2,
   },
 ];
@@ -840,6 +906,19 @@ export const MOCK_RETEST_NOT_RUN_FINDING_ID =
   '00000000-0000-4000-8000-0000000000e4';
 export const MOCK_RECURRENCE_FINDING_ID =
   '00000000-0000-4000-8000-0000000000f5';
+export const MOCK_QUEUE_EXTRA_FINDING_ID =
+  '00000000-0000-4000-8000-0000000000f6';
+
+export const mockNotificationSettings: NotificationSettings = {
+  projectId: MOCK_PROJECT_ID,
+  enabled: true,
+  channel: 'feishu',
+  hasWebhook: true,
+  hasSecret: true,
+  notifyFinished: true,
+  notifyQuestions: true,
+  version: 1,
+};
 
 export const mockZentaoSettings: ZentaoSettings = {
   projectId: MOCK_PROJECT_ID,
@@ -927,7 +1006,106 @@ export const mockHistoricalFindings: Finding[] = [
     triageDisposition: 'accepted',
     version: 1,
   },
+  {
+    id: MOCK_QUEUE_EXTRA_FINDING_ID,
+    runId: 'run_mock_002_partial',
+    caseIds: ['case_mock_02'],
+    kind: 'functional',
+    status: 'suspected',
+    title: '大列表翻至第 3 页后顶部筛选条件被意外清空',
+    severity: 'medium',
+    expected: '切换分页时应保留当前已选中的商品分类与价格区间筛选条件。',
+    actual: '点击第 3 页后筛选栏状态丢失，列表回退为全量无过滤商品数据。',
+    expectedSource: 'user_spec',
+    reproSteps: [
+      '1. 打开商品大列表页 /fix-14-large.html',
+      '2. 选择分类筛选为「数码配件」并点击查询',
+      '3. 连续点击分页器进入第 3 页，观察筛选栏与返回结果',
+    ],
+    evidenceRefs: [MOCK_ZENTAO_SCREENSHOT_ARTIFACT_ID],
+    reproductionRef: null,
+    triageDisposition: 'open',
+    version: 1,
+  },
 ];
+
+export const mockFindingRetests: Record<string, FindingRetestRecord[]> = {
+  find_mock_01_calc_error: [
+    {
+      runId: MOCK_RETEST_RUN_2_ID,
+      runTitle: '复测：订单优惠结算金额验证 #2',
+      runStatus: 'running',
+      createdAt: '2026-10-04T11:20:00.000Z',
+      outcome: 'pending',
+      caseId: null,
+      recurrenceFindingId: null,
+    },
+    {
+      runId: MOCK_RETEST_RUN_1_ID,
+      runTitle: '复测：订单优惠结算金额验证 #1',
+      runStatus: 'completed',
+      createdAt: '2026-10-03T15:10:00.000Z',
+      outcome: 'recurred',
+      caseId: '00000000-0000-4000-8000-0000000000c2',
+      recurrenceFindingId: MOCK_RECURRENCE_FINDING_ID,
+    },
+  ],
+  [MOCK_RETEST_FIXED_FINDING_ID]: [
+    {
+      runId: MOCK_RETEST_RUN_1_ID,
+      runTitle: '核心电商冒烟复测会话',
+      runStatus: 'completed',
+      createdAt: '2026-10-02T08:02:25.000Z',
+      outcome: 'fixed',
+      caseId: '00000000-0000-4000-8000-0000000000c1',
+      recurrenceFindingId: null,
+    },
+  ],
+  [MOCK_RETEST_RECURRED_ORIGIN_ID]: [
+    {
+      runId: MOCK_RETEST_RUN_1_ID,
+      runTitle: '核心电商冒烟复测会话',
+      runStatus: 'completed',
+      createdAt: '2026-10-02T08:02:25.000Z',
+      outcome: 'recurred',
+      caseId: '00000000-0000-4000-8000-0000000000c2',
+      recurrenceFindingId: MOCK_RECURRENCE_FINDING_ID,
+    },
+  ],
+  [MOCK_RETEST_INCONCLUSIVE_FINDING_ID]: [
+    {
+      runId: MOCK_RETEST_RUN_1_ID,
+      runTitle: '核心电商冒烟复测会话',
+      runStatus: 'completed',
+      createdAt: '2026-10-02T08:02:25.000Z',
+      outcome: 'inconclusive',
+      caseId: '00000000-0000-4000-8000-0000000000c3',
+      recurrenceFindingId: null,
+    },
+  ],
+  [MOCK_RETEST_NOT_RUN_FINDING_ID]: [
+    {
+      runId: MOCK_RETEST_RUN_1_ID,
+      runTitle: '核心电商冒烟复测会话',
+      runStatus: 'completed',
+      createdAt: '2026-10-02T08:02:25.000Z',
+      outcome: 'not_run',
+      caseId: null,
+      recurrenceFindingId: null,
+    },
+  ],
+  [MOCK_RECURRENCE_FINDING_ID]: [
+    {
+      runId: MOCK_RETEST_RUN_1_ID,
+      runTitle: '复测：订单优惠结算金额验证 #1',
+      runStatus: 'completed',
+      createdAt: '2026-10-03T15:10:00.000Z',
+      outcome: 'recurred',
+      caseId: '00000000-0000-4000-8000-0000000000c2',
+      recurrenceFindingId: MOCK_RECURRENCE_FINDING_ID,
+    },
+  ],
+};
 
 export const mockFindings: Finding[] = [
   {
@@ -1573,11 +1751,28 @@ export const mockSchedules: Schedule[] = [
 
 export const mockApiKeys: ApiKey[] = [
   {
-    id: 'key_mock_001',
+    id: '00000000-0000-4000-8000-000000000b01',
     projectId: MOCK_PROJECT_ID,
-    name: 'CI/CD Pipeline Key',
-    scope: ['runs:create', 'runs:read'],
-    createdBy: 'usr_mock_admin_001',
+    name: 'Claude Code 本地编码代理密钥 (Mock)',
+    scope: [
+      'runs:create',
+      'runs:read',
+      'reports:read',
+      'runs:cancel',
+      'findings:read',
+      'runs:respond',
+    ],
+    createdBy: MOCK_ADMIN_USER_UUID,
+    createdAt: '2026-10-02T09:00:00.000Z',
+    expiresAt: '2027-10-02T09:00:00.000Z',
+    revokedAt: null,
+  },
+  {
+    id: '00000000-0000-4000-8000-000000000b02',
+    projectId: MOCK_PROJECT_ID,
+    name: 'CI/CD 夜间冒烟流水线密钥 (Mock)',
+    scope: ['runs:create', 'runs:read', 'reports:read'],
+    createdBy: MOCK_ADMIN_USER_UUID,
     createdAt: '2026-10-01T12:00:00.000Z',
     expiresAt: null,
     revokedAt: null,
@@ -1638,10 +1833,6 @@ export const mockRegressionDocumentAuthHelperV2: RegressionDocument = {
   ],
   fixtureRefs: [],
 };
-
-export const MOCK_ADMIN_USER_UUID = '00000000-0000-4000-a000-000000000001';
-export const MOCK_OPERATOR_USER_UUID = '00000000-0000-4000-a000-000000000002';
-export const MOCK_VIEWER_USER_UUID = '00000000-0000-4000-a000-000000000003';
 
 export const mockRegressionModules: RegressionModuleRecord[] = [
   {

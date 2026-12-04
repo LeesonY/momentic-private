@@ -356,42 +356,62 @@ export class SessionAgent {
     // Earlier problems marked fixed since, not yet re-checked by this session,
     // not verified (or seen back) by another one, and not already recurred.
     const claimed = new Set((session.retests ?? []).map((r) => r.findingId));
+    const toTarget = (
+      row: { document: unknown; first_case: unknown },
+      requested: boolean,
+    ): RetestTarget => {
+      const finding = parseContract('Finding', row.document);
+      const first = row.first_case
+        ? parseContract('CaseDefinition', row.first_case)
+        : null;
+      return {
+        finding,
+        entryUrl: first ? sessionEntryUrl(first, run.targetUrl) : null,
+        requiresLogin: first ? first.requiresLogin !== false : true,
+        ...(requested ? { requested: true } : {}),
+      };
+    };
+    // A retest session re-checks only the problems it was started for, in
+    // whatever state they are.
+    const requestedIds = run.effectiveConfig.retestFindingIds ?? [];
     const retestFindings: RetestTarget[] = (
-      await client.query<{
-        document: unknown;
-        first_case: unknown;
-      }>(
-        `SELECT f.document, c.document AS first_case FROM findings f
-         JOIN runs r ON r.project_id=f.project_id AND r.id=f.run_id
-         LEFT JOIN run_cases c ON c.project_id=f.project_id
-           AND c.id::text=f.document->'caseIds'->>0
-         WHERE f.project_id=$1 AND f.run_id<>$2
-           AND COALESCE(f.document->>'triageDisposition','open')<>'duplicate'
-           AND f.document->>'duplicateOf' IS NULL
-           AND (f.document->>'triageDisposition'='closed'
-             OR (f.document->'externalIssue'->>'status' IN ('resolved','closed')
-               AND f.document->'externalIssue'->>'resolution'='fixed'))
-           AND NOT EXISTS (SELECT 1 FROM findings g WHERE g.project_id=f.project_id
-             AND g.document->>'recurrenceOf'=f.id::text)
-           AND NOT EXISTS (SELECT 1 FROM run_sessions s WHERE s.project_id=f.project_id
-             AND s.run_id<>$2 AND run_visible(s.project_id,s.run_id) AND (
-               s.document->'retests' @> jsonb_build_array(jsonb_build_object('findingId',f.id::text,'outcome','fixed'))
-               OR s.document->'retests' @> jsonb_build_array(jsonb_build_object('findingId',f.id::text,'outcome','recurred'))))
-         ORDER BY r.created_at DESC,f.id LIMIT $3`,
-        [run.projectId, run.id, RETEST_LIMIT + claimed.size],
-      )
-    ).rows
-      .map((row) => {
-        const finding = parseContract('Finding', row.document);
-        const first = row.first_case
-          ? parseContract('CaseDefinition', row.first_case)
-          : null;
-        return {
-          finding,
-          entryUrl: first ? sessionEntryUrl(first, run.targetUrl) : null,
-          requiresLogin: first ? first.requiresLogin !== false : true,
-        };
-      })
+      requestedIds.length
+        ? (
+            await client.query<{ document: unknown; first_case: unknown }>(
+              `SELECT f.document, c.document AS first_case FROM findings f
+               LEFT JOIN run_cases c ON c.project_id=f.project_id
+                 AND c.id::text=f.document->'caseIds'->>0
+               WHERE f.project_id=$1 AND f.run_id<>$2 AND f.id = ANY($3::uuid[])
+               ORDER BY f.id`,
+              [run.projectId, run.id, requestedIds],
+            )
+          ).rows.map((row) => toTarget(row, true))
+        : (
+            await client.query<{
+              document: unknown;
+              first_case: unknown;
+            }>(
+              `SELECT f.document, c.document AS first_case FROM findings f
+             JOIN runs r ON r.project_id=f.project_id AND r.id=f.run_id
+             LEFT JOIN run_cases c ON c.project_id=f.project_id
+               AND c.id::text=f.document->'caseIds'->>0
+             WHERE f.project_id=$1 AND f.run_id<>$2
+               AND COALESCE(f.document->>'triageDisposition','open')<>'duplicate'
+               AND f.document->>'duplicateOf' IS NULL
+               AND (f.document->>'triageDisposition'='closed'
+                 OR (f.document->'externalIssue'->>'status' IN ('resolved','closed')
+                   AND f.document->'externalIssue'->>'resolution'='fixed'))
+               AND NOT EXISTS (SELECT 1 FROM findings g WHERE g.project_id=f.project_id
+                 AND g.document->>'recurrenceOf'=f.id::text)
+               AND NOT EXISTS (SELECT 1 FROM run_sessions s WHERE s.project_id=f.project_id
+                 AND s.run_id<>$2 AND run_visible(s.project_id,s.run_id) AND (
+                   s.document->'retests' @> jsonb_build_array(jsonb_build_object('findingId',f.id::text,'outcome','fixed'))
+                   OR s.document->'retests' @> jsonb_build_array(jsonb_build_object('findingId',f.id::text,'outcome','recurred'))))
+             ORDER BY r.created_at DESC,f.id LIMIT $3`,
+              [run.projectId, run.id, RETEST_LIMIT + claimed.size],
+            )
+          ).rows.map((row) => toTarget(row, false))
+    )
       .filter((target) => !claimed.has(target.finding.id))
       .slice(0, RETEST_LIMIT);
     const activeTasks = (

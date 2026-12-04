@@ -9,6 +9,7 @@ import { AppIcon } from '../components/ui/AppIcon.tsx';
 import { EnvironmentDialog } from '../components/environments/EnvironmentDialog.tsx';
 import { AuthProfileDialog } from '../components/environments/AuthProfileDialog.tsx';
 import { ZentaoSettingsCard } from '../components/environments/ZentaoSettingsCard.tsx';
+import { NotificationSettingsCard } from '../components/environments/NotificationSettingsCard.tsx';
 import { canEditAuthSecrets } from '../components/environments/authProfileSecrets.ts';
 import { Modal } from '../components/ui/Modal.tsx';
 
@@ -632,6 +633,14 @@ export const EnvironmentsPage: React.FC = () => {
 
       {currentProject && (
         <ZentaoSettingsCard
+          projectId={currentProject.id}
+          canEdit={canEdit}
+          permissionsLoading={loading}
+        />
+      )}
+
+      {currentProject && (
+        <NotificationSettingsCard
           projectId={currentProject.id}
           canEdit={canEdit}
           permissionsLoading={loading}

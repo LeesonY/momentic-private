@@ -44,6 +44,8 @@ export type Contract =
   | ExternalIssue
   | Finding
   | FindingPage
+  | FindingRetestPage
+  | FindingRetestRecord
   | FollowUpInput
   | FormConfig
   | Health
@@ -84,6 +86,9 @@ export type Contract =
   | NetworkEntries
   | NetworkEntry
   | NodeTarget
+  | NotificationSettings
+  | NotificationSettingsUpdate
+  | NotificationTestResult
   | Project
   | ProjectCreate
   | ProjectDeleteConfirm
@@ -334,7 +339,8 @@ export type JsonValue =
   | {
       [k: string]: JsonValue | undefined;
     };
-export type ApiKeyScope = "runs:create" | "runs:read" | "reports:read" | "runs:cancel";
+export type ApiKeyScope =
+  "runs:create" | "runs:read" | "reports:read" | "runs:cancel" | "findings:read" | "runs:respond";
 export type FormConfig = {
   loginUrl: string;
   detectionMode?: "ai" | "manual";
@@ -1044,6 +1050,22 @@ export interface FindingPage {
   items: Finding[];
   nextCursor: string | null;
 }
+export interface FindingRetestPage {
+  /**
+   * @minItems 0
+   * @maxItems 50
+   */
+  items: FindingRetestRecord[];
+}
+export interface FindingRetestRecord {
+  runId: string;
+  runTitle: string | null;
+  runStatus: string;
+  createdAt: string;
+  outcome: "pending" | "fixed" | "recurred" | "inconclusive" | "not_run";
+  caseId: string | null;
+  recurrenceFindingId: string | null;
+}
 export interface FollowUpInput {
   expectedVersion: number;
   text: string;
@@ -1315,6 +1337,29 @@ export interface ModelUsage {
   inputTokens: number | null;
   outputTokens: number | null;
   usageSource: "reported" | "estimated" | "mixed" | "unknown";
+}
+export interface NotificationSettings {
+  projectId: string;
+  enabled: boolean;
+  channel: ("wecom" | "dingtalk" | "feishu") | null;
+  hasWebhook: boolean;
+  hasSecret: boolean;
+  notifyFinished: boolean;
+  notifyQuestions: boolean;
+  version: number;
+}
+export interface NotificationSettingsUpdate {
+  expectedVersion: number;
+  enabled?: boolean;
+  channel?: "wecom" | "dingtalk" | "feishu";
+  webhookUrl?: string;
+  secret?: string;
+  notifyFinished?: boolean;
+  notifyQuestions?: boolean;
+}
+export interface NotificationTestResult {
+  ok: boolean;
+  message: string;
 }
 export interface Project {
   id: string;
@@ -1644,6 +1689,11 @@ export interface RunConfig {
    */
   writeScope?: string[];
   previousRunId?: string;
+  /**
+   * @minItems 0
+   * @maxItems 10
+   */
+  retestFindingIds?: string[];
   models: RoleModels;
 }
 export interface RoleModels {
@@ -1801,6 +1851,11 @@ export interface RunCreate {
    */
   writeScope?: string[];
   actionPolicy?: "non_submitting" | "approved_workflows";
+  /**
+   * @minItems 0
+   * @maxItems 10
+   */
+  retestFindingIds?: string[];
 }
 export interface RunDeleteConfirm {
   expectedVersion: number;
@@ -2146,19 +2201,19 @@ export interface ToolResult {
 }
 export interface TriageCommit {
   expectedVersion: number;
-  disposition: "accepted" | "duplicate" | "works_as_intended" | "cannot_reproduce" | "closed";
+  disposition: "open" | "accepted" | "duplicate" | "works_as_intended" | "cannot_reproduce" | "closed";
   reason: string;
   confirmationToken: string;
 }
 export interface TriageInput {
   expectedVersion: number;
-  disposition: "accepted" | "duplicate" | "works_as_intended" | "cannot_reproduce" | "closed";
+  disposition: "open" | "accepted" | "duplicate" | "works_as_intended" | "cannot_reproduce" | "closed";
   reason: string;
 }
 export interface TriagePreview {
   findingId: string;
   expectedVersion: number;
-  disposition: "accepted" | "duplicate" | "works_as_intended" | "cannot_reproduce" | "closed";
+  disposition: "open" | "accepted" | "duplicate" | "works_as_intended" | "cannot_reproduce" | "closed";
   reason: string;
   confirmationToken: string;
   expiresAt: string;
@@ -2318,6 +2373,8 @@ export interface ContractTypes {
   ExternalIssue: ExternalIssue;
   Finding: Finding;
   FindingPage: FindingPage;
+  FindingRetestPage: FindingRetestPage;
+  FindingRetestRecord: FindingRetestRecord;
   FollowUpInput: FollowUpInput;
   FormConfig: FormConfig;
   Health: Health;
@@ -2358,6 +2415,9 @@ export interface ContractTypes {
   NetworkEntries: NetworkEntries;
   NetworkEntry: NetworkEntry;
   NodeTarget: NodeTarget;
+  NotificationSettings: NotificationSettings;
+  NotificationSettingsUpdate: NotificationSettingsUpdate;
+  NotificationTestResult: NotificationTestResult;
   Project: Project;
   ProjectCreate: ProjectCreate;
   ProjectDeleteConfirm: ProjectDeleteConfirm;

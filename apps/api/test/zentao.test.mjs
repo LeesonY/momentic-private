@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 import {
+  beijingTime,
   ZentaoClient,
   ZentaoError,
   buildBugDraft,
@@ -86,6 +87,30 @@ test('developer draft has steps, actual, expected and no local paths', () => {
   assert.match(built.draft.steps, /【实际结果】/);
   assert.match(built.draft.steps, /【期望结果】\n保存后列表显示新记录/);
   assert.doesNotMatch(built.draft.steps, /\/Users\//);
+});
+
+test('a draft carries where and when it was found', () => {
+  const built = buildBugDraft({
+    finding: finding(),
+    cases: [],
+    settings,
+    attachmentIds: [],
+    environment: {
+      targetUrl: 'http://192.168.111.114:38445/#/rules',
+      signIn: '研判平台 admin',
+      testedAt: '2026-12-04T07:30:00.000Z',
+      sessionLink: 'http://192.168.111.66:8390/#/workbench?runId=r1',
+    },
+  });
+  assert.match(
+    built.draft.steps,
+    /【环境】\n测试地址：http:\/\/192\.168\.111\.114:38445\/#\/rules\n登录账号配置：研判平台 admin\n测试时间：2026-12-04 15:30\n浏览器：Chromium/,
+  );
+  assert.match(
+    built.draft.steps,
+    /LocalQA 会话：http:\/\/192\.168\.111\.66:8390\/#\/workbench\?runId=r1$/,
+  );
+  assert.equal(beijingTime('2026-12-31T16:05:00Z'), '2027-01-01 00:05');
 });
 
 test('product draft asks the product owner to confirm the requirement', () => {

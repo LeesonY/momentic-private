@@ -14,6 +14,11 @@ import { useTaskRecording } from '../components/recording/useTaskRecording.ts';
 import { TriageModal } from '../components/workbench/TriageModal.tsx';
 import { ZentaoBugModal } from '../components/findings/ZentaoBugModal.tsx';
 import {
+  FindingRetestNotice,
+  FindingRetestsSection,
+  useFindingRetest,
+} from '../components/findings/FindingRetestsSection.tsx';
+import {
   findingDuplicateOf,
   isDuplicateFinding,
 } from '../components/session/findingDedup.ts';
@@ -53,6 +58,17 @@ export const FindingDetailPage: React.FC = () => {
   const [zentaoDraftLoading, setZentaoDraftLoading] = useState(false);
   const [zentaoDraftError, setZentaoDraftError] = useState<string | null>(null);
   const [zentaoNeedsConfig, setZentaoNeedsConfig] = useState(false);
+
+  const {
+    retesting,
+    retestNoticeRun,
+    retestError,
+    retests,
+    loadingRetests,
+    retestsError,
+    triggerRetest,
+    refreshRetests,
+  } = useFindingRetest(finding?.id ?? null);
 
   useEffect(() => {
     async function load() {
@@ -190,6 +206,16 @@ export const FindingDetailPage: React.FC = () => {
       title={finding.title}
       actions={
         <>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => void triggerRetest()}
+            disabled={retesting}
+            data-testid="btn-retest-finding"
+          >
+            <AppIcon name="rotate-cw" size={14} />
+            {retesting ? '重测中…' : '重测'}
+          </button>
           {!finding.externalIssue && (
             <button
               type="button"
@@ -266,6 +292,11 @@ export const FindingDetailPage: React.FC = () => {
         )}
         <span className="subtle text-xs">所属运行 {runId}</span>
       </div>
+
+      <FindingRetestNotice
+        retestNoticeRun={retestNoticeRun}
+        retestError={retestError}
+      />
 
       {zentaoDraftError && (
         <Alert
@@ -494,6 +525,14 @@ export const FindingDetailPage: React.FC = () => {
           )}
         </Section>
       )}
+
+      <FindingRetestsSection
+        findingId={finding.id}
+        items={retests}
+        loading={loadingRetests}
+        error={retestsError}
+        onRefresh={() => void refreshRetests()}
+      />
 
       <FindingEvidencePanel finding={finding} />
 

@@ -1,5 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
-import type { ProjectFindingPage, ProjectFindingRow } from '@localqa/contracts';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type {
+  Finding,
+  ProjectFindingPage,
+  ProjectFindingRow,
+} from '@localqa/contracts';
 import { defaultApiClient } from '../api/index.ts';
 import { useApp } from '../state/AppContext.tsx';
 import { Page } from '../components/layout/Page.tsx';
@@ -7,6 +11,7 @@ import { EmptyState } from '../components/ui/EmptyState.tsx';
 import { Alert } from '../components/ui/Alert.tsx';
 import { AppIcon } from '../components/ui/AppIcon.tsx';
 import { relativeTime } from '../components/sessions/sessionMeta.ts';
+import { FindingTriageQueue } from '../components/findings/FindingTriageQueue.tsx';
 import {
   findingStatusLabel,
   reviewStateLabel,
@@ -16,6 +21,19 @@ import {
 } from '../components/session/findingLabels.ts';
 
 const STATES: ReviewState[] = ['needs_review', 'open', 'fixed', 'dismissed'];
+
+type FindingsViewMode = 'list' | 'queue';
+
+const EMPTY_FINDING_PAGE: ProjectFindingPage = {
+  items: [],
+  nextCursor: null,
+  counts: {
+    needs_review: 0,
+    open: 0,
+    fixed: 0,
+    dismissed: 0,
+  },
+};
 
 function isConflictError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
@@ -33,7 +51,10 @@ const zentaoPillTone = (status: string | null | undefined): string => {
  * problem seen again in a later session is one row with an occurrence count,
  * not a new entry to review. */
 export const FindingsPage: React.FC = () => {
-  const { currentProject, setRoute } = useApp();
+  const { currentProject, routeParams, setRoute } = useApp();
+  const [viewMode, setViewMode] = useState<FindingsViewMode>(() =>
+    routeParams.mode === 'queue' ? 'queue' : 'list',
+  );
   const [state, setState] = useState<ReviewState>('needs_review');
   const [page, setPage] = useState<ProjectFindingPage | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -46,6 +67,45 @@ export const FindingsPage: React.FC = () => {
   const stateRef = useRef<ReviewState>(state);
   stateRef.current = state;
   const fetchSeqRef = useRef(0);
+
+  const switchToQueueMode = () => {
+    if (viewMode === 'queue') return;
+    setViewMode('queue');
+    setState('needs_review');
+  };
+
+  const refreshList =
+    useCallback(async (): Promise<ProjectFindingPage | null> => {
+      if (!projectId) return null;
+      const seq = ++fetchSeqRef.current;
+      try {
+        const next = await defaultApiClient.listProjectFindings(projectId, {
+          state: stateRef.current,
+          limit: 100,
+        });
+        if (seq === fetchSeqRef.current) {
+          setPage(next);
+        }
+        return next;
+      } catch {
+        return null;
+      }
+    }, [projectId]);
+
+  const handleFindingMutated = useCallback((updated: Finding) => {
+    setPage((prev) => {
+      if (!prev) return prev;
+      if (!prev.items.some((item) => item.finding.id === updated.id)) {
+        return prev;
+      }
+      return {
+        ...prev,
+        items: prev.items.map((item) =>
+          item.finding.id === updated.id ? { ...item, finding: updated } : item,
+        ),
+      };
+    });
+  }, []);
 
   useEffect(() => {
     setPage(null);
@@ -200,21 +260,56 @@ export const FindingsPage: React.FC = () => {
         <EmptyState icon="folder" title="请先选择或创建项目" />
       ) : (
         <>
-          <div className="segmented mo-status-tabs" role="tablist">
-            {STATES.map((key) => (
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 'var(--space-2)',
+            }}
+          >
+            <div className="segmented mo-status-tabs" role="tablist">
+              {STATES.map((key) => (
+                <button
+                  key={key}
+                  type="button"
+                  role="tab"
+                  aria-selected={state === key}
+                  className={state === key ? 'is-active' : ''}
+                  onClick={() => setState(key)}
+                  data-testid={`findings-filter-${key}`}
+                >
+                  {reviewStateLabel[key]}
+                  {page ? ` ${page.counts[key]}` : ''}
+                </button>
+              ))}
+            </div>
+            <div
+              className="segmented"
+              role="group"
+              aria-label="问题视图模式"
+              data-testid="findings-view-mode"
+            >
               <button
-                key={key}
                 type="button"
-                role="tab"
-                aria-selected={state === key}
-                className={state === key ? 'is-active' : ''}
-                onClick={() => setState(key)}
-                data-testid={`findings-filter-${key}`}
+                aria-pressed={viewMode === 'list'}
+                className={viewMode === 'list' ? 'is-active' : ''}
+                onClick={() => setViewMode('list')}
+                data-testid="findings-mode-list"
               >
-                {reviewStateLabel[key]}
-                {page ? ` ${page.counts[key]}` : ''}
+                列表
               </button>
-            ))}
+              <button
+                type="button"
+                aria-pressed={viewMode === 'queue'}
+                className={viewMode === 'queue' ? 'is-active' : ''}
+                onClick={switchToQueueMode}
+                data-testid="findings-mode-queue"
+              >
+                审核队列
+              </button>
+            </div>
           </div>
           {syncNotice && (
             <Alert
@@ -230,7 +325,19 @@ export const FindingsPage: React.FC = () => {
               {error}
             </Alert>
           )}
-          {page === null && !error ? (
+          {viewMode === 'queue' ? (
+            <FindingTriageQueue
+              key={currentProject.id}
+              state={state}
+              page={page ?? EMPTY_FINDING_PAGE}
+              loading={page === null && !error}
+              zentaoEnabled={zentaoEnabled}
+              loadingMore={loadingMore}
+              onLoadMore={() => void loadMore()}
+              onRefreshList={refreshList}
+              onFindingMutated={handleFindingMutated}
+            />
+          ) : page === null && !error ? (
             <p className="muted text-sm">正在读取问题…</p>
           ) : page && page.items.length === 0 ? (
             <EmptyState

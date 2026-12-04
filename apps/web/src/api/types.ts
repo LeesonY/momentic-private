@@ -58,6 +58,11 @@ import type {
   TriagePreview,
   TriageCommit,
   ZentaoSettings,
+  FindingRetestRecord,
+  FindingRetestPage,
+  NotificationSettings,
+  NotificationSettingsUpdate,
+  NotificationTestResult,
   ZentaoSettingsUpdate,
   ZentaoCheck,
   ZentaoSyncResult,
@@ -183,6 +188,11 @@ export type {
   TriagePreview,
   TriageCommit,
   ZentaoSettings,
+  FindingRetestRecord,
+  FindingRetestPage,
+  NotificationSettings,
+  NotificationSettingsUpdate,
+  NotificationTestResult,
   ZentaoSettingsUpdate,
   ZentaoCheck,
   ZentaoSyncResult,
@@ -313,6 +323,11 @@ export type PublicOperationName =
   | 'syncZentaoIssues'
   | 'draftZentaoBug'
   | 'submitZentaoBug'
+  | 'retestFinding'
+  | 'listFindingRetests'
+  | 'getNotificationSettings'
+  | 'updateNotificationSettings'
+  | 'testNotification'
   | 'getReport'
   | 'createExport'
   | 'getExport'
@@ -488,6 +503,7 @@ export interface ApiClient {
     findingId: string,
     dispositionOrInput:
       | TriageInput
+      | 'open'
       | 'accepted'
       | 'duplicate'
       | 'works_as_intended'
@@ -512,6 +528,16 @@ export interface ApiClient {
   syncZentaoIssues(projectId: string): Promise<ZentaoSyncResult>;
   draftZentaoBug(findingId: string): Promise<ZentaoBugPreview>;
   submitZentaoBug(findingId: string, input: ZentaoBugSubmit): Promise<Finding>;
+  retestFinding(findingId: string): Promise<Run>;
+  listFindingRetests(findingId: string): Promise<FindingRetestPage>;
+
+  // Integrations: group-bot reminders
+  getNotificationSettings(projectId: string): Promise<NotificationSettings>;
+  updateNotificationSettings(
+    projectId: string,
+    input: NotificationSettingsUpdate,
+  ): Promise<NotificationSettings>;
+  testNotification(projectId: string): Promise<NotificationTestResult>;
 
   // Reports, Exports, Artifacts & Health
   getReport(runId: string): Promise<Report>;

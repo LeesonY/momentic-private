@@ -52,8 +52,8 @@ for (const [path, methods] of Object.entries(openApi.paths)) {
   }
 }
 
-if (operations.length !== 107) {
-  throw new Error(`Expected 107 public operations, found ${operations.length}`);
+if (operations.length !== 112) {
+  throw new Error(`Expected 112 public operations, found ${operations.length}`);
 }
 
 const opNames = operations.map((op) => op.operationId);
@@ -119,6 +119,11 @@ import type {
   TriagePreview,
   TriageCommit,
   ZentaoSettings,
+  FindingRetestRecord,
+  FindingRetestPage,
+  NotificationSettings,
+  NotificationSettingsUpdate,
+  NotificationTestResult,
   ZentaoSettingsUpdate,
   ZentaoCheck,
   ZentaoSyncResult,
@@ -244,6 +249,11 @@ export type {
   TriagePreview,
   TriageCommit,
   ZentaoSettings,
+  FindingRetestRecord,
+  FindingRetestPage,
+  NotificationSettings,
+  NotificationSettingsUpdate,
+  NotificationTestResult,
   ZentaoSettingsUpdate,
   ZentaoCheck,
   ZentaoSyncResult,
@@ -443,6 +453,7 @@ export interface ApiClient {
     findingId: string,
     dispositionOrInput:
       | TriageInput
+      | 'open'
       | 'accepted'
       | 'duplicate'
       | 'works_as_intended'
@@ -467,6 +478,16 @@ export interface ApiClient {
   syncZentaoIssues(projectId: string): Promise<ZentaoSyncResult>;
   draftZentaoBug(findingId: string): Promise<ZentaoBugPreview>;
   submitZentaoBug(findingId: string, input: ZentaoBugSubmit): Promise<Finding>;
+  retestFinding(findingId: string): Promise<Run>;
+  listFindingRetests(findingId: string): Promise<FindingRetestPage>;
+
+  // Integrations: group-bot reminders
+  getNotificationSettings(projectId: string): Promise<NotificationSettings>;
+  updateNotificationSettings(
+    projectId: string,
+    input: NotificationSettingsUpdate,
+  ): Promise<NotificationSettings>;
+  testNotification(projectId: string): Promise<NotificationTestResult>;
 
   // Reports, Exports, Artifacts & Health
   getReport(runId: string): Promise<Report>;
@@ -588,6 +609,11 @@ import type {
   TriagePreview,
   TriageCommit,
   ZentaoSettings,
+  FindingRetestRecord,
+  FindingRetestPage,
+  NotificationSettings,
+  NotificationSettingsUpdate,
+  NotificationTestResult,
   ZentaoSettingsUpdate,
   ZentaoCheck,
   ZentaoSyncResult,
@@ -1319,6 +1345,7 @@ export class HttpApiClient implements ApiClient {
     findingId: string,
     dispositionOrInput:
       | TriageInput
+      | 'open'
       | 'accepted'
       | 'duplicate'
       | 'works_as_intended'
@@ -1422,6 +1449,55 @@ export class HttpApiClient implements ApiClient {
       \`/findings/\${encodeURIComponent(findingId)}/zentao-bug\`,
       { method: 'POST', body: JSON.stringify(input) },
       'Finding',
+    );
+  }
+
+  // 45c. Single-finding retest
+  public async retestFinding(findingId: string): Promise<Run> {
+    return this.request<Run>(
+      \`/findings/\${encodeURIComponent(findingId)}/retest\`,
+      { method: 'POST' },
+      'Run',
+    );
+  }
+
+  public async listFindingRetests(findingId: string): Promise<FindingRetestPage> {
+    return this.request<FindingRetestPage>(
+      \`/findings/\${encodeURIComponent(findingId)}/retests\`,
+      { method: 'GET' },
+      'FindingRetestPage',
+    );
+  }
+
+  // 45d. Group-bot reminders
+  public async getNotificationSettings(
+    projectId: string,
+  ): Promise<NotificationSettings> {
+    return this.request<NotificationSettings>(
+      \`/projects/\${encodeURIComponent(projectId)}/integrations/notifications\`,
+      { method: 'GET' },
+      'NotificationSettings',
+    );
+  }
+
+  public async updateNotificationSettings(
+    projectId: string,
+    input: NotificationSettingsUpdate,
+  ): Promise<NotificationSettings> {
+    return this.request<NotificationSettings>(
+      \`/projects/\${encodeURIComponent(projectId)}/integrations/notifications\`,
+      { method: 'PUT', body: JSON.stringify(input) },
+      'NotificationSettings',
+    );
+  }
+
+  public async testNotification(
+    projectId: string,
+  ): Promise<NotificationTestResult> {
+    return this.request<NotificationTestResult>(
+      \`/projects/\${encodeURIComponent(projectId)}/integrations/notifications/test\`,
+      { method: 'POST' },
+      'NotificationTestResult',
     );
   }
 

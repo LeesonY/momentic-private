@@ -13,6 +13,8 @@ export interface RetestTarget {
   finding: Finding;
   entryUrl: string | null;
   requiresLogin: boolean;
+  /** Named when the run was started (a retest session): must be re-checked. */
+  requested?: boolean;
 }
 
 const zentaoDone = (finding: Finding): boolean =>

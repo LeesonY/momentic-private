@@ -13,6 +13,7 @@ function keyRoute(ctx: RequestContext): {
   scope: ApiKeyScope;
   projectId: string | null;
   runId: string | null;
+  findingId?: string;
 } | null {
   const method = ctx.method.toUpperCase();
   const path = ctx.pathname;
@@ -33,6 +34,43 @@ function keyRoute(ctx: RequestContext): {
       projectId: ctx.query['projectId'] ?? null,
       runId: null,
     };
+  // For coding agents (MCP): read problems, re-check one, answer questions.
+  const projectFindings =
+    /^\/api\/v1\/projects\/([a-f0-9-]{36})\/findings$/i.exec(path);
+  if (projectFindings && method === 'GET')
+    return {
+      scope: 'findings:read',
+      projectId: projectFindings[1]!,
+      runId: null,
+    };
+  const finding =
+    /^\/api\/v1\/findings\/([a-f0-9-]{36})(?:\/(retests|retest))?$/i.exec(path);
+  if (finding) {
+    const base = { projectId: null, runId: null, findingId: finding[1]! };
+    if (finding[2] === 'retest')
+      return method === 'POST' ? { ...base, scope: 'runs:create' } : null;
+    return method === 'GET' ? { ...base, scope: 'findings:read' } : null;
+  }
+  const respond =
+    /^\/api\/v1\/runs\/([a-f0-9-]{36})\/(inputs|messages)(?:\/([a-f0-9-]{36})\/respond)?$/i.exec(
+      path,
+    );
+  if (respond) {
+    const runId = respond[1]!;
+    if (respond[2] === 'inputs' && respond[3])
+      return method === 'POST'
+        ? { scope: 'runs:respond', projectId: null, runId }
+        : null;
+    if (respond[2] === 'inputs' && method === 'GET')
+      return { scope: 'runs:respond', projectId: null, runId };
+    if (respond[2] === 'messages')
+      return method === 'POST'
+        ? { scope: 'runs:respond', projectId: null, runId }
+        : method === 'GET'
+          ? { scope: 'runs:read', projectId: null, runId }
+          : null;
+    return null;
+  }
   const match =
     /^\/api\/v1\/runs\/([a-f0-9-]{36})(?:\/(report|cancel))?$/i.exec(path);
   if (!match) return null;
@@ -88,24 +126,28 @@ export async function authenticateApiKey(
   if (route.projectId && identity.project_id !== route.projectId)
     throw new StorageError('FORBIDDEN');
   if (!route.projectId) {
-    if (!route.runId) throw new StorageError('FORBIDDEN');
-    const runProject = await ctx.api.db.actor(
+    if (!route.runId && !route.findingId) throw new StorageError('FORBIDDEN');
+    const ownerProject = await ctx.api.db.actor(
       ctx.api.adminActor,
       async (client) =>
         (
           await client.query<{ project_id: string }>(
-            'SELECT project_id FROM runs WHERE id=$1',
-            [route.runId],
+            route.runId
+              ? 'SELECT project_id FROM runs WHERE id=$1'
+              : 'SELECT project_id FROM findings WHERE id=$1',
+            [route.runId ?? route.findingId],
           )
         ).rows[0]?.project_id,
     );
-    if (!runProject || runProject !== identity.project_id)
+    if (!ownerProject || ownerProject !== identity.project_id)
       throw new StorageError('NOT_FOUND');
   }
   // The owner must STILL have the required role today. Revocation of project
   // membership instantly revokes effective use of previously issued keys.
   const capability =
-    route.scope === 'runs:read' || route.scope === 'reports:read'
+    route.scope === 'runs:read' ||
+    route.scope === 'reports:read' ||
+    route.scope === 'findings:read'
       ? 'read'
       : 'run';
   await ctx.api.db.actor({ userId: identity.created_by }, (client) =>

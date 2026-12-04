@@ -27,6 +27,7 @@ export * from './auth.js';
 export * from './app.js';
 export { loadServiceIdentity, DEFAULT_SERVICE_IDENTITY_FILE } from './serviceIdentity.js';
 export { tickSchedules } from './scheduleService.js';
+export { tickNotifications } from './routes/notifications.js';
 
 export interface CreateApiOptions {
   connectionString: string;

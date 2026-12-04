@@ -7,6 +7,7 @@ import { StatusBadge } from '../components/ui/Badge.tsx';
 import { Section } from '../components/ui/Section.tsx';
 import { Alert } from '../components/ui/Alert.tsx';
 import { AppIcon } from '../components/ui/AppIcon.tsx';
+import { ApiKeysSection } from '../components/members/ApiKeysSection.tsx';
 
 export const MembersOpsPage: React.FC = () => {
   const { currentProject, currentUser, replaceProject, setRoute } =
@@ -541,6 +542,15 @@ export const MembersOpsPage: React.FC = () => {
           </p>
         )}
       </Section>
+
+      {currentProject && (
+        <ApiKeysSection
+          project={currentProject}
+          currentUser={currentUser}
+          members={members}
+          membersLoading={loading}
+        />
+      )}
 
       <Section
         icon="settings"

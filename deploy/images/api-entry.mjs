@@ -3,6 +3,7 @@ import {
   createApiContext,
   createApiServer,
   loadServiceIdentity,
+  tickNotifications,
   tickSchedules,
 } from '../../apps/api/dist/index.js';
 import { loadProtectedKek } from './kek.mjs';
@@ -83,9 +84,25 @@ const schedulerLoop = setInterval(async () => {
   }
 }, 30_000);
 schedulerLoop.unref();
+// Group-bot reminders: finished sessions and unanswered questions, each sent
+// at most once (claimed in notification_deliveries before sending).
+let notifyTicking = false;
+const notifyLoop = setInterval(async () => {
+  if (notifyTicking || scheduleStopped) return;
+  notifyTicking = true;
+  try {
+    if (await readiness({ vault: true })) await tickNotifications(context);
+  } catch {
+    console.error('Notification tick failed');
+  } finally {
+    notifyTicking = false;
+  }
+}, 20_000);
+notifyLoop.unref();
 for (const signal of ['SIGTERM', 'SIGINT'])
   process.once(signal, () => {
     scheduleStopped = true;
     clearInterval(schedulerLoop);
+    clearInterval(notifyLoop);
     server.close(() => process.exit(0));
   });

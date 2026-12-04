@@ -398,6 +398,26 @@ export function routeFinding(finding: Finding): {
   }
 }
 
+/** 2026-12-04 15:30 in Beijing time, as testers read it. */
+export function beijingTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    })
+      .formatToParts(date)
+      .map((part) => [part.type, part.value]),
+  );
+  return `${parts['year']}-${parts['month']}-${parts['day']} ${parts['hour']}:${parts['minute']}`;
+}
+
 const clip = (value: string, max: number) =>
   value.length > max ? value.slice(0, max - 1) + '…' : value;
 
@@ -407,6 +427,13 @@ export function buildBugDraft(input: {
   cases: CaseDefinition[];
   settings: ZentaoSettings;
   attachmentIds: string[];
+  /** Where and when it was found, for the developer reading the bug. */
+  environment?: {
+    targetUrl: string;
+    signIn: string | null;
+    testedAt: string;
+    sessionLink: string | null;
+  };
 }): {
   draft: ZentaoBugDraft;
   routing: 'developer' | 'product';
@@ -454,6 +481,16 @@ export function buildBugDraft(input: {
           '【请确认】',
           '以上表现能否接受？如需修改，请明确需求。',
         ];
+  const env = input.environment;
+  if (env)
+    lines.push(
+      '【环境】',
+      `测试地址：${stripLocalPaths(env.targetUrl)}`,
+      ...(env.signIn ? [`登录账号配置：${env.signIn}`] : []),
+      `测试时间：${beijingTime(env.testedAt)}`,
+      '浏览器：Chromium（LocalQA 自动化执行）',
+      ...(env.sessionLink ? [`LocalQA 会话：${env.sessionLink}`] : []),
+    );
   const severity = SEVERITY[finding.severity];
   return {
     routing: route.routing,

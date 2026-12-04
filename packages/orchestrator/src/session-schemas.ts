@@ -173,9 +173,14 @@ export function sessionModelContext(
     id: t.finding.id,
     title: t.finding.title.slice(0, compact ? 60 : 120),
     severity: t.finding.severity,
-    fixedBy: t.finding.triageDisposition === 'closed' ? 'review' : 'zentao',
+    fixedBy: t.requested
+      ? 'not_yet'
+      : t.finding.triageDisposition === 'closed'
+        ? 'review'
+        : 'zentao',
     entryUrl: t.entryUrl,
     requiresLogin: t.requiresLogin,
+    ...(t.requested ? { requested: true } : {}),
     reproSteps: t.finding.reproSteps
       .slice(0, compact ? 3 : 6)
       .map((step) => step.slice(0, compact ? 80 : 160)),

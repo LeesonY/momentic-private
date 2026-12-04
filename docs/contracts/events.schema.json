@@ -989,6 +989,15 @@
           "type": "string",
           "format": "uuid"
         },
+        "retestFindingIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "maxItems": 10,
+          "minItems": 0
+        },
         "models": {
           "$ref": "#/$defs/RoleModels"
         }

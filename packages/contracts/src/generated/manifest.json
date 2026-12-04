@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "sourceHashes": {
-    "domain.schema.json": "c4a67c7123ab6a0ab2e65d4211be305ea5f3fcc93e85bcb12687959552c64fa3",
-    "events.schema.json": "774269a8ceea3e7676d20152496d8e445af0f8f2f177e2db95242fd278562af8",
-    "openapi.json": "6c221987ad30d9dbacd6239df94819ba55cfbbe96527b4d3c4356735014a31ae",
+    "domain.schema.json": "c18368e6f840895a5decca1c4937366551942d75ecbb6823e4837ea3eca45f11",
+    "events.schema.json": "bcd05a03a02e11bbe3e555f838ccd219a4687498e32a5e1fff1d1f09f4403b9c",
+    "openapi.json": "96b746ce0aa77729527f686b8149764a20e2c953057adc719397615347979876",
     "regression.schema.json": "3311ab392986b0253fc833e5eb97eecefd6f612b767ed308fd8edd75a086b39f",
-    "report.schema.json": "31f4711f1934ab82032b9864256ee3e4ba911c8bacfe4a82d51679e53e7a4142",
+    "report.schema.json": "87d6e83048b7a499a5dfb6530eef86c59d1bd63086ed9f6951a1b11577404246",
     "tools.schema.json": "8c897f340c185fb305871e8094f3d34c5706e0505b536a1e21fbd2e2a0bf5f9f"
   },
   "definitions": [
@@ -52,6 +52,8 @@
     "ExternalIssue",
     "Finding",
     "FindingPage",
+    "FindingRetestPage",
+    "FindingRetestRecord",
     "FollowUpInput",
     "FormConfig",
     "Health",
@@ -92,6 +94,9 @@
     "NetworkEntries",
     "NetworkEntry",
     "NodeTarget",
+    "NotificationSettings",
+    "NotificationSettingsUpdate",
+    "NotificationTestResult",
     "Project",
     "ProjectCreate",
     "ProjectDeleteConfirm",

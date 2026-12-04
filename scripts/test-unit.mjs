@@ -25,6 +25,7 @@ const files = [
   'apps/api/test/project-findings.test.mjs',
   'apps/api/test/knowledge-suggestions.test.mjs',
   'apps/api/test/zentao.test.mjs',
+  'apps/api/test/notify.test.mjs',
   'packages/orchestrator/test/retest-fixed.test.mjs',
   'packages/orchestrator/test/continuous-scheduling.test.mjs',
   'packages/orchestrator/test/agent-report.test.mjs',
@@ -80,6 +81,7 @@ const files = [
   'apps/web/scripts/authProfileSecrets.test.mjs',
   'apps/web/scripts/knowledgeOrigin.test.mjs',
   'apps/web/scripts/zentaoAndComparison.test.mjs',
+  'apps/web/scripts/batch3Features.test.mjs',
   'packages/contracts/test/contracts.test.mjs',
   'packages/contracts/test/drift.test.mjs',
   'packages/domain/test/domain.test.mjs',
@@ -136,6 +138,7 @@ const files = [
   'apps/api/test/t39-run-model-selection.test.mjs',
   'apps/api/test/budget-defaults.test.mjs',
   'apps/cli/localqa.test.mjs',
+  'apps/cli/localqa-mcp.test.mjs',
 ];
 
 const result = spawnSync(

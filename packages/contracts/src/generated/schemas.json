@@ -1768,6 +1768,15 @@
               "non_submitting",
               "approved_workflows"
             ]
+          },
+          "retestFindingIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "maxItems": 10,
+            "minItems": 0
           }
         },
         "required": [
@@ -1896,6 +1905,15 @@
           "previousRunId": {
             "type": "string",
             "format": "uuid"
+          },
+          "retestFindingIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "maxItems": 10,
+            "minItems": 0
           },
           "models": {
             "$ref": "#/$defs/RoleModels"
@@ -3683,6 +3701,93 @@
         ],
         "additionalProperties": false
       },
+      "FindingRetestRecord": {
+        "type": "object",
+        "properties": {
+          "runId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "runTitle": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "runStatus": {
+            "type": "string",
+            "maxLength": 40
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "fixed",
+              "recurred",
+              "inconclusive",
+              "not_run"
+            ]
+          },
+          "caseId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recurrenceFindingId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "runId",
+          "runTitle",
+          "runStatus",
+          "createdAt",
+          "outcome",
+          "caseId",
+          "recurrenceFindingId"
+        ],
+        "additionalProperties": false
+      },
+      "FindingRetestPage": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/FindingRetestRecord"
+            },
+            "maxItems": 50,
+            "minItems": 0
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      },
       "InputRequest": {
         "type": "object",
         "properties": {
@@ -4475,6 +4580,119 @@
         ],
         "additionalProperties": false
       },
+      "NotificationSettings": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "channel": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "wecom",
+                  "dingtalk",
+                  "feishu"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hasWebhook": {
+            "type": "boolean"
+          },
+          "hasSecret": {
+            "type": "boolean"
+          },
+          "notifyFinished": {
+            "type": "boolean"
+          },
+          "notifyQuestions": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "projectId",
+          "enabled",
+          "channel",
+          "hasWebhook",
+          "hasSecret",
+          "notifyFinished",
+          "notifyQuestions",
+          "version"
+        ],
+        "additionalProperties": false
+      },
+      "NotificationSettingsUpdate": {
+        "type": "object",
+        "properties": {
+          "expectedVersion": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "channel": {
+            "type": "string",
+            "enum": [
+              "wecom",
+              "dingtalk",
+              "feishu"
+            ]
+          },
+          "webhookUrl": {
+            "type": "string",
+            "format": "uri",
+            "maxLength": 8192,
+            "pattern": "^https?://",
+            "writeOnly": true
+          },
+          "secret": {
+            "type": "string",
+            "maxLength": 200,
+            "writeOnly": true
+          },
+          "notifyFinished": {
+            "type": "boolean"
+          },
+          "notifyQuestions": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "expectedVersion"
+        ],
+        "additionalProperties": false
+      },
+      "NotificationTestResult": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 500
+          }
+        },
+        "required": [
+          "ok",
+          "message"
+        ],
+        "additionalProperties": false
+      },
       "TriageInput": {
         "type": "object",
         "properties": {
@@ -4485,6 +4703,7 @@
           "disposition": {
             "type": "string",
             "enum": [
+              "open",
               "accepted",
               "duplicate",
               "works_as_intended",
@@ -4519,6 +4738,7 @@
           "disposition": {
             "type": "string",
             "enum": [
+              "open",
               "accepted",
               "duplicate",
               "works_as_intended",
@@ -4559,6 +4779,7 @@
           "disposition": {
             "type": "string",
             "enum": [
+              "open",
               "accepted",
               "duplicate",
               "works_as_intended",
@@ -9229,7 +9450,9 @@
           "runs:create",
           "runs:read",
           "reports:read",
-          "runs:cancel"
+          "runs:cancel",
+          "findings:read",
+          "runs:respond"
         ]
       },
       "ApiKey": {
@@ -11036,6 +11259,15 @@
           "previousRunId": {
             "type": "string",
             "format": "uuid"
+          },
+          "retestFindingIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "maxItems": 10,
+            "minItems": 0
           },
           "models": {
             "$ref": "#/$defs/RoleModels"
@@ -16153,6 +16385,249 @@
           }
         }
       },
+      "/api/v1/findings/{findingId}/retest": {
+        "post": {
+          "operationId": "retestFinding",
+          "tags": [
+            "P0"
+          ],
+          "summary": "retestFinding",
+          "security": [
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "findingId",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid"
+              }
+            }
+          ],
+          "responses": {
+            "202": {
+              "description": "retestFinding",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Run"
+                  }
+                }
+              }
+            },
+            "default": {
+              "description": "Stable, redacted error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/v1/findings/{findingId}/retests": {
+        "get": {
+          "operationId": "listFindingRetests",
+          "tags": [
+            "P0"
+          ],
+          "summary": "listFindingRetests",
+          "security": [
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "findingId",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "listFindingRetests",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/FindingRetestPage"
+                  }
+                }
+              }
+            },
+            "default": {
+              "description": "Stable, redacted error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/v1/projects/{projectId}/integrations/notifications": {
+        "get": {
+          "operationId": "getNotificationSettings",
+          "tags": [
+            "P0"
+          ],
+          "summary": "getNotificationSettings",
+          "security": [
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "projectId",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "getNotificationSettings",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/NotificationSettings"
+                  }
+                }
+              }
+            },
+            "default": {
+              "description": "Stable, redacted error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "put": {
+          "operationId": "updateNotificationSettings",
+          "tags": [
+            "P0"
+          ],
+          "summary": "updateNotificationSettings",
+          "security": [
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "projectId",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "updateNotificationSettings",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/NotificationSettings"
+                  }
+                }
+              }
+            },
+            "default": {
+              "description": "Stable, redacted error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              }
+            }
+          },
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationSettingsUpdate"
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/v1/projects/{projectId}/integrations/notifications/test": {
+        "post": {
+          "operationId": "testNotification",
+          "tags": [
+            "P0"
+          ],
+          "summary": "testNotification",
+          "security": [
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "projectId",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "testNotification",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/NotificationTestResult"
+                  }
+                }
+              }
+            },
+            "default": {
+              "description": "Stable, redacted error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
       "/api/v1/runs/{runId}/report": {
         "get": {
           "operationId": "getReport",
@@ -20843,6 +21318,15 @@
                 "non_submitting",
                 "approved_workflows"
               ]
+            },
+            "retestFindingIds": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "maxItems": 10,
+              "minItems": 0
             }
           },
           "required": [
@@ -20971,6 +21455,15 @@
             "previousRunId": {
               "type": "string",
               "format": "uuid"
+            },
+            "retestFindingIds": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "maxItems": 10,
+              "minItems": 0
             },
             "models": {
               "$ref": "#/components/schemas/RoleModels"
@@ -22758,6 +23251,93 @@
           ],
           "additionalProperties": false
         },
+        "FindingRetestRecord": {
+          "type": "object",
+          "properties": {
+            "runId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "runTitle": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "runStatus": {
+              "type": "string",
+              "maxLength": 40
+            },
+            "createdAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "outcome": {
+              "type": "string",
+              "enum": [
+                "pending",
+                "fixed",
+                "recurred",
+                "inconclusive",
+                "not_run"
+              ]
+            },
+            "caseId": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "recurrenceFindingId": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "runId",
+            "runTitle",
+            "runStatus",
+            "createdAt",
+            "outcome",
+            "caseId",
+            "recurrenceFindingId"
+          ],
+          "additionalProperties": false
+        },
+        "FindingRetestPage": {
+          "type": "object",
+          "properties": {
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/FindingRetestRecord"
+              },
+              "maxItems": 50,
+              "minItems": 0
+            }
+          },
+          "required": [
+            "items"
+          ],
+          "additionalProperties": false
+        },
         "InputRequest": {
           "type": "object",
           "properties": {
@@ -23550,6 +24130,119 @@
           ],
           "additionalProperties": false
         },
+        "NotificationSettings": {
+          "type": "object",
+          "properties": {
+            "projectId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "channel": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "wecom",
+                    "dingtalk",
+                    "feishu"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "hasWebhook": {
+              "type": "boolean"
+            },
+            "hasSecret": {
+              "type": "boolean"
+            },
+            "notifyFinished": {
+              "type": "boolean"
+            },
+            "notifyQuestions": {
+              "type": "boolean"
+            },
+            "version": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "projectId",
+            "enabled",
+            "channel",
+            "hasWebhook",
+            "hasSecret",
+            "notifyFinished",
+            "notifyQuestions",
+            "version"
+          ],
+          "additionalProperties": false
+        },
+        "NotificationSettingsUpdate": {
+          "type": "object",
+          "properties": {
+            "expectedVersion": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "channel": {
+              "type": "string",
+              "enum": [
+                "wecom",
+                "dingtalk",
+                "feishu"
+              ]
+            },
+            "webhookUrl": {
+              "type": "string",
+              "format": "uri",
+              "maxLength": 8192,
+              "pattern": "^https?://",
+              "writeOnly": true
+            },
+            "secret": {
+              "type": "string",
+              "maxLength": 200,
+              "writeOnly": true
+            },
+            "notifyFinished": {
+              "type": "boolean"
+            },
+            "notifyQuestions": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "expectedVersion"
+          ],
+          "additionalProperties": false
+        },
+        "NotificationTestResult": {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            },
+            "message": {
+              "type": "string",
+              "maxLength": 500
+            }
+          },
+          "required": [
+            "ok",
+            "message"
+          ],
+          "additionalProperties": false
+        },
         "TriageInput": {
           "type": "object",
           "properties": {
@@ -23560,6 +24253,7 @@
             "disposition": {
               "type": "string",
               "enum": [
+                "open",
                 "accepted",
                 "duplicate",
                 "works_as_intended",
@@ -23594,6 +24288,7 @@
             "disposition": {
               "type": "string",
               "enum": [
+                "open",
                 "accepted",
                 "duplicate",
                 "works_as_intended",
@@ -23634,6 +24329,7 @@
             "disposition": {
               "type": "string",
               "enum": [
+                "open",
                 "accepted",
                 "duplicate",
                 "works_as_intended",
@@ -28304,7 +29000,9 @@
             "runs:create",
             "runs:read",
             "reports:read",
-            "runs:cancel"
+            "runs:cancel",
+            "findings:read",
+            "runs:respond"
           ]
         },
         "ApiKey": {
@@ -29887,6 +30585,15 @@
           "previousRunId": {
             "type": "string",
             "format": "uuid"
+          },
+          "retestFindingIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "maxItems": 10,
+            "minItems": 0
           },
           "models": {
             "$ref": "#/$defs/RoleModels"

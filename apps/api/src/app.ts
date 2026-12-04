@@ -22,6 +22,8 @@ import { registerCandidateVerificationRoutes } from './routes/candidateVerificat
 import { registerLocatorMaintenanceRoutes } from './routes/locatorMaintenance.js';
 import { registerLiveFrameRoutes } from './routes/liveFrame.js';
 import { registerZentaoRoutes } from './routes/zentao.js';
+import { registerRetestRoutes } from './routes/retests.js';
+import { registerNotificationRoutes } from './routes/notifications.js';
 import { validateOriginAndCsrf } from './auth.js';
 
 export function createRouter(): Router {
@@ -45,6 +47,8 @@ export function createRouter(): Router {
   registerLocatorMaintenanceRoutes(router);
   registerLiveFrameRoutes(router);
   registerZentaoRoutes(router);
+  registerRetestRoutes(router);
+  registerNotificationRoutes(router);
   return router;
 }
 

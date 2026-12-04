@@ -12,12 +12,14 @@ import {
   appendEvent,
   audit,
   authorize,
+  runDTO,
   type Actor,
 } from '@localqa/storage';
 import { requireAuth } from '../auth.js';
 import { ApiError } from '../errors.js';
 import type { Router } from '../router.js';
 import type { ApiContext, RequestContext } from '../types.js';
+import { tx } from '../tx.js';
 import {
   ZentaoClient,
   ZentaoError,
@@ -45,33 +47,6 @@ const ATTACHMENT_LIMIT = 5;
 /** Findings checked per sync call, least recently synced first. */
 const SYNC_LIMIT = 200;
 const submitting = new Set<string>();
-
-/**
- * db.actor maps any non-storage error thrown in its callback to
- * SERVICE_UNAVAILABLE. Roll back, then rethrow an ApiError as it was so a
- * "not configured" or "already filed" answer keeps its status and message.
- */
-async function tx<T>(
-  api: ApiContext,
-  actor: Actor,
-  work: (client: Client) => Promise<T>,
-): Promise<T> {
-  let deferred: ApiError | null = null;
-  try {
-    return await api.db.actor(actor, async (client) => {
-      try {
-        return await work(client);
-      } catch (error) {
-        if (!(error instanceof ApiError)) throw error;
-        deferred = error;
-        throw new StorageError('VALIDATION_ERROR');
-      }
-    });
-  } catch (error) {
-    if (deferred) throw deferred;
-    throw error;
-  }
-}
 
 async function readRow(
   client: Client,

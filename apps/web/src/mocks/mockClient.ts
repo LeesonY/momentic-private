@@ -65,6 +65,12 @@ import type {
   ProjectFindingPage,
   ProjectFindingRow,
   ZentaoSettings,
+  NotificationSettings,
+  NotificationSettingsUpdate,
+  NotificationTestResult,
+  FindingRetestRecord,
+  FindingRetestPage,
+  ApiKeyScope,
   ZentaoSettingsUpdate,
   ZentaoCheck,
   ZentaoSyncResult,
@@ -143,6 +149,7 @@ import {
   mockProject,
   MOCK_PROJECT_ID,
   LEGACY_MOCK_PROJECT_ID,
+  MOCK_ADMIN_USER_UUID,
   mockMembers,
   mockEnvironments,
   mockAuthProfiles,
@@ -154,6 +161,8 @@ import {
   mockHistoricalFindings,
   MOCK_ZENTAO_SCREENSHOT_ARTIFACT_ID,
   mockZentaoSettings,
+  mockNotificationSettings,
+  mockFindingRetests,
   mockSteps,
   mockTasks,
   mockArtifacts,
@@ -402,6 +411,69 @@ const MOCK_ZENTAO_SEVERITY: Record<Finding['severity'], number> = {
   info: 4,
 };
 
+const MOCK_NOTIFY_CHANNEL_HOSTS: Record<
+  NonNullable<NotificationSettings['channel']>,
+  readonly string[]
+> = {
+  wecom: ['qyapi.weixin.qq.com'],
+  dingtalk: ['oapi.dingtalk.com'],
+  feishu: ['open.feishu.cn', 'open.larksuite.com'],
+};
+
+const MOCK_ALLOWED_WEBHOOK_HOSTS = [
+  'qyapi.weixin.qq.com',
+  'oapi.dingtalk.com',
+  'open.feishu.cn',
+  'open.larksuite.com',
+] as const;
+
+const MOCK_NOTIFY_CHANNEL_LABEL: Record<
+  NonNullable<NotificationSettings['channel']>,
+  string
+> = {
+  wecom: '企业微信',
+  dingtalk: '钉钉',
+  feishu: '飞书',
+};
+
+function validateMockWebhookUrl(
+  url: string,
+  channel: NotificationSettings['channel'],
+): { host: string; problem: null } | { host: null; problem: string } {
+  if (!url || url.length > 8192) {
+    return { host: null, problem: '机器人地址格式不对。' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return { host: null, problem: '机器人地址格式不对。' };
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    return { host: null, problem: '机器人地址必须是 https 地址。' };
+  }
+  if (channel) {
+    const allowedForChannel = MOCK_NOTIFY_CHANNEL_HOSTS[channel];
+    if (!allowedForChannel.includes(parsed.hostname)) {
+      return {
+        host: null,
+        problem: `这不是${MOCK_NOTIFY_CHANNEL_LABEL[channel]}机器人的地址（应为 ${allowedForChannel.join(' 或 ')}）。`,
+      };
+    }
+    return { host: parsed.hostname, problem: null };
+  }
+  if (
+    !(MOCK_ALLOWED_WEBHOOK_HOSTS as readonly string[]).includes(parsed.hostname)
+  ) {
+    return {
+      host: null,
+      problem:
+        '机器人地址域名不受支持，仅允许 qyapi.weixin.qq.com、oapi.dingtalk.com、open.feishu.cn 或 open.larksuite.com。',
+    };
+  }
+  return { host: parsed.hostname, problem: null };
+}
+
 function stripMockLocalPaths(text: string): string {
   return text
     .replace(
@@ -477,6 +549,19 @@ export class MockApiClient implements ApiClient {
   private zentaoByProject: Record<string, ZentaoSettings> = {
     [MOCK_PROJECT_ID]: { ...mockZentaoSettings },
   };
+  private notificationsByProject: Record<string, NotificationSettings> = {
+    [MOCK_PROJECT_ID]: { ...mockNotificationSettings },
+  };
+  private notificationWebhookHostByProject: Record<string, string | null> = {
+    [MOCK_PROJECT_ID]: 'open.feishu.cn',
+  };
+  private findingRetests: Record<string, FindingRetestRecord[]> =
+    Object.fromEntries(
+      Object.entries(mockFindingRetests).map(([k, v]) => [
+        k,
+        v.map((item) => ({ ...item })),
+      ]),
+    );
   private nextZentaoBugId = 1025;
   private knowledge: Knowledge[] = mockKnowledge.map((item) => ({
     ...item,
@@ -494,7 +579,10 @@ export class MockApiClient implements ApiClient {
       ]),
     );
   private schedules: Schedule[] = [...mockSchedules];
-  private apiKeys: ApiKey[] = [...mockApiKeys];
+  private apiKeys: ApiKey[] = mockApiKeys.map((k) => ({
+    ...k,
+    scope: [...k.scope],
+  }));
   private repairProposals: Record<string, RepairProposal[]> = {};
   private repairCandidates: Record<string, SavedCaseVersion> = {};
   private candidateVerifications: Record<
@@ -1241,17 +1329,31 @@ export class MockApiClient implements ApiClient {
   }
 
   public async createRun(input: CreateRunInput | RunCreate): Promise<Run> {
+    const now = new Date().toISOString();
+    const retestFindingIds =
+      'retestFindingIds' in input && Array.isArray(input.retestFindingIds)
+        ? [...input.retestFindingIds]
+        : undefined;
+    const rawTitle =
+      ('brief' in input && input.brief) ||
+      ('description' in input && input.description) ||
+      null;
     const newRun: Run = {
       id: `run_mock_${Date.now()}`,
       projectId: input.projectId,
-      creatorId: mockCurrentUser.id,
+      creatorId: this.activeUser.id,
       targetUrl: input.targetUrl,
+      ...(rawTitle ? { title: rawTitle.slice(0, 120) } : {}),
       status: 'running',
       phase: 'execute',
       completion: 'none',
       terminationReason: null,
       contextVersion: 1,
-      effectiveConfig: defaultRunConfig,
+      effectiveConfig: {
+        ...defaultRunConfig,
+        ...(input.taskIntent ? { taskIntent: input.taskIntent } : {}),
+        ...(retestFindingIds ? { retestFindingIds } : {}),
+      },
       budgetUsed: {
         activeSeconds: 0,
         actions: 0,
@@ -1259,8 +1361,8 @@ export class MockApiClient implements ApiClient {
         reproductions: 0,
         totalTokens: 0,
       },
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt: now,
+      updatedAt: now,
       version: 1,
     };
     this.runs.unshift(newRun);
@@ -1517,35 +1619,52 @@ export class MockApiClient implements ApiClient {
   }
 
   public async listProjectFindings(
-    _projectId: string,
+    projectId: string,
     query?: ListProjectFindingsQuery,
   ): Promise<ProjectFindingPage> {
+    const resolvedId = this.requireMockProjectId(projectId);
     const state = (finding: Finding): ProjectFindingRow['reviewState'] =>
       finding.triageDisposition === 'accepted'
         ? 'open'
         : finding.triageDisposition === 'closed'
           ? 'fixed'
           : finding.triageDisposition === 'works_as_intended' ||
-              finding.triageDisposition === 'cannot_reproduce'
+              finding.triageDisposition === 'cannot_reproduce' ||
+              finding.triageDisposition === 'duplicate'
             ? 'dismissed'
             : 'needs_review';
-    const now = new Date().toISOString();
-    const rows: ProjectFindingRow[] = this.findings
-      .filter(
-        (finding) =>
-          finding.triageDisposition !== 'duplicate' &&
-          !finding.duplicateOf &&
-          !finding.knownFindingId,
-      )
-      .map((finding) => ({
-        finding,
-        reviewState: state(finding),
-        occurrences: 1,
-        firstSeenAt: now,
-        lastSeenAt: now,
-        lastSeenRunId: finding.runId,
-        lastSeenRunTitle: null,
-      }));
+    const fallbackSeenAt = '2026-10-01T09:00:00.000Z';
+    const allProjectFindings = [...this.findings, ...this.historicalFindings];
+    const rows: ProjectFindingRow[] = allProjectFindings
+      .filter((finding) => {
+        if (finding.duplicateOf || finding.knownFindingId) return false;
+        const run = this.runs.find((r) => r.id === finding.runId);
+        const ownerProjectId = run?.projectId ?? MOCK_PROJECT_ID;
+        return matchesProjectId(ownerProjectId, resolvedId);
+      })
+      .map((finding) => {
+        const run = this.runs.find((r) => r.id === finding.runId);
+        const seenAt = run?.updatedAt ?? run?.createdAt ?? fallbackSeenAt;
+        const runTitle =
+          run?.title ??
+          (finding.runId === 'run_mock_000_previous'
+            ? '历史回归基线会话'
+            : null);
+        return {
+          finding: {
+            ...finding,
+            externalIssue: finding.externalIssue
+              ? { ...finding.externalIssue }
+              : finding.externalIssue,
+          },
+          reviewState: state(finding),
+          occurrences: 1,
+          firstSeenAt: seenAt,
+          lastSeenAt: seenAt,
+          lastSeenRunId: finding.runId,
+          lastSeenRunTitle: runTitle,
+        };
+      });
     const counts = { needs_review: 0, open: 0, fixed: 0, dismissed: 0 };
     for (const row of rows) counts[row.reviewState] += 1;
     const wanted = query?.state ?? 'all';
@@ -1556,6 +1675,281 @@ export class MockApiClient implements ApiClient {
       query,
     );
     return { ...page, counts };
+  }
+
+  public async retestFinding(findingId: string): Promise<Run> {
+    const finding = await this.getFinding(findingId);
+    const sourceRun =
+      this.runs.find((r) => r.id === finding.runId) ?? this.runs[0];
+    const projectId =
+      this.resolveMockProjectId(sourceRun?.projectId ?? MOCK_PROJECT_ID) ??
+      MOCK_PROJECT_ID;
+    if (!this.canTriageProject(projectId)) {
+      throw Object.assign(new Error('当前账号无权发起问题复测'), {
+        status: 403,
+        code: 'FORBIDDEN',
+      });
+    }
+    const now = new Date().toISOString();
+    const runTitle = `复测：${finding.title.slice(0, 80)}`;
+    const baseConfig = sourceRun?.effectiveConfig ?? defaultRunConfig;
+    const newRun: Run = {
+      id: generateMockUuid(),
+      projectId,
+      creatorId: this.activeUser.id,
+      targetUrl: sourceRun?.targetUrl ?? 'http://localhost:8080/',
+      title: runTitle,
+      executionMode: 'smoke',
+      status: 'running',
+      phase: 'execute',
+      completion: 'none',
+      terminationReason: null,
+      contextVersion: 1,
+      effectiveConfig: {
+        ...baseConfig,
+        taskIntent: 'reproduce',
+        budget: {
+          ...baseConfig.budget,
+          maxCases: 3,
+          maxPages: 2,
+          maxActiveSeconds: 1800,
+          concurrency: 2,
+        },
+        retestFindingIds: [findingId],
+      },
+      budgetUsed: {
+        activeSeconds: 0,
+        actions: 0,
+        modelCalls: 0,
+        reproductions: 0,
+        totalTokens: 0,
+      },
+      createdAt: now,
+      updatedAt: now,
+      version: 1,
+    };
+    this.runs.unshift(newRun);
+
+    const record: FindingRetestRecord = {
+      runId: newRun.id,
+      runTitle,
+      runStatus: newRun.status,
+      createdAt: now,
+      outcome: 'pending',
+      caseId: null,
+      recurrenceFindingId: null,
+    };
+    const existing = this.findingRetests[findingId] ?? [];
+    this.findingRetests[findingId] = [record, ...existing];
+
+    return { ...newRun };
+  }
+
+  public async listFindingRetests(
+    findingId: string,
+  ): Promise<FindingRetestPage> {
+    await this.getFinding(findingId);
+    const records = (this.findingRetests[findingId] ?? [])
+      .map((item): FindingRetestRecord => {
+        const linkedRun = this.runs.find((r) => r.id === item.runId);
+        return {
+          ...item,
+          runTitle: linkedRun?.title ?? item.runTitle ?? null,
+          runStatus: linkedRun?.status ?? item.runStatus,
+        };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, 50);
+    return parseContract('FindingRetestPage', { items: records });
+  }
+
+  public async getNotificationSettings(
+    projectId: string,
+  ): Promise<NotificationSettings> {
+    const resolvedId = this.requireMockProjectId(projectId);
+    const current = this.notificationsByProject[resolvedId] ?? {
+      projectId: resolvedId,
+      enabled: false,
+      channel: null,
+      hasWebhook: false,
+      hasSecret: false,
+      notifyFinished: true,
+      notifyQuestions: true,
+      version: 0,
+    };
+    const cloned: NotificationSettings = { ...current, projectId: resolvedId };
+    return UUID_REGEX.test(resolvedId)
+      ? parseContract('NotificationSettings', cloned)
+      : cloned;
+  }
+
+  public async updateNotificationSettings(
+    projectId: string,
+    input: NotificationSettingsUpdate,
+  ): Promise<NotificationSettings> {
+    const resolvedId = this.requireMockProjectId(projectId);
+    if (!this.canManageProjectConfig(resolvedId)) {
+      throw Object.assign(new Error('仅项目所有者可修改会话提醒配置'), {
+        status: 403,
+        code: 'FORBIDDEN',
+      });
+    }
+    if (!input || typeof input !== 'object') {
+      throw Object.assign(new Error('会话提醒参数格式无效。'), {
+        status: 422,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    const allowedKeys = new Set([
+      'expectedVersion',
+      'enabled',
+      'channel',
+      'webhookUrl',
+      'secret',
+      'notifyFinished',
+      'notifyQuestions',
+    ]);
+    for (const key of Object.keys(input)) {
+      if (!allowedKeys.has(key)) {
+        throw Object.assign(new Error(`未知的会话提醒配置字段：${key}`), {
+          status: 422,
+          code: 'VALIDATION_ERROR',
+        });
+      }
+    }
+    if (
+      typeof input.expectedVersion !== 'number' ||
+      !Number.isInteger(input.expectedVersion) ||
+      input.expectedVersion < 0
+    ) {
+      throw Object.assign(new Error('expectedVersion 无效'), {
+        status: 422,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    const current = await this.getNotificationSettings(resolvedId);
+    if (input.expectedVersion !== current.version) {
+      throw Object.assign(
+        new Error('会话提醒配置已被修改，请刷新页面后重试。'),
+        {
+          status: 409,
+          code: 'VERSION_CONFLICT',
+        },
+      );
+    }
+
+    if (
+      input.channel !== undefined &&
+      !['wecom', 'dingtalk', 'feishu'].includes(input.channel)
+    ) {
+      throw Object.assign(new Error('不支持的通知渠道。'), {
+        status: 422,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    if (
+      input.secret !== undefined &&
+      (typeof input.secret !== 'string' || input.secret.length > 200)
+    ) {
+      throw Object.assign(new Error('加签密钥长度不能超过 200 个字符。'), {
+        status: 422,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const nextChannel =
+      input.channel !== undefined ? input.channel : current.channel;
+    let nextHasWebhook = current.hasWebhook;
+    let nextWebhookHost =
+      this.notificationWebhookHostByProject[resolvedId] ?? null;
+
+    if (input.webhookUrl !== undefined) {
+      if (typeof input.webhookUrl !== 'string') {
+        throw Object.assign(new Error('机器人地址格式不对。'), {
+          status: 422,
+          code: 'VALIDATION_ERROR',
+        });
+      }
+      const trimmedUrl = input.webhookUrl.trim();
+      const check = validateMockWebhookUrl(trimmedUrl, nextChannel);
+      if (check.problem) {
+        throw Object.assign(new Error(check.problem), {
+          status: 422,
+          code: 'VALIDATION_ERROR',
+        });
+      }
+      nextHasWebhook = true;
+      nextWebhookHost = check.host;
+    }
+
+    const nextHasSecret =
+      input.secret === undefined
+        ? current.hasSecret
+        : input.secret.trim().length > 0;
+    const nextEnabled = input.enabled ?? current.enabled;
+
+    if (nextEnabled && (!nextChannel || !nextHasWebhook)) {
+      throw Object.assign(new Error('启用提醒需要选择渠道并填写机器人地址。'), {
+        status: 422,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    if (
+      nextEnabled &&
+      nextChannel &&
+      nextWebhookHost &&
+      !MOCK_NOTIFY_CHANNEL_HOSTS[nextChannel].includes(nextWebhookHost)
+    ) {
+      throw Object.assign(
+        new Error(
+          `这不是${MOCK_NOTIFY_CHANNEL_LABEL[nextChannel]}机器人的地址（应为 ${MOCK_NOTIFY_CHANNEL_HOSTS[nextChannel].join(' 或 ')}）。`,
+        ),
+        {
+          status: 422,
+          code: 'VALIDATION_ERROR',
+        },
+      );
+    }
+
+    const updated: NotificationSettings = {
+      projectId: resolvedId,
+      enabled: nextEnabled,
+      channel: nextChannel,
+      hasWebhook: nextHasWebhook,
+      hasSecret: nextHasSecret,
+      notifyFinished: input.notifyFinished ?? current.notifyFinished,
+      notifyQuestions: input.notifyQuestions ?? current.notifyQuestions,
+      version: current.version + 1,
+    };
+    const validated = UUID_REGEX.test(resolvedId)
+      ? parseContract('NotificationSettings', updated)
+      : updated;
+    this.notificationsByProject[resolvedId] = validated;
+    this.notificationWebhookHostByProject[resolvedId] = nextWebhookHost;
+    return { ...validated };
+  }
+
+  public async testNotification(
+    projectId: string,
+  ): Promise<NotificationTestResult> {
+    const resolvedId = this.requireMockProjectId(projectId);
+    if (!this.canTriageProject(resolvedId)) {
+      throw Object.assign(new Error('当前账号无权发送测试消息'), {
+        status: 403,
+        code: 'FORBIDDEN',
+      });
+    }
+    const settings = await this.getNotificationSettings(resolvedId);
+    if (!settings.channel || !settings.hasWebhook) {
+      return parseContract('NotificationTestResult', {
+        ok: false,
+        message: '还没有选择渠道或填写机器人地址。',
+      });
+    }
+    return parseContract('NotificationTestResult', {
+      ok: true,
+      message: `已发送到${MOCK_NOTIFY_CHANNEL_LABEL[settings.channel]}群（离线演示）。`,
+    });
   }
 
   public async getZentaoSettings(projectId: string): Promise<ZentaoSettings> {
@@ -1975,54 +2369,97 @@ export class MockApiClient implements ApiClient {
     findingId: string,
     dispositionOrInput:
       | TriageInput
-      | 'accepted'
-      | 'duplicate'
-      | 'works_as_intended'
-      | 'cannot_reproduce'
-      | 'closed',
+      | (Omit<TriageInput, 'disposition'> & {
+          disposition: Finding['triageDisposition'];
+        })
+      | Finding['triageDisposition'],
     reason?: string,
     expectedVersion?: number,
   ): Promise<TriagePreview> {
-    const payload: TriageInput =
+    const existing =
+      this.findings.find((f) => f.id === findingId) ??
+      this.historicalFindings.find((f) => f.id === findingId);
+    const payload =
       typeof dispositionOrInput === 'object'
         ? dispositionOrInput
         : {
             disposition: dispositionOrInput,
             reason: reason ?? mockTriagePreview.reason,
             expectedVersion:
-              expectedVersion ?? mockTriagePreview.expectedVersion,
+              expectedVersion ??
+              existing?.version ??
+              mockTriagePreview.expectedVersion,
           };
+    if (existing && payload.expectedVersion !== existing.version) {
+      throw Object.assign(new Error('问题版本已更新，请刷新后重试。'), {
+        status: 409,
+        code: 'VERSION_CONFLICT',
+      });
+    }
     return {
       ...mockTriagePreview,
       findingId,
-      disposition: payload.disposition,
+      disposition: payload.disposition as TriagePreview['disposition'],
       reason: payload.reason,
       expectedVersion: payload.expectedVersion,
+      confirmationToken: `tok_confirm_triage_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
       expiresAt: new Date(Date.now() + 300000).toISOString(),
     };
   }
 
   public async commitTriage(
     findingId: string,
-    input: TriageCommit,
+    input:
+      | TriageCommit
+      | (Omit<TriageCommit, 'disposition'> & {
+          disposition: Finding['triageDisposition'];
+        }),
   ): Promise<Finding> {
     const nextStatus: Finding['status'] =
       input.disposition === 'accepted'
         ? 'confirmed'
         : input.disposition === 'duplicate'
           ? 'blocked'
-          : 'unconfirmed';
+          : input.disposition === 'open'
+            ? 'suspected'
+            : 'unconfirmed';
 
     const idx = this.findings.findIndex((f) => f.id === findingId);
+    const histIdx =
+      idx === -1
+        ? this.historicalFindings.findIndex((f) => f.id === findingId)
+        : -1;
     let updatedFinding: Finding;
     if (idx !== -1) {
+      const current = this.findings[idx]!;
+      if (current.version !== input.expectedVersion) {
+        throw Object.assign(new Error('问题版本已更新，请刷新后重试。'), {
+          status: 409,
+          code: 'VERSION_CONFLICT',
+        });
+      }
       updatedFinding = {
-        ...this.findings[idx]!,
+        ...current,
         status: nextStatus,
         triageDisposition: input.disposition,
-        version: this.findings[idx]!.version + 1,
+        version: current.version + 1,
       };
       this.findings[idx] = updatedFinding;
+    } else if (histIdx !== -1) {
+      const current = this.historicalFindings[histIdx]!;
+      if (current.version !== input.expectedVersion) {
+        throw Object.assign(new Error('问题版本已更新，请刷新后重试。'), {
+          status: 409,
+          code: 'VERSION_CONFLICT',
+        });
+      }
+      updatedFinding = {
+        ...current,
+        status: nextStatus,
+        triageDisposition: input.disposition,
+        version: current.version + 1,
+      };
+      this.historicalFindings[histIdx] = updatedFinding;
     } else {
       updatedFinding = {
         ...this.findings[0]!,
@@ -2613,12 +3050,13 @@ export class MockApiClient implements ApiClient {
   // 64. listApiKeys
   public async listApiKeys(
     projectId: string,
-    _query?: PaginationQuery,
+    query?: PaginationQuery,
   ): Promise<ApiKeyPage> {
-    const items = this.apiKeys.filter((k) =>
-      matchesProjectId(k.projectId, projectId),
-    );
-    return { items, nextCursor: null };
+    const resolvedId = this.requireMockProjectId(projectId);
+    const items = this.apiKeys
+      .filter((k) => matchesProjectId(k.projectId, resolvedId))
+      .map((k) => ({ ...k, scope: [...k.scope] as ApiKey['scope'] }));
+    return paginateMock(items, query);
   }
 
   // 65. createApiKey
@@ -2626,33 +3064,114 @@ export class MockApiClient implements ApiClient {
     projectId: string,
     input: ApiKeyCreate,
   ): Promise<ApiKeyCreated> {
-    const targetProject =
-      this.projects.find((p) => matchesProjectId(p.id, projectId)) ||
-      (matchesProjectId(MOCK_PROJECT_ID, projectId) ? this.projects[0] : null);
-    const effectiveProjectId = targetProject ? targetProject.id : projectId;
+    const resolvedId = this.requireMockProjectId(projectId);
+    const targetProject = this.projects.find((p) => p.id === resolvedId);
+    if (targetProject?.status === 'archived') {
+      throw Object.assign(new Error('项目已归档，无法创建新的 API 密钥。'), {
+        status: 409,
+        code: 'CONFIG_IN_USE',
+      });
+    }
+    if (!this.canTriageProject(resolvedId)) {
+      throw Object.assign(new Error('当前账号无权创建 API 密钥'), {
+        status: 403,
+        code: 'FORBIDDEN',
+      });
+    }
+    const check = validateContract('ApiKeyCreate', input);
+    if (!check.success) {
+      throw Object.assign(
+        new Error('API 密钥名称或权限范围格式无效，请至少勾选一项范围。'),
+        {
+          status: 422,
+          code: 'VALIDATION_ERROR',
+        },
+      );
+    }
+    const trimmedName = input.name.trim();
+    if (!trimmedName) {
+      throw Object.assign(new Error('密钥名称不能为空。'), {
+        status: 422,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    if (
+      input.expiresAt !== undefined &&
+      input.expiresAt !== null &&
+      (Number.isNaN(Date.parse(input.expiresAt)) ||
+        Date.parse(input.expiresAt) <= Date.now())
+    ) {
+      throw Object.assign(new Error('过期时间必须晚于当前时间。'), {
+        status: 422,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    const dedupedScope = [...new Set(input.scope)] as [
+      ApiKeyScope,
+      ...ApiKeyScope[],
+    ];
     const key: ApiKey = {
-      id: `key_mock_${Date.now()}`,
-      projectId: effectiveProjectId,
-      name: input.name,
-      scope: input.scope,
-      createdBy: mockCurrentUser.id,
+      id: generateMockUuid(),
+      projectId: resolvedId,
+      name: trimmedName,
+      scope: dedupedScope,
+      createdBy:
+        resolveMockUserUuid(this.activeUser.id) ?? MOCK_ADMIN_USER_UUID,
       createdAt: new Date().toISOString(),
-      expiresAt: null,
+      expiresAt: input.expiresAt ?? null,
       revokedAt: null,
     };
-    this.apiKeys.unshift(key);
-    return {
-      key,
-      token: `lqa_mock_sec_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
+    const validatedKey = UUID_REGEX.test(resolvedId)
+      ? parseContract('ApiKey', key)
+      : key;
+    this.apiKeys.unshift({
+      ...validatedKey,
+      scope: [...validatedKey.scope] as ApiKey['scope'],
+    });
+    const token = `lqa_mock_${generateMockUuid().replace(/-/g, '')}${generateMockUuid().replace(/-/g, '').slice(0, 12)}`;
+    const created: ApiKeyCreated = {
+      key: {
+        ...validatedKey,
+        scope: [...validatedKey.scope] as ApiKey['scope'],
+      },
+      token,
     };
+    return UUID_REGEX.test(resolvedId)
+      ? parseContract('ApiKeyCreated', created)
+      : created;
   }
 
   // 66. revokeApiKey
   public async revokeApiKey(keyId: string): Promise<ApiKey> {
-    const k = this.apiKeys.find((x) => x.id === keyId);
-    if (!k) throw new Error(`API Key 不存在: ${keyId}`);
-    k.revokedAt = new Date().toISOString();
-    return k;
+    const idx = this.apiKeys.findIndex((x) => x.id === keyId);
+    if (idx === -1) {
+      throw Object.assign(new Error(`API 密钥不存在: ${keyId}`), {
+        status: 404,
+        code: 'NOT_FOUND',
+      });
+    }
+    const existing = this.apiKeys[idx]!;
+    const role = this.resolveActorKnowledgeRole(existing.projectId);
+    const actorUuid = resolveMockUserUuid(this.activeUser.id);
+    const isCreator =
+      isSameId(actorUuid, existing.createdBy) ||
+      isSameId(this.activeUser.id, existing.createdBy);
+    if (role !== 'admin' && role !== 'owner' && !isCreator) {
+      throw Object.assign(new Error('当前账号无权吊销该 API 密钥'), {
+        status: 403,
+        code: 'FORBIDDEN',
+      });
+    }
+    const updated: ApiKey = {
+      ...existing,
+      scope: [...existing.scope] as ApiKey['scope'],
+      revokedAt: existing.revokedAt ?? new Date().toISOString(),
+    };
+    this.apiKeys[idx] = updated;
+    return {
+      ...updated,
+      scope: [...updated.scope] as ApiKey['scope'],
+    };
   }
 
   // 67. getCacheStats

@@ -5,6 +5,7 @@ import { AppIcon, type AppIconName } from '../ui/AppIcon.tsx';
 import { ThemeToggle } from '../ui/ThemeToggle.tsx';
 import { CreateProjectDialog } from './CreateProjectDialog.tsx';
 import { RecentRuns } from './RecentRuns.tsx';
+import { SessionNotificationWatcher } from './SessionNotificationWatcher.tsx';
 
 type NavItem = {
   key: AppRoute;
@@ -288,6 +289,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({
         )}
         <main className="lqa-main">{children}</main>
       </div>
+
+      <SessionNotificationWatcher />
 
       {creatingProject && (
         <CreateProjectDialog onClose={() => setCreatingProject(false)} />

@@ -162,6 +162,21 @@ export async function startTrustedSmokeRun(
     },
   );
 
+  // Findings to re-check must be visible problems of this project, reported
+  // by other runs. They are frozen on the run for the planner.
+  const retestFindingIds = [...new Set(input.retestFindingIds ?? [])];
+  if (retestFindingIds.length)
+    await ctx.api.db.actor(ctx.actor!, async (client) => {
+      const found = (
+        await client.query<{ id: string }>(
+          'SELECT id FROM findings WHERE project_id=$1 AND id = ANY($2::uuid[])',
+          [projectId, retestFindingIds],
+        )
+      ).rows.length;
+      if (found !== retestFindingIds.length)
+        throw new StorageError('VALIDATION_ERROR', '要复测的问题不存在或不属于这个项目');
+    });
+
   // A Mo-style session: each agent signs in itself and the manager re-reviews
   // many rounds, so sessions start from the wider session defaults. Callers may
   // still override any limit explicitly; regression runs keep DEFAULT_LIMITS.
@@ -198,6 +213,7 @@ export async function startTrustedSmokeRun(
     models: modelBindings,
     knowledgeVersionIds,
     budget,
+    ...(retestFindingIds.length ? { retestFindingIds } : {}),
   });
 
   const run = await ctx.api.coordinator.start(
