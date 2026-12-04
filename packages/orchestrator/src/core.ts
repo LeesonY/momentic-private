@@ -112,7 +112,13 @@ const TRANSIENT_PLAN_FAILURES = new Set([
   'RATE_LIMITED',
 ]);
 /** Planner attempts per session round, the first included. */
-export const PLAN_ATTEMPT_LIMIT = 3;
+export const PLAN_ATTEMPT_LIMIT = 4;
+/**
+ * Seconds before planning attempt 2, 3, 4. A provider that answers 503 for a
+ * minute failed all three immediate retries within seconds; spaced out, the
+ * round rides out about four minutes of outage.
+ */
+export const PLAN_RETRY_DELAYS_SECONDS = [20, 60, 180] as const;
 export interface JobRow {
   id: string;
   project_id: string;
@@ -4306,7 +4312,7 @@ export class Coordinator {
             )
           ).rows[0]?.n ?? 1;
         if (tries < PLAN_ATTEMPT_LIMIT) {
-          await this.enqueue(
+          const retryId = await this.enqueue(
             client,
             current,
             'coordinator',
@@ -4315,6 +4321,15 @@ export class Coordinator {
             null,
             tries + 1,
             { sessionRound: round },
+          );
+          const delay =
+            PLAN_RETRY_DELAYS_SECONDS[
+              Math.min(tries, PLAN_RETRY_DELAYS_SECONDS.length) - 1
+            ] ?? 0;
+          await client.query(
+            `UPDATE jobs SET available_at=clock_timestamp() + make_interval(secs => $3)
+             WHERE project_id=$1 AND id=$2 AND status='queued'`,
+            [current.projectId, retryId, delay],
           );
           return;
         }
