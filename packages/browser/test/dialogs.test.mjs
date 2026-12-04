@@ -105,6 +105,25 @@ test('a prompt accepted without text keeps its default value', async () => {
   assert.deepEqual(prompt.answered, { accept: true, text: '未命名' });
 });
 
+test('an accept refused by policy dismisses and says why', async () => {
+  const { recorder, page } = recorderWithPage();
+  recorder.answerDialogsWith(page, {
+    accept: false,
+    refusal: '只读会话或不在写入范围内，确认框和输入框一律点取消',
+  });
+  const confirm = fakeDialog('confirm', '确定删除？');
+  const alert = fakeDialog('alert', '已提交');
+  page.emit('dialog', confirm);
+  page.emit('dialog', alert);
+  await settle();
+  assert.deepEqual(confirm.answered, { accept: false });
+  assert.deepEqual(alert.answered, { accept: true, text: undefined });
+  assert.equal(
+    recorder.takeDialogs(page)[0].reason,
+    '只读会话或不在写入范围内，确认框和输入框一律点取消',
+  );
+});
+
 test('an explicit dismiss is recorded as asked', async () => {
   const { recorder, page } = recorderWithPage();
   recorder.answerDialogsWith(page, { accept: false });

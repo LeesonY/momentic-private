@@ -380,8 +380,9 @@ export class ToolExecutor {
     }
 
     // How a native confirm/prompt this action opens is answered. Confirming
-    // one is a submission, so it is refused outside an approved write scope;
-    // without an answer the recorder dismisses it (an alert is acknowledged).
+    // one is a submission, so outside an approved write scope it is always
+    // dismissed; without an answer the recorder dismisses it too (an alert
+    // is acknowledged either way).
     const dialogArgs =
       toolCall.name === 'click' || toolCall.name === 'press'
         ? (toolCall.args as {
@@ -394,28 +395,20 @@ export class ToolExecutor {
       dialogArgs?.onDialog !== undefined
         ? (getTargetPage(ctx, dialogArgs.target?.pageId) ?? ctx.page)
         : null;
-    if (
+    // The action itself still runs (its own checks apply): a model cannot
+    // know beforehand whether a button opens an alert or a confirm.
+    const refuseAccept =
       dialogArgs?.onDialog === 'accept' &&
-      dialogPage &&
-      ctx.policy.restrictsActivation(dialogPage.url())
-    ) {
-      return this.finalizeResult(
-        {
-          requestId,
-          actionId,
-          status: 'denied',
-          // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
-          data: ctx.currentSnapshot as unknown as JsonValue,
-          reasonCode: STABLE_REASON_CODES.POLICY_DENIED,
-          evidenceRefs: [],
-        },
-        toolCall,
-        ctx.currentSnapshot,
-      );
-    }
+      dialogPage !== null &&
+      ctx.policy.restrictsActivation(dialogPage.url());
     if (dialogPage && dialogArgs)
       ctx.recorder.answerDialogsWith(dialogPage, {
-        accept: dialogArgs.onDialog === 'accept',
+        accept: dialogArgs.onDialog === 'accept' && !refuseAccept,
+        ...(refuseAccept
+          ? {
+              refusal: '只读会话或不在写入范围内，确认框和输入框一律点取消',
+            }
+          : {}),
         ...(dialogArgs.promptText !== undefined
           ? { promptText: dialogArgs.promptText }
           : {}),

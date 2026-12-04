@@ -155,13 +155,6 @@ export function evaluateTargetGrant(
       outOfScopeMutation = true;
     }
   }
-  // Confirming a native dialog is a submission, whatever the button says.
-  if (
-    outsideWriteScope &&
-    (call.name === 'click' || call.name === 'press') &&
-    call.args.onDialog === 'accept'
-  )
-    outOfScopeMutation = true;
   if (hiddenInput)
     return {
       denial: 'HIDDEN_INPUT_FORBIDDEN',

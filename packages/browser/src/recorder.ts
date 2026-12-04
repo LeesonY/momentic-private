@@ -24,6 +24,8 @@ export function isValidUuid(id: unknown): id is string {
 export interface DialogAnswer {
   accept: boolean;
   promptText?: string;
+  /** Why an asked-for accept was not honored (read-only, out of scope). */
+  refusal?: string;
 }
 
 /** A native dialog the page opened, and what was done with it. */
@@ -252,9 +254,11 @@ export class SessionRecorder {
           ? '离开页面的确认，按继续离开处理'
           : accept
             ? '按这一步的要求点了确定'
-            : answer
-              ? '按这一步的要求点了取消'
-              : '这一步没有要求确认，默认点了取消';
+            : answer?.refusal
+              ? answer.refusal
+              : answer
+                ? '按这一步的要求点了取消'
+                : '这一步没有要求确认，默认点了取消';
     let message = '';
     try {
       message = this.privateAuthentication

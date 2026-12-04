@@ -263,7 +263,7 @@ test('approved_workflows within writeScope accepts confirm and supplies promptTe
   });
 });
 
-test('non_submitting click with onDialog=accept is denied with POLICY_DENIED without clicking the button', async () => {
+test('non_submitting click with onDialog=accept still clicks but dismisses the confirm', async () => {
   const manager = new BrowserManager();
   const session = await manager.createSession({
     ...identity(),
@@ -279,7 +279,7 @@ test('non_submitting click with onDialog=accept is denied with POLICY_DENIED wit
       document.getElementById('guarded-btn').addEventListener('click', () => {
         window.clicked += 1;
         document.getElementById('dom-state').textContent = '按钮已被点击';
-        window.confirm('确定继续吗？');
+        window.confirmed = window.confirm('确定继续吗？');
       });
     </script></body></html>`);
 
@@ -296,13 +296,19 @@ test('non_submitting click with onDialog=accept is denied with POLICY_DENIED wit
         onDialog: 'accept',
       },
     });
-    assert.equal(result.status, 'denied');
-    assert.equal(result.reasonCode, 'POLICY_DENIED');
-    assert.equal(await page.evaluate(() => window.clicked), 0);
-    assert.equal(await page.textContent('#dom-state'), '初始未点击');
-
-    const after = await session.getSnapshot({ forceFresh: true });
-    assert.equal(after.dialogs, undefined);
+    assert.equal(result.status, 'succeeded');
+    assert.equal(await page.evaluate(() => window.clicked), 1);
+    assert.equal(await page.evaluate(() => window.confirmed), false);
+    assert.deepEqual(
+      result.data.dialogs?.map((d) => [d.type, d.outcome, d.reason]),
+      [
+        [
+          'confirm',
+          'dismissed',
+          '只读会话或不在写入范围内，确认框和输入框一律点取消',
+        ],
+      ],
+    );
   } finally {
     await session.close();
     await manager.close();

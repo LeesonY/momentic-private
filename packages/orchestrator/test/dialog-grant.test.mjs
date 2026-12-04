@@ -61,18 +61,18 @@ const grant = (call, actionPolicy = 'non_submitting', writeScope = []) =>
     writeScope,
   });
 
-test('accepting a dialog outside the write scope is an out-of-scope mutation', () => {
+test('asking to accept a dialog never changes the grant (the browser dismisses it outside scope)', () => {
   const click = (onDialog) => ({
     name: 'click',
     args: { target: target('expand'), ...(onDialog ? { onDialog } : {}) },
   });
   assert.equal(grant(click()).denial, null);
   assert.equal(grant(click('dismiss')).denial, null);
-  assert.equal(grant(click('accept')).denial, 'OUT_OF_SCOPE_MUTATION');
+  assert.equal(grant(click('accept')).denial, null);
   assert.equal(
     grant(click('accept'), 'approved_workflows', ['https://fixture.test/other'])
       .denial,
-    'OUT_OF_SCOPE_MUTATION',
+    null,
   );
   assert.equal(
     grant(click('accept'), 'approved_workflows', [
@@ -84,7 +84,35 @@ test('accepting a dialog outside the write scope is an out-of-scope mutation', (
     name: 'press',
     args: { target: target('expand'), key: 'Enter', onDialog: 'accept' },
   };
-  assert.equal(grant(press).denial, 'OUT_OF_SCOPE_MUTATION');
+  assert.equal(grant(press).denial, null);
+  // The button's own rule still applies.
+  const del = parseContract('BrowserSnapshot', {
+    ...snapshot,
+    snapshotId: randomUUID(),
+    nodes: [node({ nodeId: 'del', name: '删除记录', text: '删除记录' })],
+  });
+  assert.equal(
+    evaluateTargetGrant({
+      target: { ...target('del'), snapshotId: del.snapshotId },
+      owned: del,
+      latestResultHash: hashPayload({
+        status: 'succeeded',
+        snapshot: del,
+        evidence: [],
+      }),
+      call: {
+        name: 'click',
+        args: {
+          target: { ...target('del'), snapshotId: del.snapshotId },
+          onDialog: 'accept',
+        },
+      },
+      signedOutCase: false,
+      actionPolicy: 'non_submitting',
+      writeScope: [],
+    }).denial,
+    'OUT_OF_SCOPE_MUTATION',
+  );
 });
 
 test('hovering a password box types nothing, so it is granted', () => {
