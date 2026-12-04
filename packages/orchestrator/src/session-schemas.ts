@@ -36,6 +36,53 @@ export function sessionOutputSchema(
   return { ...(definition(name) as Record<string, unknown>), $defs: selected };
 }
 
+/** Controls a case can act on; the planner must see these first. */
+const ACTIONABLE_ROLES = new Set([
+  'button',
+  'link',
+  'textbox',
+  'searchbox',
+  'password',
+  'combobox',
+  'listbox',
+  'option',
+  'checkbox',
+  'radio',
+  'switch',
+  'menuitem',
+  'tab',
+  'spinbutton',
+  'slider',
+  'textarea',
+  'select',
+]);
+
+/**
+ * The nodes of a page worth planning against, in page order: controls first,
+ * then nodes with visible text; wrappers with no text are dropped. Only the
+ * first nodes in page order used to be kept, so a page whose header and
+ * layout came first hid every button from the planner.
+ */
+export function planningNodes<
+  T extends { role: string; name: string; text: string },
+>(nodes: readonly T[], limit: number): T[] {
+  const rank = (node: T) =>
+    ACTIONABLE_ROLES.has(node.role)
+      ? 0
+      : (node.text || node.name).trim()
+        ? 1
+        : 2;
+  const keep = new Set(
+    nodes
+      .map((node, index) => ({ node, index, rank: rank(node) }))
+      .filter((entry) => entry.rank < 2)
+      .sort((a, b) => a.rank - b.rank || a.index - b.index)
+      .slice(0, limit)
+      .map((entry) => entry.index),
+  );
+  return nodes.filter((_, index) => keep.has(index));
+}
+
 /** Safe, schema-path-only account of why the previous round was rejected. */
 function rejectedPlanNotice(
   context: SessionContext,
@@ -187,6 +234,14 @@ export function sessionModelContext(
     expected: t.finding.expected.slice(0, compact ? 80 : 200),
     ...(compact ? {} : { actual: t.finding.actual.slice(0, 160) }),
   });
+  const observationsFor = (nodes: number, pages: number) =>
+    context.observations.slice(0, pages).map((observation) => ({
+      ...observation,
+      nodes: planningNodes(observation.nodes, nodes).map((node) => ({
+        ...node,
+        text: node.text.slice(0, 100),
+      })),
+    }));
   const result: Record<string, unknown> = {
     session: {
       ...context.session,
@@ -222,12 +277,7 @@ export function sessionModelContext(
       ...source,
       text: source.text.slice(0, source.kind === 'user_spec' ? 2400 : 1000),
     })),
-    observations: context.observations.slice(0, 4).map((observation) => ({
-      ...observation,
-      nodes: observation.nodes
-        .slice(0, 12)
-        .map((node) => ({ ...node, text: node.text.slice(0, 100) })),
-    })),
+    observations: observationsFor(40, 4),
     cases: context.cases.map((c) => caseContext(c)),
     findings: findings.map((f) => findingContext(f)),
     ...(known.length
@@ -240,6 +290,9 @@ export function sessionModelContext(
       '上下文包含全部用例/缺陷标识、最近执行结果、重跑次数及合并关系；长文本、部分验收描述、旧观察和旧规划轮次经过裁剪。cases[].report 仅是最近一次非复现的执行尝试；新尝试无有效报告时为 null，不得套用旧报告。activeTasks 是尚未完成的任务，不要把它们判为失败、重复派工或提前报告完成。duplicate 缺陷仅供追溯，不作为独立缺陷计数或 sameAs 目标。knownFindings 是本项目之前运行报告过的问题（只读），用于判断本运行的缺陷是不是老问题。retestFindings 是之前报告、现已标记修复（审核关闭或禅道已解决）且本运行还没复测的问题；session.retests 是本运行已派出的复测及结果。',
   };
   const size = () => Buffer.byteLength(JSON.stringify(result), 'utf8');
+  // Shrink page observations step by step before dropping them.
+  if (size() > 24000) result['observations'] = observationsFor(20, 3);
+  if (size() > 24000) result['observations'] = observationsFor(12, 2);
   if (size() > 24000) result['observations'] = [];
   if (size() > 24000 && known.length)
     result['knownFindings'] = known

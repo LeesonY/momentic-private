@@ -18,6 +18,7 @@ import {
   type SessionSource,
 } from './session-planning.js';
 import { mergeSessionFindings } from './session-findings.js';
+import { planningNodes } from './session-schemas.js';
 import {
   RETEST_LIMIT,
   closeRetests,
@@ -280,25 +281,25 @@ export class SessionAgent {
         title: snapshot.title,
         responseStatus: snapshot.responseStatus,
         truncated: snapshot.truncated,
-        nodes: snapshot.nodes
-          .filter((n) => n.visible)
-          .slice(0, 40)
-          .map((n) => ({
-            // nodeId keeps the relatedNodeId references resolvable.
-            nodeId: n.nodeId,
-            role: n.role,
-            name: clean(n.name).slice(0, 160),
-            text: clean(n.text).slice(0, 240),
-            ...(n.value !== undefined
-              ? { value: clean(n.value).slice(0, 120) }
-              : {}),
-            ...(n.relatedNodeId ? { relatedNodeId: n.relatedNodeId } : {}),
-            ...(n.placeholder
-              ? { placeholder: clean(n.placeholder).slice(0, 120) }
-              : {}),
-            ...(n.invalid ? { invalid: true } : {}),
-            ...(n.focused ? { focused: true } : {}),
-          })),
+        nodes: planningNodes(
+          snapshot.nodes.filter((n) => n.visible),
+          60,
+        ).map((n) => ({
+          // nodeId keeps the relatedNodeId references resolvable.
+          nodeId: n.nodeId,
+          role: n.role,
+          name: clean(n.name).slice(0, 160),
+          text: clean(n.text).slice(0, 240),
+          ...(n.value !== undefined
+            ? { value: clean(n.value).slice(0, 120) }
+            : {}),
+          ...(n.relatedNodeId ? { relatedNodeId: n.relatedNodeId } : {}),
+          ...(n.placeholder
+            ? { placeholder: clean(n.placeholder).slice(0, 120) }
+            : {}),
+          ...(n.invalid ? { invalid: true } : {}),
+          ...(n.focused ? { focused: true } : {}),
+        })),
       };
       observations.push(observed);
       sources.push({

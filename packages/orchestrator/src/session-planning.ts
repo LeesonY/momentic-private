@@ -339,7 +339,14 @@ export function reviewSessionProposal(
         context.protectedOrigins,
       ).toString(),
     );
-    if (explored.has(url) || exploreTargets.includes(url)) continue;
+    if (exploreTargets.includes(url)) continue;
+    if (explored.has(url)) {
+      // Said so, or the planner keeps asking for the same page.
+      coverageGaps.push(
+        `已探索过，不会重复探索：${url}（它的页面观察在 observations 里，请直接据此写用例）`,
+      );
+      continue;
+    }
     if (exploreTargets.length >= context.remainingPages) {
       coverageGaps.push(`页面预算不足，未探索：${url}`);
       continue;
