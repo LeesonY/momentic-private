@@ -183,14 +183,15 @@ export function registerNotificationRoutes(router: Router): void {
           keyVersion: envelope.keyVersion,
         };
       }
-      await client.query(
+      const saved = await client.query(
         `INSERT INTO project_integrations(project_id,kind,document,credential_id,password_ciphertext,password_nonce,password_tag,password_key_version,version,updated_by)
          VALUES($1,'im_webhook',$2,$3,$4,$5,$6,$7,1,actor_id())
          ON CONFLICT(project_id,kind) DO UPDATE SET document=EXCLUDED.document,
            credential_id=EXCLUDED.credential_id,password_ciphertext=EXCLUDED.password_ciphertext,
            password_nonce=EXCLUDED.password_nonce,password_tag=EXCLUDED.password_tag,
            password_key_version=EXCLUDED.password_key_version,
-           version=project_integrations.version+1,updated_by=actor_id(),updated_at=clock_timestamp()`,
+           version=project_integrations.version+1,updated_by=actor_id(),updated_at=clock_timestamp()
+         WHERE project_integrations.version=$8`,
         [
           projectId,
           document,
@@ -199,8 +200,10 @@ export function registerNotificationRoutes(router: Router): void {
           sealed?.nonce ?? null,
           sealed?.tag ?? null,
           sealed?.keyVersion ?? null,
+          input.expectedVersion,
         ],
       );
+      if (!saved.rowCount) throw new StorageError('VERSION_CONFLICT');
       await audit(
         client,
         'integration.notifications.updated',
@@ -223,7 +226,8 @@ export function registerNotificationRoutes(router: Router): void {
           .rowCount
       )
         throw new StorageError('NOT_FOUND');
-      await authorize(client, projectId, 'run');
+      // A test message lands in a team chat: same right as changing the robot.
+      await authorize(client, projectId, 'config.write');
       const row = await readRow(client, projectId);
       const settings = toSettings(projectId, row);
       const opened = row ? unseal(ctx.api, projectId, row) : null;
@@ -332,6 +336,8 @@ export async function tickNotifications(api: ApiContext): Promise<void> {
             `SELECT i.id, i.run_id, i.document FROM input_requests i
              JOIN runs r ON r.project_id=i.project_id AND r.id=i.run_id
              WHERE i.project_id=$1 AND i.document->>'status'='pending'
+               AND (i.document->>'expiresAt' IS NULL
+                 OR (i.document->>'expiresAt')::timestamptz > clock_timestamp())
                AND r.status NOT IN ('completed','failed','cancelled')
                AND run_visible(i.project_id,i.run_id)
                AND NOT EXISTS (SELECT 1 FROM notification_deliveries d

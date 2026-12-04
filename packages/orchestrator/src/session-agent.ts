@@ -374,24 +374,28 @@ export class SessionAgent {
     // A retest session re-checks only the problems it was started for, in
     // whatever state they are.
     const requestedIds = run.effectiveConfig.retestFindingIds ?? [];
-    const retestFindings: RetestTarget[] = (
-      requestedIds.length
-        ? (
-            await client.query<{ document: unknown; first_case: unknown }>(
-              `SELECT f.document, c.document AS first_case FROM findings f
+    // The report keeps 50 retests; past that, claims would be forgotten and
+    // problems re-checked again, so stop offering new ones.
+    const retestRoom = claimed.size < 50;
+    const retestFindings: RetestTarget[] = !retestRoom
+      ? []
+      : (requestedIds.length
+          ? (
+              await client.query<{ document: unknown; first_case: unknown }>(
+                `SELECT f.document, c.document AS first_case FROM findings f
                LEFT JOIN run_cases c ON c.project_id=f.project_id
                  AND c.id::text=f.document->'caseIds'->>0
                WHERE f.project_id=$1 AND f.run_id<>$2 AND f.id = ANY($3::uuid[])
                ORDER BY f.id`,
-              [run.projectId, run.id, requestedIds],
-            )
-          ).rows.map((row) => toTarget(row, true))
-        : (
-            await client.query<{
-              document: unknown;
-              first_case: unknown;
-            }>(
-              `SELECT f.document, c.document AS first_case FROM findings f
+                [run.projectId, run.id, requestedIds],
+              )
+            ).rows.map((row) => toTarget(row, true))
+          : (
+              await client.query<{
+                document: unknown;
+                first_case: unknown;
+              }>(
+                `SELECT f.document, c.document AS first_case FROM findings f
              JOIN runs r ON r.project_id=f.project_id AND r.id=f.run_id
              LEFT JOIN run_cases c ON c.project_id=f.project_id
                AND c.id::text=f.document->'caseIds'->>0
@@ -408,12 +412,12 @@ export class SessionAgent {
                    s.document->'retests' @> jsonb_build_array(jsonb_build_object('findingId',f.id::text,'outcome','fixed'))
                    OR s.document->'retests' @> jsonb_build_array(jsonb_build_object('findingId',f.id::text,'outcome','recurred'))))
              ORDER BY r.created_at DESC,f.id LIMIT $3`,
-              [run.projectId, run.id, RETEST_LIMIT + claimed.size],
-            )
-          ).rows.map((row) => toTarget(row, false))
-    )
-      .filter((target) => !claimed.has(target.finding.id))
-      .slice(0, RETEST_LIMIT);
+                [run.projectId, run.id, RETEST_LIMIT + claimed.size],
+              )
+            ).rows.map((row) => toTarget(row, false))
+        )
+          .filter((target) => !claimed.has(target.finding.id))
+          .slice(0, RETEST_LIMIT);
     const activeTasks = (
       await client.query<JobRow>(
         "SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2 AND role IN ('explorer','executor','reproducer') AND status IN ('queued','running','waiting') ORDER BY available_at,id",
@@ -755,7 +759,8 @@ export class SessionAgent {
             (t) => t.finding.id === candidate.retestOf,
           )
         : undefined;
-      if (target)
+      // A plan-only run dispatches nothing, so it re-checks nothing either.
+      if (target && !planningOnly)
         retestsAdded.push({
           findingId: target.finding.id,
           title: target.finding.title.slice(0, 200),

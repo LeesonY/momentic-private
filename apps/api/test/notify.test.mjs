@@ -41,6 +41,13 @@ test('only a robot address of the chosen channel is accepted', () => {
     /钉钉/,
   );
   assert.match(webhookProblem('feishu', 'not a url'), /格式/);
+  assert.match(
+    webhookProblem(
+      'wecom',
+      'https://qyapi.weixin.qq.com:8443/cgi-bin/webhook/send?key=k',
+    ),
+    /端口/,
+  );
 });
 
 test('DingTalk and Feishu requests are signed as their docs say', () => {
@@ -83,6 +90,16 @@ test('a reminder is sent once; refusals and outages come back as messages, never
     message: '已发送到企业微信群。',
   });
   assert.equal(calls.length, 1);
+  const leaky = async () =>
+    new Response(
+      JSON.stringify({
+        errcode: 93000,
+        errmsg: 'invalid webhook url, key=AbCdEfGhIjKlMnOpQrStUvWxYz012345',
+      }),
+    );
+  const scrubbed = await sendReminder('wecom', WECOM, null, reminder, leaky);
+  assert.doesNotMatch(scrubbed.message, /AbCdEfGhIjKlMnOpQrStUvWxYz012345/);
+  assert.match(scrubbed.message, /invalid webhook url, \*\*\*/);
   const refused = async () =>
     new Response(JSON.stringify({ code: 19021, msg: 'sign match fail' }));
   const result = await sendReminder('feishu', FEISHU, 'x', reminder, refused);

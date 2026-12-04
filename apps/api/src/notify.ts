@@ -31,10 +31,15 @@ export function webhookProblem(
   }
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password)
     return '机器人地址必须是 https 地址。';
+  if (parsed.port) return '机器人地址不能指定端口。';
   if (!HOSTS[channel].includes(parsed.hostname))
     return `这不是${CHANNEL_LABEL[channel]}机器人的地址（应为 ${HOSTS[channel].join(' 或 ')}）。`;
   return null;
 }
+
+/** Long opaque strings (keys, tokens, signatures) never echo back. */
+export const scrubToken = (text: string): string =>
+  text.replace(/[A-Za-z0-9_\-+/=]{20,}/g, '***');
 
 export interface Reminder {
   title: string;
@@ -142,7 +147,11 @@ export async function sendReminder(
     const code = data?.errcode ?? data?.code ?? data?.StatusCode;
     if (response.ok && (code === 0 || code === '0'))
       return { ok: true, message: `已发送到${CHANNEL_LABEL[channel]}群。` };
-    const reason = String(data?.errmsg ?? data?.msg ?? '').slice(0, 200);
+    // The robot's own words, minus anything that looks like its key.
+    const reason = scrubToken(String(data?.errmsg ?? data?.msg ?? '')).slice(
+      0,
+      200,
+    );
     return {
       ok: false,
       message: `${CHANNEL_LABEL[channel]}拒绝了消息（HTTP ${response.status}${code !== undefined ? `，错误码 ${String(code)}` : ''}）${reason ? `：${reason}` : ''}`,
