@@ -6471,6 +6471,9 @@
           },
           "focused": {
             "type": "boolean"
+          },
+          "selected": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -26138,6 +26141,9 @@
             },
             "focused": {
               "type": "boolean"
+            },
+            "selected": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -33665,6 +33671,9 @@
             "minLength": 1
           },
           "focused": {
+            "type": "boolean"
+          },
+          "selected": {
             "type": "boolean"
           }
         },

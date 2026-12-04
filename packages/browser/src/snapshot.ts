@@ -744,6 +744,37 @@ async function extractNodesFromFrame(
         if (child.nodeType === 3) out += child.nodeValue ?? '';
       return out.replace(/\s+/g, ' ').trim();
     };
+    // The current item of a pager, tab bar, menu or option list. Standard
+    // ARIA state first; many component libraries mark the current page or tab
+    // only with a class (Element UI: li.number.active), so a whole class token
+    // that names the state counts too, on the element or its list item.
+    const SELECTED_CLASS =
+      /^(?:is-)?(?:active|selected|current|checked)$|[-_](?:active|selected|current|checked)$/;
+    const hasSelectedClass = (el: Element | null): boolean =>
+      !!el &&
+      Array.from(el.classList).some((token) =>
+        SELECTED_CLASS.test(token.toLowerCase()),
+      );
+    const isSelected = (el: Element): boolean => {
+      if (
+        el.getAttribute('aria-selected') === 'true' ||
+        el.getAttribute('aria-pressed') === 'true' ||
+        el.getAttribute('aria-checked') === 'true'
+      )
+        return true;
+      const current = el.getAttribute('aria-current');
+      if (current && current !== 'false') return true;
+      if (
+        el instanceof HTMLInputElement &&
+        (el.type === 'checkbox' || el.type === 'radio')
+      )
+        return el.checked;
+      const parent = el.parentElement;
+      return (
+        hasSelectedClass(el) ||
+        (parent?.tagName.toLowerCase() === 'li' && hasSelectedClass(parent))
+      );
+    };
     const checkVisibility = (
       el: Element & {
         checkVisibility?: (options?: {
@@ -832,6 +863,7 @@ async function extractNodesFromFrame(
       placeholder?: string;
       invalid?: boolean;
       focused?: boolean;
+      selected?: boolean;
     }> = [];
     const byNodeId = new Map<string, Element>();
     const nodeIdByElement = new Map<Element, string>();
@@ -971,6 +1003,7 @@ async function extractNodesFromFrame(
           ? { invalid: true }
           : {}),
         ...(el === focusedElement ? { focused: true } : {}),
+        ...(isSelected(el) ? { selected: true } : {}),
         visible: isVisible,
         enabled: isEnabled,
         bounds: {
@@ -1107,6 +1140,7 @@ async function extractNodesFromFrame(
         },
         isSensitive: false,
         ...(relatedId ? { relatedNodeId: relatedId } : {}),
+        ...(isSelected(item.el) ? { selected: true } : {}),
       });
     }
 
@@ -1141,6 +1175,7 @@ async function extractNodesFromFrame(
       placeholder?: string;
       invalid?: boolean;
       focused?: boolean;
+      selected?: boolean;
     }>;
     truncated: boolean;
   };
@@ -1173,6 +1208,7 @@ async function extractNodesFromFrame(
         : {}),
       ...(rn.invalid ? { invalid: true } : {}),
       ...(rn.focused ? { focused: true } : {}),
+      ...(rn.selected ? { selected: true } : {}),
       visible: rn.visible,
       enabled: rn.enabled,
       bounds: rn.bounds,

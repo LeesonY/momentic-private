@@ -13082,6 +13082,9 @@
           },
           "focused": {
             "type": "boolean"
+          },
+          "selected": {
+            "type": "boolean"
           }
         },
         "required": [

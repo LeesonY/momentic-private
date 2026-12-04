@@ -114,6 +114,7 @@ export interface SessionContext {
           | 'placeholder'
           | 'invalid'
           | 'focused'
+          | 'selected'
         >
       >;
     }
@@ -310,6 +311,7 @@ export class SessionAgent {
             : {}),
           ...(n.invalid ? { invalid: true } : {}),
           ...(n.focused ? { focused: true } : {}),
+          ...(n.selected ? { selected: true } : {}),
         })),
       };
       observations.push(observed);

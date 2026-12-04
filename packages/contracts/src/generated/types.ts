@@ -763,6 +763,7 @@ export interface SnapshotNode {
   invalid?: boolean;
   enterButtonNodeId?: string;
   focused?: boolean;
+  selected?: boolean;
 }
 export interface NetworkEntry {
   at: string;

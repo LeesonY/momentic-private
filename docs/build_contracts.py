@@ -312,6 +312,9 @@ D["SnapshotNode"]["properties"]["enterButtonNodeId"] = text(120, minLength=1)
 # The element that currently has keyboard focus in this frame. Keyboard cases
 # (Tab order, Enter submits) are otherwise unverifiable from a snapshot.
 D["SnapshotNode"]["properties"]["focused"] = BOOL
+# The current item: aria-selected/pressed/checked/current, a checked box, or a
+# component library's state class (the current page of a pager, say).
+D["SnapshotNode"]["properties"]["selected"] = BOOL
 D["ConsoleEntry"] = obj({"at": DATE, "level": enum("log", "info", "warn", "error"), "source": enum("console", "pageerror"), "text": text(500)})
 D["NetworkEntry"] = obj({"at": DATE, "method": text(20), "url": text(2000), "resourceType": text(40), "status": nullable(integer()), "failed": BOOL, "durationMs": nullable(integer())})
 D["NetworkEntry"]["properties"]["summary"] = text(1000)

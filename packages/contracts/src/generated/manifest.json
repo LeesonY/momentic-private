@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "sourceHashes": {
-    "domain.schema.json": "73e5e1017e4faba387b10f7f0628d9323ccfb6b3dd6c2d0106d3e13f029d8be7",
+    "domain.schema.json": "019b37d044e43207b1d0977fbd3f6fa71aed1cee24441525992eab871f6e2168",
     "events.schema.json": "454604427c7b866c3e22eb58dbf7f4ce76a2fc60f1b372048ac2aa86829024be",
-    "openapi.json": "c86b38d6016d7faa4e2b2b9d6013e2f4f03d16420b5eeb3e1b2d1ba5be52ec7b",
+    "openapi.json": "7c7619ed88c762240fa588a67940fbfc9fb5d5ce1ea0fd3507b6f8bdf13ba477",
     "regression.schema.json": "3311ab392986b0253fc833e5eb97eecefd6f612b767ed308fd8edd75a086b39f",
     "report.schema.json": "5afb15b62080e96bfc2ac8d8749ecb5c0b1efc09798f1f7e116d40091d12c89b",
-    "tools.schema.json": "f1e28d9823c7b8736bc7f29a0b6d110071e982260634073f460e6c969b242154"
+    "tools.schema.json": "352d90341a29e000c4a4098d148ea026d5b6e7b34b71d8c57c700303afa4e3b5"
   },
   "definitions": [
     "ActionPermit",
