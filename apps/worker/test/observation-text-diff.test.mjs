@@ -358,6 +358,20 @@ test('dialogLine formats single and multiple dialogs and flattens whitespace', (
   );
 });
 
+test('dialogLine does not report a driver reply failure as a successful cancellation', () => {
+  assert.equal(
+    dialogLine([
+      {
+        type: 'confirm',
+        message: '继续吗？',
+        outcome: 'dismissed',
+        reason: '答复失败（页面可能已关闭）',
+      },
+    ]),
+    '弹出确认框「继续吗？」→ 答复未确认（答复失败（页面可能已关闭））',
+  );
+});
+
 test('dialogLine truncates overlong messages past 120 characters', () => {
   const exact120 = '甲'.repeat(120);
   assert.equal(

@@ -14,7 +14,6 @@ import { parseContract } from '@localqa/contracts';
 import { Worker } from '../dist/index.js';
 
 const pageId = '22222222-2222-4222-8222-222222222222';
-const taskId = randomUUID();
 let seed = 0;
 const node = (nodeId, extra) =>
   parseContract('SnapshotNode', {
@@ -29,7 +28,7 @@ const node = (nodeId, extra) =>
     ...extra,
   });
 
-function snapshot(nodes) {
+function snapshot(nodes, dialogs) {
   seed += 1;
   return parseContract('BrowserSnapshot', {
     snapshotId: randomUUID(),
@@ -48,6 +47,7 @@ function snapshot(nodes) {
     screenshotRef: null,
     networkSummary: [],
     consoleSummary: [],
+    ...(dialogs ? { dialogs } : {}),
     truncated: false,
     redacted: true,
   });
@@ -101,12 +101,50 @@ const definition = parseContract('CaseDefinition', {
   version: 1,
 });
 
+function clickOn(before) {
+  return {
+    name: 'click',
+    args: {
+      target: {
+        snapshotId: before.snapshotId,
+        pageId: before.pageId,
+        nodeId: account.nodeId,
+        frameId: 'main',
+      },
+    },
+  };
+}
+
+const success = (data) => ({ status: 'succeeded', reasonCode: null, data });
+
+function captureResult(ids, scratch) {
+  const path = join(scratch, ids.task, 'case.png');
+  writeFileSync(path, Buffer.from([137, 80, 78, 71]));
+  return success({
+    id: randomUUID(),
+    projectId: ids.project,
+    runId: ids.run,
+    kind: 'screenshot',
+    status: 'available',
+    bytes: 4,
+    sha256: null,
+    contentUrl: pathToFileURL(path).href,
+    redaction: 'not_needed',
+    error: null,
+    createdAt: new Date().toISOString(),
+    taskId: ids.task,
+    stepId: null,
+    caseId: definition.id,
+    snapshotId: null,
+  });
+}
+
 /** One executor job with fake runtime, fake browser and fake model. */
-async function runExecutor({ executeTool }) {
+async function runExecutor({ proposedCalls, executeTool }) {
   const ids = {
     project: randomUUID(),
     run: randomUUID(),
-    task: taskId,
+    task: randomUUID(),
     context: randomUUID(),
   };
   const scratch = mkdtempSync(join(tmpdir(), 'localqa-final-observation-'));
@@ -115,6 +153,7 @@ async function runExecutor({ executeTool }) {
   const modelPayloads = [];
   const toolCalls = [];
   let round = 0;
+  let seq = 0;
   const runtime = {
     async claim() {
       return {
@@ -172,15 +211,12 @@ async function runExecutor({ executeTool }) {
       if (round === 1)
         return {
           requestResult: 'ok',
-          data: {
-            done: false,
-            toolCalls: [{ name: 'click', args: { target: clickTarget } }],
-          },
+          data: { done: false, toolCalls: proposedCalls },
         };
       return { requestResult: 'ok', data: { done: true, toolCalls: [] } };
     },
     async grant() {
-      return { step: { id: randomUUID() } };
+      return { step: { id: randomUUID(), seq: ++seq } };
     },
     async record(_proof, _grant, status, recorded, evidence, reasonCode) {
       records.push({
@@ -213,7 +249,9 @@ async function runExecutor({ executeTool }) {
         },
         executeTool: (call) => {
           toolCalls.push(call.name);
-          return executeTool(call, { ids, scratch });
+          return call.name === 'capture'
+            ? captureResult(ids, scratch)
+            : executeTool(call);
         },
         async close() {},
       };
@@ -233,7 +271,6 @@ async function runExecutor({ executeTool }) {
   }
 }
 
-let clickTarget;
 test('the report reads a fresh observation and says what changed after the last action', async () => {
   // Before the click both hints are on screen; the click's own observation still
   // shows both because the password hint is leaving its transition. By report
@@ -241,46 +278,13 @@ test('the report reads a fresh observation and says what changed after the last 
   const beforeClick = snapshot([account, password, accountHint, passwordHint]);
   const afterClick = snapshot([account, password, accountHint, passwordHint]);
   const atReport = snapshot([account, password, accountHint]);
-  clickTarget = {
-    snapshotId: beforeClick.snapshotId,
-    pageId: beforeClick.pageId,
-    nodeId: 'main_node_2',
-    frameId: 'main',
-  };
   const result = await runExecutor({
-    executeTool: (call, { ids, scratch }) => {
-      if (call.name === 'navigate')
-        return { status: 'succeeded', reasonCode: null, data: beforeClick };
-      if (call.name === 'click')
-        return { status: 'succeeded', reasonCode: null, data: afterClick };
-      if (call.name === 'observe')
-        return { status: 'succeeded', reasonCode: null, data: atReport };
-      if (call.name === 'capture') {
-        const path = join(scratch, ids.task, 'case.png');
-        writeFileSync(path, Buffer.from([137, 80, 78, 71]));
-        return {
-          status: 'succeeded',
-          reasonCode: null,
-          data: {
-            id: randomUUID(),
-            projectId: ids.project,
-            runId: ids.run,
-            kind: 'screenshot',
-            status: 'available',
-            bytes: 4,
-            sha256: null,
-            contentUrl: pathToFileURL(path).href,
-            redaction: 'not_needed',
-            error: null,
-            createdAt: new Date().toISOString(),
-            taskId: ids.task,
-            stepId: null,
-            caseId: definition.id,
-            snapshotId: null,
-          },
-        };
-      }
-      return { status: 'failed', reasonCode: 'TARGET_NOT_FOUND', data: null };
+    proposedCalls: [clickOn(beforeClick)],
+    executeTool: (call) => {
+      if (call.name === 'navigate') return success(beforeClick);
+      if (call.name === 'click') return success(afterClick);
+      if (call.name === 'observe') return success(atReport);
+      assert.fail(`unexpected tool: ${call.name}`);
     },
   });
 
@@ -313,6 +317,104 @@ test('the report reads a fresh observation and says what changed after the last 
     disappeared: ['请输入密码（请输入密码）'],
   });
   assert.equal(payload.finalObservation.settled, undefined);
+  assert.deepEqual(
+    payload.actions.map(({ action }) => action),
+    ['click'],
+  );
   assert.equal(result.finishes.length, 1);
+  assert.equal(result.finishes[0].agentReport.status, 'passed');
+});
+
+const actionAlert = {
+  type: 'alert',
+  message: '操作时提示',
+  outcome: 'accepted',
+  reason: '提示框只有「确定」',
+};
+
+const lateConfirm = {
+  type: 'confirm',
+  message: '晚到的确认提示',
+  outcome: 'dismissed',
+  reason: '这一步没有要求确认，默认点了取消',
+};
+
+test('capture cannot replay a dialog; the final observe reports new dialogs as its own step', async () => {
+  const before = snapshot([account]);
+  const after = snapshot([account], [actionAlert]);
+  // Identical text can be emitted twice; only the snapshot identity is used
+  // to suppress stale evidence, not the dialog's content.
+  const final = snapshot([account], [lateConfirm, actionAlert]);
+  const result = await runExecutor({
+    proposedCalls: [
+      clickOn(before),
+      { name: 'capture', args: { pageId, reason: '保存截图' } },
+    ],
+    executeTool(call) {
+      if (call.name === 'navigate') return success(before);
+      if (call.name === 'click') return success(after);
+      if (call.name === 'observe') return success(final);
+      assert.fail(`unexpected tool: ${call.name}`);
+    },
+  });
+  assert.deepEqual(result.toolCalls, [
+    'navigate',
+    'click',
+    'capture',
+    'capture',
+    'observe',
+  ]);
+  const [afterClick, afterCapture] = result.modelPayloads[1].messages
+    .filter(({ role }) => role === 'tool')
+    .map(({ content }) => JSON.parse(content[1].text).observation);
+  assert.deepEqual(afterClick.dialogs, [actionAlert]);
+  assert.equal(afterCapture.dialogs, undefined);
+  assert.equal(afterCapture.snapshotId, afterClick.snapshotId);
+  assert.deepEqual(afterCapture.nodes, afterClick.nodes);
+
+  const payload = JSON.parse(
+    result.modelPayloads.at(-1).messages.at(-1).content[0].text,
+  );
+  const [clicked, captured, observed] = payload.actions;
+  assert.equal(payload.actions.length, 3);
+  assert.equal(clicked.action, 'click');
+  assert.equal(clicked.seq, 2);
+  assert.match(clicked.dialogs, /操作时提示/);
+  assert.doesNotMatch(clicked.dialogs, /晚到的确认提示/);
+  assert.deepEqual(captured, { action: 'capture', executed: true, seq: 3 });
+  assert.deepEqual(observed, {
+    action: 'observe',
+    phase: 'final_observation',
+    executed: true,
+    seq: 5,
+    dialogs:
+      '弹出确认框「晚到的确认提示」→ 已取消（这一步没有要求确认，默认点了取消）；弹出提示框「操作时提示」→ 已确定（提示框只有「确定」）',
+  });
+  assert.deepEqual(result.records.at(-1).snapshot.dialogs, final.dialogs);
+});
+
+test('a failed final observe falls back without adding the preceding dialog twice', async () => {
+  const before = snapshot([account]);
+  const after = snapshot([account], [actionAlert]);
+  const result = await runExecutor({
+    proposedCalls: [clickOn(before)],
+    executeTool(call) {
+      if (call.name === 'navigate') return success(before);
+      if (call.name === 'click') return success(after);
+      if (call.name === 'observe')
+        return { status: 'failed', reasonCode: 'ACTION_TIMEOUT', data: null };
+      assert.fail(`unexpected tool: ${call.name}`);
+    },
+  });
+  const payload = JSON.parse(
+    result.modelPayloads.at(-1).messages.at(-1).content[0].text,
+  );
+  assert.deepEqual(
+    payload.actions.map(({ action }) => action),
+    ['click'],
+  );
+  assert.match(payload.actions[0].dialogs, /操作时提示/);
+  assert.equal(payload.sinceLastAction, undefined);
+  assert.equal(result.records.at(-1).reasonCode, 'ACTION_TIMEOUT');
   assert.equal(result.finishes[0].agentReport.status, 'passed');
 });

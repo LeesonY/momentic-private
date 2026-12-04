@@ -389,6 +389,59 @@ test('a delayed 800ms alert appears in snapshot.dialogs on a subsequent observe'
   }
 });
 
+test('a popup startup dialog is answered without leaking into the main observation', async () => {
+  await withServer(
+    `<!doctype html><html><body>
+      <button id="open">Open popup</button><p id="result"></p>
+      <script>
+        if (location.pathname === '/popup') {
+          const answer = window.prompt('Popup-only message', 'Popup default');
+          document.getElementById('result').textContent =
+            answer === null ? 'Popup canceled' : 'Popup accepted';
+        } else {
+          document.getElementById('open').addEventListener('click', () => {
+            window.open('/popup');
+          });
+        }
+      </script>
+    </body></html>`,
+    async (origin) => {
+      const manager = new BrowserManager();
+      try {
+        const session = await manager.createSession({
+          ...identity(),
+          mode: 'non_submitting',
+          allowedOrigins: [origin],
+        });
+        const page = session.getPage();
+        const context = session.getContext();
+        await page.goto(origin);
+        assert.equal(context.listenerCount('dialog'), 1);
+        const [popup, dialog] = await Promise.all([
+          page.waitForEvent('popup', { timeout: 5000 }),
+          context.waitForEvent('dialog', { timeout: 5000 }),
+          page
+            .getByRole('button', { name: 'Open popup' })
+            .click({ timeout: 5000 }),
+        ]);
+        assert.equal(dialog.type(), 'prompt');
+        assert.ok(dialog.page() === null || dialog.page() === popup);
+        assert.equal(popup.listenerCount('dialog'), 0);
+        await popup
+          .getByText('Popup canceled', { exact: true })
+          .waitFor({ timeout: 5000 });
+        await popup.close();
+
+        const result = await session.executeTool({ name: 'observe', args: {} });
+        assert.equal(result.status, 'succeeded');
+        assert.equal(result.data.dialogs, undefined);
+      } finally {
+        await manager.close();
+      }
+    },
+  );
+});
+
 test('hover reveals a hover-only submenu in the post-hover snapshot', async () => {
   const manager = new BrowserManager();
   const session = await manager.createSession({

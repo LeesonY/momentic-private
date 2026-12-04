@@ -2,17 +2,23 @@
 // no longer dismisses them) and records what it did. Pure Node, fake pages.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
 import {
+  BrowserManager,
+  BrowserSessionImpl,
   PolicyInterceptor,
   SessionRecorder,
   ToolExecutor,
 } from '../dist/index.js';
 
+function identity() {
+  return { projectId: randomUUID(), runId: randomUUID(), taskId: randomUUID() };
+}
+
 function fakePage() {
-  const handlers = new Map();
   let url = 'https://fixture.test/approved';
-  return {
+  return Object.assign(new EventEmitter(), {
     url: () => url,
     title: async () => '测试页面',
     viewportSize: () => null,
@@ -20,25 +26,42 @@ function fakePage() {
     setUrl(nextUrl) {
       url = nextUrl;
     },
-    on(event, handler) {
-      handlers.set(event, handler);
-    },
-    emit(event, value) {
-      handlers.get(event)?.(value);
-    },
-  };
+  });
+}
+
+function fakeContext() {
+  const context = new EventEmitter();
+  context.close = async () => context.emit('close');
+  return context;
+}
+
+function managerWithContext(context) {
+  const manager = new BrowserManager();
+  manager.browser = { newContext: async () => context, close: async () => {} };
+  return manager;
+}
+
+// Playwright emits the same dialog at context scope, then at page scope if it
+// could identify a page. Neither event should cause a second reply.
+function emitContextDialog(context, page, dialog) {
+  dialog.page = () => page;
+  context.emit('dialog', dialog);
+  page?.emit('dialog', dialog);
 }
 
 function fakeDialog(type, message, defaultValue = '') {
   const dialog = {
     answered: null,
+    replyCount: 0,
     type: () => type,
     message: () => message,
     defaultValue: () => defaultValue,
     accept: async (text) => {
+      dialog.replyCount++;
       dialog.answered = { accept: true, text };
     },
     dismiss: async () => {
+      dialog.replyCount++;
       dialog.answered = { accept: false };
     },
   };
@@ -48,11 +71,7 @@ function fakeDialog(type, message, defaultValue = '') {
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 function recorderWithPage() {
-  const recorder = new SessionRecorder({
-    projectId: randomUUID(),
-    runId: randomUUID(),
-    taskId: randomUUID(),
-  });
+  const recorder = new SessionRecorder(identity());
   const page = fakePage();
   recorder.attachToPage(page);
   return { recorder, page };
@@ -413,4 +432,236 @@ test('each page keeps its own dialogs and answers', async () => {
   assert.deepEqual(onPopup.answered, { accept: false });
   assert.equal(recorder.takeDialogs(page).length, 0);
   assert.equal(recorder.takeDialogs(popup).length, 1);
+});
+
+test('a session replies once to dialogs from existing pages and popups without sharing page grants or evidence', async () => {
+  const ids = identity();
+  const context = fakeContext();
+  const page = fakePage();
+  const existingPage = fakePage();
+  context.pages = () => [page, existingPage];
+  const recorder = new SessionRecorder(ids);
+  recorder.attachDialogListener(context);
+  const session = new BrowserSessionImpl(
+    randomUUID(),
+    ids,
+    context,
+    page,
+    randomUUID(),
+    recorder,
+  );
+  const revoke = recorder.answerDialogsWith(page, {
+    kind: 'accept',
+    canAccept: () => true,
+    promptText: '仅给主页面的答复',
+  });
+  try {
+    assert.equal(context.listenerCount('dialog'), 1);
+    const popup = fakePage();
+    popup.opener = async () => page;
+    const other = fakeDialog('confirm', '原有标签页确认');
+    const early = fakeDialog('prompt', 'popup 刚创建即询问');
+    const late = fakeDialog('alert', 'popup 关闭前的提示');
+    const main = fakeDialog('prompt', '主页面询问');
+    emitContextDialog(context, existingPage, other);
+    emitContextDialog(context, popup, early);
+    context.emit('page', popup);
+    emitContextDialog(context, popup, late);
+    popup.emit('close');
+    await settle();
+    emitContextDialog(context, page, main);
+    await settle();
+
+    assert.deepEqual(
+      [other, early, late, main].map((dialog) => dialog.replyCount),
+      [1, 1, 1, 1],
+    );
+    assert.deepEqual(other.answered, { accept: false });
+    assert.deepEqual(early.answered, { accept: false });
+    assert.deepEqual(late.answered, { accept: true, text: undefined });
+    assert.deepEqual(main.answered, { accept: true, text: '仅给主页面的答复' });
+    for (const observed of [page, popup]) {
+      assert.equal(observed.listenerCount('dialog'), 0);
+      assert.equal(observed.listenerCount('console'), 1);
+      assert.equal(observed.listenerCount('request'), 1);
+    }
+    assert.equal(session.getPageId(popup), undefined);
+    const snapshot = await session.getSnapshot({ forceFresh: true });
+    assert.deepEqual(
+      snapshot.dialogs?.map(({ message }) => message),
+      ['主页面询问'],
+    );
+    assert.deepEqual(
+      recorder.takeDialogs(existingPage).map(({ message }) => message),
+      ['原有标签页确认'],
+    );
+    assert.deepEqual(
+      recorder.takeDialogs(popup).map(({ message }) => message),
+      ['popup 刚创建即询问', 'popup 关闭前的提示'],
+    );
+  } finally {
+    revoke();
+    await session.close();
+  }
+  assert.equal(context.listenerCount('dialog'), 0);
+});
+
+test('page-less dialogs get safe replies without reading messages, using grants or entering a page queue', async () => {
+  const recorder = new SessionRecorder(identity());
+  const context = fakeContext();
+  const page = fakePage();
+  recorder.attachDialogListener(context);
+  let messageReads = 0;
+  let defaultReads = 0;
+  const revoke = recorder.answerDialogsWith(page, {
+    kind: 'accept',
+    canAccept: () => true,
+  });
+  const alert = fakeDialog('alert', '');
+  const confirm = fakeDialog('confirm', '');
+  const prompt = fakeDialog('prompt', '');
+  const beforeunload = fakeDialog('beforeunload', '');
+  for (const dialog of [alert, confirm, prompt, beforeunload]) {
+    dialog.message = () => {
+      messageReads++;
+      return '不应读取';
+    };
+    dialog.defaultValue = () => {
+      defaultReads++;
+      return '不应读取';
+    };
+    if (dialog === beforeunload) {
+      revoke();
+      recorder.answerDialogsWith(page, { kind: 'navigate' });
+    }
+    emitContextDialog(context, null, dialog);
+  }
+  const ownedBeforeunload = fakeDialog('beforeunload', '主页面离开确认');
+  emitContextDialog(context, page, ownedBeforeunload);
+  await settle();
+  assert.deepEqual(alert.answered, { accept: true, text: undefined });
+  for (const dialog of [confirm, prompt, beforeunload])
+    assert.deepEqual(dialog.answered, { accept: false });
+  assert.equal(messageReads, 0);
+  assert.equal(defaultReads, 0);
+  assert.deepEqual(ownedBeforeunload.answered, {
+    accept: true,
+    text: undefined,
+  });
+  assert.deepEqual(
+    recorder.takeDialogs(page).map(({ message }) => message),
+    ['主页面离开确认'],
+  );
+  await context.close();
+});
+
+test('manager subscribes before cookies, the temporary auth page and the main page', async () => {
+  const context = fakeContext();
+  const manager = managerWithContext(context);
+  const temporary = fakePage();
+  const main = fakePage();
+  const cookies = [
+    { name: 'session', value: 'test', domain: 'fixture.test', path: '/' },
+  ];
+  const localStorage = [{ name: 'fixture', value: 'restored' }];
+  const sequence = [];
+  const alert = fakeDialog('alert', '');
+  const confirm = fakeDialog('confirm', '');
+  let messageReads = 0;
+  alert.message = confirm.message = () => {
+    messageReads++;
+    return '私密恢复内容';
+  };
+  context.addCookies = async (entries) => {
+    assert.equal(context.listenerCount('dialog'), 1);
+    assert.deepEqual(entries, cookies);
+    sequence.push('cookies');
+  };
+  const pages = [temporary, main];
+  context.newPage = async () => {
+    assert.equal(context.listenerCount('dialog'), 1);
+    const page = pages.shift();
+    sequence.push(page === temporary ? 'temporary page' : 'main page');
+    context.emit('page', page);
+    return page;
+  };
+  temporary.goto = async () => {
+    sequence.push('restore navigation');
+    emitContextDialog(context, temporary, alert);
+    emitContextDialog(context, temporary, confirm);
+  };
+  temporary.evaluate = async (_callback, items) => {
+    assert.deepEqual(items, localStorage);
+    sequence.push('restore storage');
+  };
+  temporary.close = async () => {
+    sequence.push('close temporary');
+  };
+  try {
+    const session = await manager.createSession({
+      ...identity(),
+      approvedAuthState: {
+        cookies,
+        origins: [{ origin: 'https://fixture.test', localStorage }],
+      },
+    });
+    assert.deepEqual(sequence, [
+      'cookies',
+      'temporary page',
+      'restore navigation',
+      'restore storage',
+      'close temporary',
+      'main page',
+    ]);
+    assert.equal(context.listenerCount('dialog'), 1);
+    assert.equal(temporary.listenerCount('dialog'), 0);
+    assert.equal(temporary.listenerCount('console'), 0);
+    assert.equal(session.getPage(), main);
+    assert.equal(session.getPageId(temporary), undefined);
+    assert.deepEqual(alert.answered, { accept: true, text: undefined });
+    assert.deepEqual(confirm.answered, { accept: false });
+    assert.equal(messageReads, 0);
+    const mainAlert = fakeDialog('alert', '主页面提示');
+    emitContextDialog(context, main, mainAlert);
+    await settle();
+    assert.deepEqual(
+      (await session.getSnapshot()).dialogs?.map(({ message }) => message),
+      ['主页面提示'],
+    );
+    assert.equal(mainAlert.replyCount, 1);
+  } finally {
+    await manager.close();
+  }
+  assert.equal(context.listenerCount('dialog'), 0);
+});
+
+test('a failed auth-state restore closes its unowned context and removes the dialog listener', async () => {
+  const context = fakeContext();
+  const manager = managerWithContext(context);
+  const temporary = fakePage();
+  const failure = new Error('localStorage unavailable');
+  temporary.goto = async () => {};
+  temporary.evaluate = async () => {
+    throw failure;
+  };
+  context.newPage = async () => temporary;
+  let closed = false;
+  context.once('close', () => {
+    closed = true;
+  });
+  try {
+    await assert.rejects(
+      manager.createSession({
+        ...identity(),
+        approvedAuthState: {
+          origins: [{ origin: 'https://fixture.test', localStorage: [] }],
+        },
+      }),
+      (error) => error === failure,
+    );
+    assert.equal(closed, true);
+    assert.equal(context.listenerCount('dialog'), 0);
+  } finally {
+    await manager.close();
+  }
 });

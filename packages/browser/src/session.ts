@@ -75,6 +75,17 @@ const RRWEB_RECORDER_SCRIPT = `
 })();
 `;
 
+function createSessionRecorder(
+  options: BrowserSessionOptions,
+): SessionRecorder {
+  return new SessionRecorder({
+    projectId: options.projectId,
+    runId: options.runId,
+    taskId: options.taskId,
+    artifactsDir: options.artifactsDir,
+  });
+}
+
 export class BrowserSessionImpl implements BrowserSession {
   public readonly id: string;
   public readonly taskId: string;
@@ -132,12 +143,15 @@ export class BrowserSessionImpl implements BrowserSession {
     context: BrowserContext,
     page: Page,
     pageId: string,
+    recorder = createSessionRecorder(options),
   ) {
     this.id = id;
     this.taskId = options.taskId;
     this.activePageId = pageId;
     this.context = context;
     this.page = page;
+    this.recorder = recorder;
+    this.recorder.attachDialogListener(context);
 
     this.pages.set(pageId, page);
     this.pageIds.set(page, pageId);
@@ -153,12 +167,6 @@ export class BrowserSessionImpl implements BrowserSession {
     this.maxRecordingBytes = options.maxRecordingBytes ?? 20 * 1024 * 1024;
     this.recordingViewport = options.viewport ?? { width: 1280, height: 720 };
 
-    this.recorder = new SessionRecorder({
-      projectId: options.projectId,
-      runId: options.runId,
-      taskId: options.taskId,
-      artifactsDir: options.artifactsDir,
-    });
     this.recorder.attachToPage(page);
 
     if (this.recordingEnabled) {
@@ -176,7 +184,8 @@ export class BrowserSessionImpl implements BrowserSession {
 
     this.executor = new ToolExecutor();
 
-    // Listen for new tabs/popups and attach recorder
+    // Listen for new tabs/popups to keep capturing page diagnostics. Dialogs
+    // are already handled at context scope, even before a page is registered.
     this.context.on('page', (newPage) => {
       const newPageId = randomUUID();
       this.pages.set(newPageId, newPage);
@@ -611,44 +620,56 @@ export class BrowserManager implements BrowserPort {
     }
     const context = await browser.newContext(contextOptions);
 
-    // 2. Auth state: ONLY imported if explicitly approved
-    if (options.approvedAuthState) {
-      if (options.approvedAuthState.cookies?.length) {
-        await context.addCookies(options.approvedAuthState.cookies);
-      }
-      if (options.approvedAuthState.origins?.length) {
-        for (const originEntry of options.approvedAuthState.origins) {
-          const page = await context.newPage();
-          await page
-            .goto(originEntry.origin, { waitUntil: 'domcontentloaded' })
-            .catch(() => {});
-          await page.evaluate((items) => {
-            for (const item of items) {
-              window.localStorage.setItem(item.name, item.value);
-            }
-          }, originEntry.localStorage);
-          await page.close();
+    let session: BrowserSessionImpl;
+    try {
+      // Subscribe before any page or auth-state restoration can trigger a dialog.
+      const recorder = createSessionRecorder(options);
+      recorder.attachDialogListener(context);
+
+      // 2. Auth state: ONLY imported if explicitly approved
+      if (options.approvedAuthState) {
+        recorder.beginPrivateAuthentication();
+        if (options.approvedAuthState.cookies?.length) {
+          await context.addCookies(options.approvedAuthState.cookies);
         }
+        if (options.approvedAuthState.origins?.length) {
+          for (const originEntry of options.approvedAuthState.origins) {
+            const page = await context.newPage();
+            await page
+              .goto(originEntry.origin, { waitUntil: 'domcontentloaded' })
+              .catch(() => {});
+            await page.evaluate((items) => {
+              for (const item of items) {
+                window.localStorage.setItem(item.name, item.value);
+              }
+            }, originEntry.localStorage);
+            await page.close();
+          }
+        }
+        recorder.endPrivateAuthentication();
       }
+
+      // 3. Optional Trace start
+      if (options.enableTrace) {
+        await context.tracing
+          .start({ screenshots: true, snapshots: true })
+          .catch(() => {});
+      }
+
+      const page = await context.newPage();
+      session = new BrowserSessionImpl(
+        sessionId,
+        options,
+        context,
+        page,
+        randomUUID(),
+        recorder,
+      );
+    } catch (error) {
+      // No session owns the new context if initialization fails.
+      await context.close().catch(() => {});
+      throw error;
     }
-
-    // 3. Optional Trace start
-    if (options.enableTrace) {
-      await context.tracing
-        .start({ screenshots: true, snapshots: true })
-        .catch(() => {});
-    }
-
-    const page = await context.newPage();
-    const pageId = randomUUID();
-
-    const session = new BrowserSessionImpl(
-      sessionId,
-      options,
-      context,
-      page,
-      pageId,
-    );
     this.sessions.set(sessionId, session);
 
     if (options.enableRecording) {

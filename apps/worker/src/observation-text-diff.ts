@@ -166,9 +166,15 @@ export function dialogLine(
   if (!dialogs?.length) return null;
   return dialogs
     .map((dialog) => {
-      const flat = dialog.message.replace(/\s+/g, ' ').trim();
-      const message = flat.length > 120 ? `${flat.slice(0, 120)}…` : flat;
-      return `弹出${DIALOG_LABEL[dialog.type]}「${message}」→ ${dialog.outcome === 'accepted' ? '已确定' : '已取消'}（${dialog.reason}）`;
+      const message = clip(dialog.message, 120);
+      // The recorder uses dismissed as the contract fallback on driver failure.
+      const reply =
+        dialog.reason === '答复失败（页面可能已关闭）'
+          ? '答复未确认'
+          : dialog.outcome === 'accepted'
+            ? '已确定'
+            : '已取消';
+      return `弹出${DIALOG_LABEL[dialog.type]}「${message}」→ ${reply}（${dialog.reason}）`;
     })
     .join('；');
 }

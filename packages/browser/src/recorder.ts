@@ -53,6 +53,7 @@ const MAX_DIALOG_RECORDS = 10;
 export class SessionRecorder {
   private readonly dialogAnswers = new WeakMap<Page, DialogWindow>();
   private readonly dialogRecords = new WeakMap<Page, DialogRecord[]>();
+  private dialogContext: BrowserContext | null = null;
   private readonly maxConsoleSummary: number;
   private readonly maxNetworkSummary: number;
   private readonly maxConsoleBuffer: number;
@@ -266,9 +267,30 @@ export class SessionRecorder {
     return records;
   }
 
-  private async answerDialog(page: Page, dialog: Dialog): Promise<void> {
+  /** Subscribe at context scope even if none of its pages exist yet. */
+  public attachDialogListener(context: BrowserContext): void {
+    if (this.dialogContext === context) return;
+    if (this.dialogContext)
+      throw new Error(
+        'SessionRecorder cannot listen to multiple browser contexts',
+      );
+    this.dialogContext = context;
+
+    // Playwright emits on the context first and again on the page, if known.
+    // With a listener present Playwright leaves every reply to us.
+    const onDialog = (dialog: Dialog) => {
+      void this.answerDialog(dialog.page(), dialog);
+    };
+    context.on('dialog', onDialog);
+    context.once('close', () => {
+      context.off('dialog', onDialog);
+      this.dialogContext = null;
+    });
+  }
+
+  private async answerDialog(page: Page | null, dialog: Dialog): Promise<void> {
     const type = dialog.type() as DialogRecord['type'];
-    const scope = this.dialogAnswers.get(page);
+    const scope = page ? this.dialogAnswers.get(page) : undefined;
     const answer = scope?.answer;
     let accept = false;
     let reason = '这一步没有要求确认，默认点了取消';
@@ -298,12 +320,14 @@ export class SessionRecorder {
       }
     }
     let message = '';
-    try {
-      message = this.privateAuthentication
-        ? '（登录过程中的弹窗，内容不记录）'
-        : sanitizeText(this.redactAuthenticationText(dialog.message()));
-    } catch {
-      message = '';
+    if (page) {
+      try {
+        message = this.privateAuthentication
+          ? '（登录过程中的弹窗，内容不记录）'
+          : sanitizeText(this.redactAuthenticationText(dialog.message()));
+      } catch {
+        // An unreadable message must not interfere with answering the dialog.
+      }
     }
     let outcome: DialogRecord['outcome'] = 'dismissed';
     try {
@@ -320,6 +344,8 @@ export class SessionRecorder {
     } catch {
       reason = '答复失败（页面可能已关闭）';
     }
+    // A dialog without a page has no safe snapshot to attribute it to.
+    if (!page) return;
     const records = this.dialogRecords.get(page) ?? [];
     records.push({ type, message: message.slice(0, 500), outcome, reason });
     this.dialogRecords.set(page, records.slice(-MAX_DIALOG_RECORDS));
@@ -329,15 +355,13 @@ export class SessionRecorder {
     return this.actionAuditPath;
   }
 
-  /**
-   * Attaches listeners to a new or existing Playwright page.
-   */
+  /** Attaches telemetry, with page-level dialog handling for standalone use. */
   public attachToPage(page: Page): void {
-    // With a listener present Playwright no longer dismisses dialogs by
-    // itself, so every dialog must be answered here or the page freezes.
-    page.on('dialog', (dialog) => {
-      void this.answerDialog(page, dialog);
-    });
+    if (!this.dialogContext) {
+      page.on('dialog', (dialog) => {
+        if (!this.dialogContext) void this.answerDialog(page, dialog);
+      });
+    }
     page.on('console', (msg) => {
       if (this.privateAuthentication) return;
       try {
