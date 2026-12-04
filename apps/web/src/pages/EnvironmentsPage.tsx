@@ -633,6 +633,7 @@ export const EnvironmentsPage: React.FC = () => {
 
       {currentProject && (
         <ZentaoSettingsCard
+          key={currentProject.id}
           projectId={currentProject.id}
           canEdit={canEdit}
           permissionsLoading={loading}
@@ -641,6 +642,7 @@ export const EnvironmentsPage: React.FC = () => {
 
       {currentProject && (
         <NotificationSettingsCard
+          key={currentProject.id}
           projectId={currentProject.id}
           canEdit={canEdit}
           permissionsLoading={loading}

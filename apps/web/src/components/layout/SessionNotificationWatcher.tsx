@@ -42,11 +42,23 @@ function readNotifiedEvents(): Set<string> {
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return new Set();
     return new Set(
-      parsed.filter((item): item is string => typeof item === 'string'),
+      parsed
+        .filter((item): item is string => typeof item === 'string')
+        .slice(-MAX_STORED_EVENT_KEYS),
     );
   } catch {
     return new Set();
   }
+}
+
+function rememberNotifiedEvent(events: Set<string>, eventKey: string): boolean {
+  if (events.has(eventKey)) return false;
+  if (events.size >= MAX_STORED_EVENT_KEYS) {
+    const oldestEvent = events.values().next().value;
+    if (oldestEvent !== undefined) events.delete(oldestEvent);
+  }
+  events.add(eventKey);
+  return true;
 }
 
 function writeNotifiedEvents(events: Set<string>): void {
@@ -361,8 +373,7 @@ export const SessionNotificationWatcher: React.FC = () => {
           // Baseline snapshot: record all existing finished runs & pending inputs WITHOUT alerting
           for (const run of terminalRuns) {
             const eventKey = `run_done:${run.id}:${run.status}`;
-            if (!notifiedSet.has(eventKey)) {
-              notifiedSet.add(eventKey);
+            if (rememberNotifiedEvent(notifiedSet, eventKey)) {
               storageMutated = true;
             }
           }
@@ -378,8 +389,7 @@ export const SessionNotificationWatcher: React.FC = () => {
             for (const input of inputPage.items) {
               if (input.status === 'pending') {
                 const inputKey = `input_pending:${input.id}`;
-                if (!notifiedSet.has(inputKey)) {
-                  notifiedSet.add(inputKey);
+                if (rememberNotifiedEvent(notifiedSet, inputKey)) {
                   storageMutated = true;
                 }
               }
@@ -411,9 +421,8 @@ export const SessionNotificationWatcher: React.FC = () => {
           const eventKey = `run_done:${run.id}:${run.status}`;
           if (
             (wasTrackedActive || createdAfterBaseline) &&
-            !notifiedSet.has(eventKey)
+            rememberNotifiedEvent(notifiedSet, eventKey)
           ) {
-            notifiedSet.add(eventKey);
             storageMutated = true;
             firedToasts.push(buildRunFinishedToast(run, eventKey));
           }
@@ -438,8 +447,7 @@ export const SessionNotificationWatcher: React.FC = () => {
             for (const input of inputPage.items) {
               if (input.status === 'pending') {
                 const inputKey = `input_pending:${input.id}`;
-                if (!notifiedSet.has(inputKey)) {
-                  notifiedSet.add(inputKey);
+                if (rememberNotifiedEvent(notifiedSet, inputKey)) {
                   storageMutated = true;
                 }
               }
@@ -451,8 +459,7 @@ export const SessionNotificationWatcher: React.FC = () => {
           for (const input of inputPage.items) {
             if (input.status !== 'pending') continue;
             const inputKey = `input_pending:${input.id}`;
-            if (!notifiedSet.has(inputKey)) {
-              notifiedSet.add(inputKey);
+            if (rememberNotifiedEvent(notifiedSet, inputKey)) {
               storageMutated = true;
               firedToasts.push(buildQuestionToast(run, input, inputKey));
             }

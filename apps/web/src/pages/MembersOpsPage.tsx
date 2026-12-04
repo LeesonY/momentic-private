@@ -545,6 +545,7 @@ export const MembersOpsPage: React.FC = () => {
 
       {currentProject && (
         <ApiKeysSection
+          key={currentProject.id}
           project={currentProject}
           currentUser={currentUser}
           members={members}

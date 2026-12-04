@@ -615,7 +615,28 @@ export const FindingTriageQueue: React.FC<FindingTriageQueueProps> = ({
           reason: '撤销上一次判定',
         });
 
-        setUndoStack(rest);
+        let nextUndoStack = rest;
+        const previousSameFindingIndex = rest.findIndex(
+          (record) => record.findingSnapshot.id === reverted.id,
+        );
+        if (previousSameFindingIndex >= 0) {
+          const previousRecord = rest[previousSameFindingIndex]!;
+          if (previousRecord.actionDisposition === reverted.triageDisposition) {
+            nextUndoStack = rest.map((record, index) =>
+              index === previousSameFindingIndex
+                ? { ...record, actionVersion: reverted.version }
+                : record,
+            );
+          } else {
+            setUndoWarning(
+              '较早的撤销记录与恢复后的状态不一致，已移除该问题的过期撤销记录',
+            );
+            nextUndoStack = rest.filter(
+              (record) => record.findingSnapshot.id !== reverted.id,
+            );
+          }
+        }
+        setUndoStack(nextUndoStack);
         setRestoredRow(null);
         onFindingMutated(reverted);
 

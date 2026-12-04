@@ -15,6 +15,11 @@ import { Alert } from '../ui/Alert.tsx';
 import { EmptyState } from '../ui/EmptyState.tsx';
 import { AppIcon } from '../ui/AppIcon.tsx';
 
+const staleCreateNotices = new Map<
+  string,
+  { message: string; tone: 'success' | 'warning' }
+>();
+
 export interface ApiKeysSectionProps {
   project: Project;
   currentUser: User | null;
@@ -232,6 +237,9 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
   const [loadError, setLoadError] = useState('');
   const [forbidden, setForbidden] = useState(false);
   const [notice, setNotice] = useState('');
+  const [noticeTone, setNoticeTone] = useState<'success' | 'warning'>(
+    'success',
+  );
 
   // Create modal state
   const [createOpen, setCreateOpen] = useState(false);
@@ -264,6 +272,7 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
   const createSeqRef = useRef(0);
   const revokeSeqRef = useRef(0);
   const copySeqRef = useRef(0);
+  const isMountedRef = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clearCopyTimer = useCallback(() => {
@@ -274,7 +283,10 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
   }, []);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
+      ++createSeqRef.current;
       clearCopyTimer();
     };
   }, [clearCopyTimer]);
@@ -335,7 +347,9 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
     ++createSeqRef.current;
     ++revokeSeqRef.current;
     setApiKeys([]);
-    setNotice('');
+    const staleCreateNotice = staleCreateNotices.get(projectId);
+    setNotice(staleCreateNotice?.message ?? '');
+    setNoticeTone(staleCreateNotice?.tone ?? 'success');
     setCreateOpen(false);
     setNameInput('');
     setSelectedScopes([...CODING_AGENT_PRESET_SCOPES]);
@@ -367,6 +381,7 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
     setExpiresAtInput('');
     setCreateError('');
     setNotice('');
+    setNoticeTone('success');
     setCreateOpen(true);
   };
 
@@ -431,13 +446,37 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
     setCreating(true);
     setCreateError('');
     setNotice('');
+    setNoticeTone('success');
     try {
       const created = await defaultApiClient.createApiKey(targetProjectId, {
         name: trimmedName,
         scope: orderedScopes as [ApiKeyScope, ...ApiKeyScope[]],
         expiresAt,
       });
-      if (!isCurrentRequest()) return;
+      if (!isCurrentRequest()) {
+        let compensationNotice: {
+          message: string;
+          tone: 'success' | 'warning';
+        };
+        try {
+          await defaultApiClient.revokeApiKey(created.key.id);
+          compensationNotice = {
+            message: `项目切换期间创建的 API 密钥「${created.key.name}」已自动吊销。`,
+            tone: 'success',
+          };
+        } catch {
+          compensationNotice = {
+            message: `项目切换期间创建的 API 密钥「${created.key.name}」自动吊销失败，请返回原项目手动吊销该密钥。`,
+            tone: 'warning',
+          };
+        }
+        staleCreateNotices.set(targetProjectId, compensationNotice);
+        if (isMountedRef.current && projectRef.current === targetProjectId) {
+          setNotice(compensationNotice.message);
+          setNoticeTone(compensationNotice.tone);
+        }
+        return;
+      }
       setApiKeys((prev) => [
         created.key,
         ...prev.filter((item) => item.id !== created.key.id),
@@ -450,6 +489,7 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
       setCreatedKeyName(created.key.name);
       setCreatedToken(created.token);
       setNotice(`已创建 API 密钥「${created.key.name}」。`);
+      setNoticeTone('success');
     } catch (err) {
       if (!isCurrentRequest()) return;
       setCreateError(formatApiKeyError(err, 'create'));
@@ -487,6 +527,7 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
     if (!canManageKeys || key.revokedAt) return;
     setRevokeError('');
     setNotice('');
+    setNoticeTone('success');
     setRevokeTarget(key);
   };
 
@@ -510,6 +551,7 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
       );
       setRevokeTarget(null);
       setNotice(`已吊销 API 密钥「${updated.name}」。`);
+      setNoticeTone('success');
     } catch (err) {
       if (!isCurrentRequest()) return;
       setRevokeError(formatApiKeyError(err, 'revoke'));
@@ -570,7 +612,11 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
           )}
 
           {notice && (
-            <Alert tone="success" role="status" testId="api-keys-notice">
+            <Alert
+              tone={noticeTone}
+              role={noticeTone === 'warning' ? 'alert' : 'status'}
+              testId="api-keys-notice"
+            >
               {notice}
             </Alert>
           )}

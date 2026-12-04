@@ -694,6 +694,7 @@ export function createServer({
 } = {}) {
   const knownSecrets = new Set();
   const runWriteQueues = new Map();
+  const runCancelQueues = new Map();
   if (env.LOCALQA_API_TOKEN?.trim()) {
     knownSecrets.add(env.LOCALQA_API_TOKEN.trim());
   }
@@ -706,28 +707,87 @@ export function createServer({
     return config;
   }
 
-  async function withRunWriteLock(runId, operation) {
-    const previous = runWriteQueues.get(runId) ?? Promise.resolve();
+  function waitForQueueTurn(previous, signal, timeoutMs) {
+    if (signal.aborted) {
+      return Promise.reject(new ApiRequestTimeoutError(timeoutMs));
+    }
+    return new Promise((resolveTurn, rejectTurn) => {
+      const cleanup = () => signal.removeEventListener('abort', onAbort);
+      const onAbort = () => {
+        cleanup();
+        rejectTurn(new ApiRequestTimeoutError(timeoutMs));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      previous.then(() => {
+        cleanup();
+        if (signal.aborted) {
+          rejectTurn(new ApiRequestTimeoutError(timeoutMs));
+        } else {
+          resolveTurn();
+        }
+      });
+      if (signal.aborted) onAbort();
+    });
+  }
+
+  async function withRunWriteLock(queues, runId, operation, signal, timeoutMs) {
+    const previous = queues.get(runId) ?? Promise.resolve();
     let release;
     const current = new Promise((resolveCurrent) => {
       release = resolveCurrent;
     });
     const tail = previous.then(() => current);
-    runWriteQueues.set(runId, tail);
-    await previous;
+    queues.set(runId, tail);
     try {
+      await waitForQueueTurn(previous, signal, timeoutMs);
+      if (signal.aborted) throw new ApiRequestTimeoutError(timeoutMs);
       return await operation();
     } finally {
       release();
-      if (runWriteQueues.get(runId) === tail) {
-        runWriteQueues.delete(runId);
+      if (queues.get(runId) === tail) {
+        queues.delete(runId);
       }
     }
   }
 
+  async function apiRunQueuedWriteRequest(
+    queues,
+    config,
+    runId,
+    method,
+    path,
+    options = {},
+  ) {
+    const timeoutMs = options.timeoutMs ?? DEFAULT_API_REQUEST_TIMEOUT_MS;
+    const signal = createTimeoutSignal(Math.max(1, timeoutMs));
+    return withRunWriteLock(
+      queues,
+      runId,
+      () => apiRequest(config, method, path, { ...options, timeoutMs, signal }),
+      signal,
+      timeoutMs,
+    );
+  }
+
   async function apiRunWriteRequest(config, runId, method, path, options) {
-    return withRunWriteLock(runId, () =>
-      apiRequest(config, method, path, options),
+    return apiRunQueuedWriteRequest(
+      runWriteQueues,
+      config,
+      runId,
+      method,
+      path,
+      options,
+    );
+  }
+
+  async function apiRunCancelRequest(config, runId, method, path, options) {
+    return apiRunQueuedWriteRequest(
+      runCancelQueues,
+      config,
+      runId,
+      method,
+      path,
+      options,
     );
   }
 
@@ -735,11 +795,17 @@ export function createServer({
     config,
     method,
     path,
-    { body, idempotencyKey, timeoutMs = DEFAULT_API_REQUEST_TIMEOUT_MS } = {},
+    {
+      body,
+      idempotencyKey,
+      timeoutMs = DEFAULT_API_REQUEST_TIMEOUT_MS,
+      signal: suppliedSignal,
+    } = {},
   ) {
     const url = new URL(path, config.apiBaseUrl);
     const requestTimeoutMs = Math.max(1, timeoutMs);
-    const signal = createTimeoutSignal(requestTimeoutMs);
+    const signal = suppliedSignal ?? createTimeoutSignal(requestTimeoutMs);
+    if (signal.aborted) throw new ApiRequestTimeoutError(timeoutMs);
     let response;
     let rawText;
     try {
@@ -1227,7 +1293,7 @@ export function createServer({
 
       case 'cancel_session': {
         const runId = assertUuid(args.runId, 'runId');
-        const run = await apiRunWriteRequest(
+        const run = await apiRunCancelRequest(
           config,
           runId,
           'POST',

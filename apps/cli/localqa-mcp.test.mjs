@@ -499,6 +499,151 @@ test('stdio handles independent requests concurrently, lets cancel progress duri
   ]);
 });
 
+test('same-run write queue wait consumes the request deadline without dispatching an expired write', async () => {
+  const signals = [];
+  const secondWriteQueued = deferred();
+  const firstWriteStarted = deferred();
+  const releaseFirstWrite = deferred();
+  let respondRequests = 0;
+  const server = createServer({
+    env: baseEnv(),
+    createTimeoutSignal: (timeoutMs) => {
+      const controller = new AbortController();
+      signals.push({ controller, timeoutMs });
+      if (signals.length === 4) secondWriteQueued.resolve();
+      return controller.signal;
+    },
+    fetch: async (url, init) => {
+      const pathname = new URL(url).pathname;
+      if (init.method === 'GET' && pathname.endsWith('/inputs')) {
+        return jsonResponse(200, {
+          items: [
+            {
+              id: INPUT_ID,
+              kind: 'clarification',
+              status: 'pending',
+              version: 4,
+            },
+          ],
+        });
+      }
+      if (init.method === 'POST' && pathname.endsWith('/respond')) {
+        respondRequests += 1;
+        if (respondRequests === 1) {
+          firstWriteStarted.resolve();
+          await releaseFirstWrite.promise;
+        }
+        return jsonResponse(200, {
+          id: INPUT_ID,
+          status: 'resolved',
+          version: 5,
+        });
+      }
+      throw new Error(`Unexpected request: ${init.method} ${pathname}`);
+    },
+  });
+  const callAnswer = (id) =>
+    server.handle({
+      jsonrpc: '2.0',
+      id,
+      method: 'tools/call',
+      params: {
+        name: 'answer_question',
+        arguments: { runId: RUN_ID, inputId: INPUT_ID, answer: '继续' },
+      },
+    });
+
+  const firstWrite = callAnswer('write-first');
+  await firstWriteStarted.promise;
+  const queuedWrite = callAnswer('write-queued');
+  await secondWriteQueued.promise;
+  assert.equal(signals[3].timeoutMs, 30_000);
+  signals[3].controller.abort(new Error('request deadline elapsed in queue'));
+
+  const queuedResponse = await queuedWrite;
+  assert.equal(queuedResponse.id, 'write-queued');
+  assert.equal(queuedResponse.result.isError, true);
+  assert.match(queuedResponse.result.content[0].text, /超时/);
+  assert.equal(respondRequests, 1, 'expired queued write must not reach fetch');
+  assert.ok(!JSON.stringify(queuedResponse).includes(SECRET_TOKEN));
+
+  releaseFirstWrite.resolve();
+  const firstResponse = await firstWrite;
+  assert.equal(firstResponse.id, 'write-first');
+  assert.equal(firstResponse.result.isError, undefined);
+  assert.ok(!JSON.stringify(firstResponse).includes(SECRET_TOKEN));
+  assert.equal(respondRequests, 1);
+});
+
+test('cancel_session proceeds while a normal same-run write is blocked and preserves response IDs without leaking the token', async () => {
+  const messageStarted = deferred();
+  const releaseMessage = deferred();
+  const cancelStarted = deferred();
+  let messageSettled = false;
+  const server = createServer({
+    env: baseEnv(),
+    fetch: async (url, init) => {
+      const pathname = new URL(url).pathname;
+      if (init.method === 'GET' && pathname === `/api/v1/runs/${RUN_ID}`) {
+        return jsonResponse(200, sampleRun({ contextVersion: 7 }));
+      }
+      if (init.method === 'POST' && pathname.endsWith('/messages')) {
+        messageStarted.resolve();
+        await releaseMessage.promise;
+        return jsonResponse(202, sampleRun({ contextVersion: 8 }));
+      }
+      if (init.method === 'POST' && pathname.endsWith('/cancel')) {
+        cancelStarted.resolve();
+        return jsonResponse(
+          202,
+          sampleRun({ status: 'cancelling', terminationReason: 'user_cancel' }),
+        );
+      }
+      throw new Error(`Unexpected request: ${init.method} ${pathname}`);
+    },
+  });
+
+  const message = server
+    .handle({
+      jsonrpc: '2.0',
+      id: 'message-id',
+      method: 'tools/call',
+      params: {
+        name: 'send_message',
+        arguments: { runId: RUN_ID, text: '继续测试' },
+      },
+    })
+    .then((response) => {
+      messageSettled = true;
+      return response;
+    });
+  await messageStarted.promise;
+
+  const cancel = server.handle({
+    jsonrpc: '2.0',
+    id: 'cancel-id',
+    method: 'tools/call',
+    params: { name: 'cancel_session', arguments: { runId: RUN_ID } },
+  });
+  await cancelStarted.promise;
+  const cancelResponse = await cancel;
+  assert.equal(cancelResponse.id, 'cancel-id');
+  assert.equal(cancelResponse.result.isError, undefined);
+  assert.match(cancelResponse.result.content[0].text, /cancelling/);
+  assert.equal(
+    messageSettled,
+    false,
+    'cancel must complete before blocked write',
+  );
+  assert.ok(!JSON.stringify(cancelResponse).includes(SECRET_TOKEN));
+
+  releaseMessage.resolve();
+  const messageResponse = await message;
+  assert.equal(messageResponse.id, 'message-id');
+  assert.equal(messageResponse.result.isError, undefined);
+  assert.ok(!JSON.stringify(messageResponse).includes(SECRET_TOKEN));
+});
+
 test('get_session and wait_session stop on terminal status, pending input, or timeout without real sleeps', async () => {
   // 1) get_session + wait_session stopping on pending input
   let pollCount = 0;

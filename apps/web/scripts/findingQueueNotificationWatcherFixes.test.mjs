@@ -304,7 +304,9 @@ function triageHarness({ failUndoCommitCount = 0 } = {}) {
       loadingMore: false,
       onLoadMore() {},
       onRefreshList: async () => null,
-      onFindingMutated() {},
+      onFindingMutated(updated) {
+        row.finding = updated;
+      },
     },
     {},
     false,
@@ -313,17 +315,20 @@ function triageHarness({ failUndoCommitCount = 0 } = {}) {
     await nextTurn();
     harness.render();
   };
-  const triage = async () => {
+  const triage = async (disposition = 'accepted') => {
     harness.render();
     harness
-      .find((node) => node.props['data-testid'] === 'btn-queue-triage-accepted')
+      .find(
+        (node) =>
+          node.props['data-testid'] === `btn-queue-triage-${disposition}`,
+      )
       .props.onClick();
     harness.render();
     const form = harness.find((node) => node.type === 'form');
     form.props.onSubmit({ preventDefault() {} });
     await settle();
   };
-  return { ...harness, api, calls, state, triage, settle };
+  return { ...harness, api, calls, state, row, triage, settle };
 }
 
 test('undo is blocked with a refresh warning when the finding version changed after this action', async () => {
@@ -417,7 +422,58 @@ test('undo of the original open disposition is requested directly, and failed re
   );
 });
 
-function watcherHarness() {
+test('undo rebases the nearest earlier same-finding record to the restored version', async () => {
+  const harness = triageHarness();
+  await harness.triage('accepted');
+  await harness.triage('closed');
+  const undoButton = () =>
+    harness.find((node) => node.props['data-testid'] === 'btn-queue-undo');
+
+  undoButton().props.onClick();
+  await harness.settle();
+  assert.equal(harness.state.latest.version, 4);
+  assert.equal(harness.state.latest.triageDisposition, 'accepted');
+  assert.equal(harness.calls.commits.at(-1).input.expectedVersion, 3);
+  assert.equal(undoButton().props.disabled, false);
+
+  undoButton().props.onClick();
+  await harness.settle();
+  assert.equal(harness.state.latest.version, 5);
+  assert.equal(harness.state.latest.triageDisposition, 'open');
+  assert.equal(harness.calls.commits.at(-1).input.expectedVersion, 4);
+  assert.equal(undoButton().props.disabled, true);
+});
+
+test('undo removes same-finding records when the earlier disposition breaks the state chain', async () => {
+  const harness = triageHarness();
+  await harness.triage('accepted');
+  harness.row.finding = {
+    ...harness.row.finding,
+    triageDisposition: 'open',
+  };
+  await harness.triage('closed');
+
+  harness
+    .find((node) => node.props['data-testid'] === 'btn-queue-undo')
+    .props.onClick();
+  await harness.settle();
+
+  assert.equal(harness.state.latest.version, 4);
+  assert.equal(harness.state.latest.triageDisposition, 'open');
+  assert.equal(
+    harness.find((node) => node.props['data-testid'] === 'btn-queue-undo').props
+      .disabled,
+    true,
+    'all stale undo records for this finding are removed',
+  );
+  assert.equal(
+    harness.find((node) => node.props.testId === 'queue-undo-warning').props
+      .children[0],
+    '较早的撤销记录与恢复后的状态不一致，已移除该问题的过期撤销记录',
+  );
+});
+
+function watcherHarness({ runs, listRunInputs } = {}) {
   let intervalCallback;
   let storageReads = 0;
   let storageWrites = 0;
@@ -453,10 +509,12 @@ function watcherHarness() {
   };
   let inputPoll = 0;
   const api = {
-    listRuns: async () => ({ items: [run] }),
-    listRunInputs: async () => ({
-      items: inputPoll++ === 0 ? [] : [input],
-    }),
+    listRuns: async () => ({ items: runs ?? [run] }),
+    listRunInputs:
+      listRunInputs ??
+      (async () => ({
+        items: inputPoll++ === 0 ? [] : [input],
+      })),
   };
   const imports = {
     '../../api/index.ts': { defaultApiClient: api },
@@ -490,6 +548,41 @@ function watcherHarness() {
     storageWrites: () => storageWrites,
   };
 }
+
+test('the notified-event ref keeps only its latest 500 keys', async () => {
+  const createdAt = new Date(Date.now() + 60_000).toISOString();
+  const runs = Array.from({ length: 502 }, (_, index) => ({
+    id: `watch-run-${String(index + 1).padStart(3, '0')}`,
+    creatorId: 'user-1',
+    createdAt,
+    status: 'completed',
+    title: '有界通知去重测试会话',
+  }));
+  const harness = watcherHarness({
+    runs,
+    listRunInputs: async () => ({ items: [] }),
+  });
+  harness.render();
+  await nextTurn();
+  assert.equal(harness.storageWrites(), 1, 'baseline events are persisted');
+
+  await harness.poll();
+  assert.equal(
+    harness.storageWrites(),
+    2,
+    'evicted old keys are newly remembered in memory after the 500-key cap',
+  );
+  assert.ok(
+    harness
+      .nodes()
+      .some(
+        (node) =>
+          node.props['data-testid'] ===
+          'session-toast-run_done:watch-run-001:completed',
+      ),
+    'the oldest event was evicted from the in-memory set and is eligible again',
+  );
+});
 
 test('notification events stay deduplicated in a component ref when sessionStorage throws', async () => {
   const harness = watcherHarness();
@@ -536,4 +629,25 @@ test('notification events stay deduplicated in a component ref when sessionStora
     1,
     'the same pending input is not notified a second time',
   );
+});
+
+test('project-bound settings sections remount when the selected project changes', () => {
+  const environmentsSource = readFileSync(
+    new URL('../src/pages/EnvironmentsPage.tsx', import.meta.url),
+    'utf8',
+  );
+  const membersSource = readFileSync(
+    new URL('../src/pages/MembersOpsPage.tsx', import.meta.url),
+    'utf8',
+  );
+
+  assert.match(
+    environmentsSource,
+    /<ZentaoSettingsCard\s+key=\{currentProject\.id\}/,
+  );
+  assert.match(
+    environmentsSource,
+    /<NotificationSettingsCard\s+key=\{currentProject\.id\}/,
+  );
+  assert.match(membersSource, /<ApiKeysSection\s+key=\{currentProject\.id\}/);
 });

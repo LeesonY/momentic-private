@@ -7,8 +7,7 @@ const require = createRequire(new URL('../package.json', import.meta.url));
 const { transformSync } = createRequire(require.resolve('vite'))('esbuild');
 
 function componentHarness(path, exportName, imports, initialProps) {
-  const hooks = [];
-  const effects = [];
+  let instance = { hooks: [], effects: [] };
   let cursor = 0;
   let pendingEffects = [];
   let root;
@@ -27,26 +26,29 @@ function componentHarness(path, exportName, imports, initialProps) {
       props: { ...attributes, children },
     }),
     useState(initial) {
+      const hooks = instance.hooks;
       const index = cursor++;
       if (!(index in hooks)) {
         hooks[index] = {
           value: typeof initial === 'function' ? initial() : initial,
         };
       }
+      const hook = hooks[index];
       return [
-        hooks[index].value,
+        hook.value,
         (next) => {
-          hooks[index].value =
-            typeof next === 'function' ? next(hooks[index].value) : next;
+          hook.value = typeof next === 'function' ? next(hook.value) : next;
         },
       ];
     },
     useRef(initial) {
+      const hooks = instance.hooks;
       const index = cursor++;
       if (!(index in hooks)) hooks[index] = { current: initial };
       return hooks[index];
     },
     useCallback(callback, dependencies) {
+      const hooks = instance.hooks;
       const index = cursor++;
       const previous = hooks[index];
       if (!previous || depsChanged(previous.dependencies, dependencies)) {
@@ -55,6 +57,7 @@ function componentHarness(path, exportName, imports, initialProps) {
       return hooks[index].callback;
     },
     useEffect(effect, dependencies) {
+      const effects = instance.effects;
       const index = cursor++;
       const previous = effects[index];
       if (!previous || depsChanged(previous.dependencies, dependencies)) {
@@ -139,6 +142,12 @@ function componentHarness(path, exportName, imports, initialProps) {
     findTestId,
     nodes,
     render,
+    remount(nextProps) {
+      for (const effect of instance.effects) effect?.cleanup?.();
+      instance = { hooks: [], effects: [] };
+      props = { ...props, ...nextProps };
+      render();
+    },
     setProps(nextProps) {
       props = { ...props, ...nextProps };
       render();
@@ -536,8 +545,14 @@ for (const action of ['create', 'revoke']) {
       }),
       createApiKey: (projectId) =>
         requests[projectId === 'project-a' ? 'a' : 'b'].promise,
-      revokeApiKey: (id) =>
-        requests[id === 'key-project-a' ? 'a' : 'b'].promise,
+      revokeApiKey: (id) => {
+        if (id === 'created-a' || id === 'created-b') {
+          return Promise.resolve(
+            apiKey(id === 'created-a' ? 'project-a' : 'project-b'),
+          );
+        }
+        return requests[id === 'key-project-a' ? 'a' : 'b'].promise;
+      },
     };
     const harness = projectCardHarness(
       'members/ApiKeysSection',
@@ -623,6 +638,113 @@ for (const action of ['create', 'revoke']) {
       harness
         .nodes()
         .some((node) => node.props['data-testid'] === busyLabel[0]),
+      false,
+    );
+  });
+}
+
+for (const revokeFails of [false, true]) {
+  test(`late API key creation is revoked and its safe notice returns to the original project (${revokeFails ? 'revoke failure' : 'success'})`, async () => {
+    const createRequest = deferred();
+    const revokeRequest = deferred();
+    const revokeCalls = [];
+    const client = {
+      listApiKeys: async (projectId) => ({
+        items: [apiKey(projectId)],
+        nextCursor: null,
+      }),
+      createApiKey: () => createRequest.promise,
+      revokeApiKey: (id) => {
+        revokeCalls.push(id);
+        return revokeRequest.promise;
+      },
+    };
+    const harness = projectCardHarness(
+      'members/ApiKeysSection',
+      'ApiKeysSection',
+      client,
+      {
+        project: project('project-a'),
+        currentUser: { id: 'admin', globalRole: 'admin' },
+        members: [],
+      },
+    );
+    await settle(harness);
+
+    harness.click('btn-open-create-api-key');
+    harness.change('api-key-name-input', 'Late key');
+    harness.submit('create-api-key-form');
+    harness.remount({ project: project('project-b') });
+    await settle(harness);
+
+    const returnedKeyId = 'late-created-key-id';
+    const returnedToken = 'must-never-be-displayed-or-logged';
+    createRequest.resolve({
+      key: apiKey('project-a', {
+        id: returnedKeyId,
+        name: 'Late key',
+      }),
+      token: returnedToken,
+    });
+    await settle(harness);
+    assert.deepEqual(revokeCalls, [returnedKeyId]);
+    assert.equal(
+      harness
+        .nodes()
+        .some(
+          (node) =>
+            node.props['data-testid'] === `api-key-row-${returnedKeyId}`,
+        ),
+      false,
+    );
+    assert.equal(
+      harness
+        .nodes()
+        .some((node) => node.props['data-testid'] === 'api-key-token-modal'),
+      false,
+    );
+    assert.equal(
+      harness.nodes().map(textContent).join('').includes(returnedToken),
+      false,
+    );
+
+    if (revokeFails) {
+      revokeRequest.reject(new Error('revoke failed'));
+    } else {
+      revokeRequest.resolve(
+        apiKey('project-a', {
+          id: returnedKeyId,
+          name: 'Late key',
+          revokedAt: '2026-02-03T00:00:00.000Z',
+        }),
+      );
+    }
+    await settle(harness);
+    assert.equal(
+      harness.nodes().some((node) => node.props.testId === 'api-keys-notice'),
+      false,
+    );
+
+    harness.remount({ project: project('project-a') });
+    await settle(harness);
+    assert.equal(
+      harness
+        .nodes()
+        .some(
+          (node) =>
+            node.props['data-testid'] === `api-key-row-${returnedKeyId}`,
+        ),
+      false,
+    );
+
+    const notice = harness.findTestId('api-keys-notice');
+    assert.match(
+      textContent(notice),
+      revokeFails ? /自动吊销失败，请返回原项目手动吊销该密钥/ : /已自动吊销/,
+    );
+    assert.equal(notice.props.tone, revokeFails ? 'warning' : 'success');
+    assert.equal(
+      harness.nodes().map(textContent).join('').includes(returnedToken),
       false,
     );
   });
