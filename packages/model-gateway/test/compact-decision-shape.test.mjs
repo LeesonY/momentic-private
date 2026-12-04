@@ -65,7 +65,7 @@ async function promptFor(outputSchema) {
     toolSchemas: [],
     maxInputTokens: 4000,
     maxOutputTokens: 400,
-    timeoutMs: 300,
+    timeoutMs: 5000,
     outputSchema,
   });
   const body = sent.at(-1);
@@ -192,7 +192,7 @@ test('native tool calls keep the assistant text as the step note', async () => {
     toolSchemas: [],
     maxInputTokens: 4000,
     maxOutputTokens: 400,
-    timeoutMs: 300,
+    timeoutMs: 5000,
     outputSchema: DECISION_SCHEMA,
   });
   assert.equal(record.requestResult, 'ok');

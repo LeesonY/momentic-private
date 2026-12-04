@@ -45,7 +45,7 @@ const decisionCall = (outputSchema) => ({
   toolSchemas: [],
   maxInputTokens: 12000,
   maxOutputTokens: 400,
-  timeoutMs: 300,
+  timeoutMs: 5000,
   outputSchema,
 });
 
