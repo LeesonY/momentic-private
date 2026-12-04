@@ -11,6 +11,7 @@ import {
   StorageError,
   appendEvent,
   runDTO,
+  runDTOs,
   authorize,
   audit,
 } from '@localqa/storage';
@@ -174,7 +175,10 @@ export async function startTrustedSmokeRun(
         )
       ).rows.length;
       if (found !== retestFindingIds.length)
-        throw new StorageError('VALIDATION_ERROR', '要复测的问题不存在或不属于这个项目');
+        throw new StorageError(
+          'VALIDATION_ERROR',
+          '要复测的问题不存在或不属于这个项目',
+        );
     });
 
   // A Mo-style session: each agent signs in itself and the manager re-reviews
@@ -325,8 +329,11 @@ export function registerRunRoutes(router: Router): void {
 
     const statusFilter = ctx.query['status'];
     const envFilter = ctx.query['environmentId'];
+    const { limit, offset } = parsePagination(ctx.query);
 
-    const runs = await ctx.api.db.actor(ctx.actor!, async (client) => {
+    // Page in SQL and project only that page, in one query: building every
+    // run of a long-lived project (124 on 66) took seconds per request.
+    const page = await ctx.api.db.actor(ctx.actor!, async (client) => {
       await ctx.api.projectRepo.get(ctx.actor!, projectId);
 
       let query = 'SELECT id FROM runs WHERE project_id = $1';
@@ -338,28 +345,25 @@ export function registerRunRoutes(router: Router): void {
         args.push(statusFilter);
       }
       if (envFilter) {
-        query += ` AND environment_id = $${argIdx}`;
+        query += ` AND environment_id = $${argIdx++}`;
         args.push(envFilter);
       }
 
-      query += ' ORDER BY created_at DESC, id DESC';
-      const rows = await client.query<{ id: string }>(query, args);
-
-      const items: Run[] = [];
-      for (const { id } of rows.rows) {
-        try {
-          items.push(await runDTO(client, projectId, id));
-        } catch (error) {
-          if (!(error instanceof StorageError && error.code === 'NOT_FOUND'))
-            throw error;
-          // A concurrent deletion must not fail the whole history list.
-        }
-      }
-      return items;
+      query += ` ORDER BY created_at DESC, id DESC LIMIT $${argIdx++} OFFSET $${argIdx}`;
+      args.push(limit + 1, offset);
+      const ids = (await client.query<{ id: string }>(query, args)).rows.map(
+        (row) => row.id,
+      );
+      // A run deleted concurrently is skipped instead of failing the list.
+      const items = await runDTOs(client, projectId, ids.slice(0, limit));
+      return {
+        items,
+        nextCursor:
+          ids.length > limit
+            ? Buffer.from(String(offset + limit)).toString('base64url')
+            : null,
+      };
     });
-
-    const { limit, offset } = parsePagination(ctx.query);
-    const page = paginate(runs, limit, offset);
 
     ctx.res.statusCode = 200;
     return parseContract('RunPage', page);

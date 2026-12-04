@@ -166,7 +166,9 @@ async function apiRequest(method, endpoint, options = {}) {
   // service id string signs as that service.
   if (endpoint.startsWith('/internal/') && options.internalAuth !== false) {
     const serviceId =
-      typeof options.internalAuth === 'string' ? options.internalAuth : 'worker';
+      typeof options.internalAuth === 'string'
+        ? options.internalAuth
+        : 'worker';
     Object.assign(
       headers,
       testServiceIdentity.sign(serviceId, {
@@ -370,7 +372,7 @@ before(async () => {
       artifactsDir,
       serviceActor: { userId: adminUser.id },
       publicOrigin: 'http://localhost',
-    serviceIdentity: testServiceIdentity.verifier,
+      serviceIdentity: testServiceIdentity.verifier,
       modelTransport,
     });
 
@@ -1205,36 +1207,40 @@ test('T43: membership replacement, role guard and project archive', async () => 
 });
 
 test('T45: project deletion preview, soft delete, active-run guard and model references', async () => {
-  const adminLogin = await apiRequest("POST", "/api/v1/auth/login", {
-    body: { email: "admin@t06.localqa", password: "AdminSuperPassword123!" },
+  const adminLogin = await apiRequest('POST', '/api/v1/auth/login', {
+    body: { email: 'admin@t06.localqa', password: 'AdminSuperPassword123!' },
   });
   const localAdminCookie = `session=${adminLogin.setCookie.match(/session=([^;]+)/)[1]}`;
-  await await apiRequest("POST", "/api/v1/users", {
+  await await apiRequest('POST', '/api/v1/users', {
     cookie: localAdminCookie,
     body: {
-      email: "t45operator@t06.localqa",
-      displayName: "T45 Operator",
-      password: "OperatorPass12345!",
-      globalRole: "member",
+      email: 't45operator@t06.localqa',
+      displayName: 'T45 Operator',
+      password: 'OperatorPass12345!',
+      globalRole: 'member',
     },
   });
-  const opLogin = await apiRequest("POST", "/api/v1/auth/login", {
-    body: { email: "t45operator@t06.localqa", password: "OperatorPass12345!" },
+  const opLogin = await apiRequest('POST', '/api/v1/auth/login', {
+    body: { email: 't45operator@t06.localqa', password: 'OperatorPass12345!' },
   });
   const localOperatorCookie = `session=${opLogin.setCookie.match(/session=([^;]+)/)[1]}`;
   const raw = new pg.Client({ connectionString: pgConnection });
   await raw.connect();
 
   const createEnvironment = async (projectId) => {
-    const res = await apiRequest("POST", `/api/v1/projects/${projectId}/environments`, {
-      cookie: localAdminCookie,
-      body: {
-        name: "T45 Fixture Environment",
-        baseUrl: fixtureOrigin,
-        allowedOrigins: [fixtureOrigin],
-        tlsPolicy: "strict",
+    const res = await apiRequest(
+      'POST',
+      `/api/v1/projects/${projectId}/environments`,
+      {
+        cookie: localAdminCookie,
+        body: {
+          name: 'T45 Fixture Environment',
+          baseUrl: fixtureOrigin,
+          allowedOrigins: [fixtureOrigin],
+          tlsPolicy: 'strict',
+        },
       },
-    });
+    );
     assert.equal(res.status, 201, JSON.stringify(res.json));
     return res.json;
   };
@@ -1307,7 +1313,11 @@ test('T45: project deletion preview, soft delete, active-run guard and model ref
     const res = await apiRequest('POST', '/api/v1/runs', {
       cookie: localAdminCookie,
       headers: { 'Idempotency-Key': randomUUID() },
-      body: { projectId, targetUrl: `${fixtureOrigin}/`, ...(environmentId ? { environmentId } : {}) },
+      body: {
+        projectId,
+        targetUrl: `${fixtureOrigin}/`,
+        ...(environmentId ? { environmentId } : {}),
+      },
     });
     assert.equal(res.status, 202, JSON.stringify(res.json));
     return res.json;
@@ -1459,7 +1469,11 @@ test('T45: project deletion preview, soft delete, active-run guard and model ref
         await apiRequest('POST', '/api/v1/runs', {
           cookie: localAdminCookie,
           headers: { 'Idempotency-Key': randomUUID() },
-          body: { projectId: soft.id, targetUrl: `${fixtureOrigin}/`, environmentId: softEnv.id },
+          body: {
+            projectId: soft.id,
+            targetUrl: `${fixtureOrigin}/`,
+            environmentId: softEnv.id,
+          },
         })
       ).status,
       404,
@@ -1689,10 +1703,7 @@ test('T45: project deletion preview, soft delete, active-run guard and model ref
     );
     assert.equal(clearDefault.status, 200);
     namedProject = parseContract('Project', clearDefault.json);
-    const namedSchedule = await createSchedule(
-      namedProject.id,
-      namedModel.id,
-    );
+    const namedSchedule = await createSchedule(namedProject.id, namedModel.id);
     const scheduleDelete = await apiRequest(
       'DELETE',
       `/api/v1/model-profiles/${namedModel.id}`,
@@ -1854,6 +1865,28 @@ test('T06-6: Run Creation, Idempotency-Key Deduplication & Conflict', async () =
   assert.equal(listRuns.status, 200);
   assert.ok(listRuns.json.items.some((r) => r.id === testRun.id));
   parseContract('RunPage', listRuns.json);
+
+  // Paged in SQL: walking one run per page yields the same runs, in the same
+  // order, as the single page, and the last page has no cursor.
+  const walked = [];
+  let cursor = null;
+  for (let guard = 0; guard < 50; guard += 1) {
+    const page = await apiRequest(
+      'GET',
+      `/api/v1/runs?projectId=${projectAlpha.id}&limit=1${cursor ? `&cursor=${cursor}` : ''}`,
+      { cookie: operatorCookie },
+    );
+    assert.equal(page.status, 200);
+    parseContract('RunPage', page.json);
+    assert.ok(page.json.items.length <= 1);
+    walked.push(...page.json.items.map((r) => r.id));
+    cursor = page.json.nextCursor;
+    if (!cursor) break;
+  }
+  assert.deepEqual(
+    walked,
+    listRuns.json.items.map((r) => r.id),
+  );
 
   // GET /api/v1/runs/{runId}
   const getRun = await apiRequest('GET', `/api/v1/runs/${testRun.id}`, {

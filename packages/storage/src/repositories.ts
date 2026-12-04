@@ -1931,6 +1931,26 @@ export async function runDTO(
   if (!row) throw new StorageError('NOT_FOUND');
   return parseContract('Run', row.dto);
 }
+/** Several runs in one query, in the order of `ids`; ids not found (deleted
+ * concurrently, or not visible) are skipped. The same projection as runDTO. */
+export async function runDTOs(
+  client: PoolClient,
+  projectId: string,
+  ids: readonly string[],
+): Promise<Run[]> {
+  await authorize(client, projectId, 'read');
+  if (!ids.length) return [];
+  const rows = (
+    await client.query<{ dto: unknown; id: string }>(
+      `SELECT jsonb_build_object('id',id,'projectId',project_id,'creatorId',creator_id,'targetUrl',display_url,'title',(SELECT s.document->>'title' FROM run_sessions s WHERE s.project_id=runs.project_id AND s.run_id=runs.id),'stats',jsonb_build_object('cases',(SELECT count(*)::int FROM run_cases c WHERE c.project_id=runs.project_id AND c.run_id=runs.id),'passed',(SELECT count(*)::int FROM run_cases c JOIN final_valid_verdicts v ON v.project_id=c.project_id AND v.case_id=c.id WHERE c.project_id=runs.project_id AND c.run_id=runs.id AND v.document->>'status'='passed'),'issues',(SELECT count(*)::int FROM run_cases c JOIN final_valid_verdicts v ON v.project_id=c.project_id AND v.case_id=c.id WHERE c.project_id=runs.project_id AND c.run_id=runs.id AND v.document->>'status'='issue_found'),'blocked',(SELECT count(*)::int FROM run_cases c JOIN final_valid_verdicts v ON v.project_id=c.project_id AND v.case_id=c.id WHERE c.project_id=runs.project_id AND c.run_id=runs.id AND v.document->>'status'='blocked'),'findings',(SELECT count(*)::int FROM findings f WHERE f.project_id=runs.project_id AND f.run_id=runs.id AND COALESCE(f.document->>'triageDisposition','open')<>'duplicate')),'executionMode',execution_mode,'status',status,'phase',phase,'completion',completion,'terminationReason',termination_reason,'contextVersion',context_version,'version',version,'effectiveConfig',effective_config,'budgetUsed',COALESCE((SELECT b.used FROM run_budgets b WHERE b.run_id=runs.id),budget_used),'createdAt',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),'updatedAt',to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')) AS dto, id FROM runs WHERE project_id=$1 AND id = ANY($2::uuid[])`,
+      [projectId, ids],
+    )
+  ).rows;
+  const byId = new Map(rows.map((row) => [row.id, row.dto]));
+  return ids
+    .filter((id) => byId.has(id))
+    .map((id) => parseContract('Run', byId.get(id)));
+}
 // Projection helper for attempts; mutable status/timestamps, immutable verdict history.
 export async function attemptDTO(
   client: PoolClient,
