@@ -20,11 +20,22 @@ export class ZentaoError extends Error {
     /** auth: bad account/password; network: unreachable; rejected: ZenTao refused. */
     readonly kind: 'auth' | 'network' | 'rejected' | 'not_found',
     message: string,
+    /** The request may have reached ZenTao even though no answer came back. */
+    readonly maybeSent = false,
   ) {
     super(message);
     this.name = 'ZentaoError';
   }
 }
+
+/** Connection failures that prove the request never left. */
+const NOT_SENT = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+]);
 
 export interface ZentaoCredentials {
   baseUrl: string;
@@ -71,8 +82,13 @@ export class ZentaoClient {
         redirect: 'manual',
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
-    } catch {
-      throw new ZentaoError('network', '连不上禅道服务，请检查地址和网络。');
+    } catch (error) {
+      const code = (error as { cause?: { code?: unknown } })?.cause?.code;
+      throw new ZentaoError(
+        'network',
+        '连不上禅道服务，请检查地址和网络。',
+        !(typeof code === 'string' && NOT_SENT.has(code)),
+      );
     }
   }
 

@@ -345,13 +345,28 @@ test('a wrong password is an auth error, an unreachable host a network error', a
   );
   // One login attempt per wrong password, not one per API version.
   assert.equal(wrong.seen.length, 1);
+  const refused = new ZentaoClient(
+    { baseUrl: 'http://zentao.test/zentao', account: 'qa', password: 'pw' },
+    async () => {
+      throw Object.assign(new TypeError('fetch failed'), {
+        cause: { code: 'ECONNREFUSED' },
+      });
+    },
+  );
+  await assert.rejects(
+    refused.token(),
+    (e) =>
+      e instanceof ZentaoError && e.kind === 'network' && e.maybeSent === false,
+  );
   const offline = fakeZentao(() => 'offline');
   const unreachable = new ZentaoClient(
     { baseUrl: offline.base, account: 'qa', password: 'pw' },
     offline.transport,
   );
+  // No cause: it may have been sent (a timeout or a dropped answer).
   await assert.rejects(
     unreachable.token(),
-    (e) => e instanceof ZentaoError && e.kind === 'network',
+    (e) =>
+      e instanceof ZentaoError && e.kind === 'network' && e.maybeSent === true,
   );
 });

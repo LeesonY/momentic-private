@@ -417,7 +417,7 @@ export class SessionAgent {
             ).rows.map((row) => toTarget(row, false))
         )
           .filter((target) => !claimed.has(target.finding.id))
-          .slice(0, RETEST_LIMIT);
+          .slice(0, Math.max(0, Math.min(RETEST_LIMIT, 50 - claimed.size)));
     const activeTasks = (
       await client.query<JobRow>(
         "SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2 AND role IN ('explorer','executor','reproducer') AND status IN ('queued','running','waiting') ORDER BY available_at,id",

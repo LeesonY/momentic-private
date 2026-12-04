@@ -221,6 +221,7 @@ export async function syncZentaoStatuses(
     id: string;
     status: string | null;
     resolution: string | null;
+    before: { status: string | null; resolution: string | null };
   }> = [];
   let failed = 0;
   for (const row of loaded.linked) {
@@ -236,6 +237,7 @@ export async function syncZentaoStatuses(
           id: row.id,
           status: current.status,
           resolution: current.resolution,
+          before: { status: issue.status, resolution: issue.resolution },
         });
     } catch (error) {
       if (error instanceof ZentaoError && error.kind === 'auth')
@@ -264,7 +266,13 @@ export async function syncZentaoStatuses(
       for (const change of changes) {
         const current = await readFinding(client, change.id, true);
         const issue = current.finding.externalIssue;
-        if (!issue) continue;
+        // Another sync wrote first: this result may be older, drop it.
+        if (
+          !issue ||
+          issue.status !== change.before.status ||
+          issue.resolution !== change.before.resolution
+        )
+          continue;
         const updated = parseContract('Finding', {
           ...current.finding,
           version: current.version + 1,
@@ -579,36 +587,59 @@ export function registerZentaoRoutes(router: Router): void {
             );
           // One claim per finding, across API processes: a bug ZenTao already
           // created for it is linked again, never filed twice.
-          const claim = (
-            await client.query<{
-              status: string;
-              bug_id: string | null;
-              fresh: boolean;
-            }>(
-              `SELECT status, bug_id, claimed_at > clock_timestamp() - interval '5 minutes' AS fresh
-               FROM zentao_submissions WHERE project_id=$1 AND finding_id=$2 FOR UPDATE`,
-              [current.projectId, findingId],
-            )
-          ).rows[0];
-          if (claim?.status === 'creating' && claim.fresh)
-            throw new ApiError(
-              'VERSION_CONFLICT',
-              '这个问题正在提交到禅道，请稍候再刷新。',
-              409,
-            );
-          const existingBugId =
-            claim?.status === 'created' ? claim.bug_id : null;
-          if (!existingBugId)
-            await client.query(
-              `INSERT INTO zentao_submissions(project_id,finding_id,status) VALUES($1,$2,'creating')
-               ON CONFLICT(project_id,finding_id) DO UPDATE SET status='creating', bug_id=NULL, claimed_at=clock_timestamp()`,
-              [current.projectId, findingId],
-            );
           const { settings, credentials } = await loadCredentials(
             ctx.api,
             client,
             current.projectId,
           );
+          const claim = (
+            await client.query<{
+              status: string;
+              bug_id: string | null;
+              base_url: string | null;
+              recent: boolean;
+              stale: boolean;
+            }>(
+              `SELECT status, bug_id, base_url,
+                      claimed_at > clock_timestamp() - interval '5 minutes' AS recent,
+                      claimed_at <= clock_timestamp() - interval '30 minutes' AS stale
+               FROM zentao_submissions WHERE project_id=$1 AND finding_id=$2 FOR UPDATE`,
+              [current.projectId, findingId],
+            )
+          ).rows[0];
+          if (claim?.status === 'creating' && claim.recent)
+            throw new ApiError(
+              'VERSION_CONFLICT',
+              '这个问题正在提交到禅道，请稍候再刷新。',
+              409,
+            );
+          if (claim?.status === 'uncertain' && !claim.stale)
+            throw new ApiError(
+              'VERSION_CONFLICT',
+              '上一次提交没有收到禅道的答复，Bug 可能已经建成。请先到禅道核对；确实没有的话，30 分钟后可以再提交。',
+              409,
+            );
+          const notes: string[] = [];
+          if (claim?.status === 'uncertain')
+            notes.push(
+              '上一次提交没有收到禅道的答复，可能已有一个相同的 Bug，请在禅道核对',
+            );
+          // A bug number is only reused against the ZenTao it was filed at.
+          const sameZentao = claim?.base_url === credentials.baseUrl;
+          const existingBugId =
+            claim?.status === 'created' && sameZentao ? claim.bug_id : null;
+          if (claim?.status === 'created' && !sameZentao)
+            notes.push(
+              `这个问题之前在另一个禅道（${claim.base_url ?? '地址未知'}）建过 Bug #${claim.bug_id} 但没关联上，请人工处理`,
+            );
+          const attempt = randomUUID();
+          if (!existingBugId)
+            await client.query(
+              `INSERT INTO zentao_submissions(project_id,finding_id,status,attempt,base_url) VALUES($1,$2,'creating',$3,$4)
+               ON CONFLICT(project_id,finding_id) DO UPDATE SET status='creating', bug_id=NULL,
+                 attempt=EXCLUDED.attempt, base_url=EXCLUDED.base_url, claimed_at=clock_timestamp()`,
+              [current.projectId, findingId, attempt, credentials.baseUrl],
+            );
           const allowed = await screenshots(
             client,
             current.projectId,
@@ -624,14 +655,26 @@ export function registerZentaoRoutes(router: Router): void {
               );
             return artifact;
           });
-          return { current, settings, credentials, chosen, existingBugId };
+          return {
+            current,
+            settings,
+            credentials,
+            chosen,
+            existingBugId,
+            attempt,
+            notes,
+          };
         });
-        const release = () =>
+        // Only this attempt's claim is touched: a newer attempt that took
+        // over a stale claim keeps it.
+        const settle = (sql: string, extra: unknown[] = []) =>
           tx(ctx.api, ctx.actor!, (client) =>
-            client.query(
-              "DELETE FROM zentao_submissions WHERE project_id=$1 AND finding_id=$2 AND status='creating'",
-              [loaded.current.projectId, findingId],
-            ),
+            client.query(sql, [
+              loaded.current.projectId,
+              findingId,
+              loaded.attempt,
+              ...extra,
+            ]),
           ).catch(() => undefined);
         const draft: ZentaoBugDraft = {
           ...input.draft,
@@ -642,7 +685,7 @@ export function registerZentaoRoutes(router: Router): void {
           loaded.credentials,
           ctx.api.modelTransport,
         );
-        const attachmentErrors: string[] = [];
+        const attachmentErrors: string[] = [...loaded.notes];
         let created: { id: string };
         if (loaded.existingBugId) {
           // An earlier attempt created this bug but did not get to link it.
@@ -651,18 +694,38 @@ export function registerZentaoRoutes(router: Router): void {
             `上一次提交已在禅道创建 Bug #${loaded.existingBugId}，这次只补上关联；附件和指派请在禅道核对`,
           );
         } else {
+          // Sign in first: a failure here certainly filed nothing.
+          try {
+            await zentao.token();
+          } catch (error) {
+            await settle(
+              "DELETE FROM zentao_submissions WHERE project_id=$1 AND finding_id=$2 AND attempt=$3 AND status='creating'",
+            );
+            zentaoFailure(error);
+          }
           try {
             created = await zentao.createBug(loaded.settings.productId!, draft);
           } catch (error) {
-            await release();
+            if (error instanceof ZentaoError && error.maybeSent) {
+              // The bug may exist: never file again blindly.
+              await settle(
+                "UPDATE zentao_submissions SET status='uncertain', claimed_at=clock_timestamp() WHERE project_id=$1 AND finding_id=$2 AND attempt=$3",
+              );
+              throw new ApiError(
+                'SERVICE_UNAVAILABLE',
+                '没有收到禅道的答复，Bug 可能已经建成。请先到禅道核对；确实没有的话，30 分钟后可以再提交。',
+                502,
+              );
+            }
+            await settle(
+              "DELETE FROM zentao_submissions WHERE project_id=$1 AND finding_id=$2 AND attempt=$3 AND status='creating'",
+            );
             zentaoFailure(error);
           }
-          await tx(ctx.api, ctx.actor!, (client) =>
-            client.query(
-              "UPDATE zentao_submissions SET status='created', bug_id=$3 WHERE project_id=$1 AND finding_id=$2",
-              [loaded.current.projectId, findingId, created.id],
-            ),
-          ).catch(() => undefined);
+          await settle(
+            "UPDATE zentao_submissions SET status='created', bug_id=$4 WHERE project_id=$1 AND finding_id=$2 AND attempt=$3",
+            [created.id],
+          );
         }
         const files: Array<{ name: string; mediaType: string; bytes: Buffer }> =
           [];
@@ -718,8 +781,9 @@ export function registerZentaoRoutes(router: Router): void {
           // but a link made meanwhile is never overwritten.
           const current = await readFinding(client, findingId, true);
           await client.query(
-            'DELETE FROM zentao_submissions WHERE project_id=$1 AND finding_id=$2',
-            [current.projectId, findingId],
+            `DELETE FROM zentao_submissions WHERE project_id=$1 AND finding_id=$2
+               AND (attempt=$3 OR (status='created' AND bug_id=$4))`,
+            [current.projectId, findingId, loaded.attempt, created.id],
           );
           if (current.finding.externalIssue) return current.finding;
           const finding = parseContract('Finding', {
