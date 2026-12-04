@@ -354,22 +354,52 @@ type PinnedBinding =
  * one per row). Null when no strategy describes it any more, which means the
  * element no longer looks like what the snapshot recorded.
  */
+/**
+ * The snapshot names an element with no accessible name and no text
+ * `${role}_${counter}` (an icon-only button, a pager arrow). No role/name or
+ * text locator can ever match such a name, so these nodes could never be
+ * acted on, even though the snapshot pinned the exact element.
+ */
+function hasSyntheticName(node: SnapshotNode): boolean {
+  return (
+    !node.text.trim() &&
+    node.name.startsWith(`${node.role}_`) &&
+    /^\d+$/.test(node.name.slice(node.role.length + 1))
+  );
+}
+
 async function pinnedLocatorFor(
   node: SnapshotNode,
   frame: Frame,
   element: ElementHandle<SVGElement | HTMLElement>,
 ): Promise<Locator | null> {
-  for (const { locator } of candidateLocatorsFor(node, frame)) {
-    const index = await locator
+  const indexIn = (locator: Locator) =>
+    locator
       .evaluateAll(
         (elements, target) =>
           elements.findIndex((candidate) => candidate === target),
         element as ElementHandle<SVGElement>,
       )
       .catch(() => -1);
+  for (const { locator } of candidateLocatorsFor(node, frame)) {
+    const index = await indexIn(locator);
     if (index < 0) continue;
     const count = await locator.count().catch(() => 0);
     return count === 1 ? locator : locator.nth(index);
+  }
+  // Nothing describes a nameless element but the element itself: locate the
+  // pinned object among elements of its tag. Only for such nodes, so a named
+  // element that no longer matches its name is still refused; the freshness
+  // check after binding still rejects a changed element.
+  if (hasSyntheticName(node)) {
+    const tag = await element
+      .evaluate((el) => el.tagName.toLowerCase())
+      .catch(() => null);
+    if (tag && /^[a-z][a-z0-9-]*$/.test(tag)) {
+      const locator = frame.locator(tag);
+      const index = await indexIn(locator);
+      if (index >= 0) return locator.nth(index);
+    }
   }
   return null;
 }
