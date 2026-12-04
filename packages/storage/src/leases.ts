@@ -65,7 +65,6 @@ type JobRow = {
   status: Task['status'];
   role: Task['role'];
   document: Task;
-  result: Record<string, unknown> | null;
   context_version: number;
   run_status: string;
   run_termination_reason?: string | null;
@@ -75,15 +74,113 @@ type JobRow = {
 };
 /** Recover only records a verdict; a finalize task can still call the model. */
 export function isLocalRecovery(
-  job: Pick<JobRow, 'role' | 'result' | 'document'>,
+  job: Pick<JobRow, 'role' | 'document'>,
 ): boolean {
-  return (
-    job.role === 'executor' &&
-    (job.result?.['stage'] ?? job.document.summary) === 'recover'
+  // The stage in result can be overwritten by a legacy completion payload.
+  return job.role === 'executor' && job.document.summary === 'recover';
+}
+const localRecoveryStopReasons = [
+  'input_timeout',
+  'model_failure',
+  'setup_failure',
+] as const;
+const localRecoveryStopSql = localRecoveryStopReasons
+  .map((reason) => `'${reason}'`)
+  .join(',');
+export function isLocalRecoveryStop(
+  reason: string | null | undefined,
+): boolean {
+  return localRecoveryStopReasons.some((stop) => stop === reason);
+}
+
+export const pendingInputExpired =
+  "(i.document->>'expiresAt')::timestamptz <= clock_timestamp()";
+const expiredPendingInputSql = (project: string, run: string) =>
+  `EXISTS (SELECT 1 FROM input_requests i WHERE i.project_id=${project} AND i.run_id=${run}
+    AND i.document->>'status'='pending' AND ${pendingInputExpired})`;
+
+/** Requires the service role and a locked run; never reads the private OTP table. */
+export async function hasExpiredPendingInput(
+  client: PoolClient,
+  projectId: string,
+  runId: string,
+): Promise<boolean> {
+  const result = await client.query<{ expired: boolean }>(
+    `SELECT ${expiredPendingInputSql('$1', '$2')} AS expired`,
+    [projectId, runId],
+  );
+  return result.rows[0]!.expired;
+}
+
+// The first stop event is immutable. Its payload holds the DB timestamp of
+// the transition (created_at defaults to the transaction start, not the stop).
+// Later messages, heartbeats and ticks cannot extend this wall-clock window.
+const recoveryDeadlineSql = (project: string, run: string) =>
+  `(SELECT (e.payload->>'updatedAt')::timestamptz + interval '45 seconds'
+    FROM run_events e WHERE e.project_id=${project} AND e.run_id=${run}
+      AND e.type='run.updated' AND e.payload->>'status'='running'
+      AND e.payload->>'terminationReason' IN (${localRecoveryStopSql})
+    ORDER BY e.seq LIMIT 1)`;
+
+export async function localRecoveryOpen(
+  client: PoolClient,
+  projectId: string,
+  runId: string,
+): Promise<boolean> {
+  const result = await client.query<{ recovery_open: boolean | null }>(
+    `SELECT ${recoveryDeadlineSql('$1', '$2')} > clock_timestamp() AS recovery_open`,
+    [projectId, runId],
+  );
+  return result.rows[0]?.recovery_open === true;
+}
+
+const budgetClosedSql = (project: string, run: string) =>
+  `EXISTS (SELECT 1 FROM run_budgets cutoff WHERE cutoff.project_id=${project} AND cutoff.run_id=${run}
+    AND (cutoff.used->>'activeSeconds')::integer >= (cutoff.limits->>'maxActiveSeconds')::integer)`;
+
+/** Settle and sample active time while holding the run lock. */
+export async function pulseActiveTime(
+  client: PoolClient,
+  projectId: string,
+  runId: string,
+): Promise<void> {
+  const previous = (
+    await client.query(
+      "SELECT redacted_summary FROM audit_log WHERE project_id=$1 AND object_id=$2 AND action='active.sample' ORDER BY created_at DESC,id DESC LIMIT 1",
+      [projectId, runId],
+    )
+  ).rows[0]?.redacted_summary;
+  const now = Number(
+    (
+      await client.query(
+        'SELECT extract(epoch FROM clock_timestamp())*1000 milliseconds',
+      )
+    ).rows[0].milliseconds,
+  );
+  const active = Boolean(
+    (
+      await client.query(
+        "SELECT 1 FROM jobs WHERE project_id=$1 AND run_id=$2 AND status='running' LIMIT 1",
+        [projectId, runId],
+      )
+    ).rowCount,
+  );
+  const elapsed = previous?.active
+    ? Math.max(0, (now - previous.sampleAt) / 1000)
+    : 0;
+  const seconds = elapsed + (previous?.carry ?? 0);
+  const whole = Math.floor(seconds);
+  if (whole)
+    await client.query(
+      "UPDATE run_budgets SET used=jsonb_set(used,'{activeSeconds}',to_jsonb((used->>'activeSeconds')::integer+$3::integer)) WHERE project_id=$1 AND run_id=$2",
+      [projectId, runId, whole],
+    );
+  await client.query(
+    "INSERT INTO audit_log(project_id,actor_id,action,object_id,result,redacted_summary,created_at) VALUES($1,actor_id(),'active.sample',$2,'ok',$3,clock_timestamp())",
+    [projectId, runId, { sampleAt: now, active, carry: seconds - whole }],
   );
 }
-const blockedByInputTimeout = (job: JobRow, reason?: string | null) =>
-  reason === 'input_timeout' && !isLocalRecovery(job);
+
 const dto = (row: JobRow): Task => {
   const started = row.started_at ? new Date(row.started_at).getTime() : null;
   const ended = row.finished_at
@@ -107,20 +204,33 @@ export async function claimTask(
   scope: WorkerScope,
   leaseSeconds = 45,
   admission?: { children: boolean; control: boolean },
+  readRunSignals = false,
 ): Promise<Lease | null> {
   duration(leaseSeconds);
-  // Run lock serializes a claim with cancellation/archive transitions, while two
-  // claimants retain compatible share locks and SKIP LOCKED the same task row.
+  // input_requests/run_events are intentionally not readable by localqa_worker.
+  // The deployed Coordinator and the service-actor repository use both gates.
+  // The low-level worker primitive cannot issue stop-recovery leases unaudited.
+  const recoveryCandidate = readRunSignals
+    ? `OR (COALESCE(r.termination_reason,'') IN (${localRecoveryStopSql}) AND
+          j.role='executor' AND j.document->>'summary'='recover'
+          AND ${recoveryDeadlineSql('r.project_id', 'r.id')} > clock_timestamp())`
+    : '';
+  // The run lock serializes the final admission decision with stop and budget
+  // changes. The candidate scan skips other workers' locked task rows.
   const row = (
     await client.query<JobRow>(
       `SELECT j.*,r.context_version,r.status run_status FROM jobs j JOIN runs r ON r.id=j.run_id
        JOIN projects p ON p.id=j.project_id AND p.deleted_at IS NULL
        WHERE j.project_id=$1 AND j.status='queued' AND j.available_at<=clock_timestamp() AND r.status IN ('queued','running')
-       AND COALESCE(r.termination_reason,'') <> 'budget_limit'
-       AND (r.termination_reason IS DISTINCT FROM 'input_timeout' OR
-         (j.role='executor' AND COALESCE(j.result->>'stage',j.document->>'summary')='recover'))
-       AND NOT EXISTS (SELECT 1 FROM run_budgets cutoff WHERE cutoff.run_id=r.id
-         AND (cutoff.used->>'activeSeconds')::integer >= (cutoff.limits->>'maxActiveSeconds')::integer)
+       AND (COALESCE(r.termination_reason,'') NOT IN ('budget_limit',${localRecoveryStopSql})
+         ${recoveryCandidate})
+       AND NOT ${budgetClosedSql('r.project_id', 'r.id')}
+       ${
+         readRunSignals
+           ? `AND (COALESCE(r.termination_reason,'') IN (${localRecoveryStopSql}) OR
+         NOT ${expiredPendingInputSql('r.project_id', 'r.id')})`
+           : ''
+       }
        -- Do not promote this run across other runs' FIFO positions. Merely
        -- withhold its queued executors/explorers until its reproducer claims.
        -- This is also the exclusive-account waiting queue: blocked account
@@ -195,19 +305,40 @@ export async function claimTask(
       status: string;
       termination_reason: string | null;
     }>(
-      'SELECT context_version,status,termination_reason FROM runs WHERE project_id=$1 AND id=$2 FOR SHARE',
+      'SELECT context_version,status,termination_reason FROM runs WHERE project_id=$1 AND id=$2 FOR NO KEY UPDATE',
       [scope.projectId, row.run_id],
     )
   ).rows[0];
-  // Recheck under the run lock: the candidate query may have seen the run
-  // before a concurrent stop committed.
   if (
     !run ||
     !['queued', 'running'].includes(run.status) ||
-    run.termination_reason === 'budget_limit' ||
-    blockedByInputTimeout(row, run.termination_reason)
+    run.termination_reason === 'budget_limit'
   )
     return null;
+  // A queued recovery must not turn elapsed-but-unsettled active time into
+  // an existing lease at the cap. Sample with the job still queued.
+  if (readRunSignals && isLocalRecovery(row))
+    await pulseActiveTime(client, scope.projectId, row.run_id);
+  // READ COMMITTED: use a fresh statement *after* acquiring the run lock.
+  // Joining these tables into the lock query can still see a pre-stop snapshot.
+  const budget = await client.query<{ budget_closed: boolean }>(
+    `SELECT ${budgetClosedSql('$1', '$2')} AS budget_closed`,
+    [scope.projectId, row.run_id],
+  );
+  if (budget.rows[0]!.budget_closed) return null;
+  if (isLocalRecoveryStop(run.termination_reason)) {
+    if (
+      !readRunSignals ||
+      !isLocalRecovery(row) ||
+      !(await localRecoveryOpen(client, scope.projectId, row.run_id))
+    )
+      return null;
+  } else if (
+    readRunSignals &&
+    (await hasExpiredPendingInput(client, scope.projectId, row.run_id))
+  ) {
+    return null;
+  }
   const updated = (
     await client.query<JobRow>(
       `UPDATE jobs SET status='running',started_at=COALESCE(started_at,clock_timestamp()),finished_at=NULL,worker_id=$2,lease_until=clock_timestamp()+$3::integer*interval '1 second',fencing_token=fencing_token+1 WHERE id=$1 AND status='queued' RETURNING *`,
@@ -235,11 +366,27 @@ export async function claimTask(
     contextVersion: run.context_version,
   });
 }
+async function stoppedLeaseClosed(
+  client: PoolClient,
+  job: JobRow,
+  readRunSignals: boolean,
+): Promise<boolean> {
+  if (job.run_termination_reason === 'budget_limit')
+    return isLocalRecovery(job);
+  if (!isLocalRecoveryStop(job.run_termination_reason)) return false;
+  return (
+    !isLocalRecovery(job) ||
+    !readRunSignals ||
+    !(await localRecoveryOpen(client, job.project_id, job.run_id))
+  );
+}
+
 async function currentLease(
   client: PoolClient,
   scope: WorkerScope,
   proof: LeaseProof,
   heartbeat = false,
+  readRunSignals = false,
 ): Promise<JobRow> {
   const row = (
     await client.query<JobRow>(
@@ -272,11 +419,22 @@ async function currentLease(
   // run context or scope no longer matches is scope change, not expiry.
   if (row.lease_until == null || row.lease_active !== true)
     throw new StorageError('LEASE_EXPIRED');
+  if (isLocalRecoveryStop(run.termination_reason) && isLocalRecovery(row)) {
+    // The fence is locked, but the lease may have elapsed while waiting for
+    // the run lock. Do not let a heartbeat revive it inside the stop window.
+    const lease = await client.query<{ active: boolean }>(
+      `SELECT j.lease_until>clock_timestamp() AND l.lease_until>clock_timestamp() AS active
+       FROM jobs j JOIN task_leases l ON l.task_id=j.id AND l.fencing_token=j.fencing_token
+       WHERE j.id=$1 AND l.fencing_token=$2`,
+      [row.id, proof.fencingToken],
+    );
+    if (!lease.rows[0]?.active) throw new StorageError('LEASE_EXPIRED');
+  }
   if (
     !heartbeat &&
     (row.context_version !== proof.contextVersion ||
       row.run_status !== 'running' ||
-      blockedByInputTimeout(row, run.termination_reason))
+      (await stoppedLeaseClosed(client, row, readRunSignals)))
   )
     throw new StorageError('SCOPE_CHANGED');
   return row;
@@ -286,8 +444,21 @@ export class LeaseRepository {
     private readonly db: Database,
     private readonly serviceActor?: Actor,
   ) {}
+  #withRunSignals<T>(
+    scope: WorkerScope,
+    work: (client: PoolClient, readRunSignals: boolean) => Promise<T>,
+  ): Promise<T> {
+    if (this.serviceActor)
+      return this.db.actor(this.serviceActor, async (client) => {
+        await requireAdmin(client);
+        return work(client, true);
+      });
+    return this.db.worker(scope, (client) => work(client, false));
+  }
   claim(scope: WorkerScope, seconds = 45): Promise<Lease | null> {
-    return this.db.worker(scope, (client) => claimTask(client, scope, seconds));
+    return this.#withRunSignals(scope, (client, readRunSignals) =>
+      claimTask(client, scope, seconds, undefined, readRunSignals),
+    );
   }
   heartbeat(
     scope: WorkerScope,
@@ -295,8 +466,17 @@ export class LeaseRepository {
     seconds = 45,
   ): Promise<HeartbeatResult> {
     duration(seconds);
-    return this.db.worker(scope, async (client) => {
+    return this.#withRunSignals(scope, async (client, readRunSignals) => {
       const job = await currentLease(client, scope, proof, true);
+      const cancelRequested =
+        !['queued', 'running'].includes(job.run_status) ||
+        (await stoppedLeaseClosed(client, job, readRunSignals));
+      if (cancelRequested)
+        return parseContract('HeartbeatResult', {
+          leaseUntil: job.lease_until!.toISOString(),
+          cancelRequested: true,
+          contextVersion: job.context_version,
+        });
       const result = await client.query<{ lease_until: Date }>(
         `UPDATE jobs SET lease_until=clock_timestamp()+$2::integer*interval '1 second' WHERE id=$1 RETURNING lease_until`,
         [job.id, seconds],
@@ -307,9 +487,7 @@ export class LeaseRepository {
       );
       return parseContract('HeartbeatResult', {
         leaseUntil: result.rows[0]!.lease_until.toISOString(),
-        cancelRequested:
-          !['queued', 'running'].includes(job.run_status) ||
-          blockedByInputTimeout(job, job.run_termination_reason),
+        cancelRequested: false,
         contextVersion: job.context_version,
       });
     });
@@ -322,7 +500,7 @@ export class LeaseRepository {
     const data = parseContract('TaskComplete', input);
     if (data.fencingToken !== proof.fencingToken)
       throw new StorageError('LEASE_EXPIRED');
-    return this.db.worker(scope, async (client) => {
+    return this.#withRunSignals(scope, async (client, readRunSignals) => {
       const candidate = (
         await client.query<JobRow & { result_hash: string }>(
           'SELECT j.*,r.context_version,r.status run_status FROM jobs j JOIN runs r ON r.id=j.run_id JOIN task_leases l ON l.task_id=j.id AND l.fencing_token=j.fencing_token WHERE j.id=$1 AND j.project_id=$2 AND j.worker_id=$3 AND j.fencing_token=$4 AND l.token_hash=$5 FOR UPDATE OF j',
@@ -349,7 +527,13 @@ export class LeaseRepository {
           throw new StorageError('IDEMPOTENCY_CONFLICT');
         return dto(candidate);
       }
-      const job = await currentLease(client, scope, proof);
+      const job = await currentLease(
+        client,
+        scope,
+        proof,
+        false,
+        readRunSignals,
+      );
       if (hashPayload(data.result) !== data.resultHash)
         throw new StorageError('VALIDATION_ERROR');
       // Structured role-specific result validation/atomic verdict submission is T05.
@@ -380,8 +564,14 @@ export class LeaseRepository {
     payloadHash = hashPayload(input),
   ): Promise<Verdict> {
     const verdict = parseContract('Verdict', input);
-    return this.db.worker(scope, async (client) => {
-      const job = await currentLease(client, scope, proof);
+    return this.#withRunSignals(scope, async (client, readRunSignals) => {
+      const job = await currentLease(
+        client,
+        scope,
+        proof,
+        false,
+        readRunSignals,
+      );
       const attempt = (
         await client.query<{ task_id: string; case_id: string }>(
           'SELECT task_id,case_id FROM case_attempts WHERE project_id=$1 AND id=$2',
@@ -428,15 +618,9 @@ export class LeaseRepository {
   recoverExpired(
     scope: WorkerScope,
   ): Promise<{ requeued: number; interrupted: number }> {
-    const runWork = (client: PoolClient, isAdmin: boolean) =>
-      this.#recoverExpiredIn(client, scope, isAdmin);
-    if (this.serviceActor) {
-      return this.db.actor(this.serviceActor, async (client) => {
-        await requireAdmin(client);
-        return runWork(client, true);
-      });
-    }
-    return this.db.worker(scope, (client) => runWork(client, false));
+    return this.#withRunSignals(scope, (client, isAdmin) =>
+      this.#recoverExpiredIn(client, scope, isAdmin),
+    );
   }
 
   async #recoverExpiredIn(
@@ -445,12 +629,24 @@ export class LeaseRepository {
     isAdmin: boolean,
   ): Promise<{ requeued: number; interrupted: number }> {
     const rows = await client.query<JobRow>(
-      "SELECT j.*,r.context_version,r.status run_status,r.termination_reason AS run_termination_reason FROM jobs j JOIN runs r ON r.id=j.run_id WHERE j.project_id=$1 AND j.status='running' AND j.lease_until<=clock_timestamp() FOR UPDATE OF j SKIP LOCKED",
+      "SELECT j.* FROM jobs j WHERE j.project_id=$1 AND j.status='running' AND j.lease_until<=clock_timestamp() ORDER BY j.run_id,j.id FOR UPDATE OF j SKIP LOCKED",
       [scope.projectId],
     );
     let requeued = 0,
       interrupted = 0;
     for (const job of rows.rows) {
+      // Match job -> run -> input/event ordering. Never wait for a run while
+      // holding multiple expired jobs; a busy run is retried next tick.
+      const run = (
+        await client.query<{
+          status: string;
+          termination_reason: string | null;
+        }>(
+          'SELECT status,termination_reason FROM runs WHERE project_id=$1 AND id=$2 FOR UPDATE SKIP LOCKED',
+          [scope.projectId, job.run_id],
+        )
+      ).rows[0];
+      if (!run) continue;
       const isAuthTask = job.document?.summary === 'auth';
       const acted = Boolean(
         (
@@ -464,15 +660,24 @@ export class LeaseRepository {
       // of this task. The coordinator owns the per-finding retry/budget limit.
       const canRetry =
         !isAuthTask &&
-        job.document.role !== 'reproducer' &&
+        !isLocalRecovery(job) &&
+        job.role !== 'reproducer' &&
         !acted &&
-        job.run_termination_reason !== 'budget_limit' &&
-        !blockedByInputTimeout(job, job.run_termination_reason) &&
-        ['queued', 'running'].includes(job.run_status);
+        run.termination_reason !== 'budget_limit' &&
+        !isLocalRecoveryStop(run.termination_reason) &&
+        ['queued', 'running'].includes(run.status);
       if (job.document.role === 'reproducer') {
         await client.query(
           `UPDATE jobs SET result=COALESCE(result,'{}'::jsonb)||$2::jsonb WHERE id=$1`,
-          [job.id, { failure: { code: 'LEASE_EXPIRED', detail: '租约丢失，任务未完成' } }],
+          [
+            job.id,
+            {
+              failure: {
+                code: 'LEASE_EXPIRED',
+                detail: '租约丢失，任务未完成',
+              },
+            },
+          ],
         );
       }
       await client.query(
@@ -566,8 +771,7 @@ export class LeaseRepository {
   ): Promise<CredentialMaterial> {
     return this.db.worker(scope, async (client) => {
       const job = await currentLease(client, scope, proof);
-      if (job.run_termination_reason === 'input_timeout')
-        throw new StorageError('SCOPE_CHANGED');
+      if (isLocalRecovery(job)) throw new StorageError('SCOPE_CHANGED');
       const row = (
         await client.query<{
           document: { mode: CredentialMaterial['mode'] };

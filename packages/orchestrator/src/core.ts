@@ -73,6 +73,11 @@ import {
   hashPayload,
   reconcileExpiredOtpInputs,
   isLocalRecovery,
+  isLocalRecoveryStop,
+  localRecoveryOpen,
+  pulseActiveTime,
+  hasExpiredPendingInput,
+  pendingInputExpired,
   SecretVault,
   claimTask,
   LeaseRepository,
@@ -120,25 +125,15 @@ export const PLAN_ATTEMPT_LIMIT = 4;
  * round rides out about four minutes of outage.
  */
 export const PLAN_RETRY_DELAYS_SECONDS = [20, 60, 180] as const;
-const STOP_REASONS = new Set([
-  'budget_limit',
-  'input_timeout',
-  'model_failure',
-  'setup_failure',
-]);
-// A local recovery already in flight at shutdown may use at most one lease
-// window to record its verdict; heartbeats must not postpone the report forever.
-const LOCAL_RECOVERY_SETTLE_MS = 45_000;
-function allowsStoppedTask(job: JobRow, reason: Run['terminationReason']) {
-  if (reason === 'input_timeout') return isLocalRecovery(job);
-  const stage = job.result?.['stage'] ?? job.document.summary;
-  return stage === 'recover' || stage === 'finalize';
+export function isRunStopping(reason: Run['terminationReason']): boolean {
+  return reason === 'budget_limit' || isLocalRecoveryStop(reason);
 }
 export interface JobRow {
   id: string;
   project_id: string;
   run_id: string;
   case_id: string | null;
+  unique_key: string;
   role: Task['role'];
   status: Task['status'];
   document: Task;
@@ -813,29 +808,26 @@ export class Coordinator {
       [scope.projectId, job.run_id],
     );
     let run = await runDTO(client, scope.projectId, job.run_id);
-    if (!allowStopping && job.role === 'reproducer' && graceEligibleRun(run))
-      run = await this.checkTimeBudget(client, run);
-    const grace =
-      !allowStopping && (await this.inReproductionGrace(client, run, job));
-    if (
-      !allowStopping &&
-      !grace &&
-      run.budgetUsed.activeSeconds >=
-        run.effectiveConfig.budget.maxActiveSeconds &&
-      !['recover', 'finalize'].includes(
-        String(job.result?.['stage'] ?? job.document.summary),
-      )
-    )
-      throw new StorageError('BUDGET_EXCEEDED');
-    if (
-      run.contextVersion !== proof.contextVersion ||
-      (!allowStopping &&
-        (run.status !== 'running' ||
-          (!grace &&
-            STOP_REASONS.has(run.terminationReason ?? '') &&
-            !allowsStoppedTask(job, run.terminationReason))))
-    )
+    if (run.contextVersion !== proof.contextVersion)
       throw new StorageError('LEASE_EXPIRED');
+    if (allowStopping) return { job, run };
+    if (run.status !== 'running') throw new StorageError('LEASE_EXPIRED');
+    if (job.role === 'reproducer' && graceEligibleRun(run))
+      run = await this.checkTimeBudget(client, run);
+    if (isRunStopping(run.terminationReason)) {
+      if (!(await this.stoppedTaskMayFinish(client, run, job)))
+        throw new StorageError(
+          run.terminationReason === 'budget_limit' && !isLocalRecovery(job)
+            ? 'BUDGET_EXCEEDED'
+            : 'LEASE_EXPIRED',
+        );
+    } else if (
+      !isLocalRecovery(job) &&
+      run.budgetUsed.activeSeconds >=
+        run.effectiveConfig.budget.maxActiveSeconds
+    ) {
+      throw new StorageError('BUDGET_EXCEEDED');
+    }
     return { job, run };
   }
   async claim(scope: WorkerScope, seconds = 45): Promise<Lease | null> {
@@ -868,12 +860,18 @@ export class Coordinator {
             [scope.projectId],
           )
         ).rows[0]!;
-        lease = await claimTask(client, scope, seconds, {
-          children:
-            slots.children < this.platformSlots &&
-            slots.project < this.projectSlots,
-          control: slots.control < 1,
-        });
+        lease = await claimTask(
+          client,
+          scope,
+          seconds,
+          {
+            children:
+              slots.children < this.platformSlots &&
+              slots.project < this.projectSlots,
+            control: slots.control < 1,
+          },
+          true,
+        );
         if (!lease) return;
         const run = await runDTO(client, scope.projectId, lease.task.runId);
         if (run.status === 'queued') await this.change(client, run, 'running');
@@ -991,9 +989,17 @@ export class Coordinator {
     sessionId: string,
     grantId: string,
   ): Promise<AuthImportReceipt> {
-    return this.tx((client) =>
-      this.authImportService.begin(client, scope, proof, sessionId, grantId),
-    );
+    return this.tx(async (client) => {
+      const { job, run } = await this.validateLease(client, scope, proof);
+      await this.assertExternalWorkOpen(client, job, run);
+      return this.authImportService.begin(
+        client,
+        scope,
+        proof,
+        sessionId,
+        grantId,
+      );
+    });
   }
   recordAuthImport(
     scope: WorkerScope,
@@ -1072,15 +1078,17 @@ export class Coordinator {
     sessionId: string,
     grantId: string,
   ): Promise<AuthExecutionReceipt> {
-    return this.tx((client) =>
-      this.authActions.beginAuthExecution(
+    return this.tx(async (client) => {
+      const { job, run } = await this.validateLease(client, scope, proof);
+      await this.assertExternalWorkOpen(client, job, run);
+      return this.authActions.beginAuthExecution(
         client,
         scope,
         proof,
         sessionId,
         grantId,
-      ),
-    );
+      );
+    });
   }
   recordAuth(
     scope: WorkerScope,
@@ -1660,6 +1668,21 @@ export class Coordinator {
       };
     });
   }
+  private async assertExternalWorkOpen(
+    client: PoolClient,
+    job: JobRow,
+    run: Run,
+  ) {
+    // Check under the run lock even if tick had to defer its atomic stop.
+    // Keep this at authorization boundaries, not in private OTP polling or
+    // result settlement. A local recovery may only finish its verdict.
+    if (
+      isLocalRecovery(job) ||
+      (!isRunStopping(run.terminationReason) &&
+        (await hasExpiredPendingInput(client, run.projectId, run.id)))
+    )
+      throw new StorageError('LEASE_EXPIRED');
+  }
   async reserve(
     client: PoolClient,
     scope: WorkerScope,
@@ -1669,10 +1692,7 @@ export class Coordinator {
     requestId = randomUUID(),
   ): Promise<Reservation> {
     const { job, run } = await this.validateLease(client, scope, proof);
-    // An input-timeout recovery lease is for recording a verdict, not for
-    // further model requests, browser actions, or reproductions.
-    if (run.terminationReason === 'input_timeout')
-      throw new StorageError('LEASE_EXPIRED');
+    await this.assertExternalWorkOpen(client, job, run);
     const previous = (
       await client.query(
         'SELECT * FROM budget_reservations WHERE project_id=$1 AND request_id=$2',
@@ -3205,7 +3225,7 @@ export class Coordinator {
         const current = await runDTO(client, scope.projectId, run.id);
         if (
           current.status === 'running' &&
-          !STOP_REASONS.has(current.terminationReason ?? '') &&
+          !isRunStopping(current.terminationReason) &&
           current.budgetUsed.activeSeconds <
             current.effectiveConfig.budget.maxActiveSeconds
         ) {
@@ -3304,46 +3324,23 @@ export class Coordinator {
       ),
     );
   }
-  async pulse(
+  async stoppedTaskMayFinish(
     client: PoolClient,
-    projectId: string,
-    runId: string,
-  ): Promise<void> {
-    const previous = (
-      await client.query(
-        "SELECT redacted_summary FROM audit_log WHERE project_id=$1 AND object_id=$2 AND action='active.sample' ORDER BY created_at DESC,id DESC LIMIT 1",
-        [projectId, runId],
-      )
-    ).rows[0]?.redacted_summary;
-    const now = Number(
-      (
-        await client.query(
-          'SELECT extract(epoch FROM clock_timestamp())*1000 milliseconds',
-        )
-      ).rows[0].milliseconds,
+    run: Run,
+    job: JobRow,
+  ): Promise<boolean> {
+    if (run.status !== 'running') return false;
+    if (run.terminationReason === 'budget_limit')
+      return this.inReproductionGrace(client, run, job);
+    return (
+      isLocalRecoveryStop(run.terminationReason) &&
+      job.status === 'running' &&
+      isLocalRecovery(job) &&
+      (await localRecoveryOpen(client, run.projectId, run.id))
     );
-    const active = Boolean(
-      (
-        await client.query(
-          "SELECT 1 FROM jobs WHERE project_id=$1 AND run_id=$2 AND status='running' LIMIT 1",
-          [projectId, runId],
-        )
-      ).rowCount,
-    );
-    const elapsed = previous?.active
-      ? Math.max(0, (now - previous.sampleAt) / 1000)
-      : 0;
-    const seconds = elapsed + (previous?.carry ?? 0);
-    const whole = Math.floor(seconds);
-    if (whole)
-      await client.query(
-        "UPDATE run_budgets SET used=jsonb_set(used,'{activeSeconds}',to_jsonb((used->>'activeSeconds')::integer+$3::integer)) WHERE project_id=$1 AND run_id=$2",
-        [projectId, runId, whole],
-      );
-    await client.query(
-      "INSERT INTO audit_log(project_id,actor_id,action,object_id,result,redacted_summary,created_at) VALUES($1,actor_id(),'active.sample',$2,'ok',$3,clock_timestamp())",
-      [projectId, runId, { sampleAt: now, active, carry: seconds - whole }],
-    );
+  }
+  pulse(client: PoolClient, projectId: string, runId: string): Promise<void> {
+    return pulseActiveTime(client, projectId, runId);
   }
   async releaseSlots(
     client: PoolClient,
@@ -3583,30 +3580,13 @@ export class Coordinator {
       projectId,
       workerId: 'coordinator-recovery',
     });
-    await this.tx(async (client) => {
+    const ids = await this.tx(async (client) => {
+      // Project-wide maintenance must not hold run/event locks while the
+      // per-run transactions acquire jobs.
       await client.query(
         "UPDATE model_requests m SET status='unknown',redacted_diagnostic=redacted_diagnostic||'{\"usageSource\":\"unknown\"}'::jsonb FROM budget_reservations b WHERE m.reservation_id=b.id AND m.project_id=$1 AND b.status='unknown' AND m.status='reserved'",
         [projectId],
       );
-      const staleSteps = (
-        await client.query(
-          "SELECT s.* FROM steps s JOIN action_intents a ON a.id=s.action_id WHERE s.project_id=$1 AND a.outcome='unknown' AND s.document->>'status'='running'",
-          [projectId],
-        )
-      ).rows;
-      for (const row of staleSteps) {
-        const step = {
-          ...row.document,
-          status: 'unknown',
-          summary: 'Worker interrupted; action will not be replayed',
-          finishedAt: new Date().toISOString(),
-        };
-        await client.query('UPDATE steps SET document=$2 WHERE id=$1', [
-          row.id,
-          step,
-        ]);
-        await appendEvent(client, projectId, row.run_id, 'step.recorded', step);
-      }
       // Finished runs keep no exclusive credential. finalize() releases its own
       // lock; this also frees locks left by runs that ended before that fix.
       await client.query(
@@ -3619,56 +3599,79 @@ export class Coordinator {
         "UPDATE budget_reservations b SET status='released',charged='{}' FROM jobs j WHERE b.project_id=$1 AND b.task_id=j.id AND b.kind='concurrency' AND b.status='reserved' AND j.status<>'running'",
         [projectId],
       );
-      const ids = (
-        await client.query(
-          "SELECT id FROM runs WHERE project_id=$1 AND status NOT IN ('completed','cancelled','failed') ORDER BY id",
+      return (
+        await client.query<{ id: string }>(
+          `SELECT r.id FROM runs r WHERE r.project_id=$1 AND
+            (r.status NOT IN ('completed','cancelled','failed') OR EXISTS (
+              SELECT 1 FROM steps s JOIN action_intents a ON a.id=s.action_id
+              WHERE s.project_id=r.project_id AND s.run_id=r.id
+                AND a.outcome='unknown' AND s.document->>'status'='running'))
+            ORDER BY r.id`,
           [projectId],
         )
       ).rows;
-      for (const { id } of ids) {
+    });
+    for (const { id } of ids)
+      await this.tx(async (client) => {
         let jobs = (
           await client.query<JobRow>(
-            'SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2 ORDER BY id FOR UPDATE',
+            'SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2 ORDER BY id FOR UPDATE SKIP LOCKED',
             [projectId, id],
           )
         ).rows;
-        await client.query(
-          'SELECT id FROM runs WHERE project_id=$1 AND id=$2 FOR UPDATE',
+        const locked = await client.query(
+          'SELECT id FROM runs WHERE project_id=$1 AND id=$2 FOR UPDATE SKIP LOCKED',
           [projectId, id],
         );
-        let run = await runDTO(client, projectId, id);
-        if (TERMINAL.has(run.status)) continue;
-        await this.pulse(client, projectId, id);
-        run = await runDTO(client, projectId, id);
-        run = await this.checkTimeBudget(client, run);
-        const pending = (
-          await client.query<{ document: InputRequest }>(
-            "SELECT document FROM input_requests WHERE project_id=$1 AND run_id=$2 AND document->>'status'='pending' FOR UPDATE",
-            [projectId, id],
-          )
-        ).rows;
-        const now = Date.now();
-        const expired = pending.filter(
-          ({ document }) => Date.parse(document.expiresAt) <= now,
-        );
-        if (expired.length || STOP_REASONS.has(run.terminationReason ?? '')) {
-          // The first scan can miss a retry inserted while waiting for a job
-          // lock. Refresh under the run lock without waiting on new job locks
-          // (a claimant may hold one and be waiting for this run). If a job is
-          // busy, retry on the next tick before persisting an input timeout.
+        if (!locked.rowCount) return;
+        // A snapshot can miss a new retry or a job held by a claimant. Never
+        // wait for such a job under the run lock, or publish a partial stop.
+        const missingJobs = () =>
+          client.query(
+            'SELECT 1 FROM jobs WHERE project_id=$1 AND run_id=$2 AND id <> ALL($3::uuid[]) LIMIT 1',
+            [projectId, id, jobs.map((job) => job.id)],
+          );
+        if ((await missingJobs()).rowCount) {
           jobs = (
             await client.query<JobRow>(
               'SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2 ORDER BY id FOR UPDATE SKIP LOCKED',
               [projectId, id],
             )
           ).rows;
-          const missing = await client.query(
-            'SELECT 1 FROM jobs WHERE project_id=$1 AND run_id=$2 AND id <> ALL($3::uuid[]) LIMIT 1',
-            [projectId, id, jobs.map((job) => job.id)],
-          );
-          if (missing.rowCount) continue;
+          if ((await missingJobs()).rowCount) return;
         }
-        for (const { document } of expired) {
+        // Lease recovery marks the intent unknown. Reconcile its Step only
+        // after jobs and run are locked, before allocating the event seq.
+        const staleSteps = await client.query<{ document: unknown }>(
+          `UPDATE steps s SET document=s.document||$3::jsonb
+           FROM action_intents a WHERE s.project_id=$1 AND s.run_id=$2 AND a.id=s.action_id
+             AND a.outcome='unknown' AND s.document->>'status'='running'
+           RETURNING s.document`,
+          [
+            projectId,
+            id,
+            {
+              status: 'unknown',
+              summary: 'Worker interrupted; action will not be replayed',
+              finishedAt: new Date().toISOString(),
+            },
+          ],
+        );
+        for (const { document } of staleSteps.rows)
+          await appendEvent(client, projectId, id, 'step.recorded', document);
+        let run = await runDTO(client, projectId, id);
+        if (TERMINAL.has(run.status)) return;
+        await this.pulse(client, projectId, id);
+        run = await runDTO(client, projectId, id);
+        run = await this.checkTimeBudget(client, run);
+        const pending = (
+          await client.query<{ document: InputRequest; expired: boolean }>(
+            `SELECT i.document, ${pendingInputExpired} AS expired FROM input_requests i
+             WHERE i.project_id=$1 AND i.run_id=$2 AND i.document->>'status'='pending' FOR UPDATE`,
+            [projectId, id],
+          )
+        ).rows;
+        for (const { document } of pending.filter((row) => row.expired)) {
           const input = {
             ...document,
             status: 'expired',
@@ -3680,7 +3683,7 @@ export class Coordinator {
           );
           await appendEvent(client, projectId, id, 'input.resolved', input);
           if (
-            STOP_REASONS.has(run.terminationReason ?? '') &&
+            isRunStopping(run.terminationReason) &&
             run.terminationReason !== 'input_timeout'
           )
             continue; // An earlier stop already owns this job's cleanup.
@@ -3709,18 +3712,15 @@ export class Coordinator {
             await this.interrupt(client, run, j, 'cancelled');
           }
           await this.finalize(client, run, 'user_cancel', 'cancelled');
-          continue;
+          return;
         }
-        const stopping = STOP_REASONS.has(run.terminationReason ?? '');
+        const stopping = isRunStopping(run.terminationReason);
+        const localStop = isLocalRecoveryStop(run.terminationReason);
         const unsettled = (j: JobRow) =>
           ['queued', 'running', 'waiting'].includes(j.status);
         if (stopping) {
           for (const j of jobs.filter(unsettled)) {
-            if (
-              run.terminationReason !== 'budget_limit' &&
-              allowsStoppedTask(j, run.terminationReason)
-            )
-              continue;
+            if (localStop && isLocalRecovery(j)) continue;
             if (await this.inReproductionGrace(client, run, j)) continue;
             await this.interrupt(client, run, j, 'cancelled');
             j.status = 'cancelled';
@@ -3751,36 +3751,45 @@ export class Coordinator {
           run.terminationReason === 'budget_limit' ||
           run.budgetUsed.activeSeconds >=
             run.effectiveConfig.budget.maxActiveSeconds;
-        if (
-          stopping &&
-          budgetClosed &&
-          run.terminationReason !== 'budget_limit'
-        ) {
-          // The last interruption can cross the cap with another stop reason
-          // already set. Drain work that cannot claim or re-claim, then let the
-          // coordinator publish the report without needing a worker finalizer.
-          const cleanup = jobs.filter(unsettled);
-          const alreadyRecovering = (j: JobRow) =>
-            j.status === 'running' && isLocalRecovery(j);
-          const letRecoveryFinish =
-            cleanup.some(alreadyRecovering) &&
-            (
-              await client.query<{ now: Date }>(
-                'SELECT clock_timestamp() AS now',
-              )
-            ).rows[0]!.now.getTime() <
-              Date.parse(run.updatedAt) + LOCAL_RECOVERY_SETTLE_MS;
-          for (const j of cleanup) {
-            if (letRecoveryFinish && alreadyRecovering(j)) continue;
+        const recoveryOpen =
+          localStop && (await localRecoveryOpen(client, projectId, id));
+        if (localStop) {
+          for (const j of jobs.filter(
+            (job) => unsettled(job) && isLocalRecovery(job),
+          )) {
+            // Only an existing lease may finish when active time closes. A
+            // queued job must be both within the wall-clock window and claimable.
+            if (
+              recoveryOpen &&
+              (j.status === 'running' ||
+                (j.status === 'queued' && !budgetClosed))
+            )
+              continue;
             await this.interrupt(client, run, j, 'cancelled');
             j.status = 'cancelled';
           }
         }
+        const canQueueRecovery = !budgetClosed && (!stopping || recoveryOpen);
+        // Match the source from the server's key (`recover:<sourceTaskId>`),
+        // independent of both the context version and mutable result metadata.
+        const recoveryPrefix = `${id}:executor:recover:`;
+        const recoveredSources = new Set(
+          jobs
+            .filter(isLocalRecovery)
+            .flatMap((job) =>
+              job.unique_key?.startsWith(recoveryPrefix)
+                ? job.unique_key.slice(recoveryPrefix.length).split(':', 1)
+                : [],
+            ),
+        );
         for (const j of jobs.filter(
           (j) =>
             j.status === 'interrupted' &&
             j.case_id &&
-            (j.role === 'reproducer' || !budgetClosed),
+            (j.role === 'reproducer' ||
+              (canQueueRecovery &&
+                !isLocalRecovery(j) &&
+                !recoveredSources.has(j.id))),
         )) {
           if (j.role === 'reproducer') {
             const pending = (
@@ -3837,11 +3846,11 @@ export class Coordinator {
           !stopping &&
           !active &&
           refreshed.some((j) => j.status === 'waiting') &&
-          pending.some((row) => Date.parse(row.document.expiresAt) > Date.now())
+          pending.some((row) => !row.expired)
         ) {
           if (run.status === 'running')
             await this.change(client, run, 'awaiting_input');
-          continue;
+          return;
         }
         if (
           !stopping &&
@@ -3850,11 +3859,11 @@ export class Coordinator {
           ) &&
           (await this.sessions.advance(client, run, refreshed))
         )
-          continue;
-        if (active) continue;
+          return;
+        if (active) return;
         if (stopping && run.terminationReason) {
           await this.finalize(client, run, run.terminationReason, 'completed');
-          continue;
+          return;
         }
         const succeeded = (stage: Stage) =>
           refreshed.some(
@@ -3875,7 +3884,7 @@ export class Coordinator {
           // tokens after a Worker crash. A new run gets a new lease and scope.
           // (Sessions have no run-level auth job; their agents sign in.)
           await this.finalize(client, run, 'setup_failure', 'completed');
-          continue;
+          return;
         }
         if (
           run.phase === 'preflight' &&
@@ -3982,8 +3991,7 @@ export class Coordinator {
             run.terminationReason ?? 'normal',
             'completed',
           );
-      }
-    });
+      });
   }
   async enqueueReproductions(
     client: PoolClient,
@@ -4352,12 +4360,9 @@ export class Coordinator {
         };
       }
       await this.interrupt(client, current, job, 'interrupted');
-      // A late worker stop must not replace the established stop reason.
-      if (
-        current.terminationReason === 'input_timeout' ||
-        current.terminationReason === 'model_failure'
-      )
-        return;
+      // A late worker stop must not replace the established stop reason or
+      // restart its recovery window.
+      if (isRunStopping(current.terminationReason)) return;
       if (
         job.role === 'reproducer' &&
         !current.terminationReason &&
@@ -4408,15 +4413,7 @@ export class Coordinator {
           return;
         }
       }
-      // Heartbeat cancellation of other agents must not turn a budget stop
-      // into worker_failure while its already-running reproduction drains.
-      await this.change(
-        client,
-        current,
-        'running',
-        current.phase,
-        current.terminationReason === 'budget_limit' ? 'budget_limit' : reason,
-      );
+      await this.change(client, current, 'running', current.phase, reason);
     });
   }
   /**

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
+import { hashPayload } from '@localqa/storage';
+import { RuntimeClient } from '../dist/runtime.js';
 import { SessionAgent, SESSION_ROUND_LIMIT } from '../dist/session-agent.js';
 import { sessionFixture } from './fixtures/session.mjs';
 
@@ -99,9 +101,21 @@ function stopFixture() {
   coordinator.leases.recoverExpired = async () => {};
   coordinator.sessions.advance = async () =>
     assert.fail('dispatched after stop');
+  coordinator.db.actor = (_actor, work) => work(client);
   const clock = { now: Date.now() };
-  let beforeQueueRefresh = () => {};
+  let afterFirstScan = () => {};
   let busyJobId;
+  let staleStep;
+  let jobScanDone = false;
+  let runLockDone = false;
+  const authRenewals = [];
+  coordinator.authExecution.renewForHeartbeat = async (
+    _client,
+    _scope,
+    proof,
+  ) => {
+    authRenewals.push(proof.taskId);
+  };
   const scope = { projectId: run.projectId, workerId: manager.worker_id };
   const proof = (job) => ({
     taskId: job.id,
@@ -113,9 +127,107 @@ function stopFixture() {
   const query = client.query.bind(client);
   let sample;
   client.query = async (sql, params = []) => {
-    if (sql.includes('SELECT j.* FROM jobs j JOIN task_leases')) {
+    if (sql.includes('SELECT r.id FROM runs r')) {
+      assert.match(sql, /r\.status NOT IN .*OR EXISTS/);
+      jobScanDone = runLockDone = false;
+      return rows(
+        ['completed', 'cancelled', 'failed'].includes(run.status) && !staleStep
+          ? []
+          : [{ id: run.id }],
+      );
+    }
+    if (sql.includes('SELECT id FROM runs') && sql.endsWith('SKIP LOCKED')) {
+      assert.equal(jobScanDone, true, 'lock jobs before the run');
+      runLockDone = true;
+      return rows([{ id: run.id }]);
+    }
+    if (
+      sql.startsWith('UPDATE steps s') &&
+      sql.includes("a.outcome='unknown'")
+    ) {
+      assert.ok(
+        jobScanDone && runLockDone,
+        'lock jobs and run before repairing steps',
+      );
+      if (!staleStep) return rows();
+      const document = { ...staleStep, ...params[2] };
+      staleStep = undefined;
+      return rows([{ document }]);
+    }
+    if (
+      sql.includes('SELECT j.* FROM jobs j JOIN task_leases') ||
+      sql.includes(
+        'SELECT j.*,r.context_version,r.status run_status FROM jobs j',
+      )
+    ) {
+      const job = state.jobs.get(
+        sql.includes('j.id=$1') ? params[0] : params[1],
+      );
+      return rows(
+        job?.status === 'running' || job?.status === 'succeeded'
+          ? [{ ...job }]
+          : [],
+      );
+    }
+    if (sql.includes('AS lease_active')) {
       const job = state.jobs.get(params[1]);
-      return rows(job?.status === 'running' ? [{ ...job }] : []);
+      return rows(
+        job?.status === 'running'
+          ? [{ ...job, lease_active: job.lease_until > new Date(clock.now) }]
+          : [],
+      );
+    }
+    if (
+      sql.includes('SELECT context_version,status,termination_reason FROM runs')
+    )
+      return rows([
+        {
+          context_version: run.contextVersion,
+          status: run.status,
+          termination_reason: run.terminationReason,
+        },
+      ]);
+    if (sql.includes('AS active') && sql.includes('JOIN task_leases'))
+      return rows([
+        { active: state.jobs.get(params[0]).lease_until > new Date(clock.now) },
+      ]);
+    if (sql.startsWith('UPDATE jobs SET lease_until=')) {
+      const job = state.jobs.get(params[0]);
+      job.lease_until = new Date(clock.now + 1000 * params[1]);
+      return rows([{ lease_until: job.lease_until }]);
+    }
+    if (sql.includes('AS recovery_open')) {
+      assert.match(sql, /e\.payload->>'updatedAt'.*interval '45 seconds'/);
+      assert.match(sql, /ORDER BY e\.seq LIMIT 1/);
+      const stop = state.events.find(
+        (event) =>
+          event.type === 'run.updated' &&
+          event.payload.status === 'running' &&
+          ['input_timeout', 'model_failure', 'setup_failure'].includes(
+            event.payload.terminationReason,
+          ),
+      );
+      return rows([
+        {
+          recovery_open: stop
+            ? clock.now < Date.parse(stop.payload.updatedAt) + 45000
+            : null,
+        },
+      ]);
+    }
+    if (sql.startsWith('SELECT EXISTS (SELECT 1 FROM input_requests i')) {
+      assert.match(
+        sql,
+        /i\.document->>'status'='pending'.*timestamptz <= clock_timestamp\(\)/s,
+      );
+      return rows([
+        {
+          expired: state.inputs.some(
+            (i) =>
+              i.status === 'pending' && Date.parse(i.expiresAt) <= clock.now,
+          ),
+        },
+      ]);
     }
     if (sql.includes('SELECT count(*)::int AS n FROM jobs')) {
       const n = [...state.jobs.values()].filter(
@@ -171,12 +283,12 @@ function stopFixture() {
     }
     if (sql.startsWith('SELECT * FROM jobs WHERE')) {
       const snapshot = structuredClone([...state.jobs.values()]);
-      if (sql.endsWith('FOR UPDATE')) beforeQueueRefresh();
-      return rows(
-        sql.endsWith('SKIP LOCKED')
-          ? snapshot.filter((job) => job.id !== busyJobId)
-          : snapshot,
-      );
+      if (!sql.endsWith('SKIP LOCKED')) return rows(snapshot);
+      if (!jobScanDone) {
+        jobScanDone = true;
+        afterFirstScan();
+      }
+      return rows(snapshot.filter((job) => job.id !== busyJobId));
     }
     if (sql.includes('id <> ALL($3::uuid[])'))
       return rows(
@@ -186,7 +298,10 @@ function stopFixture() {
       return rows(
         state.inputs
           .filter((i) => i.status === 'pending')
-          .map((i) => ({ document: i })),
+          .map((i) => ({
+            document: i,
+            expired: Date.parse(i.expiresAt) <= clock.now,
+          })),
       );
     if (sql.startsWith('UPDATE input_requests SET document=$2')) {
       Object.assign(
@@ -214,6 +329,32 @@ function stopFixture() {
           started: state.attempts.some((a) => a.caseId === id),
         })),
       );
+    if (sql.includes('SELECT document FROM run_cases WHERE id=$1'))
+      return rows([{ document: state.cases.get(params[0]) }]);
+    if (sql.includes('SELECT * FROM case_attempts WHERE task_id=$1'))
+      return rows(state.attempts.filter((a) => a.jobId === params[0]));
+    if (sql.includes('SELECT id FROM artifacts') && sql.includes('task_id=$3'))
+      return rows();
+    if (sql.includes('INSERT INTO verdicts')) {
+      state.attempts.find((a) => a.id === params[3]).verdict = params[4];
+      return rows();
+    }
+    if (sql.startsWith('UPDATE jobs SET status=$2,result_hash=')) {
+      const job = state.jobs.get(params[0]);
+      Object.assign(job, {
+        status: params[1],
+        result_hash: params[2],
+        result: params[3],
+      });
+      return rows([job]);
+    }
+    if (sql.startsWith("UPDATE jobs SET status='succeeded'")) {
+      const job = state.jobs.get(params[0]);
+      Object.assign(job, { status: 'succeeded', result_hash: params[2] });
+      return rows();
+    }
+    if (sql.startsWith('SELECT 1 FROM action_intents')) return rows();
+    if (sql.startsWith('SELECT id FROM auth_execution_sessions')) return rows();
     if (
       /^(UPDATE (auth_|action_intents|case_attempts|model_requests|steps|budget_reservations|input_requests i)|SELECT s\.\* FROM steps|SELECT \* FROM budget_reservations)/.test(
         sql,
@@ -230,8 +371,13 @@ function stopFixture() {
     setBusyJob: (job) => {
       busyJobId = job?.id;
     },
-    setBeforeQueueRefresh: (fn) => {
-      beforeQueueRefresh = fn;
+    runtime: new RuntimeClient(coordinator, scope, {}, {}),
+    authRenewals,
+    setStaleStep: (step) => {
+      staleStep = step;
+    },
+    setAfterFirstScan: (fn) => {
+      afterFirstScan = fn;
     },
   };
 }
@@ -309,12 +455,27 @@ test('input expiry cancels a planner in backoff and reports without waiting for 
 
 test('the timeout sweep sees a retry inserted after its first job scan without waiting on its lock', async () => {
   const fixture = stopFixture();
-  const { coordinator, manager, run, state, clock, addJob } = fixture;
+  const {
+    coordinator,
+    manager,
+    run,
+    state,
+    clock,
+    addJob,
+    client,
+    scope,
+    proof,
+  } = fixture;
+  const holder = addJob(null, {
+    role: 'explorer',
+    stage: 'explore',
+    status: 'running',
+  });
   manager.status = 'interrupted';
   const input = pendingInput(run, clock.now - 1000);
   state.inputs.push(input);
   let retry;
-  fixture.setBeforeQueueRefresh(() => {
+  fixture.setAfterFirstScan(() => {
     if (retry) return;
     retry = addJob(null, {
       role: 'coordinator',
@@ -327,11 +488,55 @@ test('the timeout sweep sees a retry inserted after its first job scan without w
   await coordinator.tick(run.projectId);
   assert.equal(retry.status, 'queued');
   assert.equal(input.status, 'pending', 'no partially published timeout');
+  assert.equal(run.terminationReason, null);
+  assert.equal(state.events.length, 0, 'the skipped run performed no writes');
+  for (const kind of ['model', 'action'])
+    await assert.rejects(
+      coordinator.reserve(client, scope, proof(holder), kind, {}),
+      { code: 'LEASE_EXPIRED' },
+    );
+  // A previously issued private permit still needs a new execution receipt.
+  coordinator.authActions.beginAuthExecution = async () =>
+    assert.fail('started private action after expiry');
+  coordinator.authImportService.begin = async () =>
+    assert.fail('started private state import after expiry');
+  for (const begin of ['beginAuthExecution', 'beginAuthImport'])
+    await assert.rejects(
+      coordinator[begin](scope, proof(holder), randomUUID(), randomUUID()),
+      { code: 'LEASE_EXPIRED' },
+    );
   fixture.setBusyJob(null);
   await coordinator.tick(run.projectId);
   assert.equal(retry.status, 'cancelled');
   assert.equal(run.terminationReason, 'input_timeout');
   assert.equal(run.status, 'completed');
+});
+
+test('tick repairs unknown steps after locking jobs and the run, even for a terminal run', async () => {
+  const fixture = stopFixture();
+  const { coordinator, run, state, manager, clock } = fixture;
+  run.status = 'completed';
+  manager.status = 'interrupted';
+  fixture.setStaleStep({
+    id: randomUUID(),
+    runId: run.id,
+    taskId: manager.id,
+    caseId: null,
+    seq: 1,
+    toolName: 'observe',
+    status: 'running',
+    summary: 'in flight',
+    targetDescription: '',
+    evidenceRefs: [],
+    createdAt: new Date(clock.now).toISOString(),
+    finishedAt: null,
+  });
+  await coordinator.tick(run.projectId);
+  await coordinator.tick(run.projectId);
+  assert.deepEqual(
+    state.events.map((e) => [e.type, e.payload.status]),
+    [['step.recorded', 'unknown']],
+  );
 });
 
 test('late stops cannot replace an established input timeout or model failure', async () => {
@@ -435,7 +640,151 @@ for (const scenario of [
       assert.equal(state.enqueued.length, 1);
       assert.equal(state.enqueued[0].result.stage, 'recover');
       assert.equal(run.status, 'running');
-      assert.ok(!state.events.some((event) => event.type === 'report.ready'));
     }
   });
 }
+
+test('live local recovery can finish before the same fixed cutoff used by heartbeat and tick', async () => {
+  for (const elapsed of [44999, 45000]) {
+    const {
+      coordinator,
+      runtime,
+      client,
+      manager,
+      run,
+      state,
+      clock,
+      scope,
+      proof,
+      addJob,
+      addCase,
+      addAttempt,
+      authRenewals,
+    } = stopFixture();
+    const { definition } = addCase('not_run');
+    const recover = addJob(definition.id, {
+      stage: 'recover',
+      status: 'running',
+    });
+    const attempt = addAttempt(definition, { job: recover, outcome: null });
+    recover.lease_until = new Date(clock.now + 45000);
+    // The stop is committed after the recovery was leased and active time is
+    // already at the cap. Recovery must not need another model or browser.
+    run.budgetUsed.activeSeconds = run.effectiveConfig.budget.maxActiveSeconds;
+    await coordinator.stopTask(scope, proof(manager), 'model_failure');
+
+    clock.now += 40000;
+    assert.equal(
+      (await runtime.heartbeat(proof(recover))).cancelRequested,
+      false,
+    );
+    // A later conversation update publishes another run.updated, but cannot
+    // move the first stop event or its cutoff.
+    await coordinator.change(client, run, 'running');
+    const renewedLeaseUntil = recover.lease_until;
+    clock.now += elapsed - 40000;
+    const inWindow = elapsed < 45000;
+    assert.equal(
+      (await runtime.heartbeat(proof(recover))).cancelRequested,
+      !inWindow,
+    );
+    assert.deepEqual(authRenewals, []);
+    if (!inWindow) assert.equal(recover.lease_until, renewedLeaseUntil);
+    const finish = () =>
+      runtime.finish(
+        proof(recover),
+        { stage: 'recover', replayed: false },
+        definition.criteria.map(({ id }) => ({
+          criterionId: id,
+          result: 'not_evaluated',
+          reason: 'MODEL_FAILURE',
+          evidenceRefs: [],
+        })),
+        'MODEL_FAILURE',
+      );
+    if (inWindow) {
+      await finish();
+      assert.equal(recover.status, 'succeeded');
+      assert.equal(attempt.verdict.reasonCode, 'MODEL_FAILURE');
+    } else {
+      await assert.rejects(finish(), { code: 'LEASE_EXPIRED' });
+      assert.equal(attempt.verdict, null);
+    }
+    await coordinator.tick(run.projectId);
+    await coordinator.tick(run.projectId);
+    assert.equal(recover.status, inWindow ? 'succeeded' : 'cancelled');
+    assert.equal(run.status, 'completed');
+    assert.equal(run.terminationReason, 'model_failure');
+    for (const type of ['report.ready', 'run.finished'])
+      assert.equal(state.events.filter((e) => e.type === type).length, 1);
+  }
+});
+
+test('a stopped run without a recovery slot reports at the deadline without using its active budget', async () => {
+  const {
+    coordinator,
+    manager,
+    run,
+    state,
+    clock,
+    scope,
+    proof,
+    addJob,
+    addCase,
+  } = stopFixture();
+  const { definition } = addCase('not_run');
+  addJob(definition.id, { status: 'interrupted' });
+  await coordinator.stopTask(scope, proof(manager), 'model_failure');
+  await coordinator.tick(run.projectId);
+  const [recover] = state.enqueued;
+  assert.equal(recover.result.stage, 'recover');
+  assert.equal(recover.status, 'queued');
+  clock.now += 44999;
+  await coordinator.tick(run.projectId);
+  assert.equal(recover.status, 'queued');
+  assert.equal(run.status, 'running');
+  clock.now++;
+  await coordinator.tick(run.projectId);
+  assert.equal(recover.status, 'cancelled');
+  assert.equal(run.budgetUsed.activeSeconds, 0);
+  assert.equal(run.status, 'failed');
+  assert.equal(state.enqueued.length, 1);
+  assert.equal(state.events.filter((e) => e.type === 'report.ready').length, 1);
+});
+
+test('legacy completion cannot spawn another recovery by overwriting its result stage', async () => {
+  const {
+    coordinator,
+    manager,
+    run,
+    state,
+    clock,
+    scope,
+    proof,
+    addJob,
+    addCase,
+    addAttempt,
+  } = stopFixture();
+  const { definition } = addCase('not_run');
+  const interrupted = addJob(definition.id, { status: 'interrupted' });
+  addAttempt(definition, { job: interrupted, outcome: null });
+  await coordinator.stopTask(scope, proof(manager), 'model_failure');
+  await coordinator.tick(run.projectId);
+  const [recover] = state.enqueued;
+  recover.status = 'running';
+  recover.worker_id = scope.workerId;
+  recover.lease_until = new Date(clock.now + 10000);
+  const result = { stage: 'execute' }; // Worker JSON, not the server-owned stage.
+  await coordinator.leases.complete(scope, proof(recover), {
+    fencingToken: proof(recover).fencingToken,
+    status: 'interrupted',
+    result,
+    resultHash: hashPayload(result),
+  });
+  assert.equal(recover.result.stage, 'execute');
+  run.contextVersion++; // The enqueue key changes; the source recovery must still be unique.
+  await coordinator.tick(run.projectId);
+  assert.equal(state.enqueued.length, 1);
+  assert.equal(run.status, 'completed');
+  assert.equal(state.events.filter((e) => e.type === 'report.ready').length, 1);
+});

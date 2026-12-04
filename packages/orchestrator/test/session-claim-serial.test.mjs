@@ -12,7 +12,7 @@ function claimFixture({
   role = 'executor',
   stage = 'execute',
   signedOut = false,
-  stopOnRunLock = false,
+  onRunLock = () => {},
 } = {}) {
   const fixture = sessionFixture({ executionMode });
   const authProfileId = randomUUID();
@@ -32,6 +32,12 @@ function claimFixture({
   task.available_at = new Date(Date.now() - 1000);
   const scope = { projectId: fixture.run.projectId, workerId: 'worker-1' };
   let busyHolder = null;
+  let expiredInput = false;
+  let recoveryOpen = false;
+  let lockAcquired = false;
+  let leasesWritten = 0;
+  const clock = { now: Date.now() };
+  let activeSample;
   const query = fixture.client.query.bind(fixture.client);
 
   fixture.client.query = async (sql, params = []) => {
@@ -44,12 +50,29 @@ function claimFixture({
       assert.match(sql, /r.execution_mode = 'smoke'/);
       assert.match(sql, /requiresLogin/);
       assert.match(sql, /v.version = p.version/);
-      if (fixture.run.terminationReason === 'input_timeout') {
+      const stopped = [
+        'input_timeout',
+        'model_failure',
+        'setup_failure',
+      ].includes(fixture.run.terminationReason);
+      if (stopped) {
         assert.match(
           sql,
-          /r\.termination_reason IS DISTINCT FROM 'input_timeout' OR\s+\(j\.role='executor' AND COALESCE\(j\.result->>'stage',j\.document->>'summary'\)='recover'\)/,
+          /NOT IN \('budget_limit','input_timeout','model_failure','setup_failure'\)/,
         );
-        if (role !== 'executor' || stage !== 'recover') return { rows: [] };
+        if (
+          role !== 'executor' ||
+          stage !== 'recover' ||
+          !recoveryOpen ||
+          !sql.includes('FROM run_events e')
+        )
+          return { rows: [] };
+      } else if (expiredInput && sql.includes('FROM input_requests i')) {
+        assert.match(
+          sql,
+          /i\.document->>'status'='pending'.*expiresAt.*clock_timestamp\(\)/s,
+        );
+        return { rows: [] };
       }
       const isSession = managed && executionMode === 'smoke';
       const needsLogin = requiresLogin !== false;
@@ -82,7 +105,12 @@ function claimFixture({
     if (
       sql.includes('SELECT context_version,status,termination_reason FROM runs')
     ) {
-      if (stopOnRunLock) fixture.run.terminationReason = 'input_timeout';
+      if (sql.includes('FOR NO KEY UPDATE')) {
+        lockAcquired = true;
+        onRunLock(fixture.run, () => {
+          expiredInput = true;
+        });
+      }
       return {
         rows: [
           {
@@ -93,6 +121,58 @@ function claimFixture({
         ],
       };
     }
+    if (sql.includes("action='active.sample'")) {
+      assert.equal(lockAcquired, true, 'sample active time under the run lock');
+      return { rows: activeSample ? [{ redacted_summary: activeSample }] : [] };
+    }
+    if (sql.includes('SELECT extract(epoch'))
+      return { rows: [{ milliseconds: clock.now }] };
+    if (
+      sql.includes(
+        "WHERE project_id=$1 AND run_id=$2 AND status='running' LIMIT 1",
+      )
+    )
+      return {
+        rowCount: [...fixture.state.jobs.values()].filter(
+          (j) => j.status === 'running',
+        ).length,
+      };
+    if (sql.includes("'{activeSeconds}'")) {
+      fixture.run.budgetUsed.activeSeconds += params[2];
+      return { rows: [] };
+    }
+    if (sql.includes("'active.sample'")) {
+      activeSample = params[2];
+      return { rows: [] };
+    }
+    if (sql.includes('AS budget_closed')) {
+      assert.equal(lockAcquired, true, 'refresh budget after locking the run');
+      return {
+        rows: [
+          {
+            budget_closed:
+              fixture.run.budgetUsed.activeSeconds >=
+              fixture.run.effectiveConfig.budget.maxActiveSeconds,
+          },
+        ],
+      };
+    }
+    if (sql.includes('AS recovery_open'))
+      return { rows: [{ recovery_open: recoveryOpen }] };
+    if (sql.includes('SELECT EXISTS (SELECT 1 FROM input_requests i')) {
+      assert.equal(
+        lockAcquired,
+        true,
+        'refresh pending inputs after locking the run',
+      );
+      return { rows: [{ expired: expiredInput }] };
+    }
+    if (sql.includes('AS active') && sql.includes('JOIN task_leases'))
+      return { rows: [{ active: true }] };
+    if (sql.includes('pg_try_advisory_xact_lock'))
+      return { rows: [{ locked: true }] };
+    if (sql.includes('count(*) FILTER'))
+      return { rows: [{ children: 0, project: 0, control: 0 }] };
     if (
       sql.includes('SELECT j.* FROM jobs j JOIN task_leases') ||
       sql.includes('AS lease_active')
@@ -110,7 +190,10 @@ function claimFixture({
       task.fencing_token = String(Number(task.fencing_token) + 1);
       return { rows: [task] };
     }
-    if (sql.includes('INSERT INTO task_leases')) return { rows: [] };
+    if (sql.includes('INSERT INTO task_leases')) {
+      leasesWritten++;
+      return { rows: [] };
+    }
     return query(sql, params);
   };
 
@@ -118,7 +201,24 @@ function claimFixture({
     busyHolder = holder;
   };
 
-  return { fixture, task, scope, setBusyHolder, authProfileId };
+  return {
+    fixture,
+    task,
+    scope,
+    setBusyHolder,
+    authProfileId,
+    setExpiredInput: () => {
+      expiredInput = true;
+    },
+    setRecoveryOpen: (open = true) => {
+      recoveryOpen = open;
+    },
+    clock,
+    setActiveSample: (sample) => {
+      activeSample = sample;
+    },
+    leasesWritten: () => leasesWritten,
+  };
 }
 
 test('exclusive_run session tasks are held in queue while another self-signing task is running', async () => {
@@ -261,7 +361,9 @@ test('claim rechecks the stop reason after locking the run', async () => {
   const { fixture, scope, task } = claimFixture({
     role: 'coordinator',
     stage: 'plan',
-    stopOnRunLock: true,
+    onRunLock: (run) => {
+      run.terminationReason = 'input_timeout';
+    },
   });
   assert.equal(await claimTask(fixture.client, scope), null);
   assert.equal(fixture.run.terminationReason, 'input_timeout');
@@ -290,10 +392,159 @@ test('input timeout fences an already-issued ordinary lease', async () => {
   assert.equal((await leases.heartbeat(scope, proof)).cancelRequested, true);
 });
 
+test('coordinator claim refuses an expired pending input even before the timeout sweep commits', async () => {
+  const { fixture, scope, setExpiredInput, leasesWritten } = claimFixture({
+    role: 'coordinator',
+    stage: 'plan',
+  });
+  setExpiredInput();
+  assert.equal(await fixture.coordinator.claim(scope), null);
+  assert.equal(leasesWritten(), 0);
+});
+
+test('coordinator claim rechecks input expiry under the run lock', async () => {
+  const { fixture, scope, task, leasesWritten } = claimFixture({
+    role: 'coordinator',
+    stage: 'plan',
+    onRunLock: (_run, expire) => expire(),
+  });
+  assert.equal(await fixture.coordinator.claim(scope), null);
+  assert.equal(fixture.run.terminationReason, null);
+  assert.equal(task.status, 'queued');
+  assert.equal(leasesWritten(), 0);
+});
+
+test('claim cannot issue recovery once stopTask settles active time at the cap', async () => {
+  const { fixture, scope, task, leasesWritten, setRecoveryOpen } = claimFixture(
+    {
+      stage: 'recover',
+      onRunLock: (run) => {
+        run.terminationReason = 'model_failure';
+        run.budgetUsed.activeSeconds =
+          run.effectiveConfig.budget.maxActiveSeconds;
+      },
+    },
+  );
+  setRecoveryOpen();
+  assert.equal(await fixture.coordinator.claim(scope), null);
+  assert.equal(fixture.run.terminationReason, 'model_failure');
+  assert.equal(task.status, 'queued');
+  assert.equal(leasesWritten(), 0);
+});
+
+test('claim charges an unrecorded active second before minting recovery at the cap', async () => {
+  const {
+    fixture,
+    scope,
+    task,
+    leasesWritten,
+    setRecoveryOpen,
+    clock,
+    setActiveSample,
+  } = claimFixture({ stage: 'recover' });
+  const limit = fixture.run.effectiveConfig.budget.maxActiveSeconds;
+  fixture.run.terminationReason = 'model_failure';
+  fixture.run.budgetUsed.activeSeconds = limit - 1;
+  setRecoveryOpen();
+  setActiveSample({ sampleAt: clock.now - 1000, active: true, carry: 0 });
+  assert.equal(await fixture.coordinator.claim(scope), null);
+  assert.equal(fixture.run.budgetUsed.activeSeconds, limit);
+  assert.equal(task.status, 'queued');
+  assert.equal(leasesWritten(), 0);
+});
+
+test('claim rechecks the wall-clock recovery deadline under the run lock', async () => {
+  const { fixture, scope, task, leasesWritten, setRecoveryOpen } = claimFixture(
+    {
+      stage: 'recover',
+      onRunLock: () => setRecoveryOpen(false),
+    },
+  );
+  fixture.run.terminationReason = 'model_failure';
+  setRecoveryOpen();
+  assert.equal(await fixture.coordinator.claim(scope), null);
+  assert.equal(task.status, 'queued');
+  assert.equal(leasesWritten(), 0);
+});
+
+test('lease expiry checks the locked run before cleanup and never requeues recovery', async () => {
+  for (const [stage, stopReason] of [
+    ['recover', null],
+    ['execute', 'model_failure'],
+  ]) {
+    const { fixture, scope, task } = claimFixture({ stage });
+    const writes = [];
+    task.status = 'running';
+    let lockAvailable = false;
+    let runLocked = false;
+    const rows = (value = []) => ({ rows: value, rowCount: value.length });
+    const client = {
+      async query(sql, params) {
+        if (sql.startsWith('SELECT is_admin()'))
+          return rows([{ allowed: true }]);
+        if (sql.includes('j.lease_until<=clock_timestamp()')) {
+          assert.match(sql, /FOR UPDATE OF j SKIP LOCKED/);
+          return rows([task]);
+        }
+        if (sql.startsWith('SELECT status,termination_reason FROM runs')) {
+          assert.match(sql, /FOR UPDATE SKIP LOCKED$/);
+          runLocked = lockAvailable;
+          return runLocked
+            ? rows([{ status: 'running', termination_reason: stopReason }])
+            : rows();
+        }
+        assert.equal(
+          runLocked,
+          true,
+          'no action, input or event writes before the run lock',
+        );
+        if (sql.startsWith('UPDATE jobs SET status=')) task.status = params[1];
+        if (sql.startsWith('UPDATE') || sql.startsWith('INSERT'))
+          writes.push(sql);
+        return rows();
+      },
+    };
+    const leases = new LeaseRepository(
+      { actor: (_actor, work) => work(client) },
+      { userId: fixture.run.creatorId },
+    );
+    assert.deepEqual(await leases.recoverExpired(scope), {
+      requeued: 0,
+      interrupted: 0,
+    });
+    assert.deepEqual(writes, []);
+    assert.equal(task.status, 'running');
+    lockAvailable = true;
+    assert.deepEqual(await leases.recoverExpired(scope), {
+      requeued: 0,
+      interrupted: 1,
+    });
+    assert.equal(task.status, 'interrupted');
+    assert.ok(writes.some((sql) => sql.includes('UPDATE input_requests')));
+  }
+});
+
 test('input timeout still permits local verdict recovery, but no model reservation', async () => {
-  const { fixture, scope } = claimFixture({ stage: 'recover' });
+  const { fixture, scope, setRecoveryOpen } = claimFixture({
+    stage: 'recover',
+  });
   fixture.run.terminationReason = 'input_timeout';
-  const { task, ...lease } = await claimTask(fixture.client, scope);
+  const leases = new LeaseRepository(
+    { actor: (_actor, work) => work(fixture.client) },
+    { userId: fixture.run.creatorId },
+  );
+  assert.equal(
+    await leases.claim(scope),
+    null,
+    'missing or elapsed window fails closed',
+  );
+  assert.equal(
+    await claimTask(fixture.client, scope),
+    null,
+    'raw worker cannot verify the window',
+  );
+  setRecoveryOpen();
+  const { task, ...lease } = await leases.claim(scope);
   const proof = { ...lease, taskId: task.id };
   delete fixture.coordinator.validateLease;
   const { job } = await fixture.coordinator.validateLease(
@@ -302,12 +553,15 @@ test('input timeout still permits local verdict recovery, but no model reservati
     proof,
   );
   assert.equal(job.id, task.id);
-  const leases = new LeaseRepository({
+  const rawLeases = new LeaseRepository({
     worker: (_scope, work) => work(fixture.client),
   });
-  await assert.rejects(leases.resolveAuth(scope, proof, randomUUID(), 1, {}), {
-    code: 'SCOPE_CHANGED',
-  });
+  await assert.rejects(
+    rawLeases.resolveAuth(scope, proof, randomUUID(), 1, {}),
+    {
+      code: 'SCOPE_CHANGED',
+    },
+  );
   assert.equal((await leases.heartbeat(scope, proof)).cancelRequested, false);
   await assert.rejects(
     fixture.coordinator.reserve(fixture.client, scope, proof, 'model', {

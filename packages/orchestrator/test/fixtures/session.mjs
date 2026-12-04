@@ -549,6 +549,16 @@ export function sessionFixture(extra = {}, options = {}) {
             .filter((j) => ['queued', 'running'].includes(j.status))
             .map(() => ({})),
         );
+      if (sql.includes('SELECT EXISTS (SELECT 1 FROM input_requests i'))
+        return rows([
+          {
+            expired: state.inputs.some(
+              (input) =>
+                input.status === 'pending' &&
+                Date.parse(input.expiresAt) <= Date.now(),
+            ),
+          },
+        ]);
       if (sql.includes('INSERT INTO input_requests')) {
         state.inputs.push(params[3]);
         return rows();

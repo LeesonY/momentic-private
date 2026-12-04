@@ -12,11 +12,13 @@ import type {
 } from '@localqa/contracts';
 import {
   StorageError,
+  isLocalRecovery,
   runDTO,
   type LeaseProof,
   type WorkerScope,
 } from '@localqa/storage';
 import type { CallRecord } from '@localqa/model-gateway';
+import { isRunStopping } from './core.js';
 import type {
   Coordinator,
   Work,
@@ -114,36 +116,21 @@ export class RuntimeClient {
       await this.#coordinator.pulse(client, this.#scope.projectId, previous.id);
       const current = await runDTO(client, this.#scope.projectId, previous.id);
       const run = await this.#coordinator.checkTimeBudget(client, current);
-      const grace = await this.#coordinator.inReproductionGrace(
-        client,
-        run,
-        job,
-      );
-      // A session outlives the initial 45s lease only while this exact Worker
-      // keeps a valid fenced heartbeat. Never renew on stop/cancel/scope
-      // changes; the browser's authority must be re-fetched privately.
-      if (
-        !heartbeat.cancelRequested &&
-        run.status === 'running' &&
-        (grace ||
-          !['budget_limit', 'model_failure', 'setup_failure'].includes(
-            run.terminationReason ?? '',
-          ))
-      )
+      const stopping = isRunStopping(run.terminationReason);
+      const cancelRequested =
+        heartbeat.cancelRequested ||
+        !['queued', 'running'].includes(run.status) ||
+        (stopping &&
+          !(await this.#coordinator.stoppedTaskMayFinish(client, run, job)));
+      // Never renew private browser authority for a local verdict recovery.
+      // An already-running reproduction still follows its own budget grace.
+      if (!cancelRequested && run.status === 'running' && !isLocalRecovery(job))
         await this.#coordinator.authExecution.renewForHeartbeat(
           client,
           this.#scope,
           proof,
         );
-      return {
-        ...heartbeat,
-        cancelRequested:
-          heartbeat.cancelRequested ||
-          (!grace &&
-            ['budget_limit', 'model_failure', 'setup_failure'].includes(
-              run.terminationReason ?? '',
-            )),
-      };
+      return { ...heartbeat, cancelRequested };
     });
   }
   authProfile(proof: LeaseProof): Promise<AuthProfile | null> {
