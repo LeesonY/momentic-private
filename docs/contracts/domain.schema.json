@@ -3546,6 +3546,15 @@
           "maxItems": 5000,
           "minItems": 0
         },
+        "plannerGaps": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "maxItems": 30,
+          "minItems": 0
+        },
         "signedOutExploredUrls": {
           "type": "array",
           "items": {

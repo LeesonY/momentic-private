@@ -259,6 +259,46 @@ test('an issue report carries the bug the agent saw', () => {
   assert.equal(verdictFromReport(report).status, 'issue_found');
   assert.equal(report.bug.title, '购物车角标不更新');
   assert.equal(parseAgentReport({ ...blocked, bug: { title: '' } }).bug, null);
+  // Older reports carry no steps; the finding then falls back to the plan.
+  assert.equal(report.bug.steps, undefined);
+});
+
+test('the bug carries the minimal steps the agent took, bounded', () => {
+  assert.deepEqual(AGENT_REPORT_SCHEMA.properties.bug.required, [
+    'title',
+    'expected',
+    'actual',
+    'steps',
+  ]);
+  const report = parseAgentReport({
+    ...blocked,
+    status: 'issue_found',
+    bug: {
+      title: '详情缺少漏洞编号',
+      expected: '显示漏洞编号',
+      actual: '为空',
+      steps: [
+        '打开供应链预警',
+        ' ',
+        '点击第 2 条的详情',
+        ...Array(20).fill('x'.repeat(400)),
+      ],
+    },
+  });
+  assert.equal(report.bug.steps.length, 12);
+  assert.deepEqual(report.bug.steps.slice(0, 2), [
+    '打开供应链预警',
+    '点击第 2 条的详情',
+  ]);
+  assert.equal(report.bug.steps[2].length, 300);
+  assert.equal(
+    parseAgentReport({
+      ...blocked,
+      status: 'issue_found',
+      bug: { title: 't', expected: 'e', actual: 'a', steps: [] },
+    }).bug.steps,
+    undefined,
+  );
 });
 
 test('a missing or malformed report is inconclusive, never passed', () => {

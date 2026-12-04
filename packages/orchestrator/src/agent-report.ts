@@ -20,7 +20,13 @@ export interface AgentReport {
     result: 'passed' | 'failed' | 'unknown';
     reason: string;
   }[];
-  bug: { title: string; expected: string; actual: string } | null;
+  bug: {
+    title: string;
+    expected: string;
+    actual: string;
+    /** Minimal steps the agent actually took; absent in older reports. */
+    steps?: string[];
+  } | null;
   /** Optional reproducer anchors; absence never invalidates a case report. */
   reproStepActions?: ReproStepAction[];
 }
@@ -53,11 +59,12 @@ export const AGENT_REPORT_SCHEMA: Record<string, unknown> = {
     bug: {
       type: ['object', 'null'],
       additionalProperties: false,
-      required: ['title', 'expected', 'actual'],
+      required: ['title', 'expected', 'actual', 'steps'],
       properties: {
         title: { type: 'string' },
         expected: { type: 'string' },
         actual: { type: 'string' },
+        steps: { type: 'array', items: { type: 'string' } },
       },
     },
   },
@@ -118,6 +125,9 @@ export function parseAgentReport(value: unknown): AgentReport | null {
             title: text(bug['title'], 200),
             expected: text(bug['expected'], 2000),
             actual: text(bug['actual'], 2000),
+            ...(list(bug['steps'], 12, 300).length
+              ? { steps: list(bug['steps'], 12, 300) }
+              : {}),
           }
         : null,
   };

@@ -1784,6 +1784,11 @@ export interface SessionReport {
   reviewedTaskIds?: string[];
   /**
    * @minItems 0
+   * @maxItems 30
+   */
+  plannerGaps?: string[];
+  /**
+   * @minItems 0
    * @maxItems 300
    */
   signedOutExploredUrls?: string[];

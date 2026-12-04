@@ -148,6 +148,10 @@ D["SessionRound"] = obj({"round": integer(1, 1000), "reason": text(2000), "caseI
 D["SessionReport"] = obj({"objective": text(4000), "round": integer(0, 1000), "status": enum("planning", "working", "reviewing", "finalizing", "complete"), "plan": text(2000), "caseIds": arr(UUID, 500), "exploredUrls": arr(URI, 300), "coverageGaps": arr(text(2000), 100), "summary": text(4000), "history": arr(ref("SessionRound"), 64)})
 D["SessionReport"]["properties"]["messageCursor"] = nullable(UUID)
 D["SessionReport"]["properties"]["reviewedTaskIds"] = arr(UUID, 5000)
+# The planner's latest view of what is still uncovered. Replaced every round
+# (platform notes stay in coverageGaps), so the report never piles up stale
+# restatements of the same gap.
+D["SessionReport"]["properties"]["plannerGaps"] = arr(text(2000), 30)
 # Explored while signed out. Kept apart from exploredUrls so the same address
 # can still be explored signed in (and vice versa).
 D["SessionReport"]["properties"]["signedOutExploredUrls"] = arr(URI, 300)

@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "sourceHashes": {
-    "domain.schema.json": "a4fb4b92da81e91ab7736a7d5a7bcf0eee40c9922ea702acad5d7a9d910cc0d1",
-    "events.schema.json": "bcd05a03a02e11bbe3e555f838ccd219a4687498e32a5e1fff1d1f09f4403b9c",
-    "openapi.json": "1d60ab9b70f54b6221b1d463b6f80b3fbb31e8acc36e546238eafe85aacf7dad",
+    "domain.schema.json": "73e5e1017e4faba387b10f7f0628d9323ccfb6b3dd6c2d0106d3e13f029d8be7",
+    "events.schema.json": "454604427c7b866c3e22eb58dbf7f4ce76a2fc60f1b372048ac2aa86829024be",
+    "openapi.json": "c86b38d6016d7faa4e2b2b9d6013e2f4f03d16420b5eeb3e1b2d1ba5be52ec7b",
     "regression.schema.json": "3311ab392986b0253fc833e5eb97eecefd6f612b767ed308fd8edd75a086b39f",
-    "report.schema.json": "87d6e83048b7a499a5dfb6530eef86c59d1bd63086ed9f6951a1b11577404246",
+    "report.schema.json": "5afb15b62080e96bfc2ac8d8749ecb5c0b1efc09798f1f7e116d40091d12c89b",
     "tools.schema.json": "f1e28d9823c7b8736bc7f29a0b6d110071e982260634073f460e6c969b242154"
   },
   "definitions": [

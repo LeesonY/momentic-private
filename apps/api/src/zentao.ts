@@ -517,7 +517,12 @@ export function buildBugDraft(input: {
         .filter(Boolean),
     ),
   ].slice(0, 5);
-  const steps = finding.reproSteps.map(clean).filter(Boolean).slice(0, 20);
+  const steps = finding.reproSteps
+    .map((step) =>
+      clean(step.startsWith('Navigate ') ? `打开 ${step.slice(9)}` : step),
+    )
+    .filter(Boolean)
+    .slice(0, 20);
   const basis = input.cases
     .flatMap((c) => c.criteria)
     .filter((k) => k.sourceKind === finding.expectedSource)

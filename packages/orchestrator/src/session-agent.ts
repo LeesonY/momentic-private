@@ -82,6 +82,17 @@ const clean = (value: string) =>
     /((?:密码|口令|password|secret|api[_ -]?key)\s*[:：=]\s*)\S+/gi,
     '$1[redacted]',
   );
+/** Gaps restated with other spacing or punctuation are one gap; the first
+ * wording is kept, in order. Each is bounded by the contract (2000). */
+export function distinctGaps(gaps: readonly string[]): string[] {
+  const seen = new Map<string, string>();
+  for (const gap of gaps) {
+    const text = clean(gap).trim().slice(0, 2000);
+    const key = text.replace(/[\s\p{P}\p{S}]/gu, '').toLowerCase();
+    if (key && !seen.has(key)) seen.set(key, text);
+  }
+  return [...seen.values()];
+}
 export interface SessionContext {
   session: SessionReport;
   targetUrl: string;
@@ -823,9 +834,11 @@ export class SessionAgent {
       : 0;
     const planExhausted =
       invalidPlan !== null && invalidPlanStreak >= INVALID_PLAN_STREAK_LIMIT;
+    // The planner's gaps are its current view and replace the last round's;
+    // an invalid round's gaps are platform notes and are kept.
     const gaps = [
       ...context.session.coverageGaps,
-      ...accepted.coverageGaps,
+      ...(invalidPlan ? accepted.coverageGaps : (accepted.platformNotes ?? [])),
       ...reviewNotes,
       ...retries.notes,
     ];
@@ -885,10 +898,14 @@ export class SessionAgent {
             ],
           }
         : {}),
-      // Each gap is bounded by the report contract (2000 characters).
-      coverageGaps: [
-        ...new Set(gaps.map((gap) => clean(gap).slice(0, 2000))),
-      ].slice(-100),
+      coverageGaps: distinctGaps(gaps).slice(-100),
+      ...(invalidPlan
+        ? {}
+        : {
+            plannerGaps: distinctGaps(
+              accepted.plannerGaps ?? accepted.coverageGaps,
+            ).slice(0, 30),
+          }),
       // Defaults the planner chose instead of asking, shown with the report.
       ...(context.session.assumptions?.length || accepted.assumptions?.length
         ? {
@@ -956,22 +973,25 @@ export class SessionAgent {
       status: 'complete',
       summary: clean(conclusion.overview),
       ...(retests.retests.length ? { retests: retests.retests } : {}),
-      coverageGaps: [
-        ...new Set([
-          ...context.session.coverageGaps,
-          ...conclusion.coverageGaps.map(clean),
-          ...retests.gaps,
-          ...context.cases
-            .filter((c) => !['passed', 'issue_found'].includes(c.outcome))
-            .map((c) => `尚未验证：${c.definition.title}（${c.outcome}）`),
-          ...context.findings
-            .filter(
-              (f) =>
-                f.triageDisposition !== 'duplicate' && f.status !== 'confirmed',
-            )
-            .map((f) => `缺陷尚未复现确认：${f.title}（${f.status}）`),
-        ]),
-      ].slice(0, 100),
+      // The conclusion is the planner's final view; without one, its last
+      // round's gaps stand.
+      plannerGaps: [],
+      coverageGaps: distinctGaps([
+        ...context.session.coverageGaps,
+        ...(conclusion.coverageGaps.length
+          ? conclusion.coverageGaps
+          : (context.session.plannerGaps ?? [])),
+        ...retests.gaps,
+        ...context.cases
+          .filter((c) => !['passed', 'issue_found'].includes(c.outcome))
+          .map((c) => `尚未验证：${c.definition.title}（${c.outcome}）`),
+        ...context.findings
+          .filter(
+            (f) =>
+              f.triageDisposition !== 'duplicate' && f.status !== 'confirmed',
+          )
+          .map((f) => `缺陷尚未复现确认：${f.title}（${f.status}）`),
+      ]).slice(0, 100),
     });
   }
   async advance(

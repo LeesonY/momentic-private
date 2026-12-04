@@ -278,6 +278,7 @@ export function sessionModelContext(
       coverageGaps: context.session.coverageGaps
         .slice(-10)
         .map((gap) => gap.slice(0, 200)),
+      plannerGaps: context.session.plannerGaps?.map((gap) => gap.slice(0, 200)),
       summary: context.session.summary.slice(0, 1000),
     },
     actionPolicy: context.actionPolicy,

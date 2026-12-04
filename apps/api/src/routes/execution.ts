@@ -28,7 +28,7 @@ import {
   audit,
   runDTO,
 } from '@localqa/storage';
-import { REPLAY_ASSET_MEDIA_TYPES } from '@localqa/orchestrator';
+import { distinctGaps, REPLAY_ASSET_MEDIA_TYPES } from '@localqa/orchestrator';
 import { requireAuth } from '../auth.js';
 import { ApiError } from '../errors.js';
 import {
@@ -1079,7 +1079,11 @@ export function registerExecutionRoutes(router: Router): void {
         artifacts,
         modelUsage,
         ...(session ? { session } : {}),
-        coverageGaps: session?.coverageGaps ?? [],
+        // While the session runs, the planner's latest gaps are part of it.
+        coverageGaps: distinctGaps([
+          ...(session?.coverageGaps ?? []),
+          ...(session?.plannerGaps ?? []),
+        ]),
         cleanupStatus: businessCleanupUnverified
           ? 'manual_required'
           : resolvedCleanup,

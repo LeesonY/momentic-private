@@ -102,6 +102,11 @@ import {
   type Counters,
 } from '@localqa/domain';
 
+/** A plan outline line as a person reads it: "Navigate <url>" is internal. */
+function readableStep(step: string): string {
+  return step.startsWith('Navigate ') ? `打开 ${step.slice(9)}` : step;
+}
+
 export type Stage =
   | 'preflight'
   | 'auth'
@@ -2980,7 +2985,11 @@ export class Coordinator {
                 report?.summary ||
                 'Fixed sourced criterion failed',
               expectedSource: failed.sourceKind,
-              reproSteps: definition.outline,
+              // The steps the agent actually took when it has them; the plan
+              // outline (with its platform navigate line made readable) else.
+              reproSteps: report?.bug?.steps?.length
+                ? report.bug.steps
+                : definition.outline.map(readableStep),
               evidenceRefs: refs,
               reproductionRef: null,
               triageDisposition: 'open',

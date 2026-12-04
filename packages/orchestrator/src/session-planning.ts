@@ -82,7 +82,12 @@ export interface AcceptedSessionDecision {
   exploreTargets: string[];
   /** Explored without signing in, because the planner asked for that page. */
   signedOutExploreTargets: string[];
+  /** The planner's own gaps followed by the platform's review notes. */
   coverageGaps: string[];
+  /** The planner's own gaps only: its current view, replaced every round. */
+  plannerGaps?: string[];
+  /** What the review dropped or ignored, and why: kept for the report. */
+  platformNotes?: string[];
   duplicateFindings?: NonNullable<SessionDecision['duplicateFindings']>;
   retryCaseIds?: string[];
   title?: string;
@@ -204,7 +209,7 @@ export function reviewSessionProposal(
     throw new DomainError('VALIDATION_ERROR');
   if (proposal.action === 'ask' && !proposal.question?.trim())
     throw new DomainError('VALIDATION_ERROR');
-  const coverageGaps = [...proposal.coverageGaps, ...notes];
+  const coverageGaps = [...notes];
   if (proposal.action !== 'dispatch' && proposal.retryCaseIds?.length)
     coverageGaps.push('用例重跑只允许 action=dispatch，已忽略本次重跑请求。');
   const seen = new Set(
@@ -385,7 +390,11 @@ export function reviewSessionProposal(
     cases,
     exploreTargets,
     signedOutExploreTargets,
-    coverageGaps: [...new Set(coverageGaps)].slice(0, 100),
+    coverageGaps: [
+      ...new Set([...proposal.coverageGaps, ...coverageGaps]),
+    ].slice(0, 100),
+    plannerGaps: [...new Set(proposal.coverageGaps)].slice(0, 100),
+    platformNotes: [...new Set(coverageGaps)].slice(0, 100),
     duplicateFindings: proposal.duplicateFindings ?? [],
     assumptions: proposal.assumptions ?? [],
     retryCaseIds:
