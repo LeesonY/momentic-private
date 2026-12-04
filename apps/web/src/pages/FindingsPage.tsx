@@ -143,6 +143,11 @@ export const FindingsPage: React.FC = () => {
         try {
           const syncRes = await defaultApiClient.syncZentaoIssues(projectId);
           if (cancelled || syncRes.updated <= 0) return;
+          // Say what changed, so a manual sync right after (0 updated) is
+          // not mistaken for "nothing happened in ZenTao".
+          setSyncNotice(
+            `进入页面时已自动同步禅道状态：检查 ${syncRes.checked} 条，更新 ${syncRes.updated} 条`,
+          );
           const seq = ++fetchSeqRef.current;
           const next = await defaultApiClient.listProjectFindings(projectId, {
             state: stateRef.current,

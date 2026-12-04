@@ -888,15 +888,28 @@ export class SessionAgent {
       // Defaults the planner chose instead of asking, shown with the report.
       ...(context.session.assumptions?.length || accepted.assumptions?.length
         ? {
+            // The same default restated with other spacing or punctuation
+            // is one assumption.
             assumptions: [
-              ...new Set([
-                ...(context.session.assumptions ?? []),
-                ...(accepted.assumptions ?? []).map((item) =>
-                  clean(item).slice(0, 300),
-                ),
-              ]),
+              ...new Map(
+                [
+                  ...(context.session.assumptions ?? []),
+                  ...(accepted.assumptions ?? []).map((item) =>
+                    clean(item).slice(0, 300),
+                  ),
+                ]
+                  .filter(Boolean)
+                  .map(
+                    (item) =>
+                      [
+                        item.replace(/[\s\p{P}\p{S}]/gu, '').toLowerCase(),
+                        item,
+                      ] as const,
+                  )
+                  .reverse(),
+              ).values(),
             ]
-              .filter(Boolean)
+              .reverse()
               .slice(-SESSION_ASSUMPTION_LIMIT),
           }
         : {}),
