@@ -135,7 +135,7 @@ function rejectedPlanNotice(
     limit: INVALID_PLAN_STREAK_LIMIT,
     reasonCode: failure.reasonCode,
     schemaErrors: failure.schemaErrors,
-    instruction: `${reason}${where}请严格按 outputSchema 输出 SessionDecision：只输出 JSON，不要包含 schema 未定义的字段（例如 cases[] 里不要出现 id、report、retryCount），必填字段必须齐全。这是连续第 ${streak} 次不合格，达到 ${INVALID_PLAN_STREAK_LIMIT} 次将停止规划并收尾。`,
+    instruction: `${reason}${where}请严格按 outputSchema 输出 SessionDecision：只输出 JSON，不要包含 schema 未定义的字段（例如 cases[] 里不要出现 id、report、retryCount），必填字段必须齐全。不要用 action=ask 向用户索要上一轮的输出原文或询问格式问题——用户看不到也无法回答，会话会因此挂起；直接重新输出一份合规的 SessionDecision。这是连续第 ${streak} 次不合格，达到 ${INVALID_PLAN_STREAK_LIMIT} 次将停止规划并收尾。`,
   };
 }
 

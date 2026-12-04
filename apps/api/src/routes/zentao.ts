@@ -208,9 +208,10 @@ export async function syncZentaoStatuses(
     const { credentials } = await loadCredentials(api, client, projectId);
     const linked = (
       await client.query<{ id: string; document: Finding }>(
-        `SELECT id,document FROM findings WHERE project_id=$1
-           AND document->'externalIssue'->>'system'='zentao'
-         ORDER BY COALESCE(document->'externalIssue'->>'syncedAt',''),id LIMIT $2`,
+        `SELECT f.id,f.document FROM findings f
+           LEFT JOIN zentao_sync_cursor c ON c.project_id=f.project_id AND c.finding_id=f.id
+         WHERE f.project_id=$1 AND f.document->'externalIssue'->>'system'='zentao'
+         ORDER BY c.synced_at NULLS FIRST,f.id LIMIT $2`,
         [projectId, SYNC_LIMIT],
       )
     ).rows;
@@ -246,19 +247,17 @@ export async function syncZentaoStatuses(
     }
   }
   // Every bug checked this time, changed or not (or failing), goes to the
-  // back of the queue: syncedAt is the rotation cursor, written in place
-  // without a new finding version so open review forms stay valid.
+  // back of the queue. The cursor lives in its own table: a finding only
+  // changes (with a new version) when its ZenTao status really changed.
   const now = new Date().toISOString();
-  const changedIds = new Set(changes.map((change) => change.id));
-  const untouched = loaded.linked
-    .map((row) => row.id)
-    .filter((id) => !changedIds.has(id));
-  if (untouched.length)
+  const checkedIds = loaded.linked.map((row) => row.id);
+  if (checkedIds.length)
     await tx(api, actor, (client) =>
       client.query(
-        `UPDATE findings SET document=jsonb_set(document,'{externalIssue,syncedAt}',to_jsonb($3::text))
-         WHERE project_id=$1 AND id = ANY($2::uuid[]) AND document ? 'externalIssue'`,
-        [projectId, untouched, now],
+        `INSERT INTO zentao_sync_cursor(project_id,finding_id,synced_at)
+         SELECT $1, id, $3::timestamptz FROM unnest($2::uuid[]) AS id
+         ON CONFLICT(project_id,finding_id) DO UPDATE SET synced_at=EXCLUDED.synced_at`,
+        [projectId, checkedIds, now],
       ),
     );
   if (changes.length)
