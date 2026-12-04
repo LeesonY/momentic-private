@@ -5,6 +5,14 @@ import { parseContract } from '@localqa/contracts';
 import { StorageError } from '@localqa/storage';
 import { Coordinator } from '../../dist/core.js';
 
+const RUN_STATS_EXCLUDES_DUPLICATES =
+  /COALESCE\(f\.document->>'triageDisposition', 'open'\) <> 'duplicate'/.test(
+    readFileSync(
+      new URL('../../../storage/migrations/044_run_stats.sql', import.meta.url),
+      'utf8',
+    ),
+  );
+
 const example = JSON.parse(
   readFileSync(
     new URL('../../../../docs/examples/report.sample.json', import.meta.url),
@@ -301,8 +309,7 @@ export function sessionFixture(extra = {}, options = {}) {
         return rows(
           [...state.findings.values()]
             .filter(
-              (f) =>
-                params[2].includes(f.id) && f.document.runId !== params[1],
+              (f) => params[2].includes(f.id) && f.document.runId !== params[1],
             )
             .map((f) => ({
               document: f.document,
@@ -365,9 +372,13 @@ export function sessionFixture(extra = {}, options = {}) {
         return rows([{ role: 'admin' }]);
       if (sql.includes('SELECT jsonb_build_object')) {
         const records = scopedCases().map(currentCase);
-        const excludeDuplicates = sql.includes(
-          "COALESCE(f.document->>'triageDisposition','open')<>'duplicate'",
-        );
+        // The counts come from run_stats (migration 044); whether it leaves
+        // duplicates out is read from that function's own definition.
+        const excludeDuplicates =
+          sql.includes(
+            "COALESCE(f.document->>'triageDisposition','open')<>'duplicate'",
+          ) ||
+          (sql.includes('run_stats(') && RUN_STATS_EXCLUDES_DUPLICATES);
         return rows([
           {
             dto: {
