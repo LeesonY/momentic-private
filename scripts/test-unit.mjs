@@ -113,6 +113,7 @@ const files = [
   'packages/browser/test/dialogs.test.mjs',
   'packages/orchestrator/test/dialog-grant.test.mjs',
   'packages/orchestrator/test/planning-nodes.test.mjs',
+  'packages/orchestrator/test/dialog-prompt-ledger.test.mjs',
   'packages/browser/test/policy-origin.test.mjs',
   'packages/browser/test/enter-button-policy.test.mjs',
   'packages/browser/test/private-auth.test.mjs',

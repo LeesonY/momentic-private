@@ -2115,7 +2115,10 @@ export class Coordinator {
       const redacted =
         call.name === 'navigate'
           ? { ...call, args: { url: displayUrl(call.args.url) } }
-          : call;
+          : (call.name === 'click' || call.name === 'press') &&
+              call.args.promptText !== undefined
+            ? { ...call, args: { ...call.args, promptText: '[provided]' } }
+            : call;
       await client.query(
         'INSERT INTO action_intents(id,project_id,run_id,task_id,fencing_token,context_version,reservation_id,tool_call) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',
         [

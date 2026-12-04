@@ -1,4 +1,4 @@
-import type { Page } from 'playwright';
+import type { Frame, Page } from 'playwright';
 import { randomUUID } from 'node:crypto';
 import type {
   ToolCall,
@@ -30,7 +30,7 @@ import {
   snapshotEnterButton,
   snapshotNodeElement,
 } from './snapshot.js';
-import type { SessionRecorder } from './recorder.js';
+import type { DialogAnswer, SessionRecorder } from './recorder.js';
 import type { WaitAndRecoveryManager } from './waiter.js';
 
 export interface ExecutorContext {
@@ -52,6 +52,43 @@ function getTargetPage(ctx: ExecutorContext, pageId?: string): Page | null {
     if (found) return found;
   }
   return pageId === ctx.pageId ? ctx.page : null;
+}
+
+function interactionDialogAnswer(
+  policy: PolicyInterceptor,
+  page: Page,
+  args: { onDialog?: 'accept' | 'dismiss'; promptText?: string },
+  frame?: Frame,
+): DialogAnswer | undefined {
+  if (args.onDialog === 'dismiss') return { kind: 'dismiss' };
+  if (args.onDialog !== 'accept') return undefined;
+  return {
+    kind: 'accept',
+    // Playwright exposes the dialog's page, not its source frame. At least
+    // check both the live page and the frame of the resolved action target.
+    canAccept: () =>
+      !policy.restrictsActivation(page.url()) &&
+      (!frame ||
+        (!frame.isDetached() && !policy.restrictsActivation(frame.url()))),
+    ...(args.promptText !== undefined ? { promptText: args.promptText } : {}),
+  };
+}
+
+/** Only the driver command, not its target checks, settle or snapshot, owns an answer. */
+async function dispatchWithDialogAnswer<T>(
+  ctx: ExecutorContext,
+  page: Page,
+  answer: DialogAnswer | undefined,
+  dispatch: () => Promise<T>,
+): Promise<T> {
+  if (ctx.signal?.aborted) throw new Error(STABLE_REASON_CODES.USER_CANCELLED);
+  const revoke =
+    answer && ctx.recorder.answerDialogsWith(page, answer, ctx.signal);
+  try {
+    return await dispatch();
+  } finally {
+    revoke?.();
+  }
 }
 
 type ResolvedTarget = Extract<
@@ -379,41 +416,6 @@ export class ToolExecutor {
       );
     }
 
-    // How a native confirm/prompt this action opens is answered. Confirming
-    // one is a submission, so outside an approved write scope it is always
-    // dismissed; without an answer the recorder dismisses it too (an alert
-    // is acknowledged either way).
-    const dialogArgs =
-      toolCall.name === 'click' || toolCall.name === 'press'
-        ? (toolCall.args as {
-            target?: { pageId?: string };
-            onDialog?: 'accept' | 'dismiss';
-            promptText?: string;
-          })
-        : null;
-    const dialogPage =
-      dialogArgs?.onDialog !== undefined
-        ? (getTargetPage(ctx, dialogArgs.target?.pageId) ?? ctx.page)
-        : null;
-    // The action itself still runs (its own checks apply): a model cannot
-    // know beforehand whether a button opens an alert or a confirm.
-    const refuseAccept =
-      dialogArgs?.onDialog === 'accept' &&
-      dialogPage !== null &&
-      ctx.policy.restrictsActivation(dialogPage.url());
-    if (dialogPage && dialogArgs)
-      ctx.recorder.answerDialogsWith(dialogPage, {
-        accept: dialogArgs.onDialog === 'accept' && !refuseAccept,
-        ...(refuseAccept
-          ? {
-              refusal: '只读会话或不在写入范围内，确认框和输入框一律点取消',
-            }
-          : {}),
-        ...(dialogArgs.promptText !== undefined
-          ? { promptText: dialogArgs.promptText }
-          : {}),
-      });
-
     try {
       // 4. Dispatch Tool Execution
       switch (toolCall.name) {
@@ -490,9 +492,12 @@ export class ToolExecutor {
           let responseStatus: number | null;
           let settled: { stable: boolean; waitedMs: number };
           try {
-            const response = await ctx.waiter.navigate(ctx.page, url, {
-              signal: ctx.signal,
-            });
+            const response = await dispatchWithDialogAnswer(
+              ctx,
+              ctx.page,
+              { kind: 'navigate' },
+              () => ctx.waiter.navigate(ctx.page, url, { signal: ctx.signal }),
+            );
             responseStatus = response ? response.status() : null;
             const domSettle = await ctx.waiter.beginDomSettle(ctx.page, {
               quietMs: 300,
@@ -652,9 +657,17 @@ export class ToolExecutor {
                   target.nodeId,
                   ctx.waiter.computeFingerprint(ctx.currentSnapshot),
                 );
-              if (ctx.signal?.aborted)
-                throw new Error(STABLE_REASON_CODES.USER_CANCELLED);
-              await resolved.elementHandle.click({ timeout: 15000 });
+              await dispatchWithDialogAnswer(
+                ctx,
+                targetPage,
+                interactionDialogAnswer(
+                  ctx.policy,
+                  targetPage,
+                  toolCall.args,
+                  resolved.frame,
+                ),
+                () => resolved.elementHandle.click({ timeout: 15000 }),
+              );
             } finally {
               await resolved.elementHandle.dispose().catch(() => undefined);
             }
@@ -720,6 +733,15 @@ export class ToolExecutor {
               ctx.currentSnapshot!,
             );
           }
+          // Store the fingerprint in the key so recordStateChange can append
+          // the post-hover state without a second (now too late) repeat check.
+          const hoverKey = (snapshot: BrowserSnapshot) =>
+            JSON.stringify([
+              target.pageId,
+              target.frameId ?? 'main',
+              target.nodeId,
+              ctx.waiter.computeFingerprint(snapshot),
+            ]);
           const domSettle = await ctx.waiter.beginDomSettle(targetPage);
           let settled: { stable: boolean; waitedMs: number };
           try {
@@ -727,8 +749,8 @@ export class ToolExecutor {
               if (ctx.currentSnapshot)
                 ctx.waiter.assertActionPermitted(
                   'hover',
-                  target.nodeId,
-                  ctx.waiter.computeFingerprint(ctx.currentSnapshot),
+                  hoverKey(ctx.currentSnapshot),
+                  '',
                 );
               if (ctx.signal?.aborted)
                 throw new Error(STABLE_REASON_CODES.USER_CANCELLED);
@@ -746,11 +768,7 @@ export class ToolExecutor {
             target.pageId,
             settled,
           );
-          ctx.waiter.recordAction(
-            'hover',
-            target.nodeId,
-            ctx.waiter.computeFingerprint(snapshot),
-          );
+          ctx.waiter.recordStateChange('hover', hoverKey(snapshot));
           return this.finalizeResult(
             {
               requestId,
@@ -1091,14 +1109,27 @@ export class ToolExecutor {
                 }
               }
               try {
-                if (ctx.signal?.aborted)
-                  throw new Error(STABLE_REASON_CODES.USER_CANCELLED);
-                await resolved.elementHandle.press(key, { timeout: 15000 });
+                await dispatchWithDialogAnswer(
+                  ctx,
+                  targetPage,
+                  interactionDialogAnswer(
+                    ctx.policy,
+                    targetPage,
+                    toolCall.args,
+                    resolved.frame,
+                  ),
+                  () => resolved.elementHandle.press(key, { timeout: 15000 }),
+                );
               } finally {
                 await resolved.elementHandle.dispose().catch(() => undefined);
               }
             } else {
-              await targetPage.keyboard.press(key);
+              await dispatchWithDialogAnswer(
+                ctx,
+                targetPage,
+                interactionDialogAnswer(ctx.policy, targetPage, toolCall.args),
+                () => targetPage.keyboard.press(key),
+              );
             }
             settled = await domSettle.settle(ctx.signal);
           } finally {
@@ -1592,8 +1623,6 @@ export class ToolExecutor {
         toolCall,
         snapshot,
       );
-    } finally {
-      if (dialogPage) ctx.recorder.answerDialogsWith(dialogPage, null);
     }
   }
 }

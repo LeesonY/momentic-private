@@ -154,11 +154,12 @@ test('confirm without onDialog is dismissed by default and runs the cancel branc
   }
 });
 
-test('approved_workflows within writeScope accepts confirm and supplies promptText to prompt', async () => {
+test('approved click accepts only the first dialog and approved Enter supplies promptText', async () => {
   const pageHtml = `<!doctype html><html><body><main>
     <button type="button" id="confirm-btn">确认变更</button>
     <button type="button" id="prompt-btn">填写备注</button>
     <p id="confirm-out">待确认</p>
+    <p id="second-out">待确认第二步</p>
     <p id="prompt-out">待输入</p>
   </main><script>
     document.getElementById('confirm-btn').addEventListener('click', () => {
@@ -166,6 +167,9 @@ test('approved_workflows within writeScope accepts confirm and supplies promptTe
       document.getElementById('confirm-out').textContent = ok
         ? '确定分支已生效'
         : '取消分支已生效';
+      document.getElementById('second-out').textContent = window.confirm('继续第二步吗？')
+        ? '确认第二步'
+        : '取消第二步';
     });
     document.getElementById('prompt-btn').addEventListener('click', () => {
       const text = window.prompt('请输入批次备注', '默认备注');
@@ -214,14 +218,28 @@ test('approved_workflows within writeScope accepts confirm and supplies promptTe
           (node) => node.visible && node.text === '确定分支已生效',
         ),
       );
-      assert.deepEqual(afterConfirm.dialogs, [
+      assert.equal(
+        await session.getPage().textContent('#second-out'),
+        '取消第二步',
+      );
+      const dialogs = afterConfirm.dialogs ?? [];
+      assert.equal(dialogs.length, 2);
+      assert.deepEqual(
+        dialogs.find(({ message }) => message === '确定启用灰度策略吗？'),
         {
           type: 'confirm',
           message: '确定启用灰度策略吗？',
           outcome: 'accepted',
           reason: '按这一步的要求点了确定',
         },
-      ]);
+      );
+      // The second event may arrive after the click command has returned.
+      // Either way it is dismissed, and record order follows completed replies.
+      const second = dialogs.find(
+        ({ message }) => message === '继续第二步吗？',
+      );
+      assert.equal(second?.type, 'confirm');
+      assert.equal(second?.outcome, 'dismissed');
 
       const promptBtn = afterConfirm.nodes.find(
         (node) => node.role === 'button' && node.name === '填写备注',
@@ -229,9 +247,10 @@ test('approved_workflows within writeScope accepts confirm and supplies promptTe
       assert.ok(promptBtn);
 
       const promptResult = await session.executeTool({
-        name: 'click',
+        name: 'press',
         args: {
           target: targetFor(afterConfirm, promptBtn),
+          key: 'Enter',
           onDialog: 'accept',
           promptText: '紧急热修-02',
         },
@@ -435,6 +454,58 @@ test('hover reveals a hover-only submenu in the post-hover snapshot', async () =
       submenuItem?.visible,
       'submenu text node appears in snapshot after hover',
     );
+  } finally {
+    await session.close();
+    await manager.close();
+  }
+});
+
+test('a completed hover can return to an earlier fingerprint without reporting failure', async () => {
+  const manager = new BrowserManager();
+  const session = await manager.createSession({
+    ...identity(),
+    mode: 'non_submitting',
+  });
+  try {
+    const page = session.getPage();
+    await page.setContent(`<!doctype html><html><body>
+      <button type="button" data-testid="hover-count">测试悬停</button>
+      <p id="state">稳定状态</p>
+      <script>
+        window.hoverCount = 0;
+        document.querySelector('button').addEventListener('mouseenter', () => {
+          window.hoverCount++;
+          document.getElementById('state').textContent = '稳定状态';
+        });
+      </script>
+    </body></html>`);
+    const hover = async () => {
+      const snapshot = await session.getSnapshot({ forceFresh: true });
+      const trigger = snapshot.nodes.find(
+        (node) => node.nodeId === 'testid_hover-count',
+      );
+      assert.ok(trigger);
+      return session.executeTool({
+        name: 'hover',
+        args: { target: targetFor(snapshot, trigger) },
+      });
+    };
+
+    assert.equal((await hover()).status, 'succeeded');
+    await page.mouse.move(0, 0);
+    assert.equal((await hover()).status, 'succeeded');
+    await page.mouse.move(0, 0);
+    await page.locator('#state').evaluate((el) => {
+      el.textContent = '临时状态';
+    });
+    // The pre-hover fingerprint is different; the action returns it to the
+    // previous steady state. A post-dispatch repeat check would now throw.
+    assert.equal((await hover()).status, 'succeeded');
+    await page.mouse.move(0, 0);
+    const repeated = await hover();
+    assert.equal(repeated.status, 'failed');
+    assert.equal(repeated.reasonCode, 'REPEATED_ACTION_LIMIT');
+    assert.equal(await page.evaluate(() => window.hoverCount), 3);
   } finally {
     await session.close();
     await manager.close();

@@ -20,12 +20,24 @@ export function isValidUuid(id: unknown): id is string {
   return typeof id === 'string' && UUID_REGEX.test(id);
 }
 
-/** How the native dialogs the current action opens are answered. */
-export interface DialogAnswer {
-  accept: boolean;
-  promptText?: string;
-  /** Why an asked-for accept was not honored (read-only, out of scope). */
-  refusal?: string;
+/** Permission for a single browser command, never for the observation after it. */
+export type DialogAnswer =
+  | { kind: 'navigate' | 'dismiss' }
+  | { kind: 'accept'; canAccept: () => boolean; promptText?: string };
+
+interface DialogWindow {
+  answer: DialogAnswer;
+  allowedAtDispatch: boolean;
+  used: boolean;
+}
+
+function canAcceptDialog(answer: DialogAnswer): boolean {
+  try {
+    return answer.kind === 'accept' && answer.canAccept();
+  } catch {
+    // If the current page/frame cannot be checked, do not accept the dialog.
+    return false;
+  }
 }
 
 /** A native dialog the page opened, and what was done with it. */
@@ -39,7 +51,7 @@ export interface DialogRecord {
 const MAX_DIALOG_RECORDS = 10;
 
 export class SessionRecorder {
-  private readonly dialogAnswers = new WeakMap<Page, DialogAnswer>();
+  private readonly dialogAnswers = new WeakMap<Page, DialogWindow>();
   private readonly dialogRecords = new WeakMap<Page, DialogRecord[]>();
   private readonly maxConsoleSummary: number;
   private readonly maxNetworkSummary: number;
@@ -224,17 +236,30 @@ export class SessionRecorder {
     }
   }
 
-  /**
-   * How dialogs this page opens are answered until cleared (null). Only an
-   * action that asked to confirm, inside an approved write scope, sets
-   * accept=true; otherwise confirm and prompt are dismissed.
-   */
-  public answerDialogsWith(page: Page, answer: DialogAnswer | null): void {
-    if (answer) this.dialogAnswers.set(page, answer);
-    else this.dialogAnswers.delete(page);
+  /** Install an answer just for the dispatch. An old cleanup cannot clear a newer answer. */
+  public answerDialogsWith(
+    page: Page,
+    answer: DialogAnswer,
+    signal?: AbortSignal,
+  ): () => void {
+    const scope: DialogWindow = {
+      answer,
+      allowedAtDispatch: canAcceptDialog(answer),
+      used: false,
+    };
+    const revoke = () => {
+      if (this.dialogAnswers.get(page) === scope)
+        this.dialogAnswers.delete(page);
+      signal?.removeEventListener('abort', revoke);
+    };
+    if (!signal?.aborted) {
+      this.dialogAnswers.set(page, scope);
+      signal?.addEventListener('abort', revoke, { once: true });
+    }
+    return revoke;
   }
 
-  /** Dialogs this page opened since the last call, oldest first. */
+  /** Dialog replies completed on this page since the last call. */
   public takeDialogs(page: Page): DialogRecord[] {
     const records = this.dialogRecords.get(page) ?? [];
     this.dialogRecords.delete(page);
@@ -243,22 +268,35 @@ export class SessionRecorder {
 
   private async answerDialog(page: Page, dialog: Dialog): Promise<void> {
     const type = dialog.type() as DialogRecord['type'];
-    const answer = this.dialogAnswers.get(page);
-    // An alert has only OK; leaving a page is what navigation asked for.
-    const accept =
-      type === 'alert' || type === 'beforeunload' || answer?.accept === true;
-    const reason =
-      type === 'alert'
-        ? '提示框只有「确定」'
-        : type === 'beforeunload'
-          ? '离开页面的确认，按继续离开处理'
-          : accept
+    const scope = this.dialogAnswers.get(page);
+    const answer = scope?.answer;
+    let accept = false;
+    let reason = '这一步没有要求确认，默认点了取消';
+    if (type === 'alert') {
+      accept = true;
+      reason = '提示框只有「确定」';
+    } else if (type === 'beforeunload') {
+      accept = answer?.kind === 'navigate';
+      reason = accept
+        ? '离开页面的确认，按继续离开处理'
+        : '没有正在执行的导航，不确认离开页面';
+    } else if (type === 'confirm' || type === 'prompt') {
+      if (scope && answer?.kind === 'accept') {
+        if (scope.used) {
+          reason = '这一步的确认授权已用过，后续弹窗默认点取消';
+        } else {
+          // Consume before the first await, including when the reply fails.
+          scope.used = true;
+          const allowedNow = canAcceptDialog(answer);
+          accept = scope.allowedAtDispatch && allowedNow;
+          reason = accept
             ? '按这一步的要求点了确定'
-            : answer?.refusal
-              ? answer.refusal
-              : answer
-                ? '按这一步的要求点了取消'
-                : '这一步没有要求确认，默认点了取消';
+            : '只读会话或不在写入范围内，确认框和输入框一律点取消';
+        }
+      } else if (answer?.kind === 'dismiss') {
+        reason = '按这一步的要求点了取消';
+      }
+    }
     let message = '';
     try {
       message = this.privateAuthentication
@@ -267,25 +305,24 @@ export class SessionRecorder {
     } catch {
       message = '';
     }
-    const records = this.dialogRecords.get(page) ?? [];
-    records.push({
-      type,
-      message: message.slice(0, 500),
-      outcome: accept ? 'accepted' : 'dismissed',
-      reason,
-    });
-    this.dialogRecords.set(page, records.slice(-MAX_DIALOG_RECORDS));
+    let outcome: DialogRecord['outcome'] = 'dismissed';
     try {
-      if (accept)
-        await dialog.accept(
-          type === 'prompt'
-            ? (answer?.promptText ?? dialog.defaultValue())
-            : undefined,
-        );
-      else await dialog.dismiss();
+      if (accept) {
+        const promptText =
+          type === 'prompt' && answer?.kind === 'accept'
+            ? (answer.promptText ?? dialog.defaultValue())
+            : undefined;
+        await dialog.accept(promptText);
+        outcome = 'accepted';
+      } else {
+        await dialog.dismiss();
+      }
     } catch {
-      // The page closed or the dialog was already answered.
+      reason = '答复失败（页面可能已关闭）';
     }
+    const records = this.dialogRecords.get(page) ?? [];
+    records.push({ type, message: message.slice(0, 500), outcome, reason });
+    this.dialogRecords.set(page, records.slice(-MAX_DIALOG_RECORDS));
   }
 
   public getActionAuditPath(): string | null {
