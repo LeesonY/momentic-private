@@ -513,14 +513,14 @@ export const ZentaoSettingsCard: React.FC<ZentaoSettingsCardProps> = ({
               htmlFor="zentao-base-url"
               required={enabled}
               className="is-wide"
-              hint="填写禅道根地址，例如 http://192.168.110.85/zentao"
+              hint="填写禅道根地址，例如 http://zentao.example.com/zentao"
             >
               <input
                 id="zentao-base-url"
                 data-testid="zentao-base-url"
                 type="url"
                 className="form-input"
-                placeholder="http://192.168.110.85/zentao"
+                placeholder="http://zentao.example.com/zentao"
                 maxLength={8192}
                 value={baseUrl}
                 disabled={saving}

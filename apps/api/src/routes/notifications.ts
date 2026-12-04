@@ -135,12 +135,28 @@ export function registerNotificationRoutes(router: Router): void {
       const old = row ? unseal(ctx.api, projectId, row) : null;
       const channel = (input.channel ??
         current.channel) as NotifyChannel | null;
-      const url = input.webhookUrl ?? old?.url ?? null;
-      const secret =
-        input.secret !== undefined
+      if (input.clearWebhook && input.webhookUrl)
+        throw new ApiError(
+          'VALIDATION_ERROR',
+          '不能同时填写和清除机器人地址。',
+          422,
+        );
+      const url = input.clearWebhook
+        ? null
+        : (input.webhookUrl ?? old?.url ?? null);
+      // A signing secret belongs to a robot: no robot, no secret.
+      const secret = !url
+        ? null
+        : input.secret !== undefined
           ? input.secret.trim() || null
           : (old?.secret ?? null);
       const enabled = input.enabled ?? current.enabled;
+      if (input.webhookUrl && !channel)
+        throw new ApiError(
+          'VALIDATION_ERROR',
+          '请先选择渠道，再填写机器人地址。',
+          422,
+        );
       if (enabled && (!channel || !url))
         throw new ApiError(
           'VALIDATION_ERROR',
@@ -149,7 +165,14 @@ export function registerNotificationRoutes(router: Router): void {
         );
       if (channel && url) {
         const problem = webhookProblem(channel, url);
-        if (problem) throw new ApiError('VALIDATION_ERROR', problem, 422);
+        if (problem)
+          throw new ApiError(
+            'VALIDATION_ERROR',
+            input.webhookUrl
+              ? problem
+              : `已保存的机器人地址和所选渠道不符：${problem}请重新填写地址，或先点「清除」。`,
+            422,
+          );
       }
       const document = {
         enabled,

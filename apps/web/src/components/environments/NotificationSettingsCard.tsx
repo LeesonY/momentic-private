@@ -57,6 +57,7 @@ export const NotificationSettingsCard: React.FC<
 
   const [saving, setSaving] = useState(false);
   const [clearingSecret, setClearingSecret] = useState(false);
+  const [clearingWebhook, setClearingWebhook] = useState(false);
   const [saveError, setSaveError] = useState('');
   const [versionConflict, setVersionConflict] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState('');
@@ -75,6 +76,7 @@ export const NotificationSettingsCard: React.FC<
   const loadSeqRef = useRef(0);
   const saveSeqRef = useRef(0);
   const clearSecretSeqRef = useRef(0);
+  const clearWebhookSeqRef = useRef(0);
   const testSeqRef = useRef(0);
 
   const applySettingsToForm = useCallback((next: NotificationSettings) => {
@@ -131,10 +133,12 @@ export const NotificationSettingsCard: React.FC<
   useEffect(() => {
     ++saveSeqRef.current;
     ++clearSecretSeqRef.current;
+    ++clearWebhookSeqRef.current;
     ++testSeqRef.current;
     setSettings(null);
     setSaving(false);
     setClearingSecret(false);
+    setClearingWebhook(false);
     setTesting(false);
     setWebhookUrl('');
     setSecret('');
@@ -193,6 +197,20 @@ export const NotificationSettingsCard: React.FC<
 
     const trimmedWebhook = webhookUrl.trim();
     if (trimmedWebhook.length > 0) {
+      if (!payload.channel) {
+        return { error: '请先选择渠道，再填写机器人地址。' };
+      }
+      let parsed: URL | null = null;
+      try {
+        parsed = new URL(trimmedWebhook);
+      } catch {
+        parsed = null;
+      }
+      if (!parsed || parsed.protocol !== 'https:') {
+        return {
+          error: '机器人地址格式不对，应为 https:// 开头的完整 Webhook 地址。',
+        };
+      }
       payload.webhookUrl = trimmedWebhook;
     }
 
@@ -206,7 +224,8 @@ export const NotificationSettingsCard: React.FC<
 
   const handleSave = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!settings || saving || clearingSecret || testing) return;
+    if (!settings || saving || clearingSecret || clearingWebhook || testing)
+      return;
     const targetProjectId = projectId;
     const requestSeq = ++saveSeqRef.current;
     const projectGeneration = projectGenerationRef.current;
@@ -244,8 +263,50 @@ export const NotificationSettingsCard: React.FC<
     }
   };
 
+  const handleClearWebhook = async () => {
+    if (!settings || saving || clearingSecret || clearingWebhook || testing)
+      return;
+    setSaveError('');
+    setVersionConflict(false);
+    setSaveSuccess('');
+
+    if (!settings.hasWebhook) {
+      setWebhookUrl('');
+      return;
+    }
+
+    const targetProjectId = projectId;
+    const requestSeq = ++clearWebhookSeqRef.current;
+    const projectGeneration = projectGenerationRef.current;
+    const isCurrentRequest = () =>
+      projectRef.current === targetProjectId &&
+      projectGenerationRef.current === projectGeneration &&
+      clearWebhookSeqRef.current === requestSeq;
+    setClearingWebhook(true);
+    try {
+      // Without a robot there is nothing to remind through: turn it off too.
+      const updated = await defaultApiClient.updateNotificationSettings(
+        targetProjectId,
+        {
+          expectedVersion: settings.version,
+          clearWebhook: true,
+          enabled: false,
+        },
+      );
+      if (!isCurrentRequest()) return;
+      applySettingsToForm(updated);
+      setSaveSuccess('已清除机器人地址和加签密钥，会话提醒已停用。');
+    } catch (err) {
+      if (!isCurrentRequest()) return;
+      applySaveException(err, '清除机器人地址失败，请稍后重试。');
+    } finally {
+      if (isCurrentRequest()) setClearingWebhook(false);
+    }
+  };
+
   const handleClearSecret = async () => {
-    if (!settings || saving || clearingSecret || testing) return;
+    if (!settings || saving || clearingSecret || clearingWebhook || testing)
+      return;
     setSaveError('');
     setVersionConflict(false);
     setSaveSuccess('');
@@ -285,7 +346,7 @@ export const NotificationSettingsCard: React.FC<
   };
 
   const handleTest = async () => {
-    if (testing || saving || clearingSecret) return;
+    if (testing || saving || clearingSecret || clearingWebhook) return;
     const targetProjectId = projectId;
     const requestSeq = ++testSeqRef.current;
     const projectGeneration = projectGenerationRef.current;
@@ -315,7 +376,7 @@ export const NotificationSettingsCard: React.FC<
   };
 
   const isBusyLoading = loading || permissionsLoading;
-  const isFormBusy = saving || clearingSecret || testing;
+  const isFormBusy = saving || clearingSecret || clearingWebhook || testing;
 
   const renderTriggerSummary = (current: NotificationSettings) => {
     const items: string[] = [];
@@ -489,22 +550,42 @@ export const NotificationSettingsCard: React.FC<
               className="is-wide"
               hint="仅支持 https:// 官方机器人域名（qyapi.weixin.qq.com / oapi.dingtalk.com / open.feishu.cn / open.larksuite.com）；仅支持写入，界面不会回显。"
             >
-              <input
-                id="notification-webhook-url"
-                data-testid="notification-webhook-url"
-                type="password"
-                autoComplete="new-password"
-                className="form-input"
-                placeholder={
-                  settings.hasWebhook
-                    ? '已保存，留空不修改'
-                    : '输入群机器人 Webhook 地址（https://...）'
-                }
-                maxLength={2048}
-                value={webhookUrl}
-                disabled={isFormBusy}
-                onChange={(event) => setWebhookUrl(event.target.value)}
-              />
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 'var(--space-2)',
+                }}
+              >
+                <input
+                  id="notification-webhook-url"
+                  data-testid="notification-webhook-url"
+                  type="password"
+                  autoComplete="new-password"
+                  className="form-input"
+                  placeholder={
+                    settings.hasWebhook
+                      ? '已保存，留空不修改'
+                      : '输入群机器人 Webhook 地址（https://...）'
+                  }
+                  maxLength={2048}
+                  value={webhookUrl}
+                  disabled={isFormBusy}
+                  onChange={(event) => setWebhookUrl(event.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  data-testid="btn-clear-notification-webhook"
+                  disabled={
+                    isFormBusy ||
+                    (!settings.hasWebhook && webhookUrl.length === 0)
+                  }
+                  onClick={() => void handleClearWebhook()}
+                >
+                  {clearingWebhook ? '清除中…' : '清除'}
+                </button>
+              </div>
             </Field>
 
             <Field

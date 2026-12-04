@@ -11270,6 +11270,9 @@
             "pattern": "^https?://",
             "writeOnly": true
           },
+          "clearWebhook": {
+            "type": "boolean"
+          },
           "secret": {
             "type": "string",
             "maxLength": 200,

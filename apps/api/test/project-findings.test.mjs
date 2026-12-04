@@ -39,6 +39,23 @@ test('triage maps onto the four review buckets', () => {
   assert.equal(reviewState('closed'), 'fixed');
   assert.equal(reviewState('works_as_intended'), 'dismissed');
   assert.equal(reviewState('cannot_reproduce'), 'dismissed');
+  // ZenTao fixed it: fixed, as retests see it; any other resolution is not.
+  const issue = (status, resolution) => ({
+    system: 'zentao',
+    id: '1',
+    url: 'http://z/bug-view-1.html',
+    status,
+    resolution,
+    syncedAt: '2026-12-04T00:00:00.000Z',
+  });
+  assert.equal(reviewState('accepted', issue('resolved', 'fixed')), 'fixed');
+  assert.equal(reviewState('open', issue('closed', 'fixed')), 'fixed');
+  assert.equal(reviewState('accepted', issue('resolved', 'bydesign')), 'open');
+  assert.equal(reviewState('accepted', issue('active', null)), 'open');
+  assert.equal(
+    reviewState('works_as_intended', issue('resolved', 'fixed')),
+    'dismissed',
+  );
 });
 
 test('later sightings add occurrences; merged duplicates never form rows', () => {

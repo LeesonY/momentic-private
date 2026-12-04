@@ -16,10 +16,19 @@ export interface ProjectFindingSource {
   runTitle: string | null;
 }
 
-/** The four review buckets of the project findings list. */
+/** The four review buckets of the project findings list. A problem ZenTao
+ * resolved or closed as fixed counts as fixed, as it does for retests. */
 export function reviewState(
   disposition: Finding['triageDisposition'],
+  externalIssue?: Finding['externalIssue'],
 ): ProjectFindingState {
+  if (
+    (disposition === 'open' || disposition === 'accepted') &&
+    (externalIssue?.status === 'resolved' ||
+      externalIssue?.status === 'closed') &&
+    externalIssue.resolution === 'fixed'
+  )
+    return 'fixed';
   switch (disposition) {
     case 'accepted':
       return 'open';
@@ -68,7 +77,10 @@ export function projectFindingRows(
     const last = ordered.at(-1)!;
     rows.push({
       finding: root.finding,
-      reviewState: reviewState(root.finding.triageDisposition),
+      reviewState: reviewState(
+        root.finding.triageDisposition,
+        root.finding.externalIssue,
+      ),
       occurrences: seen.length,
       firstSeenAt: first.runCreatedAt,
       lastSeenAt: last.runCreatedAt,

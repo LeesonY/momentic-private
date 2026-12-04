@@ -207,7 +207,7 @@ D["ZentaoBugSubmit"] = obj({"expectedVersion": VER, "draft": ref("ZentaoBugDraft
 # write-only: sealed in the vault, never returned.
 NOTIFY_CHANNELS = ("wecom", "dingtalk", "feishu")
 D["NotificationSettings"] = obj({"projectId": UUID, "enabled": BOOL, "channel": nullable(enum(*NOTIFY_CHANNELS)), "hasWebhook": BOOL, "hasSecret": BOOL, "notifyFinished": BOOL, "notifyQuestions": BOOL, "version": integer(0)})
-D["NotificationSettingsUpdate"] = obj({"expectedVersion": integer(0), "enabled": BOOL, "channel": enum(*NOTIFY_CHANNELS), "webhookUrl": {**URI, "writeOnly": True}, "secret": {**text(200), "writeOnly": True}, "notifyFinished": BOOL, "notifyQuestions": BOOL}, ["expectedVersion"])
+D["NotificationSettingsUpdate"] = obj({"expectedVersion": integer(0), "enabled": BOOL, "channel": enum(*NOTIFY_CHANNELS), "webhookUrl": {**URI, "writeOnly": True}, "clearWebhook": BOOL, "secret": {**text(200), "writeOnly": True}, "notifyFinished": BOOL, "notifyQuestions": BOOL}, ["expectedVersion"])
 D["NotificationTestResult"] = obj({"ok": BOOL, "message": text(500)})
 # "open" puts a finding back to review (undo of a first judgement).
 D["TriageInput"] = obj({"expectedVersion": VER, "disposition": enum("open", "accepted", "duplicate", "works_as_intended", "cannot_reproduce", "closed"), "reason": text(2000, minLength=1)})

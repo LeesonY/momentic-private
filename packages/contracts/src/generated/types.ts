@@ -1353,6 +1353,7 @@ export interface NotificationSettingsUpdate {
   enabled?: boolean;
   channel?: "wecom" | "dingtalk" | "feishu";
   webhookUrl?: string;
+  clearWebhook?: boolean;
   secret?: string;
   notifyFinished?: boolean;
   notifyQuestions?: boolean;

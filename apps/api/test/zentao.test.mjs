@@ -274,6 +274,51 @@ test('creates a bug with a token, uploads screenshots through a web session, rea
   ]);
 });
 
+test('a ZenTao in GET request mode gets index.php URLs for sign-in, upload and links', async () => {
+  const fake = fakeZentao((req) => {
+    if (req.url === '/zentao/')
+      return {
+        status: 302,
+        headers: { Location: '/zentao/index.php?m=user&f=login&referer=Lw==' },
+      };
+    if (req.url === '/zentao/index.php?m=user&f=login')
+      return { status: 200, headers: { 'Set-Cookie': 'zentaosid=g1; path=/' } };
+    if (req.url === '/zentao/index.php?m=user&f=login&t=json')
+      return req.headers.cookie?.includes('zentaosid=g1')
+        ? { status: 200, body: { status: 'success', token: 'w' } }
+        : { status: 200, body: { status: 'failed' } };
+    if (
+      req.url ===
+      '/zentao/index.php?m=file&f=ajaxUpload&uid=0&objectType=bug&objectID=5'
+    )
+      return req.headers.referer ===
+        'http://zentao.test/zentao/index.php?m=bug&f=view&bugID=5'
+        ? {
+            status: 200,
+            body: { error: 0, url: '/index.php?m=file&f=read&t=png&fileID=1' },
+          }
+        : { status: 200, body: { result: 'fail' } };
+    return null;
+  });
+  const client = new ZentaoClient(
+    { baseUrl: fake.base, account: 'qa', password: 'pw' },
+    fake.transport,
+  );
+  const errors = await client.attach('5', [
+    {
+      name: '截图1.png',
+      mediaType: 'image/png',
+      bytes: Buffer.from('89504e470d0a1a0a', 'hex'),
+    },
+  ]);
+  assert.deepEqual(errors, []);
+  assert.equal(
+    await client.viewUrl('5'),
+    'http://zentao.test/zentao/index.php?m=bug&f=view&bugID=5',
+  );
+  assert.ok(fake.seen.every((r) => !r.url.includes('.html')));
+});
+
 test('a failed upload is reported, not thrown', async () => {
   const fake = fakeZentao((req) => {
     if (req.url === '/zentao/user-login.html') return { status: 200 };

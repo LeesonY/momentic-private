@@ -535,11 +535,37 @@ export function registerZentaoRoutes(router: Router): void {
             )
           : [];
         const shots = await screenshots(client, projectId, finding);
+        // Where and when it was found, for whoever reads the bug.
+        const runRow = (
+          await client.query<{ run_id: string }>(
+            'SELECT run_id FROM findings WHERE id=$1',
+            [findingId],
+          )
+        ).rows[0]!;
+        const run = await runDTO(client, projectId, runRow.run_id);
+        const signIn =
+          (
+            await client.query<{ name: string | null }>(
+              `SELECT v.document->>'name' AS name FROM runs r
+               JOIN auth_profile_versions v ON v.project_id=r.project_id
+                 AND v.auth_profile_id=r.auth_profile_id AND v.version=r.auth_profile_version
+               WHERE r.project_id=$1 AND r.id=$2`,
+              [projectId, runRow.run_id],
+            )
+          ).rows[0]?.name ?? null;
         const built = buildBugDraft({
           finding,
           cases,
           settings,
           attachmentIds: shots.map((shot) => shot.id),
+          environment: {
+            targetUrl: run.targetUrl,
+            signIn: signIn ? signIn.slice(0, 120) : null,
+            testedAt: run.createdAt,
+            sessionLink: ctx.api.publicOrigin
+              ? `${ctx.api.publicOrigin.replace(/\/+$/, '')}/#/workbench?runId=${run.id}`
+              : null,
+          },
         });
         return parseContract('ZentaoBugPreview', {
           findingId,
@@ -792,7 +818,9 @@ export function registerZentaoRoutes(router: Router): void {
             externalIssue: {
               system: 'zentao',
               id: created.id,
-              url: bugUrl(loaded.credentials.baseUrl, created.id),
+              url: await zentao
+                .viewUrl(created.id)
+                .catch(() => bugUrl(loaded.credentials.baseUrl, created.id)),
               status: 'active',
               resolution: null,
               submittedAt: new Date().toISOString(),

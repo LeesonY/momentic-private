@@ -3,7 +3,7 @@
  *
  * Bugs are created through the REST API (token from /api.php/v1/tokens).
  * ZenTao 22.x cannot attach files through REST, so screenshots go through the
- * web upload route `file-ajaxUpload-0-bug-<id>.html` with a logged-in web
+ * web upload route (file/ajaxUpload, PATH_INFO or GET style) with a logged-in web
  * session and a same-origin Referer (the framework CSRF filter empties
  * $_FILES otherwise). The password never leaves this module except in the
  * login requests themselves.
@@ -67,6 +67,7 @@ export class ZentaoClient {
   readonly #password: string;
   readonly #fetch: typeof fetch;
   #token: string | null = null;
+  #mode: 'PATH_INFO' | 'GET' | null = null;
 
   constructor(credentials: ZentaoCredentials, transport: typeof fetch = fetch) {
     this.#base = normalizeBaseUrl(credentials.baseUrl);
@@ -236,6 +237,48 @@ export class ZentaoClient {
     };
   }
 
+  /**
+   * ZenTao serves its web pages either as /module-method-args.html
+   * (PATH_INFO) or as /index.php?m=module&f=method&arg=… (GET); each mode
+   * ignores the other's URLs. An anonymous request for the root redirects to
+   * the login page in the server's own style.
+   */
+  async #requestMode(): Promise<'PATH_INFO' | 'GET'> {
+    if (this.#mode) return this.#mode;
+    try {
+      const response = await this.#send('/', { method: 'GET' });
+      const location = response.headers.get('location') ?? '';
+      const body = location ? '' : await response.text().catch(() => '');
+      this.#mode =
+        /[?&]m=user/.test(location) || /"requestType":"GET"/.test(body)
+          ? 'GET'
+          : 'PATH_INFO';
+    } catch {
+      this.#mode = 'PATH_INFO';
+    }
+    return this.#mode;
+  }
+
+  async #page(
+    module: string,
+    method: string,
+    params: Array<[string, string]> = [],
+    view: 'html' | 'json' = 'html',
+  ): Promise<string> {
+    return (await this.#requestMode()) === 'GET'
+      ? `/index.php?m=${module}&f=${method}${params
+          .map(([key, value]) => `&${key}=${encodeURIComponent(value)}`)
+          .join('')}${view === 'json' ? '&t=json' : ''}`
+      : `/${module}-${method}${params
+          .map(([, value]) => `-${value}`)
+          .join('')}.${view}`;
+  }
+
+  /** The bug's page in this ZenTao's own URL style. */
+  async viewUrl(bugId: string): Promise<string> {
+    return this.#base + (await this.#page('bug', 'view', [['bugID', bugId]]));
+  }
+
   /** A logged-in web session's cookie header, for the attachment upload. */
   async #webSession(): Promise<string> {
     const jar = new Map<string, string>();
@@ -248,21 +291,25 @@ export class ZentaoClient {
       }
     };
     const cookie = () => [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
-    keep(await this.#send('/user-login.html', { method: 'GET' }));
+    const loginPage = await this.#page('user', 'login');
+    keep(await this.#send(loginPage, { method: 'GET' }));
     const path = new URL(this.#base + '/').pathname;
-    const login = await this.#send('/user-login.json', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8',
-        Referer: this.#base + '/user-login.html',
-        Cookie: cookie(),
+    const login = await this.#send(
+      await this.#page('user', 'login', [], 'json'),
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8',
+          Referer: this.#base + loginPage,
+          Cookie: cookie(),
+        },
+        body: new URLSearchParams({
+          account: this.#account,
+          password: this.#password,
+          referer: path,
+        }).toString(),
       },
-      body: new URLSearchParams({
-        account: this.#account,
-        password: this.#password,
-        referer: path,
-      }).toString(),
-    });
+    );
     keep(login);
     const payload = (await login.json().catch(() => null)) as {
       status?: unknown;
@@ -294,10 +341,14 @@ export class ZentaoClient {
       );
       try {
         const response = await this.#send(
-          `/file-ajaxUpload-0-bug-${bugId}.html`,
+          await this.#page('file', 'ajaxUpload', [
+            ['uid', '0'],
+            ['objectType', 'bug'],
+            ['objectID', bugId],
+          ]),
           {
             method: 'POST',
-            headers: { Referer: bugUrl(this.#base, bugId), Cookie: cookie },
+            headers: { Referer: await this.viewUrl(bugId), Cookie: cookie },
             body: form,
           },
         );
