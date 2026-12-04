@@ -72,6 +72,7 @@ import {
   hashToken,
   hashPayload,
   reconcileExpiredOtpInputs,
+  isLocalRecovery,
   SecretVault,
   claimTask,
   LeaseRepository,
@@ -119,6 +120,20 @@ export const PLAN_ATTEMPT_LIMIT = 4;
  * round rides out about four minutes of outage.
  */
 export const PLAN_RETRY_DELAYS_SECONDS = [20, 60, 180] as const;
+const STOP_REASONS = new Set([
+  'budget_limit',
+  'input_timeout',
+  'model_failure',
+  'setup_failure',
+]);
+// A local recovery already in flight at shutdown may use at most one lease
+// window to record its verdict; heartbeats must not postpone the report forever.
+const LOCAL_RECOVERY_SETTLE_MS = 45_000;
+function allowsStoppedTask(job: JobRow, reason: Run['terminationReason']) {
+  if (reason === 'input_timeout') return isLocalRecovery(job);
+  const stage = job.result?.['stage'] ?? job.document.summary;
+  return stage === 'recover' || stage === 'finalize';
+}
 export interface JobRow {
   id: string;
   project_id: string;
@@ -817,12 +832,8 @@ export class Coordinator {
       (!allowStopping &&
         (run.status !== 'running' ||
           (!grace &&
-            ['budget_limit', 'model_failure', 'setup_failure'].includes(
-              run.terminationReason ?? '',
-            ) &&
-            !['recover', 'finalize'].includes(
-              String(job.result?.['stage'] ?? job.document.summary),
-            ))))
+            STOP_REASONS.has(run.terminationReason ?? '') &&
+            !allowsStoppedTask(job, run.terminationReason))))
     )
       throw new StorageError('LEASE_EXPIRED');
     return { job, run };
@@ -1658,6 +1669,10 @@ export class Coordinator {
     requestId = randomUUID(),
   ): Promise<Reservation> {
     const { job, run } = await this.validateLease(client, scope, proof);
+    // An input-timeout recovery lease is for recording a verdict, not for
+    // further model requests, browser actions, or reproductions.
+    if (run.terminationReason === 'input_timeout')
+      throw new StorageError('LEASE_EXPIRED');
     const previous = (
       await client.query(
         'SELECT * FROM budget_reservations WHERE project_id=$1 AND request_id=$2',
@@ -3190,12 +3205,7 @@ export class Coordinator {
         const current = await runDTO(client, scope.projectId, run.id);
         if (
           current.status === 'running' &&
-          ![
-            'budget_limit',
-            'input_timeout',
-            'model_failure',
-            'setup_failure',
-          ].includes(current.terminationReason ?? '') &&
+          !STOP_REASONS.has(current.terminationReason ?? '') &&
           current.budgetUsed.activeSeconds <
             current.effectiveConfig.budget.maxActiveSeconds
         ) {
@@ -3616,7 +3626,7 @@ export class Coordinator {
         )
       ).rows;
       for (const { id } of ids) {
-        const jobs = (
+        let jobs = (
           await client.query<JobRow>(
             'SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2 ORDER BY id FOR UPDATE',
             [projectId, id],
@@ -3631,63 +3641,66 @@ export class Coordinator {
         await this.pulse(client, projectId, id);
         run = await runDTO(client, projectId, id);
         run = await this.checkTimeBudget(client, run);
-        if (
-          ['budget_limit', 'model_failure', 'setup_failure'].includes(
-            run.terminationReason ?? '',
-          )
-        ) {
-          for (const j of jobs.filter(
-            (j) =>
-              ['queued', 'running', 'waiting'].includes(j.status) &&
-              (run.terminationReason === 'budget_limit' ||
-                !['recover', 'finalize'].includes(
-                  String(j.result?.['stage'] ?? j.document.summary),
-                )),
-          )) {
-            if (await this.inReproductionGrace(client, run, j)) continue;
-            await this.interrupt(client, run, j, 'cancelled');
-            j.status = 'cancelled';
-          }
-        }
         const pending = (
           await client.query<{ document: InputRequest }>(
             "SELECT document FROM input_requests WHERE project_id=$1 AND run_id=$2 AND document->>'status'='pending' FOR UPDATE",
             [projectId, id],
           )
         ).rows;
-        for (const row of pending) {
-          if (Date.parse(row.document.expiresAt) <= Date.now()) {
-            const input = {
-              ...row.document,
-              status: 'expired',
-              version: row.document.version + 1,
-            };
-            await client.query(
-              'UPDATE input_requests SET document=$2,version=version+1 WHERE id=$1',
-              [input.id, input],
-            );
-            await appendEvent(client, projectId, id, 'input.resolved', input);
-            for (const j of jobs.filter(
-              (j) =>
-                j.status === 'waiting' && j.result?.['inputId'] === input.id,
-            )) {
-              await this.interrupt(client, run, j, 'interrupted');
-              j.status = 'interrupted';
-            }
-            if (
-              ['awaiting_input', 'running'].includes(run.status) &&
-              !['budget_limit', 'model_failure', 'setup_failure'].includes(
-                run.terminationReason ?? '',
-              )
+        const now = Date.now();
+        const expired = pending.filter(
+          ({ document }) => Date.parse(document.expiresAt) <= now,
+        );
+        if (expired.length || STOP_REASONS.has(run.terminationReason ?? '')) {
+          // The first scan can miss a retry inserted while waiting for a job
+          // lock. Refresh under the run lock without waiting on new job locks
+          // (a claimant may hold one and be waiting for this run). If a job is
+          // busy, retry on the next tick before persisting an input timeout.
+          jobs = (
+            await client.query<JobRow>(
+              'SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2 ORDER BY id FOR UPDATE SKIP LOCKED',
+              [projectId, id],
             )
-              run = await this.change(
-                client,
-                run,
-                'running',
-                run.phase,
-                'input_timeout',
-              );
+          ).rows;
+          const missing = await client.query(
+            'SELECT 1 FROM jobs WHERE project_id=$1 AND run_id=$2 AND id <> ALL($3::uuid[]) LIMIT 1',
+            [projectId, id, jobs.map((job) => job.id)],
+          );
+          if (missing.rowCount) continue;
+        }
+        for (const { document } of expired) {
+          const input = {
+            ...document,
+            status: 'expired',
+            version: document.version + 1,
+          };
+          await client.query(
+            'UPDATE input_requests SET document=$2,version=version+1 WHERE id=$1',
+            [input.id, input],
+          );
+          await appendEvent(client, projectId, id, 'input.resolved', input);
+          if (
+            STOP_REASONS.has(run.terminationReason ?? '') &&
+            run.terminationReason !== 'input_timeout'
+          )
+            continue; // An earlier stop already owns this job's cleanup.
+          for (const j of jobs.filter(
+            (j) => j.status === 'waiting' && j.result?.['inputId'] === input.id,
+          )) {
+            await this.interrupt(client, run, j, 'interrupted');
+            j.status = 'interrupted';
           }
+          if (
+            ['awaiting_input', 'running'].includes(run.status) &&
+            run.terminationReason !== 'input_timeout'
+          )
+            run = await this.change(
+              client,
+              run,
+              'running',
+              run.phase,
+              'input_timeout',
+            );
         }
         if (run.status === 'cancelling') {
           for (const j of jobs.filter((j) =>
@@ -3698,12 +3711,76 @@ export class Coordinator {
           await this.finalize(client, run, 'user_cancel', 'cancelled');
           continue;
         }
+        const stopping = STOP_REASONS.has(run.terminationReason ?? '');
+        const unsettled = (j: JobRow) =>
+          ['queued', 'running', 'waiting'].includes(j.status);
+        if (stopping) {
+          for (const j of jobs.filter(unsettled)) {
+            if (
+              run.terminationReason !== 'budget_limit' &&
+              allowsStoppedTask(j, run.terminationReason)
+            )
+              continue;
+            if (await this.inReproductionGrace(client, run, j)) continue;
+            await this.interrupt(client, run, j, 'cancelled');
+            j.status = 'cancelled';
+          }
+          run = await runDTO(client, projectId, id);
+          if (run.terminationReason === 'input_timeout') {
+            // The global stop closes other prompts too, after interrupt() has
+            // already reconciled any OTP challenges they belong to.
+            const remaining = await client.query<{ document: InputRequest }>(
+              `UPDATE input_requests SET
+                 document=document||jsonb_build_object('status','expired','version',version+1),
+                 version=version+1
+               WHERE project_id=$1 AND run_id=$2 AND document->>'status'='pending'
+               RETURNING document`,
+              [projectId, id],
+            );
+            for (const { document } of remaining.rows)
+              await appendEvent(
+                client,
+                projectId,
+                id,
+                'input.resolved',
+                document,
+              );
+          }
+        }
+        const budgetClosed =
+          run.terminationReason === 'budget_limit' ||
+          run.budgetUsed.activeSeconds >=
+            run.effectiveConfig.budget.maxActiveSeconds;
+        if (
+          stopping &&
+          budgetClosed &&
+          run.terminationReason !== 'budget_limit'
+        ) {
+          // The last interruption can cross the cap with another stop reason
+          // already set. Drain work that cannot claim or re-claim, then let the
+          // coordinator publish the report without needing a worker finalizer.
+          const cleanup = jobs.filter(unsettled);
+          const alreadyRecovering = (j: JobRow) =>
+            j.status === 'running' && isLocalRecovery(j);
+          const letRecoveryFinish =
+            cleanup.some(alreadyRecovering) &&
+            (
+              await client.query<{ now: Date }>(
+                'SELECT clock_timestamp() AS now',
+              )
+            ).rows[0]!.now.getTime() <
+              Date.parse(run.updatedAt) + LOCAL_RECOVERY_SETTLE_MS;
+          for (const j of cleanup) {
+            if (letRecoveryFinish && alreadyRecovering(j)) continue;
+            await this.interrupt(client, run, j, 'cancelled');
+            j.status = 'cancelled';
+          }
+        }
         for (const j of jobs.filter(
           (j) =>
             j.status === 'interrupted' &&
             j.case_id &&
-            (j.role === 'reproducer' ||
-              run.terminationReason !== 'budget_limit'),
+            (j.role === 'reproducer' || !budgetClosed),
         )) {
           if (j.role === 'reproducer') {
             const pending = (
@@ -3757,6 +3834,7 @@ export class Coordinator {
           ['queued', 'running'].includes(j.status),
         );
         if (
+          !stopping &&
           !active &&
           refreshed.some((j) => j.status === 'waiting') &&
           pending.some((row) => Date.parse(row.document.expiresAt) > Date.now())
@@ -3766,12 +3844,7 @@ export class Coordinator {
           continue;
         }
         if (
-          ![
-            'budget_limit',
-            'input_timeout',
-            'model_failure',
-            'setup_failure',
-          ].includes(run.terminationReason ?? '') &&
+          !stopping &&
           ['explore', 'plan', 'execute', 'reproduce', 'finalize'].includes(
             run.phase,
           ) &&
@@ -3779,15 +3852,7 @@ export class Coordinator {
         )
           continue;
         if (active) continue;
-        if (
-          run.terminationReason &&
-          [
-            'budget_limit',
-            'input_timeout',
-            'model_failure',
-            'setup_failure',
-          ].includes(run.terminationReason)
-        ) {
+        if (stopping && run.terminationReason) {
           await this.finalize(client, run, run.terminationReason, 'completed');
           continue;
         }
@@ -4287,6 +4352,12 @@ export class Coordinator {
         };
       }
       await this.interrupt(client, current, job, 'interrupted');
+      // A late worker stop must not replace the established stop reason.
+      if (
+        current.terminationReason === 'input_timeout' ||
+        current.terminationReason === 'model_failure'
+      )
+        return;
       if (
         job.role === 'reproducer' &&
         !current.terminationReason &&

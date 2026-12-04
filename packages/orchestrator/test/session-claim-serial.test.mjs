@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { claimTask } from '../../storage/dist/leases.js';
+import { claimTask, LeaseRepository } from '../../storage/dist/leases.js';
 import { sessionFixture } from './fixtures/session.mjs';
 
 function claimFixture({
@@ -12,18 +12,17 @@ function claimFixture({
   role = 'executor',
   stage = 'execute',
   signedOut = false,
+  stopOnRunLock = false,
 } = {}) {
   const fixture = sessionFixture({ executionMode });
   const authProfileId = randomUUID();
-  fixture.run.auth_profile_id = authProfileId;
   fixture.run.effectiveConfig.authProfileVersion = 1;
   const explored = role === 'explorer';
-  const record = explored
-    ? null
-    : fixture.addCase('not_run', {
-        ...(requiresLogin !== undefined ? { requiresLogin } : {}),
-      });
-  const task = fixture.addJob(explored ? null : record.definition.id, {
+  const assignee = ['executor', 'reproducer'].includes(role);
+  const record = assignee
+    ? fixture.addCase('not_run', { requiresLogin })
+    : null;
+  const task = fixture.addJob(record?.definition.id ?? null, {
     role,
     stage,
     status: 'queued',
@@ -45,6 +44,13 @@ function claimFixture({
       assert.match(sql, /r.execution_mode = 'smoke'/);
       assert.match(sql, /requiresLogin/);
       assert.match(sql, /v.version = p.version/);
+      if (fixture.run.terminationReason === 'input_timeout') {
+        assert.match(
+          sql,
+          /r\.termination_reason IS DISTINCT FROM 'input_timeout' OR\s+\(j\.role='executor' AND COALESCE\(j\.result->>'stage',j\.document->>'summary'\)='recover'\)/,
+        );
+        if (role !== 'executor' || stage !== 'recover') return { rows: [] };
+      }
       const isSession = managed && executionMode === 'smoke';
       const needsLogin = requiresLogin !== false;
       // Mirrors the claim SQL: executors/reproducers of a signed-in case and
@@ -73,12 +79,30 @@ function claimFixture({
         ],
       };
     }
-    if (sql.includes('SELECT context_version,status FROM runs'))
+    if (
+      sql.includes('SELECT context_version,status,termination_reason FROM runs')
+    ) {
+      if (stopOnRunLock) fixture.run.terminationReason = 'input_timeout';
       return {
         rows: [
-          { context_version: fixture.run.contextVersion, status: 'running' },
+          {
+            context_version: fixture.run.contextVersion,
+            status: 'running',
+            termination_reason: fixture.run.terminationReason,
+          },
         ],
       };
+    }
+    if (
+      sql.includes('SELECT j.* FROM jobs j JOIN task_leases') ||
+      sql.includes('AS lease_active')
+    )
+      return {
+        rows:
+          task.status === 'running' ? [{ ...task, lease_active: true }] : [],
+      };
+    if (sql.includes('UPDATE jobs SET lease_until='))
+      return { rows: [{ lease_until: task.lease_until }] };
     if (sql.includes("UPDATE jobs SET status='running'")) {
       task.status = 'running';
       task.worker_id = params[1];
@@ -219,4 +243,76 @@ test('an executor queues behind a running signed-in exploration', async () => {
     control: false,
   });
   assert.equal(claimed?.task.id, task.id);
+});
+
+for (const [role, stage] of [
+  ['coordinator', 'plan'],
+  ['finalizer', 'finalize'],
+]) {
+  test(`input timeout prevents claim of a ready ${stage} job`, async () => {
+    const { fixture, scope, task } = claimFixture({ role, stage });
+    fixture.run.terminationReason = 'input_timeout';
+    assert.equal(await claimTask(fixture.client, scope), null);
+    assert.equal(task.status, 'queued');
+  });
+}
+
+test('claim rechecks the stop reason after locking the run', async () => {
+  const { fixture, scope, task } = claimFixture({
+    role: 'coordinator',
+    stage: 'plan',
+    stopOnRunLock: true,
+  });
+  assert.equal(await claimTask(fixture.client, scope), null);
+  assert.equal(fixture.run.terminationReason, 'input_timeout');
+  assert.equal(task.status, 'queued');
+});
+
+test('input timeout fences an already-issued ordinary lease', async () => {
+  const { fixture, scope } = claimFixture({
+    role: 'coordinator',
+    stage: 'plan',
+  });
+  const { task, ...lease } = await claimTask(fixture.client, scope);
+  const proof = { ...lease, taskId: task.id };
+  fixture.run.terminationReason = 'input_timeout';
+  delete fixture.coordinator.validateLease;
+  const leases = new LeaseRepository({
+    worker: (_scope, work) => work(fixture.client),
+  });
+  await assert.rejects(
+    fixture.coordinator.validateLease(fixture.client, scope, proof),
+    { code: 'LEASE_EXPIRED' },
+  );
+  await assert.rejects(leases.resolveAuth(scope, proof, randomUUID(), 1, {}), {
+    code: 'SCOPE_CHANGED',
+  });
+  assert.equal((await leases.heartbeat(scope, proof)).cancelRequested, true);
+});
+
+test('input timeout still permits local verdict recovery, but no model reservation', async () => {
+  const { fixture, scope } = claimFixture({ stage: 'recover' });
+  fixture.run.terminationReason = 'input_timeout';
+  const { task, ...lease } = await claimTask(fixture.client, scope);
+  const proof = { ...lease, taskId: task.id };
+  delete fixture.coordinator.validateLease;
+  const { job } = await fixture.coordinator.validateLease(
+    fixture.client,
+    scope,
+    proof,
+  );
+  assert.equal(job.id, task.id);
+  const leases = new LeaseRepository({
+    worker: (_scope, work) => work(fixture.client),
+  });
+  await assert.rejects(leases.resolveAuth(scope, proof, randomUUID(), 1, {}), {
+    code: 'SCOPE_CHANGED',
+  });
+  assert.equal((await leases.heartbeat(scope, proof)).cancelRequested, false);
+  await assert.rejects(
+    fixture.coordinator.reserve(fixture.client, scope, proof, 'model', {
+      modelCalls: 1,
+    }),
+    { code: 'LEASE_EXPIRED' },
+  );
 });

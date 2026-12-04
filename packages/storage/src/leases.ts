@@ -63,7 +63,9 @@ type JobRow = {
   lease_until: Date | null;
   fencing_token: string;
   status: Task['status'];
+  role: Task['role'];
   document: Task;
+  result: Record<string, unknown> | null;
   context_version: number;
   run_status: string;
   run_termination_reason?: string | null;
@@ -71,6 +73,17 @@ type JobRow = {
   finished_at?: Date | null;
   lease_active?: boolean;
 };
+/** Recover only records a verdict; a finalize task can still call the model. */
+export function isLocalRecovery(
+  job: Pick<JobRow, 'role' | 'result' | 'document'>,
+): boolean {
+  return (
+    job.role === 'executor' &&
+    (job.result?.['stage'] ?? job.document.summary) === 'recover'
+  );
+}
+const blockedByInputTimeout = (job: JobRow, reason?: string | null) =>
+  reason === 'input_timeout' && !isLocalRecovery(job);
 const dto = (row: JobRow): Task => {
   const started = row.started_at ? new Date(row.started_at).getTime() : null;
   const ended = row.finished_at
@@ -104,6 +117,8 @@ export async function claimTask(
        JOIN projects p ON p.id=j.project_id AND p.deleted_at IS NULL
        WHERE j.project_id=$1 AND j.status='queued' AND j.available_at<=clock_timestamp() AND r.status IN ('queued','running')
        AND COALESCE(r.termination_reason,'') <> 'budget_limit'
+       AND (r.termination_reason IS DISTINCT FROM 'input_timeout' OR
+         (j.role='executor' AND COALESCE(j.result->>'stage',j.document->>'summary')='recover'))
        AND NOT EXISTS (SELECT 1 FROM run_budgets cutoff WHERE cutoff.run_id=r.id
          AND (cutoff.used->>'activeSeconds')::integer >= (cutoff.limits->>'maxActiveSeconds')::integer)
        -- Do not promote this run across other runs' FIFO positions. Merely
@@ -175,12 +190,24 @@ export async function claimTask(
   ).rows[0];
   if (!row) return null;
   const run = (
-    await client.query<{ context_version: number; status: string }>(
-      'SELECT context_version,status FROM runs WHERE project_id=$1 AND id=$2 FOR SHARE',
+    await client.query<{
+      context_version: number;
+      status: string;
+      termination_reason: string | null;
+    }>(
+      'SELECT context_version,status,termination_reason FROM runs WHERE project_id=$1 AND id=$2 FOR SHARE',
       [scope.projectId, row.run_id],
     )
   ).rows[0];
-  if (!run || !['queued', 'running'].includes(run.status)) return null;
+  // Recheck under the run lock: the candidate query may have seen the run
+  // before a concurrent stop committed.
+  if (
+    !run ||
+    !['queued', 'running'].includes(run.status) ||
+    run.termination_reason === 'budget_limit' ||
+    blockedByInputTimeout(row, run.termination_reason)
+  )
+    return null;
   const updated = (
     await client.query<JobRow>(
       `UPDATE jobs SET status='running',started_at=COALESCE(started_at,clock_timestamp()),finished_at=NULL,worker_id=$2,lease_until=clock_timestamp()+$3::integer*interval '1 second',fencing_token=fencing_token+1 WHERE id=$1 AND status='queued' RETURNING *`,
@@ -228,22 +255,28 @@ async function currentLease(
   ).rows[0];
   if (!row) throw new StorageError('LEASE_EXPIRED');
   const run = (
-    await client.query<{ context_version: number; status: string }>(
-      'SELECT context_version,status FROM runs WHERE project_id=$1 AND id=$2 FOR UPDATE',
+    await client.query<{
+      context_version: number;
+      status: string;
+      termination_reason: string | null;
+    }>(
+      'SELECT context_version,status,termination_reason FROM runs WHERE project_id=$1 AND id=$2 FOR UPDATE',
       [scope.projectId, row.run_id],
     )
   ).rows[0];
   if (!run) throw new StorageError('LEASE_EXPIRED');
   row.context_version = run.context_version;
   row.run_status = run.status;
+  row.run_termination_reason = run.termination_reason;
   // lease_until is compared with the database clock. A still-valid lease whose
-  // run context or status no longer matches is scope change, not expiry.
+  // run context or scope no longer matches is scope change, not expiry.
   if (row.lease_until == null || row.lease_active !== true)
     throw new StorageError('LEASE_EXPIRED');
   if (
     !heartbeat &&
     (row.context_version !== proof.contextVersion ||
-      row.run_status !== 'running')
+      row.run_status !== 'running' ||
+      blockedByInputTimeout(row, run.termination_reason))
   )
     throw new StorageError('SCOPE_CHANGED');
   return row;
@@ -274,7 +307,9 @@ export class LeaseRepository {
       );
       return parseContract('HeartbeatResult', {
         leaseUntil: result.rows[0]!.lease_until.toISOString(),
-        cancelRequested: !['queued', 'running'].includes(job.run_status),
+        cancelRequested:
+          !['queued', 'running'].includes(job.run_status) ||
+          blockedByInputTimeout(job, job.run_termination_reason),
         contextVersion: job.context_version,
       });
     });
@@ -432,6 +467,7 @@ export class LeaseRepository {
         job.document.role !== 'reproducer' &&
         !acted &&
         job.run_termination_reason !== 'budget_limit' &&
+        !blockedByInputTimeout(job, job.run_termination_reason) &&
         ['queued', 'running'].includes(job.run_status);
       if (job.document.role === 'reproducer') {
         await client.query(
@@ -530,6 +566,8 @@ export class LeaseRepository {
   ): Promise<CredentialMaterial> {
     return this.db.worker(scope, async (client) => {
       const job = await currentLease(client, scope, proof);
+      if (job.run_termination_reason === 'input_timeout')
+        throw new StorageError('SCOPE_CHANGED');
       const row = (
         await client.query<{
           document: { mode: CredentialMaterial['mode'] };
