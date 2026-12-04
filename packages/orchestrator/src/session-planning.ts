@@ -342,8 +342,9 @@ export function reviewSessionProposal(
     if (exploreTargets.includes(url)) continue;
     if (explored.has(url)) {
       // Said so, or the planner keeps asking for the same page.
+      // Bounded: a coverage gap holds at most 2000 characters.
       coverageGaps.push(
-        `已探索过，不会重复探索：${url}（它的页面观察在 observations 里，请直接据此写用例）`,
+        `已探索过，不会重复探索：${url.length > 300 ? `${url.slice(0, 300)}…` : url}（它的页面观察在 observations 里，请直接据此写用例）`,
       );
       continue;
     }

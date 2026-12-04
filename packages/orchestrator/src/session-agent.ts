@@ -885,7 +885,10 @@ export class SessionAgent {
             ],
           }
         : {}),
-      coverageGaps: [...new Set(gaps.map(clean))].slice(-100),
+      // Each gap is bounded by the report contract (2000 characters).
+      coverageGaps: [
+        ...new Set(gaps.map((gap) => clean(gap).slice(0, 2000))),
+      ].slice(-100),
       // Defaults the planner chose instead of asking, shown with the report.
       ...(context.session.assumptions?.length || accepted.assumptions?.length
         ? {

@@ -36,6 +36,15 @@ export function sessionOutputSchema(
   return { ...(definition(name) as Record<string, unknown>), $defs: selected };
 }
 
+/** Text that reports an outcome: kept ahead of ordinary page copy. */
+const FEEDBACK_ROLES = new Set([
+  'alert',
+  'status',
+  'log',
+  'alertdialog',
+  'dialog',
+]);
+
 /** Controls a case can act on; the planner must see these first. */
 const ACTIONABLE_ROLES = new Set([
   'button',
@@ -64,18 +73,30 @@ const ACTIONABLE_ROLES = new Set([
  * layout came first hid every button from the planner.
  */
 export function planningNodes<
-  T extends { role: string; name: string; text: string },
+  T extends {
+    role: string;
+    name: string;
+    text: string;
+    inputType?: string;
+    relatedNodeId?: string;
+    invalid?: boolean;
+  },
 >(nodes: readonly T[], limit: number): T[] {
+  // 0 controls (an <input> may carry its type as role); 1 feedback a case
+  // checks (alerts, status, field messages); 2 other visible text; 3 empty
+  // wrappers, dropped (a test id or synthetic name is not text).
   const rank = (node: T) =>
-    ACTIONABLE_ROLES.has(node.role)
+    ACTIONABLE_ROLES.has(node.role) || node.inputType !== undefined
       ? 0
-      : (node.text || node.name).trim()
-        ? 1
-        : 2;
+      : !node.text.trim()
+        ? 3
+        : FEEDBACK_ROLES.has(node.role) || node.relatedNodeId || node.invalid
+          ? 1
+          : 2;
   const keep = new Set(
     nodes
       .map((node, index) => ({ node, index, rank: rank(node) }))
-      .filter((entry) => entry.rank < 2)
+      .filter((entry) => entry.rank < 3)
       .sort((a, b) => a.rank - b.rank || a.index - b.index)
       .slice(0, limit)
       .map((entry) => entry.index),
@@ -97,7 +118,7 @@ function rejectedPlanNotice(
       reasonCode: failure.reasonCode,
       schemaErrors: [],
       instruction:
-        '上一轮 action=dispatch，但 cases、exploreTargets、signedOutExploreTargets 和 retryCaseIds 都是空的（或全部被平台按重复、上限规则去掉，原因见 coverageGaps），没有派出任何任务。上一轮 rationale 里打算补测的内容，如果还需要测，请写成 cases（或先用 exploreTargets / signedOutExploreTargets 探索）；确实不再需要测试时用 action=finish。再次空派工将直接收尾。',
+        '上一轮 action=dispatch，但 cases、exploreTargets、signedOutExploreTargets 和 retryCaseIds 都是空的（或全部被平台按重复、上限规则去掉，原因见 sessionState.coverageGaps），没有派出任何任务。上一轮 rationale 里打算补测的内容，如果还需要测，请写成 cases（或先用 exploreTargets / signedOutExploreTargets 探索）；确实不再需要测试时用 action=finish。再次空派工将直接收尾。',
     };
   const reason = failure.providerStatus
     ? `上一轮规划请求被模型服务拒绝（HTTP ${failure.providerStatus}），没有得到输出，不是你的输出有误。`
@@ -243,7 +264,9 @@ export function sessionModelContext(
       })),
     }));
   const result: Record<string, unknown> = {
-    session: {
+    // Named sessionState, not session: the model gateway redacts any member
+    // called "session" (a session cookie), which blanked the whole state.
+    sessionState: {
       ...context.session,
       reviewedTaskIds: undefined,
       objective: brief.slice(0, 1800),
@@ -287,12 +310,14 @@ export function sessionModelContext(
       ? { retestFindings: retest.map((t) => retestFinding(t)) }
       : {}),
     contextNote:
-      '上下文包含全部用例/缺陷标识、最近执行结果、重跑次数及合并关系；长文本、部分验收描述、旧观察和旧规划轮次经过裁剪。cases[].report 仅是最近一次非复现的执行尝试；新尝试无有效报告时为 null，不得套用旧报告。activeTasks 是尚未完成的任务，不要把它们判为失败、重复派工或提前报告完成。duplicate 缺陷仅供追溯，不作为独立缺陷计数或 sameAs 目标。knownFindings 是本项目之前运行报告过的问题（只读），用于判断本运行的缺陷是不是老问题。retestFindings 是之前报告、现已标记修复（审核关闭或禅道已解决）且本运行还没复测的问题；session.retests 是本运行已派出的复测及结果。',
+      '上下文包含全部用例/缺陷标识、最近执行结果、重跑次数及合并关系；长文本、部分验收描述、旧观察和旧规划轮次经过裁剪。cases[].report 仅是最近一次非复现的执行尝试；新尝试无有效报告时为 null，不得套用旧报告。activeTasks 是尚未完成的任务，不要把它们判为失败、重复派工或提前报告完成。duplicate 缺陷仅供追溯，不作为独立缺陷计数或 sameAs 目标。knownFindings 是本项目之前运行报告过的问题（只读），用于判断本运行的缺陷是不是老问题。retestFindings 是之前报告、现已标记修复（审核关闭或禅道已解决）且本运行还没复测的问题；sessionState.retests 是本运行已派出的复测及结果。',
   };
   const size = () => Buffer.byteLength(JSON.stringify(result), 'utf8');
   // Shrink page observations step by step before dropping them.
-  if (size() > 24000) result['observations'] = observationsFor(20, 3);
-  if (size() > 24000) result['observations'] = observationsFor(12, 2);
+  // Fewer nodes per page before fewer pages: every observed page stays.
+  if (size() > 24000) result['observations'] = observationsFor(20, 4);
+  if (size() > 24000) result['observations'] = observationsFor(12, 4);
+  if (size() > 24000) result['observations'] = observationsFor(8, 2);
   if (size() > 24000) result['observations'] = [];
   if (size() > 24000 && known.length)
     result['knownFindings'] = known
@@ -311,7 +336,7 @@ export function sessionModelContext(
   if (size() > 24000)
     result['findings'] = findings.map((f) => findingContext(f, 1));
   if (size() > 24000) {
-    result['session'] = {
+    result['sessionState'] = {
       round: context.session.round,
       status: context.session.status,
       objective: brief.slice(0, 500),
