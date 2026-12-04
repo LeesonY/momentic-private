@@ -21,6 +21,7 @@ const FINDING_STATE_SET = new Set(FINDING_FILTER_STATES);
 const INPUT_DECISIONS = ['provide', 'approve', 'reject'];
 const INPUT_DECISION_SET = new Set(INPUT_DECISIONS);
 const POLL_INTERVAL_MS = 15_000;
+const DEFAULT_API_REQUEST_TIMEOUT_MS = 30_000;
 const REPORT_DEFAULT_MAX_CHARS = 8_000;
 
 const RETEST_OUTCOME_LABELS = {
@@ -682,8 +683,10 @@ export function createServer({
   fetch: fetchImpl = globalThis.fetch,
   env = process.env,
   sleep = defaultSleep,
+  createTimeoutSignal = (timeoutMs) => AbortSignal.timeout(timeoutMs),
 } = {}) {
   const knownSecrets = new Set();
+  const runWriteQueues = new Map();
   if (env.LOCALQA_API_TOKEN?.trim()) {
     knownSecrets.add(env.LOCALQA_API_TOKEN.trim());
   }
@@ -696,11 +699,36 @@ export function createServer({
     return config;
   }
 
+  async function withRunWriteLock(runId, operation) {
+    const previous = runWriteQueues.get(runId) ?? Promise.resolve();
+    let release;
+    const current = new Promise((resolveCurrent) => {
+      release = resolveCurrent;
+    });
+    const tail = previous.then(() => current);
+    runWriteQueues.set(runId, tail);
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
+      if (runWriteQueues.get(runId) === tail) {
+        runWriteQueues.delete(runId);
+      }
+    }
+  }
+
+  async function apiRunWriteRequest(config, runId, method, path, options) {
+    return withRunWriteLock(runId, () =>
+      apiRequest(config, method, path, options),
+    );
+  }
+
   async function apiRequest(
     config,
     method,
     path,
-    { body, idempotencyKey } = {},
+    { body, idempotencyKey, timeoutMs = DEFAULT_API_REQUEST_TIMEOUT_MS } = {},
   ) {
     const url = new URL(path, config.apiBaseUrl);
     let response;
@@ -713,6 +741,10 @@ export function createServer({
           ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
         },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        redirect: 'error',
+        signal: createTimeoutSignal(
+          Math.max(1, Math.min(timeoutMs, DEFAULT_API_REQUEST_TIMEOUT_MS)),
+        ),
       });
     } catch (err) {
       const detail = scrub(err instanceof Error ? err.message : String(err));
@@ -875,13 +907,32 @@ export function createServer({
         const startedAt = Date.now();
         let virtualElapsedMs = 0;
 
+        const elapsedMs = () =>
+          Math.max(virtualElapsedMs, Date.now() - startedAt);
+
         while (true) {
-          const run = await apiRequest(config, 'GET', `/api/v1/runs/${runId}`);
-          const inputsPage = await apiRequest(
-            config,
-            'GET',
-            `/api/v1/runs/${runId}/inputs`,
-          );
+          const runTimeoutMs = budgetMs - elapsedMs();
+          if (runTimeoutMs <= 0) {
+            return [
+              `停止原因: 等待超时（已等待 ${timeoutSeconds} 秒，会话仍在进行中）`,
+              `runId: ${runId}`,
+              `网页链接: ${config.webUrl}/#/workbench?runId=${runId}`,
+            ].join('\n');
+          }
+
+          const run = await apiRequest(config, 'GET', `/api/v1/runs/${runId}`, {
+            timeoutMs: runTimeoutMs,
+          });
+          const inputsTimeoutMs = budgetMs - elapsedMs();
+          const inputsPage =
+            inputsTimeoutMs > 0
+              ? await apiRequest(
+                  config,
+                  'GET',
+                  `/api/v1/runs/${runId}/inputs`,
+                  { timeoutMs: inputsTimeoutMs },
+                )
+              : { items: [] };
           const { pending, text: pendingText } =
             formatPendingInputs(inputsPage);
 
@@ -910,8 +961,8 @@ export function createServer({
             ].join('\n');
           }
 
-          const elapsedMs = Math.max(virtualElapsedMs, Date.now() - startedAt);
-          if (elapsedMs >= budgetMs) {
+          const currentElapsedMs = elapsedMs();
+          if (currentElapsedMs >= budgetMs) {
             return [
               `停止原因: 等待超时（已等待 ${timeoutSeconds} 秒，会话仍在进行中）`,
               `runId: ${run.id}`,
@@ -920,7 +971,10 @@ export function createServer({
             ].join('\n');
           }
 
-          const waitMs = Math.min(POLL_INTERVAL_MS, budgetMs - elapsedMs);
+          const waitMs = Math.min(
+            POLL_INTERVAL_MS,
+            budgetMs - currentElapsedMs,
+          );
           await sleep(waitMs);
           virtualElapsedMs += waitMs;
         }
@@ -1108,8 +1162,9 @@ export function createServer({
           };
         }
 
-        const updated = await apiRequest(
+        const updated = await apiRunWriteRequest(
           config,
+          runId,
           'POST',
           `/api/v1/runs/${runId}/inputs/${inputId}/respond`,
           { body },
@@ -1133,8 +1188,9 @@ export function createServer({
           throw new McpToolError('text 必须是 1–4000 字的非空字符串');
         }
         const run = await apiRequest(config, 'GET', `/api/v1/runs/${runId}`);
-        const updated = await apiRequest(
+        const updated = await apiRunWriteRequest(
           config,
+          runId,
           'POST',
           `/api/v1/runs/${runId}/messages`,
           {
@@ -1154,8 +1210,9 @@ export function createServer({
 
       case 'cancel_session': {
         const runId = assertUuid(args.runId, 'runId');
-        const run = await apiRequest(
+        const run = await apiRunWriteRequest(
           config,
+          runId,
           'POST',
           `/api/v1/runs/${runId}/cancel`,
         );
@@ -1291,7 +1348,7 @@ export function runStdioServer(
   } = {},
 ) {
   let buffer = '';
-  let queue = Promise.resolve();
+  const inFlight = new Set();
 
   const processLine = async (rawLine) => {
     const trimmed = rawLine.trim();
@@ -1336,6 +1393,15 @@ export function runStdioServer(
     }
   };
 
+  const trackLine = (line) => {
+    const task = processLine(line);
+    inFlight.add(task);
+    task.then(
+      () => inFlight.delete(task),
+      () => inFlight.delete(task),
+    );
+  };
+
   stdin.setEncoding('utf8');
   stdin.on('data', (chunk) => {
     buffer += chunk;
@@ -1343,7 +1409,7 @@ export function runStdioServer(
     while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
       const line = buffer.slice(0, newlineIndex);
       buffer = buffer.slice(newlineIndex + 1);
-      queue = queue.then(() => processLine(line));
+      trackLine(line);
     }
   });
 
@@ -1356,9 +1422,9 @@ export function runStdioServer(
       if (buffer.trim()) {
         const remaining = buffer;
         buffer = '';
-        queue = queue.then(() => processLine(remaining));
+        trackLine(remaining);
       }
-      queue.then(resolveDone, rejectDone);
+      Promise.all([...inFlight]).then(resolveDone, rejectDone);
     });
   });
 }

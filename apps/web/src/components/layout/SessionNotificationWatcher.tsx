@@ -201,6 +201,7 @@ export const SessionNotificationWatcher: React.FC = () => {
   setRouteRef.current = setRoute;
 
   const unreadCountRef = useRef(0);
+  const notifiedEventsRef = useRef<Set<string> | null>(null);
   const scopeStateMapRef = useRef<Map<string, ScopeTrackingState>>(new Map());
   const activeScopeKeyRef = useRef<string | null>(null);
 
@@ -343,7 +344,9 @@ export const SessionNotificationWatcher: React.FC = () => {
         );
 
         const scopeState = getOrCreateScopeState();
-        const notifiedSet = readNotifiedEvents();
+        const notifiedSet =
+          notifiedEventsRef.current ??
+          (notifiedEventsRef.current = readNotifiedEvents());
         let storageMutated = false;
 
         const inputResults = await Promise.allSettled(

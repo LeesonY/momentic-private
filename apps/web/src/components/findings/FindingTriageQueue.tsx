@@ -9,8 +9,6 @@ import type {
   Finding,
   ProjectFindingPage,
   ProjectFindingRow,
-  TriageCommit,
-  TriageInput,
   ZentaoBugPreview,
 } from '@localqa/contracts';
 import { defaultApiClient } from '../../api/index.ts';
@@ -83,6 +81,8 @@ interface UndoRecord {
   findingSnapshot: Finding;
   rowSnapshot: ProjectFindingRow;
   previousDisposition: Finding['triageDisposition'];
+  actionVersion: number;
+  actionDisposition: Finding['triageDisposition'];
 }
 
 interface EvidenceThumb {
@@ -501,6 +501,8 @@ export const FindingTriageQueue: React.FC<FindingTriageQueueProps> = ({
             findingSnapshot: targetFinding,
             rowSnapshot: targetRow,
             previousDisposition: targetFinding.triageDisposition,
+            actionVersion: updated.version,
+            actionDisposition: updated.triageDisposition,
           },
           ...prev,
         ].slice(0, MAX_UNDO_STACK),
@@ -591,18 +593,25 @@ export const FindingTriageQueue: React.FC<FindingTriageQueueProps> = ({
       const latest = await defaultApiClient.getFinding(
         entry.findingSnapshot.id,
       );
+      if (
+        latest.version !== entry.actionVersion ||
+        latest.triageDisposition !== entry.actionDisposition
+      ) {
+        setUndoWarning('这个问题已被其他人改过，请刷新后再判定');
+        return;
+      }
+
       try {
         const preview = await defaultApiClient.previewTriage(
           latest.id,
-          entry.previousDisposition as unknown as TriageInput['disposition'],
+          entry.previousDisposition,
           '撤销上一次判定',
           latest.version,
         );
         const reverted = await defaultApiClient.commitTriage(latest.id, {
           expectedVersion: latest.version,
           confirmationToken: preview.confirmationToken,
-          disposition:
-            entry.previousDisposition as unknown as TriageCommit['disposition'],
+          disposition: entry.previousDisposition,
           reason: '撤销上一次判定',
         });
 
@@ -618,25 +627,11 @@ export const FindingTriageQueue: React.FC<FindingTriageQueueProps> = ({
           `已撤销对「${reverted.title}」的判定（恢复为「${triageLabel[reverted.triageDisposition]}」）`,
         );
       } catch (innerErr) {
-        if (entry.previousDisposition === 'open') {
-          setUndoStack(rest);
-          const fallbackRow: ProjectFindingRow = {
-            ...entry.rowSnapshot,
-            finding: latest,
-          };
-          setRestoredRow(fallbackRow);
-          setSelectedId(latest.id);
-          setActionNotice(null);
-          setUndoWarning(
-            `当前接口契约暂不支持将问题直接撤回「待审核」状态；已为你定位回「${latest.title}」，可直接按 A / W / C / X 重新判定。`,
-          );
-        } else {
-          setActionError(
-            innerErr instanceof Error && innerErr.message
-              ? `撤销失败：${innerErr.message}`
-              : '撤销上一次判定失败，请稍后重试',
-          );
-        }
+        setActionError(
+          innerErr instanceof Error && innerErr.message
+            ? `撤销失败：${innerErr.message}`
+            : '撤销上一次判定失败，请稍后重试',
+        );
       }
     } catch (err) {
       setActionError(

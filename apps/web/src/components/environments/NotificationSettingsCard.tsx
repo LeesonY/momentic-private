@@ -67,8 +67,15 @@ export const NotificationSettingsCard: React.FC<
   );
 
   const projectRef = useRef(projectId);
-  projectRef.current = projectId;
+  const projectGenerationRef = useRef(0);
+  if (projectRef.current !== projectId) {
+    projectRef.current = projectId;
+    ++projectGenerationRef.current;
+  }
   const loadSeqRef = useRef(0);
+  const saveSeqRef = useRef(0);
+  const clearSecretSeqRef = useRef(0);
+  const testSeqRef = useRef(0);
 
   const applySettingsToForm = useCallback((next: NotificationSettings) => {
     setSettings(next);
@@ -83,6 +90,7 @@ export const NotificationSettingsCard: React.FC<
   const fetchSettings = useCallback(
     async (targetProjectId: string) => {
       const seq = ++loadSeqRef.current;
+      const projectGeneration = projectGenerationRef.current;
       setLoading(true);
       setLoadError('');
       setSaveError('');
@@ -94,6 +102,7 @@ export const NotificationSettingsCard: React.FC<
           await defaultApiClient.getNotificationSettings(targetProjectId);
         if (
           projectRef.current !== targetProjectId ||
+          projectGenerationRef.current !== projectGeneration ||
           loadSeqRef.current !== seq
         )
           return;
@@ -101,6 +110,7 @@ export const NotificationSettingsCard: React.FC<
       } catch (err) {
         if (
           projectRef.current !== targetProjectId ||
+          projectGenerationRef.current !== projectGeneration ||
           loadSeqRef.current !== seq
         )
           return;
@@ -109,6 +119,7 @@ export const NotificationSettingsCard: React.FC<
       } finally {
         if (
           projectRef.current === targetProjectId &&
+          projectGenerationRef.current === projectGeneration &&
           loadSeqRef.current === seq
         )
           setLoading(false);
@@ -118,7 +129,13 @@ export const NotificationSettingsCard: React.FC<
   );
 
   useEffect(() => {
+    ++saveSeqRef.current;
+    ++clearSecretSeqRef.current;
+    ++testSeqRef.current;
     setSettings(null);
+    setSaving(false);
+    setClearingSecret(false);
+    setTesting(false);
     setWebhookUrl('');
     setSecret('');
     void fetchSettings(projectId);
@@ -191,6 +208,12 @@ export const NotificationSettingsCard: React.FC<
     event.preventDefault();
     if (!settings || saving || clearingSecret || testing) return;
     const targetProjectId = projectId;
+    const requestSeq = ++saveSeqRef.current;
+    const projectGeneration = projectGenerationRef.current;
+    const isCurrentRequest = () =>
+      projectRef.current === targetProjectId &&
+      projectGenerationRef.current === projectGeneration &&
+      saveSeqRef.current === requestSeq;
 
     setSaveError('');
     setVersionConflict(false);
@@ -208,16 +231,16 @@ export const NotificationSettingsCard: React.FC<
         targetProjectId,
         payload,
       );
-      if (projectRef.current !== targetProjectId) return;
+      if (!isCurrentRequest()) return;
       applySettingsToForm(updated);
       setSaveSuccess('会话提醒配置已保存。');
     } catch (err) {
-      if (projectRef.current !== targetProjectId) return;
+      if (!isCurrentRequest()) return;
       setWebhookUrl('');
       setSecret('');
       applySaveException(err, '保存会话提醒配置失败，请稍后重试。');
     } finally {
-      if (projectRef.current === targetProjectId) setSaving(false);
+      if (isCurrentRequest()) setSaving(false);
     }
   };
 
@@ -233,6 +256,12 @@ export const NotificationSettingsCard: React.FC<
     }
 
     const targetProjectId = projectId;
+    const requestSeq = ++clearSecretSeqRef.current;
+    const projectGeneration = projectGenerationRef.current;
+    const isCurrentRequest = () =>
+      projectRef.current === targetProjectId &&
+      projectGenerationRef.current === projectGeneration &&
+      clearSecretSeqRef.current === requestSeq;
     setClearingSecret(true);
     try {
       const updated = await defaultApiClient.updateNotificationSettings(
@@ -242,30 +271,36 @@ export const NotificationSettingsCard: React.FC<
           secret: '',
         },
       );
-      if (projectRef.current !== targetProjectId) return;
+      if (!isCurrentRequest()) return;
       setSettings(updated);
       setSecret('');
       setSaveSuccess('已清除加签密钥。');
     } catch (err) {
-      if (projectRef.current !== targetProjectId) return;
+      if (!isCurrentRequest()) return;
       setSecret('');
       applySaveException(err, '清除加签密钥失败，请稍后重试。');
     } finally {
-      if (projectRef.current === targetProjectId) setClearingSecret(false);
+      if (isCurrentRequest()) setClearingSecret(false);
     }
   };
 
   const handleTest = async () => {
     if (testing || saving || clearingSecret) return;
     const targetProjectId = projectId;
+    const requestSeq = ++testSeqRef.current;
+    const projectGeneration = projectGenerationRef.current;
+    const isCurrentRequest = () =>
+      projectRef.current === targetProjectId &&
+      projectGenerationRef.current === projectGeneration &&
+      testSeqRef.current === requestSeq;
     setTesting(true);
     setTestResult(null);
     try {
       const res = await defaultApiClient.testNotification(targetProjectId);
-      if (projectRef.current !== targetProjectId) return;
+      if (!isCurrentRequest()) return;
       setTestResult(res);
     } catch (err) {
-      if (projectRef.current !== targetProjectId) return;
+      if (!isCurrentRequest()) return;
       const { status, code, message } = extractErrorInfo(err);
       setTestResult({
         ok: false,
@@ -275,7 +310,7 @@ export const NotificationSettingsCard: React.FC<
             : message || '发送测试消息失败，请稍后重试。',
       });
     } finally {
-      if (projectRef.current === targetProjectId) setTesting(false);
+      if (isCurrentRequest()) setTesting(false);
     }
   };
 

@@ -60,6 +60,14 @@ function sampleRun(overrides = {}) {
   };
 }
 
+function deferred() {
+  let resolve;
+  const promise = new Promise((resolvePromise) => {
+    resolve = resolvePromise;
+  });
+  return { promise, resolve };
+}
+
 test('initialize, notifications/initialized, ping, and tools/list follow MCP 2025-06-18', async () => {
   const server = createServer({
     env: baseEnv(),
@@ -227,6 +235,193 @@ test('start_session builds RunCreate request, Idempotency-Key header, allowBusin
     text.includes(`http://192.168.111.66:8390/#/workbench?runId=${RUN_ID}`),
   );
   assert.ok(!text.includes(SECRET_TOKEN));
+});
+
+test('API requests use abort deadlines, cap wait requests to their remaining budget, and reject redirects', async () => {
+  const regularRequests = [];
+  const regularDeadlines = [];
+  const regularServer = createServer({
+    env: baseEnv(),
+    createTimeoutSignal: (timeoutMs) => {
+      regularDeadlines.push(timeoutMs);
+      return AbortSignal.timeout(timeoutMs);
+    },
+    fetch: async (url, init) => {
+      regularRequests.push({ url: String(url), init });
+      return jsonResponse(202, sampleRun({ status: 'cancelling' }));
+    },
+  });
+
+  const cancel = await regularServer.handle({
+    jsonrpc: '2.0',
+    id: 'regular',
+    method: 'tools/call',
+    params: { name: 'cancel_session', arguments: { runId: RUN_ID } },
+  });
+  assert.equal(cancel.id, 'regular');
+  assert.deepEqual(regularDeadlines, [30_000]);
+  assert.equal(regularRequests[0].init.signal instanceof AbortSignal, true);
+  assert.equal(regularRequests[0].init.signal.aborted, false);
+  assert.equal(regularRequests[0].init.redirect, 'error');
+
+  const waitRequests = [];
+  const waitDeadlines = [];
+  const waitServer = createServer({
+    env: baseEnv(),
+    sleep: async () => {},
+    createTimeoutSignal: (timeoutMs) => {
+      waitDeadlines.push(timeoutMs);
+      return AbortSignal.timeout(timeoutMs);
+    },
+    fetch: async (url, init) => {
+      waitRequests.push({ url: String(url), init });
+      if (new URL(url).pathname === `/api/v1/runs/${RUN_ID}`) {
+        return jsonResponse(200, sampleRun());
+      }
+      return jsonResponse(200, { items: [] });
+    },
+  });
+  const wait = await waitServer.handle({
+    jsonrpc: '2.0',
+    id: 'wait',
+    method: 'tools/call',
+    params: {
+      name: 'wait_session',
+      arguments: { runId: RUN_ID, timeoutSeconds: 1 },
+    },
+  });
+  assert.equal(wait.id, 'wait');
+  assert.ok(waitRequests.length >= 2);
+  assert.equal(waitDeadlines.length, waitRequests.length);
+  assert.ok(
+    waitDeadlines.every((deadline) => deadline > 0 && deadline <= 1000),
+  );
+  assert.ok(
+    waitRequests.every(({ init }) => init.signal instanceof AbortSignal),
+  );
+  assert.ok(waitRequests.every(({ init }) => init.redirect === 'error'));
+});
+
+test('stdio handles independent requests concurrently, lets cancel progress during wait, and preserves IDs', async () => {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  stdout.setEncoding('utf8');
+  stderr.resume();
+  const waitStarted = deferred();
+  const releaseWait = deferred();
+  const firstCancelStarted = deferred();
+  const releaseFirstCancel = deferred();
+  const responseWaiters = new Map();
+  const responses = [];
+  let outputBuffer = '';
+  let cancelRequests = 0;
+
+  stdout.on('data', (chunk) => {
+    outputBuffer += chunk;
+    let newlineIndex;
+    while ((newlineIndex = outputBuffer.indexOf('\n')) !== -1) {
+      const line = outputBuffer.slice(0, newlineIndex);
+      outputBuffer = outputBuffer.slice(newlineIndex + 1);
+      const response = JSON.parse(line);
+      responses.push(response);
+      responseWaiters.get(response.id)?.resolve(response);
+    }
+  });
+
+  const waitForResponse = (id) => {
+    const waiter = deferred();
+    responseWaiters.set(id, waiter);
+    return waiter.promise;
+  };
+  const server = createServer({
+    env: baseEnv(),
+    sleep: async () => {},
+    fetch: async (url, init) => {
+      const pathname = new URL(url).pathname;
+      if (init.method === 'GET' && pathname === `/api/v1/runs/${RUN_ID}`) {
+        waitStarted.resolve();
+        await releaseWait.promise;
+        return jsonResponse(
+          200,
+          sampleRun({ status: 'completed', terminationReason: 'normal' }),
+        );
+      }
+      if (init.method === 'GET' && pathname.endsWith('/inputs')) {
+        return jsonResponse(200, { items: [] });
+      }
+      if (init.method === 'POST' && pathname.endsWith('/cancel')) {
+        cancelRequests += 1;
+        if (cancelRequests === 1) {
+          firstCancelStarted.resolve();
+          await releaseFirstCancel.promise;
+        }
+        return jsonResponse(202, sampleRun({ status: 'cancelling' }));
+      }
+      throw new Error(`Unexpected request: ${init.method} ${pathname}`);
+    },
+  });
+
+  const done = runStdioServer(server, { stdin, stdout, stderr });
+  const waitResponse = waitForResponse('wait-id');
+  stdin.write(
+    `${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 'wait-id',
+      method: 'tools/call',
+      params: { name: 'wait_session', arguments: { runId: RUN_ID } },
+    })}\n`,
+  );
+  await waitStarted.promise;
+
+  const firstCancelResponse = waitForResponse('cancel-id-1');
+  stdin.write(
+    `${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 'cancel-id-1',
+      method: 'tools/call',
+      params: { name: 'cancel_session', arguments: { runId: RUN_ID } },
+    })}\n`,
+  );
+  await firstCancelStarted.promise;
+
+  const secondCancelResponse = waitForResponse('cancel-id-2');
+  stdin.write(
+    `${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 'cancel-id-2',
+      method: 'tools/call',
+      params: { name: 'cancel_session', arguments: { runId: RUN_ID } },
+    })}\n`,
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(cancelRequests, 1, 'same-run cancel writes must be serialized');
+  assert.equal(
+    responses.some((response) => response.id === 'wait-id'),
+    false,
+  );
+
+  releaseFirstCancel.resolve();
+  const firstCancel = await firstCancelResponse;
+  const secondCancel = await secondCancelResponse;
+  assert.equal(firstCancel.id, 'cancel-id-1');
+  assert.equal(secondCancel.id, 'cancel-id-2');
+  assert.equal(cancelRequests, 2);
+  assert.equal(
+    responses.some((response) => response.id === 'wait-id'),
+    false,
+  );
+
+  releaseWait.resolve();
+  const waitResult = await waitResponse;
+  assert.equal(waitResult.id, 'wait-id');
+  stdin.end();
+  await done;
+  assert.deepEqual(responses.map((response) => response.id).sort(), [
+    'cancel-id-1',
+    'cancel-id-2',
+    'wait-id',
+  ]);
 });
 
 test('get_session and wait_session stop on terminal status, pending input, or timeout without real sleeps', async () => {

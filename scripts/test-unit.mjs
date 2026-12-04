@@ -26,6 +26,8 @@ const files = [
   'apps/api/test/knowledge-suggestions.test.mjs',
   'apps/api/test/zentao.test.mjs',
   'apps/api/test/notify.test.mjs',
+  'apps/web/scripts/findingQueueNotificationWatcherFixes.test.mjs',
+  'apps/web/scripts/projectSettingsSwitchZentaoFixes.test.mjs',
   'packages/orchestrator/test/retest-fixed.test.mjs',
   'packages/orchestrator/test/continuous-scheduling.test.mjs',
   'packages/orchestrator/test/agent-report.test.mjs',

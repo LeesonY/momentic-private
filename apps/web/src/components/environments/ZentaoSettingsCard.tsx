@@ -16,6 +16,30 @@ export interface ZentaoSettingsCardProps {
   permissionsLoading?: boolean;
 }
 
+function isValidZentaoBaseUrl(value: string): boolean {
+  if (
+    !/^https?:\/\/[^/?#\s]+(?:\/[^?#\s]*)?$/i.test(value) ||
+    value.includes('\\')
+  ) {
+    return false;
+  }
+  const authority = value.slice(value.indexOf('://') + 3).split('/')[0];
+  if (authority.includes('@') || authority.endsWith(':')) return false;
+  try {
+    const parsed = new URL(value);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      parsed.hostname.length > 0 &&
+      parsed.username.length === 0 &&
+      parsed.password.length === 0 &&
+      !value.includes('?') &&
+      !value.includes('#')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export const ZentaoSettingsCard: React.FC<ZentaoSettingsCardProps> = ({
   projectId,
   canEdit,
@@ -45,8 +69,14 @@ export const ZentaoSettingsCard: React.FC<ZentaoSettingsCardProps> = ({
   const [checkResult, setCheckResult] = useState<ZentaoCheck | null>(null);
 
   const projectRef = useRef(projectId);
-  projectRef.current = projectId;
+  const projectGenerationRef = useRef(0);
+  if (projectRef.current !== projectId) {
+    projectRef.current = projectId;
+    ++projectGenerationRef.current;
+  }
   const loadSeqRef = useRef(0);
+  const saveSeqRef = useRef(0);
+  const checkSeqRef = useRef(0);
 
   const applySettingsToForm = useCallback((next: ZentaoSettings) => {
     setSettings(next);
@@ -64,6 +94,7 @@ export const ZentaoSettingsCard: React.FC<ZentaoSettingsCardProps> = ({
   const fetchSettings = useCallback(
     async (targetProjectId: string) => {
       const seq = ++loadSeqRef.current;
+      const projectGeneration = projectGenerationRef.current;
       setLoading(true);
       setLoadError('');
       setSaveError('');
@@ -74,6 +105,7 @@ export const ZentaoSettingsCard: React.FC<ZentaoSettingsCardProps> = ({
         const data = await defaultApiClient.getZentaoSettings(targetProjectId);
         if (
           projectRef.current !== targetProjectId ||
+          projectGenerationRef.current !== projectGeneration ||
           loadSeqRef.current !== seq
         )
           return;
@@ -81,6 +113,7 @@ export const ZentaoSettingsCard: React.FC<ZentaoSettingsCardProps> = ({
       } catch (err) {
         if (
           projectRef.current !== targetProjectId ||
+          projectGenerationRef.current !== projectGeneration ||
           loadSeqRef.current !== seq
         )
           return;
@@ -92,6 +125,7 @@ export const ZentaoSettingsCard: React.FC<ZentaoSettingsCardProps> = ({
       } finally {
         if (
           projectRef.current === targetProjectId &&
+          projectGenerationRef.current === projectGeneration &&
           loadSeqRef.current === seq
         )
           setLoading(false);
@@ -101,10 +135,20 @@ export const ZentaoSettingsCard: React.FC<ZentaoSettingsCardProps> = ({
   );
 
   useEffect(() => {
+    ++saveSeqRef.current;
+    ++checkSeqRef.current;
     setSettings(null);
+    setSaving(false);
+    setChecking(false);
     setPassword('');
     void fetchSettings(projectId);
   }, [projectId, fetchSettings]);
+
+  const credentialsChanged = Boolean(
+    settings &&
+    (baseUrl.trim() !== (settings.baseUrl ?? '') ||
+      account.trim() !== (settings.account ?? '')),
+  );
 
   const isDirty = Boolean(
     settings &&
@@ -125,17 +169,19 @@ export const ZentaoSettingsCard: React.FC<ZentaoSettingsCardProps> = ({
     current: ZentaoSettings,
   ): { payload?: ZentaoSettingsUpdate; error?: string } => {
     const trimmedBaseUrl = baseUrl.trim();
-    if (trimmedBaseUrl) {
-      try {
-        const parsed = new URL(trimmedBaseUrl);
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          return { error: '禅道地址需以 http:// 或 https:// 开头。' };
-        }
-      } catch {
-        return {
-          error: '禅道地址格式无效，请填写完整的 http:// 或 https:// 地址。',
-        };
-      }
+    if (trimmedBaseUrl && !isValidZentaoBaseUrl(trimmedBaseUrl)) {
+      return {
+        error:
+          '禅道地址仅支持 http(s)://host[:port][/path]，且不能包含账号密码、查询参数或片段。',
+      };
+    }
+
+    const trimmedAccount = account.trim();
+    const credentialsChanged =
+      trimmedBaseUrl !== (current.baseUrl ?? '') ||
+      trimmedAccount !== (current.account ?? '');
+    if (credentialsChanged && password.length === 0) {
+      return { error: '改了地址或账号需要重新填写密码' };
     }
 
     const trimmedProductId = productId.trim();
@@ -166,7 +212,6 @@ export const ZentaoSettingsCard: React.FC<ZentaoSettingsCardProps> = ({
       parsedModuleId = num;
     }
 
-    const trimmedAccount = account.trim();
     if (
       enabled &&
       ((current.baseUrl !== null && !trimmedBaseUrl) ||
@@ -211,6 +256,12 @@ export const ZentaoSettingsCard: React.FC<ZentaoSettingsCardProps> = ({
     event.preventDefault();
     if (!settings || saving) return;
     const targetProjectId = projectId;
+    const requestSeq = ++saveSeqRef.current;
+    const projectGeneration = projectGenerationRef.current;
+    const isCurrentRequest = () =>
+      projectRef.current === targetProjectId &&
+      projectGenerationRef.current === projectGeneration &&
+      saveSeqRef.current === requestSeq;
 
     setSaveError('');
     setVersionConflict(false);
@@ -228,11 +279,11 @@ export const ZentaoSettingsCard: React.FC<ZentaoSettingsCardProps> = ({
         targetProjectId,
         payload,
       );
-      if (projectRef.current !== targetProjectId) return;
+      if (!isCurrentRequest()) return;
       applySettingsToForm(updated);
       setSaveSuccess('禅道配置已保存。');
     } catch (err) {
-      if (projectRef.current !== targetProjectId) return;
+      if (!isCurrentRequest()) return;
       const status = (err as { status?: number })?.status;
       const code = (err as { code?: string })?.code;
       const rawMessage = err instanceof Error ? err.message : '';
@@ -254,21 +305,27 @@ export const ZentaoSettingsCard: React.FC<ZentaoSettingsCardProps> = ({
         setSaveError(rawMessage || '保存禅道配置失败，请稍后重试。');
       }
     } finally {
-      if (projectRef.current === targetProjectId) setSaving(false);
+      if (isCurrentRequest()) setSaving(false);
     }
   };
 
   const handleCheck = async () => {
     if (checking || saving) return;
     const targetProjectId = projectId;
+    const requestSeq = ++checkSeqRef.current;
+    const projectGeneration = projectGenerationRef.current;
+    const isCurrentRequest = () =>
+      projectRef.current === targetProjectId &&
+      projectGenerationRef.current === projectGeneration &&
+      checkSeqRef.current === requestSeq;
     setChecking(true);
     setCheckResult(null);
     try {
       const res = await defaultApiClient.checkZentao(targetProjectId);
-      if (projectRef.current !== targetProjectId) return;
+      if (!isCurrentRequest()) return;
       setCheckResult(res);
     } catch (err) {
-      if (projectRef.current !== targetProjectId) return;
+      if (!isCurrentRequest()) return;
       const status = (err as { status?: number })?.status;
       const code = (err as { code?: string })?.code;
       const message =
@@ -284,7 +341,7 @@ export const ZentaoSettingsCard: React.FC<ZentaoSettingsCardProps> = ({
         message,
       });
     } finally {
-      if (projectRef.current === targetProjectId) setChecking(false);
+      if (isCurrentRequest()) setChecking(false);
     }
   };
 
@@ -466,7 +523,12 @@ export const ZentaoSettingsCard: React.FC<ZentaoSettingsCardProps> = ({
                 maxLength={8192}
                 value={baseUrl}
                 disabled={saving}
-                onChange={(event) => setBaseUrl(event.target.value)}
+                onChange={(event) => {
+                  setBaseUrl(event.target.value);
+                  setSaveError('');
+                  setVersionConflict(false);
+                  setSaveSuccess('');
+                }}
               />
             </Field>
 
@@ -481,18 +543,27 @@ export const ZentaoSettingsCard: React.FC<ZentaoSettingsCardProps> = ({
                 maxLength={120}
                 value={account}
                 disabled={saving}
-                onChange={(event) => setAccount(event.target.value)}
+                onChange={(event) => {
+                  setAccount(event.target.value);
+                  setSaveError('');
+                  setVersionConflict(false);
+                  setSaveSuccess('');
+                }}
               />
             </Field>
 
             <Field
               label="密码"
               htmlFor="zentao-password"
-              required={enabled && !settings.hasPassword}
+              required={
+                credentialsChanged || (enabled && !settings.hasPassword)
+              }
               hint={
-                settings.hasPassword
-                  ? '密码已加密保存，不会回显；仅在更换密码时填写。'
-                  : '密码仅支持写入并加密保存，界面不会回显。'
+                credentialsChanged
+                  ? '改了地址或账号需要重新填写密码'
+                  : settings.hasPassword
+                    ? '密码已加密保存，不会回显；仅在更换密码时填写。'
+                    : '密码仅支持写入并加密保存，界面不会回显。'
               }
             >
               <input
@@ -509,7 +580,12 @@ export const ZentaoSettingsCard: React.FC<ZentaoSettingsCardProps> = ({
                 maxLength={200}
                 value={password}
                 disabled={saving}
-                onChange={(event) => setPassword(event.target.value)}
+                onChange={(event) => {
+                  setPassword(event.target.value);
+                  setSaveError('');
+                  setVersionConflict(false);
+                  setSaveSuccess('');
+                }}
               />
             </Field>
 

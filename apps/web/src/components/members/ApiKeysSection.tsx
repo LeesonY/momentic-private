@@ -255,8 +255,15 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
   const [revokeError, setRevokeError] = useState('');
 
   const projectRef = useRef(projectId);
-  projectRef.current = projectId;
+  const projectGenerationRef = useRef(0);
+  if (projectRef.current !== projectId) {
+    projectRef.current = projectId;
+    ++projectGenerationRef.current;
+  }
   const loadSeqRef = useRef(0);
+  const createSeqRef = useRef(0);
+  const revokeSeqRef = useRef(0);
+  const copySeqRef = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clearCopyTimer = useCallback(() => {
@@ -273,6 +280,7 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
   }, [clearCopyTimer]);
 
   const closeTokenModal = useCallback(() => {
+    ++copySeqRef.current;
     clearCopyTimer();
     setCreatedToken(null);
     setCreatedKeyName('');
@@ -282,6 +290,7 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
 
   const fetchApiKeys = useCallback(async (targetProjectId: string) => {
     const seq = ++loadSeqRef.current;
+    const projectGeneration = projectGenerationRef.current;
     setLoading(true);
     setLoadError('');
     setForbidden(false);
@@ -291,6 +300,7 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
       );
       if (
         projectRef.current !== targetProjectId ||
+        projectGenerationRef.current !== projectGeneration ||
         loadSeqRef.current !== seq
       ) {
         return;
@@ -299,6 +309,7 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
     } catch (err) {
       if (
         projectRef.current !== targetProjectId ||
+        projectGenerationRef.current !== projectGeneration ||
         loadSeqRef.current !== seq
       ) {
         return;
@@ -312,6 +323,7 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
     } finally {
       if (
         projectRef.current === targetProjectId &&
+        projectGenerationRef.current === projectGeneration &&
         loadSeqRef.current === seq
       ) {
         setLoading(false);
@@ -320,15 +332,23 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
   }, []);
 
   useEffect(() => {
+    ++createSeqRef.current;
+    ++revokeSeqRef.current;
     setApiKeys([]);
     setNotice('');
     setCreateOpen(false);
+    setNameInput('');
+    setSelectedScopes([...CODING_AGENT_PRESET_SCOPES]);
+    setExpiresAtInput('');
+    setCreating(false);
     setCreateError('');
     setRevokeTarget(null);
+    setRevoking(false);
     setRevokeError('');
     closeTokenModal();
 
     if (knownReadonlyViewer) {
+      ++loadSeqRef.current;
       setForbidden(true);
       setLoadError('');
       setLoading(false);
@@ -402,6 +422,12 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
     }
 
     const targetProjectId = projectId;
+    const requestSeq = ++createSeqRef.current;
+    const projectGeneration = projectGenerationRef.current;
+    const isCurrentRequest = () =>
+      projectRef.current === targetProjectId &&
+      projectGenerationRef.current === projectGeneration &&
+      createSeqRef.current === requestSeq;
     setCreating(true);
     setCreateError('');
     setNotice('');
@@ -411,7 +437,7 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
         scope: orderedScopes as [ApiKeyScope, ...ApiKeyScope[]],
         expiresAt,
       });
-      if (projectRef.current !== targetProjectId) return;
+      if (!isCurrentRequest()) return;
       setApiKeys((prev) => [
         created.key,
         ...prev.filter((item) => item.id !== created.key.id),
@@ -425,10 +451,10 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
       setCreatedToken(created.token);
       setNotice(`已创建 API 密钥「${created.key.name}」。`);
     } catch (err) {
-      if (projectRef.current !== targetProjectId) return;
+      if (!isCurrentRequest()) return;
       setCreateError(formatApiKeyError(err, 'create'));
     } finally {
-      if (projectRef.current === targetProjectId) {
+      if (isCurrentRequest()) {
         setCreating(false);
       }
     }
@@ -436,13 +462,21 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
 
   const handleCopyToken = async () => {
     if (!createdToken) return;
+    const targetProjectId = projectId;
+    const requestSeq = ++copySeqRef.current;
+    const projectGeneration = projectGenerationRef.current;
+    const isCurrentRequest = () =>
+      projectRef.current === targetProjectId &&
+      projectGenerationRef.current === projectGeneration &&
+      copySeqRef.current === requestSeq;
     setCopyError('');
     const ok = await copyPlainText(createdToken);
+    if (!isCurrentRequest()) return;
     if (ok) {
       setCopied(true);
       clearCopyTimer();
       copyTimerRef.current = setTimeout(() => {
-        setCopied(false);
+        if (isCurrentRequest()) setCopied(false);
       }, 2500);
     } else {
       setCopyError('当前浏览器环境限制自动复制，请手动全选密钥文本框并复制。');
@@ -460,21 +494,27 @@ export const ApiKeysSection: React.FC<ApiKeysSectionProps> = ({
     if (!revokeTarget || revoking) return;
     const targetProjectId = projectId;
     const targetKey = revokeTarget;
+    const requestSeq = ++revokeSeqRef.current;
+    const projectGeneration = projectGenerationRef.current;
+    const isCurrentRequest = () =>
+      projectRef.current === targetProjectId &&
+      projectGenerationRef.current === projectGeneration &&
+      revokeSeqRef.current === requestSeq;
     setRevoking(true);
     setRevokeError('');
     try {
       const updated = await defaultApiClient.revokeApiKey(targetKey.id);
-      if (projectRef.current !== targetProjectId) return;
+      if (!isCurrentRequest()) return;
       setApiKeys((prev) =>
         prev.map((item) => (item.id === updated.id ? updated : item)),
       );
       setRevokeTarget(null);
       setNotice(`已吊销 API 密钥「${updated.name}」。`);
     } catch (err) {
-      if (projectRef.current !== targetProjectId) return;
+      if (!isCurrentRequest()) return;
       setRevokeError(formatApiKeyError(err, 'revoke'));
     } finally {
-      if (projectRef.current === targetProjectId) {
+      if (isCurrentRequest()) {
         setRevoking(false);
       }
     }
