@@ -631,6 +631,70 @@ test('notification events stay deduplicated in a component ref when sessionStora
   );
 });
 
+test('bottom session notifications stack newest last above the queue action bar', async () => {
+  let inputPoll = 0;
+  const inputs = [
+    { id: 'watch-input-older', status: 'pending', prompt: '较早的问题' },
+    { id: 'watch-input-newer', status: 'pending', prompt: '较新的问题' },
+  ];
+  const harness = watcherHarness({
+    listRunInputs: async () => ({
+      items: inputPoll++ === 0 ? [] : [inputs[inputPoll - 2]],
+    }),
+  });
+
+  harness.render();
+  await nextTurn();
+  await harness.poll();
+  await harness.poll();
+
+  const container = harness.find(
+    (node) =>
+      node.props['data-testid'] === 'session-notification-toast-container',
+  );
+  assert.equal(container.props.style.position, 'fixed');
+  assert.equal(container.props.style.top, undefined);
+  assert.equal(
+    container.props.style.bottom,
+    'calc(var(--space-3) + 88px)',
+    'reserves 88px above the queue bar’s 12px sticky inset',
+  );
+  assert.equal(container.props.style.right, 16);
+  assert.ok(
+    container.props.style.zIndex < 10,
+    'the queue reason bar at z-index 10 stays above the toast layer',
+  );
+  assert.equal(container.props.style.flexDirection, 'column');
+  assert.equal(container.props.style.pointerEvents, 'none');
+
+  const toastNodes = harness
+    .nodes()
+    .filter((node) => node.props['data-testid']?.startsWith('session-toast-'));
+  assert.deepEqual(
+    toastNodes.map((node) => node.props['data-testid']),
+    [
+      'session-toast-input_pending:watch-input-older',
+      'session-toast-input_pending:watch-input-newer',
+    ],
+    'newest alerts render last, at the bottom of the upward-growing stack',
+  );
+  assert.ok(
+    toastNodes.every((node) => node.props.style.pointerEvents === 'auto'),
+  );
+  assert.ok(
+    harness
+      .nodes()
+      .filter((node) =>
+        [
+          'btn-open-toast-run-watch-run-1',
+          'btn-dismiss-toast-input_pending:watch-input-newer',
+        ].includes(node.props['data-testid']),
+      )
+      .every((node) => typeof node.props.onClick === 'function'),
+    'opening and dismissing toast interactions remain wired',
+  );
+});
+
 test('project-bound settings sections remount when the selected project changes', () => {
   const environmentsSource = readFileSync(
     new URL('../src/pages/EnvironmentsPage.tsx', import.meta.url),

@@ -23,6 +23,21 @@ const INPUT_DECISION_SET = new Set(INPUT_DECISIONS);
 const POLL_INTERVAL_MS = 15_000;
 const DEFAULT_API_REQUEST_TIMEOUT_MS = 30_000;
 const REPORT_DEFAULT_MAX_CHARS = 8_000;
+const HTTP_ERROR_STATUS_MESSAGES = new Map([
+  [401, '未认证/密钥无效或已吊销'],
+  [403, '无权限'],
+  [404, '不存在或无权查看'],
+  [409, '版本冲突'],
+  [422, '参数不对'],
+  [429, '太频繁'],
+]);
+
+function getHttpErrorStatusMessage(status) {
+  return (
+    HTTP_ERROR_STATUS_MESSAGES.get(status) ??
+    (status >= 500 && status < 600 ? '服务暂不可用' : '')
+  );
+}
 
 const RETEST_OUTCOME_LABELS = {
   fixed: '已修复（没再复现）',
@@ -836,21 +851,27 @@ export function createServer({
           parsed = null;
         }
       }
+      const statusMessage = getHttpErrorStatusMessage(response.status);
       if (
         parsed &&
         typeof parsed === 'object' &&
-        (typeof parsed.code === 'string' || typeof parsed.message === 'string')
+        (typeof parsed.code === 'string' ||
+          typeof parsed.message === 'string' ||
+          statusMessage)
       ) {
-        const codePart = parsed.code ? `[${parsed.code}] ` : '';
-        const msgPart =
+        const code = typeof parsed.code === 'string' ? parsed.code : '';
+        const message =
           typeof parsed.message === 'string' ? parsed.message : '';
+        const codePart = code ? `[${code}] ` : '';
+        const messagePart =
+          message && message !== code ? message : statusMessage;
         throw new McpToolError(
-          scrub(`HTTP ${response.status} ${codePart}${msgPart}`.trim()),
+          scrub(`HTTP ${response.status} ${codePart}${messagePart}`.trim()),
         );
       }
       const fallback = rawText.trim()
         ? compactText(rawText, 500)
-        : response.statusText || 'API request failed';
+        : statusMessage || response.statusText || 'API request failed';
       throw new McpToolError(scrub(`HTTP ${response.status}: ${fallback}`));
     }
 

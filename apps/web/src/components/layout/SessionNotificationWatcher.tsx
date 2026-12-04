@@ -543,9 +543,10 @@ export const SessionNotificationWatcher: React.FC = () => {
       data-testid="session-notification-toast-container"
       style={{
         position: 'fixed',
-        top: 16,
+        bottom: 'calc(var(--space-3) + 88px)',
         right: 16,
-        zIndex: 60,
+        // Stay below the queue's z-index-10 reason bar if it needs extra height.
+        zIndex: 9,
         display: 'flex',
         flexDirection: 'column',
         gap: 'var(--space-2)',
@@ -585,97 +586,105 @@ export const SessionNotificationWatcher: React.FC = () => {
         </button>
       </div>
 
-      {toasts.map((toast) => {
-        const accent = getToneAccentColor(toast.tone);
-        return (
-          <div
-            key={toast.id}
-            data-testid={`session-toast-${toast.id}`}
-            style={{
-              pointerEvents: 'auto',
-              display: 'flex',
-              alignItems: 'flex-start',
-              gap: 'var(--space-2)',
-              padding: '10px 12px',
-              background: 'var(--color-bg-elevated)',
-              border: '1px solid var(--color-border-strong)',
-              borderLeft: `3px solid ${accent}`,
-              borderRadius: 'var(--radius-lg)',
-              boxShadow: 'var(--shadow-lg)',
-              color: 'var(--color-text-main)',
-            }}
-          >
-            <button
-              type="button"
-              data-testid={`btn-open-toast-run-${toast.runId}`}
-              onClick={() => handleOpenToastRun(toast)}
+      {toasts
+        .slice()
+        .reverse()
+        .map((toast) => {
+          const accent = getToneAccentColor(toast.tone);
+          return (
+            <div
+              key={toast.id}
+              data-testid={`session-toast-${toast.id}`}
               style={{
-                flex: 1,
-                minWidth: 0,
+                pointerEvents: 'auto',
                 display: 'flex',
                 alignItems: 'flex-start',
                 gap: 'var(--space-2)',
-                padding: 0,
-                border: 0,
-                background: 'transparent',
-                color: 'inherit',
-                textAlign: 'left',
-                cursor: 'pointer',
+                padding: '10px 12px',
+                background: 'var(--color-bg-elevated)',
+                border: '1px solid var(--color-border-strong)',
+                borderLeft: `3px solid ${accent}`,
+                borderRadius: 'var(--radius-lg)',
+                boxShadow: 'var(--shadow-lg)',
+                color: 'var(--color-text-main)',
               }}
             >
-              <span style={{ color: accent, marginTop: 2, flexShrink: 0 }}>
-                <AppIcon name={toast.icon} size={16} />
-              </span>
-              <span style={{ flex: 1, minWidth: 0 }}>
-                <span
-                  style={{
-                    display: 'block',
-                    fontSize: 'var(--text-sm)',
-                    fontWeight: 600,
-                    lineHeight: 1.4,
-                  }}
-                >
-                  {toast.title}
+              <button
+                type="button"
+                data-testid={`btn-open-toast-run-${toast.runId}`}
+                onClick={() => handleOpenToastRun(toast)}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 'var(--space-2)',
+                  padding: 0,
+                  border: 0,
+                  background: 'transparent',
+                  color: 'inherit',
+                  textAlign: 'left',
+                  cursor: 'pointer',
+                }}
+              >
+                <span style={{ color: accent, marginTop: 2, flexShrink: 0 }}>
+                  <AppIcon name={toast.icon} size={16} />
                 </span>
-                <span
-                  style={{
-                    display: 'block',
-                    marginTop: 2,
-                    fontSize: 'var(--text-xs)',
-                    color: 'var(--color-text-muted)',
-                    lineHeight: 1.5,
-                    wordBreak: 'break-word',
-                  }}
-                >
-                  {toast.body}
+                <span style={{ flex: 1, minWidth: 0 }}>
+                  <span
+                    style={{
+                      display: 'block',
+                      fontSize: 'var(--text-sm)',
+                      fontWeight: 600,
+                      lineHeight: 1.4,
+                    }}
+                  >
+                    {toast.title}
+                  </span>
+                  <span
+                    style={{
+                      display: 'block',
+                      marginTop: 2,
+                      fontSize: 'var(--text-xs)',
+                      color: 'var(--color-text-muted)',
+                      lineHeight: 1.5,
+                      wordBreak: 'break-word',
+                    }}
+                  >
+                    {toast.body}
+                  </span>
+                  <span
+                    style={{
+                      display: 'inline-block',
+                      marginTop: 4,
+                      fontSize: 'var(--text-xs)',
+                      color: 'var(--color-text-subtle)',
+                    }}
+                  >
+                    点击查看会话 →
+                  </span>
                 </span>
-                <span
-                  style={{
-                    display: 'inline-block',
-                    marginTop: 4,
-                    fontSize: 'var(--text-xs)',
-                    color: 'var(--color-text-subtle)',
-                  }}
-                >
-                  点击查看会话 →
-                </span>
-              </span>
-            </button>
+              </button>
 
-            <button
-              type="button"
-              className="lqa-icon-button"
-              aria-label="关闭提醒"
-              title="关闭提醒"
-              data-testid={`btn-dismiss-toast-${toast.id}`}
-              onClick={() => dismissToast(toast.id)}
-              style={{ width: 24, height: 24, marginTop: -2, marginRight: -4 }}
-            >
-              ×
-            </button>
-          </div>
-        );
-      })}
+              <button
+                type="button"
+                className="lqa-icon-button"
+                aria-label="关闭提醒"
+                title="关闭提醒"
+                data-testid={`btn-dismiss-toast-${toast.id}`}
+                onClick={() => dismissToast(toast.id)}
+                style={{
+                  width: 24,
+                  height: 24,
+                  marginTop: -2,
+                  marginRight: -4,
+                }}
+              >
+                ×
+              </button>
+            </div>
+          );
+        })}
     </aside>
   );
 };

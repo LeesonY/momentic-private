@@ -1349,6 +1349,56 @@ test('HTTP errors preserve backend code and message as isError=true and never ex
   assert.ok(errText.includes('[REDACTED]'));
 });
 
+test('HTTP errors use Chinese status hints only when backend messages are empty or duplicate the code', async () => {
+  const getErrorText = async (status, payload) => {
+    const server = createServer({
+      env: baseEnv(),
+      fetch: async () => jsonResponse(status, payload),
+    });
+    const response = await server.handle({
+      jsonrpc: '2.0',
+      id: `http-${status}`,
+      method: 'tools/call',
+      params: { name: 'cancel_session', arguments: { runId: RUN_ID } },
+    });
+    assert.equal(response.result.isError, true);
+    return response.result.content[0].text;
+  };
+
+  const mappedStatuses = [
+    [401, 'UNAUTHENTICATED', '未认证/密钥无效或已吊销'],
+    [403, 'FORBIDDEN', '无权限'],
+    [404, 'NOT_FOUND', '不存在或无权查看'],
+    [409, 'VERSION_CONFLICT', '版本冲突'],
+    [422, 'VALIDATION_ERROR', '参数不对'],
+    [429, 'TOO_MANY_REQUESTS', '太频繁'],
+    [500, 'INTERNAL_ERROR', '服务暂不可用'],
+    [599, 'INTERNAL_ERROR', '服务暂不可用'],
+  ];
+  for (const [status, code, explanation] of mappedStatuses) {
+    const text = await getErrorText(status, { code, message: code });
+    assert.equal(text, `HTTP ${status} [${code}] ${explanation}`);
+  }
+
+  assert.equal(
+    await getErrorText(404, { code: 'NOT_FOUND', message: '' }),
+    'HTTP 404 [NOT_FOUND] 不存在或无权查看',
+  );
+  assert.equal(
+    await getErrorText(404, { code: 'NOT_FOUND' }),
+    'HTTP 404 [NOT_FOUND] 不存在或无权查看',
+  );
+  assert.equal(await getErrorText(404, {}), 'HTTP 404 不存在或无权查看');
+  assert.equal(await getErrorText(500), 'HTTP 500: 服务暂不可用');
+  assert.equal(
+    await getErrorText(403, {
+      code: 'FORBIDDEN',
+      message: '项目策略禁止此操作',
+    }),
+    'HTTP 403 [FORBIDDEN] 项目策略禁止此操作',
+  );
+});
+
 test('LOCALQA_ALLOW_PRIVATE_HTTP=1 allows RFC1918 HTTP only when enabled and rejects public HTTP', async () => {
   assert.equal(isPrivateIpv4('10.0.0.1'), true);
   assert.equal(isPrivateIpv4('172.16.0.1'), true);
