@@ -658,9 +658,11 @@ export class LeaseRepository {
       );
       // Reproductions get a new fenced task/context, not an unbounded requeue
       // of this task. The coordinator owns the per-finding retry/budget limit.
+      // A recover task only records a verdict and has no browser: outside a
+      // stop window it is safe to hand to another worker. Inside one it is
+      // not requeued, so the 45 s window stays bounded.
       const canRetry =
         !isAuthTask &&
-        !isLocalRecovery(job) &&
         job.role !== 'reproducer' &&
         !acted &&
         run.termination_reason !== 'budget_limit' &&

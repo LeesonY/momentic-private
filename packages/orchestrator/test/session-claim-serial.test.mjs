@@ -467,10 +467,12 @@ test('claim rechecks the wall-clock recovery deadline under the run lock', async
   assert.equal(leasesWritten(), 0);
 });
 
-test('lease expiry checks the locked run before cleanup and never requeues recovery', async () => {
-  for (const [stage, stopReason] of [
-    ['recover', null],
-    ['execute', 'model_failure'],
+test('lease expiry checks the locked run before cleanup and requeues recovery only outside a stop window', async () => {
+  for (const [stage, stopReason, expected] of [
+    // A recover task has no browser: another worker may finish it.
+    ['recover', null, 'queued'],
+    ['recover', 'input_timeout', 'interrupted'],
+    ['execute', 'model_failure', 'interrupted'],
   ]) {
     const { fixture, scope, task } = claimFixture({ stage });
     const writes = [];
@@ -516,10 +518,10 @@ test('lease expiry checks the locked run before cleanup and never requeues recov
     assert.equal(task.status, 'running');
     lockAvailable = true;
     assert.deepEqual(await leases.recoverExpired(scope), {
-      requeued: 0,
-      interrupted: 1,
+      requeued: expected === 'queued' ? 1 : 0,
+      interrupted: expected === 'queued' ? 0 : 1,
     });
-    assert.equal(task.status, 'interrupted');
+    assert.equal(task.status, expected);
     assert.ok(writes.some((sql) => sql.includes('UPDATE input_requests')));
   }
 });
