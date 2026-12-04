@@ -500,6 +500,9 @@ export class BrowserSessionImpl implements BrowserSession {
   public async close(): Promise<void> {
     if (this.isClosed) return;
     this.isClosed = true;
+    // Revoke any in-flight dialog grant without removing the context's
+    // default responder while recording and trace are still flushing.
+    this.abortController.abort('Browser session is closing');
     await this.flushRecording();
     this.stopRrwebRecording();
 

@@ -12,6 +12,7 @@
  * session, so no credential can enter the result.
  */
 import type { BrowserSnapshot } from '@localqa/contracts';
+import { DIALOG_REPLY_UNCONFIRMED_REASON } from '@localqa/browser';
 
 export interface TextChangeSummary {
   /** Text that is visible only after the action, e.g. "请输入账号（账号框）". */
@@ -152,6 +153,15 @@ export interface DialogNote {
   reason: string;
 }
 
+/** Both model views use unknown, not the snapshot contract's dismissed fallback. */
+export function dialogOutcome(
+  dialog: DialogNote,
+): DialogNote['outcome'] | 'unknown' {
+  return dialog.reason === DIALOG_REPLY_UNCONFIRMED_REASON
+    ? 'unknown'
+    : dialog.outcome;
+}
+
 const DIALOG_LABEL: Record<DialogNote['type'], string> = {
   alert: '提示框',
   confirm: '确认框',
@@ -159,22 +169,24 @@ const DIALOG_LABEL: Record<DialogNote['type'], string> = {
   beforeunload: '离开页面确认',
 };
 
+const REPLY_LABEL = {
+  accepted: '已确定',
+  dismissed: '已取消',
+  unknown: '答复未确认',
+} as const;
+
 /** One trail line: 「弹出确认框「确定删除？」→ 已取消（…）」 */
 export function dialogLine(
   dialogs: readonly DialogNote[] | undefined,
+  shorten?: (text: string, field: 'message' | 'reason') => string,
 ): string | null {
   if (!dialogs?.length) return null;
   return dialogs
     .map((dialog) => {
       const message = clip(dialog.message, 120);
-      // The recorder uses dismissed as the contract fallback on driver failure.
-      const reply =
-        dialog.reason === '答复失败（页面可能已关闭）'
-          ? '答复未确认'
-          : dialog.outcome === 'accepted'
-            ? '已确定'
-            : '已取消';
-      return `弹出${DIALOG_LABEL[dialog.type]}「${message}」→ ${reply}（${dialog.reason}）`;
+      const shownMessage = shorten ? shorten(message, 'message') : message;
+      const reason = shorten ? shorten(dialog.reason, 'reason') : dialog.reason;
+      return `弹出${DIALOG_LABEL[dialog.type]}「${shownMessage}」→ ${REPLY_LABEL[dialogOutcome(dialog)]}（${reason}）`;
     })
     .join('；');
 }

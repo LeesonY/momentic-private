@@ -10,8 +10,16 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { parseContract } from '@localqa/contracts';
-import { Worker } from '../dist/index.js';
+import { parseContract, validateContract } from '@localqa/contracts';
+import { DIALOG_REPLY_UNCONFIRMED_REASON } from '@localqa/browser';
+import {
+  createGateway,
+  createOpenAIAdapter,
+  redactMessages,
+} from '@localqa/model-gateway';
+import { roleToolSchemas } from '@localqa/orchestrator';
+import { compactObservation, reportPrompt, Worker } from '../dist/index.js';
+import { dialogLine } from '../dist/observation-text-diff.js';
 
 const pageId = '22222222-2222-4222-8222-222222222222';
 let seed = 0;
@@ -117,6 +125,61 @@ function clickOn(before) {
 
 const success = (data) => ({ status: 'succeeded', reasonCode: null, data });
 
+function modelRequest(payload) {
+  return {
+    ...payload,
+    taskId: randomUUID(),
+    profileId: randomUUID(),
+    contextVersion: 1,
+  };
+}
+
+function reportInput(result) {
+  return JSON.parse(
+    result.modelPayloads.at(-1).messages.at(-1).content[0].text,
+  );
+}
+
+function reportWorker(model) {
+  return new Worker({
+    runtime: {
+      model: (_proof, role, payload) =>
+        model(parseContract('ModelRequest', modelRequest(payload)), role),
+    },
+    browser: {},
+    scratch: '.',
+  });
+}
+
+function findingWithSteps(reproSteps) {
+  return parseContract('Finding', {
+    id: randomUUID(),
+    runId: definition.runId,
+    caseIds: [definition.id],
+    kind: 'functional',
+    status: 'suspected',
+    title: '需要独立复现',
+    severity: 'medium',
+    expected: '有反馈',
+    actual: '看到异常反馈',
+    expectedSource: 'inferred',
+    reproSteps,
+    evidenceRefs: [],
+    reproductionRef: null,
+    triageDisposition: 'open',
+    version: 1,
+  });
+}
+
+const sampleReport = {
+  status: 'blocked',
+  summary: '仅做输入验证',
+  verified: [],
+  gaps: [],
+  criteria: [],
+  bug: null,
+};
+
 function captureResult(ids, scratch) {
   const path = join(scratch, ids.task, 'case.png');
   writeFileSync(path, Buffer.from([137, 80, 78, 71]));
@@ -189,7 +252,8 @@ async function runExecutor({ proposedCalls, executeTool }) {
     async model(_proof, _role, payload) {
       modelPayloads.push(payload);
       const schema = payload.outputSchema ?? {};
-      if (Array.isArray(schema.required) && schema.required.includes('bug'))
+      if (Array.isArray(schema.required) && schema.required.includes('bug')) {
+        parseContract('ModelRequest', modelRequest(payload));
         return {
           requestResult: 'ok',
           data: {
@@ -207,6 +271,7 @@ async function runExecutor({ proposedCalls, executeTool }) {
             bug: null,
           },
         };
+      }
       round += 1;
       if (round === 1)
         return {
@@ -339,6 +404,137 @@ const lateConfirm = {
   reason: '这一步没有要求确认，默认点了取消',
 };
 
+async function withEntryDialog(proposedCalls, entry, observe) {
+  return runExecutor({
+    proposedCalls,
+    executeTool(call) {
+      if (call.name === 'navigate') return success(entry);
+      if (call.name === 'observe') return success(observe());
+      assert.fail(`unexpected tool: ${call.name}`);
+    },
+  });
+}
+
+test('an entry dialog stays on the navigate ledger step when capture is the only model tool', async () => {
+  const dialog = { ...actionAlert, message: '入口启动提示' };
+  const entry = snapshot([account], [dialog]);
+  const result = await withEntryDialog(
+    [{ name: 'capture', args: { pageId, reason: '保存截图' } }],
+    entry,
+    () => snapshot([account]),
+  );
+  assert.deepEqual(result.toolCalls, [
+    'navigate',
+    'capture',
+    'capture',
+    'observe',
+  ]);
+  const [opening] = result.modelPayloads[0].messages.filter(
+    ({ role }) => role === 'user',
+  );
+  assert.deepEqual(JSON.parse(opening.content[0].text).observation.dialogs, [
+    dialog,
+  ]);
+  const afterCapture = result.modelPayloads[1].messages.find(
+    ({ role }) => role === 'tool',
+  );
+  assert.equal(
+    JSON.parse(afterCapture.content[1].text).observation.dialogs,
+    undefined,
+  );
+  assert.deepEqual(reportInput(result).actions, [
+    {
+      action: 'navigate',
+      phase: 'initial_observation',
+      executed: true,
+      seq: 1,
+      dialogs: '弹出提示框「入口启动提示」→ 已确定（提示框只有「确定」）',
+    },
+    { action: 'capture', executed: true, seq: 2 },
+  ]);
+});
+
+test('waiting for a readable page preserves the entry dialog and records its own new batch', async () => {
+  const entry = {
+    ...snapshot([], [{ ...actionAlert, message: '入口尚未就绪' }]),
+    nodes: [],
+  };
+  const refreshed = snapshot(
+    [account],
+    [{ ...actionAlert, message: '正文已就绪' }],
+  );
+  const observations = [refreshed, snapshot([account])];
+  const result = await withEntryDialog([], entry, () => observations.shift());
+  assert.deepEqual(result.toolCalls, [
+    'navigate',
+    'observe',
+    'capture',
+    'observe',
+  ]);
+  const actions = reportInput(result).actions;
+  assert.equal(actions.length, 2);
+  assert.deepEqual(
+    actions.map(({ phase, action, seq }) => [phase, action, seq]),
+    [
+      ['initial_observation', 'navigate', 1],
+      ['initial_observation', 'observe', 2],
+    ],
+  );
+  assert.match(actions[0].dialogs, /入口尚未就绪/);
+  assert.match(actions[1].dialogs, /正文已就绪/);
+});
+
+test('a stale target refresh keeps its own dialog evidence and projects an uncertain reply to both models', async () => {
+  const entry = snapshot([account]);
+  const uncertain = {
+    ...lateConfirm,
+    reason: DIALOG_REPLY_UNCONFIRMED_REASON,
+  };
+  const recovered = snapshot([account], [uncertain]);
+  const observations = [recovered, snapshot([account])];
+  const result = await runExecutor({
+    proposedCalls: [clickOn(entry)],
+    executeTool(call) {
+      if (call.name === 'navigate') return success(entry);
+      if (call.name === 'click')
+        return { status: 'failed', reasonCode: 'VERSION_CONFLICT', data: null };
+      if (call.name === 'observe') return success(observations.shift());
+      assert.fail(`unexpected tool: ${call.name}`);
+    },
+  });
+  assert.deepEqual(result.toolCalls, [
+    'navigate',
+    'click',
+    'observe',
+    'capture',
+    'observe',
+  ]);
+  const toolMessage = result.modelPayloads[1].messages.find(
+    ({ role }) => role === 'tool',
+  );
+  assert.deepEqual(
+    JSON.parse(toolMessage.content.at(-1).text).observation.dialogs,
+    [{ ...uncertain, outcome: 'unknown' }],
+  );
+  const [failed, observed] = reportInput(result).actions;
+  assert.equal(failed.executed, false);
+  assert.equal(failed.seq, 2);
+  assert.equal(failed.dialogs, undefined);
+  assert.deepEqual(observed, {
+    action: 'observe',
+    phase: 'recovery_observation',
+    executed: true,
+    seq: 3,
+    dialogs: `弹出确认框「晚到的确认提示」→ 答复未确认（${DIALOG_REPLY_UNCONFIRMED_REASON}）`,
+  });
+  assert.deepEqual(
+    result.records.find(
+      ({ snapshot }) => snapshot?.snapshotId === recovered.snapshotId,
+    ).snapshot.dialogs,
+    [uncertain],
+  );
+});
+
 test('capture cannot replay a dialog; the final observe reports new dialogs as its own step', async () => {
   const before = snapshot([account]);
   const after = snapshot([account], [actionAlert]);
@@ -418,3 +614,390 @@ test('a failed final observe falls back without adding the preceding dialog twic
   assert.equal(result.records.at(-1).reasonCode, 'ACTION_TIMEOUT');
   assert.equal(result.finishes[0].agentReport.status, 'passed');
 });
+
+for (const [length, status, completeResult] of [
+  [59_999, 'passed', 'passed'],
+  [60_000, 'issue_found', 'passed'],
+  [60_001, 'issue_found', 'failed'],
+]) {
+  test(`report of ${length} characters fits the contract and preserves only supported criterion results (${status}, complete=${completeResult})`, async () => {
+    const noisy = '文字"\\\u0001'; // Requires escaping at both JSON levels.
+    const final = snapshot([
+      account,
+      ...Array.from({ length: 70 }, (_, index) =>
+        node(`field_${index}`, { name: `输入 ${index} ${noisy.repeat(6)}` }),
+      ),
+      node('last_notice', { role: 'alert', name: '最终页面关键提示' }),
+    ]);
+    const outline = Array.from(
+      { length: 30 },
+      () => `打开页面 ${noisy.repeat(4)}`,
+    );
+    const criteria = Array.from({ length: 20 }, (_, index) => ({
+      ...definition.criteria[0],
+      id: `criterion_${index}`,
+      description: '预期表现：',
+    }));
+    // Keep a qualifying clause which the short per-field fallback would lose.
+    criteria[0].description = `${'需核对业务表单。'.repeat(40)}提示只能出现一次。`;
+    const finding = findingWithSteps(outline);
+    const actions = Array.from({ length: 29 }, (_, index) => ({
+      action: 'click',
+      executed: true,
+      target: `按钮 ${index}`,
+      seq: index * 2 + 10,
+    }));
+    actions.push({
+      action: 'observe',
+      phase: 'final_observation',
+      executed: true,
+      seq: 99,
+      dialogs: [{ ...actionAlert, message: '结案弹窗证据' }],
+    });
+    const assignedCase = {
+      title: definition.title,
+      summary: definition.summary,
+      preconditions: definition.preconditions,
+      outline,
+      criteria: criteria.map(({ id, description }) => ({ id, description })),
+    };
+    const { title, expected, actual, reproSteps } = finding;
+    const raw = {
+      assignedCase,
+      suspectedBug: { title, expected, actual, reproSteps },
+      actions: actions.map(({ dialogs, ...entry }) => ({
+        ...entry,
+        ...(dialogs ? { dialogs: dialogLine(dialogs) } : {}),
+      })),
+      finalObservation: compactObservation(final),
+    };
+    let remaining = length - JSON.stringify(raw).length;
+    assert.ok(remaining > 0);
+    // Pad with BMP characters so AJV and JS agree on the exact boundary.
+    for (const criterion of assignedCase.criteria.slice(1)) {
+      const size = Math.min(remaining, 2_000 - criterion.description.length);
+      criterion.description += '界'.repeat(size);
+      remaining -= size;
+    }
+    for (let index = 0; remaining > 0 && index < outline.length; index++) {
+      // outline is also reproSteps in this fixture, billed once per property.
+      const size = Math.min(
+        Math.floor(remaining / 2),
+        1_500 - outline[index].length,
+      );
+      outline[index] += '界'.repeat(size);
+      remaining -= 2 * size;
+    }
+    assignedCase.summary += '界'.repeat(remaining);
+    const untrimmed = JSON.stringify(raw);
+    assert.equal(untrimmed.length, length);
+    const frozen = parseContract('CaseDefinition', {
+      ...definition,
+      summary: assignedCase.summary,
+      outline,
+      criteria: criteria.map((criterion, index) => ({
+        ...criterion,
+        description: assignedCase.criteria[index].description,
+      })),
+    });
+    const modelCalls = [];
+    const bug = {
+      title: '合成报告',
+      expected: '预期表单反馈',
+      actual: '观测到反馈差异',
+    };
+    let truncatedId;
+    const worker = reportWorker((request, role) => {
+      assert.equal(role, 'reproducer');
+      modelCalls.push(request);
+      const {
+        assignedCase: { criteria },
+      } = JSON.parse(request.messages[1].content[0].text);
+      const truncated = criteria.find((item) => item.descriptionTruncated);
+      assert.ok(truncated);
+      truncatedId = truncated.id;
+      return {
+        requestResult: 'ok',
+        data: {
+          ...sampleReport,
+          status,
+          bug: status === 'issue_found' ? bug : null,
+          criteria: [
+            {
+              criterionId: criteria[0].id,
+              result: completeResult,
+              reason: '有完整标准',
+            },
+            {
+              criterionId: truncated.id,
+              result: status === 'issue_found' ? 'failed' : 'passed',
+              reason: '标准不完整',
+            },
+            // These two failed entries do not correspond to any additional
+            // result sent to the coordinator (unknown ID and later duplicate).
+            {
+              criterionId: 'other_criterion',
+              result: 'failed',
+              reason: '未冻结',
+            },
+            {
+              criterionId: criteria[0].id,
+              result: 'failed',
+              reason: '第二次出现',
+            },
+          ],
+        },
+      };
+    });
+    const result = await worker.agentReport(
+      {},
+      'reproducer',
+      { definition: frozen, finding },
+      final,
+      actions,
+      new AbortController().signal,
+    );
+    assert.deepEqual(
+      result.criteria
+        .slice(0, 2)
+        .map(({ criterionId, result }) => [criterionId, result]),
+      [
+        [criteria[0].id, completeResult],
+        [truncatedId, 'unknown'],
+      ],
+    );
+    assert.deepEqual(result.bug, completeResult === 'failed' ? bug : null);
+    assert.match(result.gaps[0], /结案输入缩短了原验收标准/);
+    assert.equal(modelCalls.length, 1);
+    const [request] = modelCalls;
+    const withoutCompaction = {
+      ...request,
+      messages: [
+        request.messages[0],
+        { role: 'user', content: [{ type: 'text', text: untrimmed }] },
+      ],
+    };
+    assert.equal(
+      validateContract('ModelRequest', withoutCompaction).success,
+      length <= 60_000,
+    );
+    assert.equal(
+      request.messages.length,
+      2,
+      'keep the report as one JSON user part',
+    );
+    assert.ok(JSON.stringify(request.messages).length <= 40_000);
+    const packed = JSON.parse(request.messages[1].content[0].text);
+    assert.equal(packed.inputTruncated, true);
+    assert.deepEqual(
+      packed.actions.map(({ action, seq }) => ({ action, seq })),
+      actions.map(({ action, seq }) => ({ action, seq })),
+    );
+    assert.deepEqual(packed.actions.at(-1), raw.actions.at(-1));
+    assert.deepEqual(packed.assignedCase.criteria[0], assignedCase.criteria[0]);
+    assert.deepEqual(
+      packed.assignedCase.criteria.map(({ id }) => id),
+      criteria.map(({ id }) => id),
+    );
+    assert.equal(
+      packed.suspectedBug.reproSteps.length,
+      finding.reproSteps.length,
+    );
+    assert.ok(
+      packed.finalObservation.nodes.some(
+        ({ name }) => name === '最终页面关键提示',
+      ) || packed.finalObservation.truncated,
+    );
+    assert.equal(
+      frozen.criteria[1].description.length,
+      2_000,
+      'do not edit the frozen input',
+    );
+  });
+}
+
+test('a full final dialog batch keeps the last event and reply statuses when abbreviated', async () => {
+  const long = (size) => '甲'.repeat(size);
+  const outline = Array.from({ length: 30 }, () => long(1_500));
+  const frozen = parseContract('CaseDefinition', {
+    ...definition,
+    outline,
+    preconditions: Array.from({ length: 20 }, () => long(1_000)),
+    criteria: Array.from({ length: 20 }, (_, index) => ({
+      ...definition.criteria[0],
+      id: `criterion_${index}`,
+      description: long(2_000),
+    })),
+  });
+  const dialogs = Array.from({ length: 9 }, (_, index) => ({
+    type: 'confirm',
+    message: `提示${index}${'\u0001'.repeat(350)}`,
+    outcome: 'dismissed',
+    reason:
+      index === 0 ? DIALOG_REPLY_UNCONFIRMED_REASON : '\u0001'.repeat(200),
+  }));
+  dialogs.push({ ...actionAlert, message: '这批最后一条关键提示' });
+  const final = snapshot([account], dialogs);
+  const actions = Array.from({ length: 29 }, (_, index) => ({
+    action: 'click',
+    seq: index + 2,
+    target: long(120),
+    executed: false,
+    reasonCode: 'X'.repeat(80),
+  }));
+  actions.push({
+    action: 'observe',
+    phase: 'final_observation',
+    seq: 32,
+    executed: true,
+    dialogs: final.dialogs,
+  });
+  let packed;
+  const worker = reportWorker((request) => {
+    packed = JSON.parse(request.messages[1].content[0].text);
+    return { requestResult: 'ok', data: sampleReport };
+  });
+  await worker.agentReport(
+    {},
+    'reproducer',
+    { definition: frozen, finding: findingWithSteps(outline) },
+    final,
+    actions,
+    new AbortController().signal,
+  );
+  assert.equal(packed.inputTruncated, true);
+  const summary = packed.actions.at(-1).dialogs;
+  assert.ok(
+    summary.length < dialogLine(final.dialogs).length,
+    'the abbreviated batch is used',
+  );
+  assert.equal(summary.split('；').length, 10);
+  assert.match(summary, /答复未确认/);
+  assert.equal(summary.match(/→ 已取消/g).length, 8);
+  assert.match(summary, /这批最后一条关键提示」→ 已确定/);
+});
+
+for (const contextWindowTokens of [undefined, 16_000]) {
+  test(`redaction growth still leaves report evidence on the gateway wire (${contextWindowTokens ?? 'default'} window)`, async () => {
+    const final = snapshot(
+      Array.from({ length: 100 }, (_, index) =>
+        node(`long_${index}`, {
+          role: 'paragraph',
+          name: `字段 ${index} ${'pin=0;'.repeat(12)}`,
+          text: `合成占位 ${'pin=0;'.repeat(24)}`,
+        }),
+      ),
+    );
+    const trail = [
+      {
+        action: 'observe',
+        phase: 'final_observation',
+        executed: true,
+        seq: 31,
+        dialogs: [{ ...actionAlert, message: '保留最终提示' }],
+      },
+    ];
+    const untrimmed = [
+      {
+        role: 'system',
+        content: [{ type: 'text', text: reportPrompt(false) }],
+      },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              assignedCase: definition,
+              actions: trail,
+              finalObservation: compactObservation(final),
+            }),
+          },
+        ],
+      },
+    ];
+    assert.ok(JSON.stringify(untrimmed).length <= 40_000);
+    assert.ok(
+      JSON.stringify(redactMessages(untrimmed, []).messages).length > 48_000,
+    );
+
+    const profileId = randomUUID();
+    const wire = [];
+    const gateway = createGateway({
+      profiles: [
+        {
+          id: profileId,
+          version: 1,
+          name: 'report fixture',
+          endpoint: 'https://report.fixture.test/v1',
+          configuredModelId: 'fixture-model',
+          kind: 'openai_compatible',
+          dataBoundary: 'external',
+          responseFormat: 'json_object',
+          capabilities: {
+            structuredOutput: true,
+            nativeTools: true,
+            imageInput: false,
+          },
+          status: 'ready',
+          encryptedApiKey: 'fixture',
+          approvedFallbackIds: [],
+          ...(contextWindowTokens ? { contextWindowTokens } : {}),
+          maxOutputTokens: 4_000,
+        },
+      ],
+      decryptKey: () => 'fixture-only-model-key',
+      adapter: createOpenAIAdapter(async (_url, init) => {
+        wire.push(JSON.parse(init.body));
+        return new Response(
+          JSON.stringify({
+            model: 'fixture-model',
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: JSON.stringify(sampleReport),
+                },
+              },
+            ],
+            usage: { prompt_tokens: 10, completion_tokens: 10 },
+          }),
+          { headers: { 'content-type': 'application/json' } },
+        );
+      }),
+    });
+    const worker = reportWorker((request, role) =>
+      gateway.generateDecision({
+        ...request,
+        profileId,
+        role,
+        promptVersion: 'report-test',
+        timeoutMs: 5_000,
+        maxOutputTokens: 4_000,
+        approvedImageIds: [],
+        knownEvidenceIds: [],
+        toolSchemas: roleToolSchemas(role),
+      }),
+    );
+    const report = await worker.agentReport(
+      {},
+      'executor',
+      { definition },
+      final,
+      trail,
+      new AbortController().signal,
+    );
+    assert.equal(report?.status, 'blocked');
+    assert.equal(wire.length, 1);
+    const payload = wire[0].messages
+      .flatMap((message) => message.content)
+      .map((part) => part.text)
+      .find((text) => text?.includes('"finalObservation"'));
+    assert.ok(payload, 'the gateway keeps the evidence-bearing user message');
+    const observed = JSON.parse(payload);
+    assert.equal(observed.inputTruncated, true);
+    assert.match(observed.actions.at(-1).dialogs, /保留最终提示/);
+    assert.ok(observed.finalObservation.truncated);
+    assert.doesNotMatch(payload, /pin=0;/);
+  });
+}

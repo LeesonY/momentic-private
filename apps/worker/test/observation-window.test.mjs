@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { observeWindow } from '../dist/observation-window.js';
 import { actionObservation, compactObservation } from '../dist/index.js';
+import { DIALOG_REPLY_UNCONFIRMED_REASON } from '@localqa/browser';
 
 const node = (nodeId, role, name, extra = {}) => ({
   nodeId,
@@ -133,7 +134,7 @@ test("a long form's labels cannot spend the promotion budget", () => {
   assert.ok(ids.includes('field_230'));
 });
 
-test('actionObservation carries non-empty dialogs verbatim and omits absent or empty dialogs', () => {
+test('actionObservation preserves confirmed replies and marks unconfirmed replies as unknown', () => {
   const baseSnapshot = {
     snapshotId: '11111111-1111-4111-8111-111111111111',
     pageId: '22222222-2222-4222-8222-222222222222',
@@ -169,11 +170,26 @@ test('actionObservation carries non-empty dialogs verbatim and omits absent or e
       outcome: 'accepted',
       reason: '提示框只有「确定」',
     },
+    {
+      type: 'prompt',
+      message: '这次未收到驱动确认',
+      outcome: 'dismissed',
+      reason: DIALOG_REPLY_UNCONFIRMED_REASON,
+    },
   ];
   const withDialogs = actionObservation({
     ...baseSnapshot,
     dialogs,
   });
   assert.equal('dialogs' in withDialogs, true);
-  assert.deepEqual(withDialogs.dialogs, dialogs);
+  assert.deepEqual(withDialogs.dialogs, [
+    dialogs[0],
+    dialogs[1],
+    { ...dialogs[2], outcome: 'unknown' },
+  ]);
+  assert.equal(
+    dialogs[2].outcome,
+    'dismissed',
+    'the stored snapshot stays contract-shaped',
+  );
 });

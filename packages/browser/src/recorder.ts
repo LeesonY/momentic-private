@@ -48,11 +48,17 @@ export interface DialogRecord {
   reason: string;
 }
 
+export const DIALOG_REPLY_UNCONFIRMED_REASON = '答复失败（页面可能已关闭）';
+
 const MAX_DIALOG_RECORDS = 10;
 
 export class SessionRecorder {
   private readonly dialogAnswers = new WeakMap<Page, DialogWindow>();
   private readonly dialogRecords = new WeakMap<Page, DialogRecord[]>();
+  private readonly closedDialogs = new WeakSet<Dialog>();
+  private readonly onDialogClosed = (dialog: Dialog): void => {
+    this.closedDialogs.add(dialog);
+  };
   private dialogContext: BrowserContext | null = null;
   private readonly maxConsoleSummary: number;
   private readonly maxNetworkSummary: number;
@@ -260,7 +266,7 @@ export class SessionRecorder {
     return revoke;
   }
 
-  /** Dialog replies completed on this page since the last call. */
+  /** Settled dialog reply attempts on this page since the last call. */
   public takeDialogs(page: Page): DialogRecord[] {
     const records = this.dialogRecords.get(page) ?? [];
     this.dialogRecords.delete(page);
@@ -279,16 +285,22 @@ export class SessionRecorder {
     // Playwright emits on the context first and again on the page, if known.
     // With a listener present Playwright leaves every reply to us.
     const onDialog = (dialog: Dialog) => {
-      void this.answerDialog(dialog.page(), dialog);
+      void this.answerDialog(dialog.page(), dialog, context);
     };
+    context.on('dialogclosed', this.onDialogClosed);
     context.on('dialog', onDialog);
     context.once('close', () => {
       context.off('dialog', onDialog);
+      context.off('dialogclosed', this.onDialogClosed);
       this.dialogContext = null;
     });
   }
 
-  private async answerDialog(page: Page | null, dialog: Dialog): Promise<void> {
+  private async answerDialog(
+    page: Page | null,
+    dialog: Dialog,
+    context: BrowserContext,
+  ): Promise<void> {
     const type = dialog.type() as DialogRecord['type'];
     const scope = page ? this.dialogAnswers.get(page) : undefined;
     const answer = scope?.answer;
@@ -329,25 +341,37 @@ export class SessionRecorder {
         // An unreadable message must not interfere with answering the dialog.
       }
     }
-    let outcome: DialogRecord['outcome'] = 'dismissed';
+    const targetClosed = () => context.isClosed() || page?.isClosed() === true;
+    let confirmed = false;
     try {
+      const closedBeforeReply = targetClosed();
       if (accept) {
         const promptText =
           type === 'prompt' && answer?.kind === 'accept'
             ? (answer.promptText ?? dialog.defaultValue())
             : undefined;
         await dialog.accept(promptText);
-        outcome = 'accepted';
       } else {
         await dialog.dismiss();
       }
+      // Playwright 1.63 dismiss() swallows TargetClosedError. A normal
+      // dismiss emits dialogclosed for this Dialog before its RPC returns.
+      confirmed =
+        !closedBeforeReply &&
+        !targetClosed() &&
+        (accept || this.closedDialogs.has(dialog));
     } catch {
-      reason = '答复失败（页面可能已关闭）';
+      // Leave the reply unconfirmed; do not record raw driver errors.
     }
     // A dialog without a page has no safe snapshot to attribute it to.
     if (!page) return;
     const records = this.dialogRecords.get(page) ?? [];
-    records.push({ type, message: message.slice(0, 500), outcome, reason });
+    records.push({
+      type,
+      message: message.slice(0, 500),
+      outcome: confirmed && accept ? 'accepted' : 'dismissed',
+      reason: confirmed ? reason : DIALOG_REPLY_UNCONFIRMED_REASON,
+    });
     this.dialogRecords.set(page, records.slice(-MAX_DIALOG_RECORDS));
   }
 
@@ -358,8 +382,10 @@ export class SessionRecorder {
   /** Attaches telemetry, with page-level dialog handling for standalone use. */
   public attachToPage(page: Page): void {
     if (!this.dialogContext) {
+      page.on('dialogclosed', this.onDialogClosed);
       page.on('dialog', (dialog) => {
-        if (!this.dialogContext) void this.answerDialog(page, dialog);
+        if (!this.dialogContext)
+          void this.answerDialog(page, dialog, page.context());
       });
     }
     page.on('console', (msg) => {

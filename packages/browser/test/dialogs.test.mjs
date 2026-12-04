@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import {
   BrowserManager,
   BrowserSessionImpl,
+  DIALOG_REPLY_UNCONFIRMED_REASON,
   PolicyInterceptor,
   SessionRecorder,
   ToolExecutor,
@@ -16,22 +17,35 @@ function identity() {
   return { projectId: randomUUID(), runId: randomUUID(), taskId: randomUUID() };
 }
 
-function fakePage() {
+function fakePage(context = fakeContext()) {
   let url = 'https://fixture.test/approved';
-  return Object.assign(new EventEmitter(), {
+  let closed = false;
+  const page = Object.assign(new EventEmitter(), {
     url: () => url,
     title: async () => '测试页面',
     viewportSize: () => null,
     frames: () => [],
+    context: () => context,
+    isClosed: () => closed,
+    close: async () => {
+      closed = true;
+      page.emit('close');
+    },
     setUrl(nextUrl) {
       url = nextUrl;
     },
   });
+  return page;
 }
 
 function fakeContext() {
   const context = new EventEmitter();
-  context.close = async () => context.emit('close');
+  let closed = false;
+  context.isClosed = () => closed;
+  context.close = async () => {
+    closed = true;
+    context.emit('close');
+  };
   return context;
 }
 
@@ -41,11 +55,15 @@ function managerWithContext(context) {
   return manager;
 }
 
-// Playwright emits the same dialog at context scope, then at page scope if it
-// could identify a page. Neither event should cause a second reply.
-function emitContextDialog(context, page, dialog) {
+// Playwright emits the same event at context scope, then at page scope if it
+// could identify a page, and emits dialogclosed before a successful reply returns.
+function emitDialog(page, dialog, context) {
   dialog.page = () => page;
-  context.emit('dialog', dialog);
+  dialog.onClosed = () => {
+    context?.emit('dialogclosed', dialog);
+    page?.emit('dialogclosed', dialog);
+  };
+  context?.emit('dialog', dialog);
   page?.emit('dialog', dialog);
 }
 
@@ -59,10 +77,12 @@ function fakeDialog(type, message, defaultValue = '') {
     accept: async (text) => {
       dialog.replyCount++;
       dialog.answered = { accept: true, text };
+      dialog.onClosed?.();
     },
     dismiss: async () => {
       dialog.replyCount++;
       dialog.answered = { accept: false };
+      dialog.onClosed?.();
     },
   };
   return dialog;
@@ -80,7 +100,7 @@ function recorderWithPage() {
 test('an alert is acknowledged and its text recorded', async () => {
   const { recorder, page } = recorderWithPage();
   const dialog = fakeDialog('alert', '保存成功：A1');
-  page.emit('dialog', dialog);
+  emitDialog(page, dialog);
   await settle();
   assert.deepEqual(dialog.answered, { accept: true, text: undefined });
   assert.deepEqual(recorder.takeDialogs(page), [
@@ -97,7 +117,7 @@ test('an alert is acknowledged and its text recorded', async () => {
 test('a confirm nobody asked to accept is dismissed', async () => {
   const { recorder, page } = recorderWithPage();
   const dialog = fakeDialog('confirm', '确定删除记录 R-001 吗？');
-  page.emit('dialog', dialog);
+  emitDialog(page, dialog);
   await settle();
   assert.deepEqual(dialog.answered, { accept: false });
   const [record] = recorder.takeDialogs(page);
@@ -123,9 +143,9 @@ test('only the first confirm or prompt gets an accept, even while its reply is p
     });
     await accepted(text);
   };
-  page.emit('dialog', alert);
-  page.emit('dialog', prompt);
-  page.emit('dialog', confirm);
+  emitDialog(page, alert);
+  emitDialog(page, prompt);
+  emitDialog(page, confirm);
   await settle();
   assert.deepEqual(alert.answered, { accept: true, text: undefined });
   assert.deepEqual(confirm.answered, { accept: false });
@@ -149,7 +169,7 @@ test('only the first confirm or prompt gets an accept, even while its reply is p
 
   revoke();
   const later = fakeDialog('confirm', '再确认一次？');
-  page.emit('dialog', later);
+  emitDialog(page, later);
   await settle();
   assert.deepEqual(later.answered, { accept: false });
   assert.equal(
@@ -164,13 +184,13 @@ test('revoking an unused or aborted answer prevents later confirmation', async (
   const revoke = recorder.answerDialogsWith(page, answer);
   revoke();
   const afterDispatch = fakeDialog('confirm', '晚到的确认');
-  page.emit('dialog', afterDispatch);
+  emitDialog(page, afterDispatch);
 
   const controller = new AbortController();
   recorder.answerDialogsWith(page, answer, controller.signal);
   controller.abort();
   const afterAbort = fakeDialog('prompt', '取消后输入');
-  page.emit('dialog', afterAbort);
+  emitDialog(page, afterAbort);
   await settle();
   assert.deepEqual(afterDispatch.answered, { accept: false });
   assert.deepEqual(afterAbort.answered, { accept: false });
@@ -185,7 +205,7 @@ test('a prompt accepted without text keeps its default value', async () => {
   const { recorder, page } = recorderWithPage();
   recorder.answerDialogsWith(page, { kind: 'accept', canAccept: () => true });
   const prompt = fakeDialog('prompt', '请输入新名称', '未命名');
-  page.emit('dialog', prompt);
+  emitDialog(page, prompt);
   await settle();
   assert.deepEqual(prompt.answered, { accept: true, text: '未命名' });
 });
@@ -195,8 +215,8 @@ test('an accept refused by policy dismisses and says why', async () => {
   recorder.answerDialogsWith(page, { kind: 'accept', canAccept: () => false });
   const confirm = fakeDialog('confirm', '确定删除？');
   const alert = fakeDialog('alert', '已提交');
-  page.emit('dialog', confirm);
-  page.emit('dialog', alert);
+  emitDialog(page, confirm);
+  emitDialog(page, alert);
   await settle();
   assert.deepEqual(confirm.answered, { accept: false });
   assert.deepEqual(alert.answered, { accept: true, text: undefined });
@@ -224,7 +244,7 @@ test('an accept needs write scope both at dispatch and when the dialog opens', a
     const revoke = recorder.answerDialogsWith(page, answer);
     page.setUrl(`https://fixture.test/${to}`);
     const dialog = fakeDialog('confirm', '确认当前页面？');
-    page.emit('dialog', dialog);
+    emitDialog(page, dialog);
     await settle();
     assert.deepEqual(dialog.answered, { accept: false });
     assert.equal(
@@ -238,7 +258,7 @@ test('an accept needs write scope both at dispatch and when the dialog opens', a
 test('an explicit dismiss is recorded as asked', async () => {
   const { recorder, page } = recorderWithPage();
   recorder.answerDialogsWith(page, { kind: 'dismiss' });
-  page.emit('dialog', fakeDialog('confirm', '确定离开？'));
+  emitDialog(page, fakeDialog('confirm', '确定离开？'));
   await settle();
   assert.equal(recorder.takeDialogs(page)[0].reason, '按这一步的要求点了取消');
 });
@@ -247,7 +267,7 @@ test('only a live navigation allows beforeunload, without permitting a confirm',
   const { recorder, page } = recorderWithPage();
   const expectLeave = async (accept) => {
     const dialog = fakeDialog('beforeunload', '确定离开？');
-    page.emit('dialog', dialog);
+    emitDialog(page, dialog);
     await settle();
     assert.equal(dialog.answered.accept, accept);
     assert.equal(
@@ -267,7 +287,7 @@ test('only a live navigation allows beforeunload, without permitting a confirm',
   recorder.answerDialogsWith(page, { kind: 'navigate' }, controller.signal);
   await expectLeave(true);
   const confirm = fakeDialog('confirm', '确认此操作？');
-  page.emit('dialog', confirm);
+  emitDialog(page, confirm);
   await settle();
   assert.deepEqual(confirm.answered, { accept: false });
   recorder.takeDialogs(page);
@@ -293,12 +313,12 @@ test('the executor disarms beforeunload before settling, even if navigation thro
       waiter: {
         watchNetwork: () => ({ stop() {} }),
         async navigate() {
-          page.emit('dialog', during);
+          emitDialog(page, during);
           if (navigationFails) throw new Error('navigation failed');
           return null;
         },
         async beginDomSettle() {
-          page.emit('dialog', after);
+          emitDialog(page, after);
           return {
             settle: async () => ({ stable: true, waitedMs: 0 }),
             stop: async () => {},
@@ -313,7 +333,7 @@ test('the executor disarms beforeunload before settling, even if navigation thro
       ctx,
     );
     assert.equal(result.status, navigationFails ? 'failed' : 'succeeded');
-    if (navigationFails) page.emit('dialog', after);
+    if (navigationFails) emitDialog(page, after);
     assert.deepEqual(during.answered, { accept: true, text: undefined });
     assert.deepEqual(after.answered, { accept: false });
   }
@@ -376,10 +396,10 @@ test('failed accept or dismiss records a failed reply, not an accepted dialog', 
   confirm.accept = async () => {
     throw new Error('target page closed');
   };
-  page.emit('dialog', confirm);
+  emitDialog(page, confirm);
   await settle();
   const next = fakeDialog('confirm', '再次确认？');
-  page.emit('dialog', next);
+  emitDialog(page, next);
   await settle();
   assert.deepEqual(
     next.answered,
@@ -391,30 +411,115 @@ test('failed accept or dismiss records a failed reply, not an accepted dialog', 
   beforeunload.dismiss = async () => {
     throw new Error('target page closed');
   };
-  page.emit('dialog', beforeunload);
+  emitDialog(page, beforeunload);
   await settle();
+  assert.equal(DIALOG_REPLY_UNCONFIRMED_REASON, '答复失败（页面可能已关闭）');
   const [failedAccept, , failedDismiss] = recorder.takeDialogs(page);
   for (const record of [failedAccept, failedDismiss]) {
     assert.equal(record.outcome, 'dismissed');
-    assert.equal(record.reason, '答复失败（页面可能已关闭）');
+    assert.equal(record.reason, DIALOG_REPLY_UNCONFIRMED_REASON);
   }
 });
+
+test('a fulfilled dismiss without matching dialogclosed is unconfirmed even before close events arrive', async () => {
+  const context = fakeContext();
+  const page = fakePage(context);
+  const recorder = new SessionRecorder(identity());
+  recorder.attachDialogListener(context);
+  const swallowed = fakeDialog('confirm', '未收到驱动确认');
+  swallowed.dismiss = async () => {
+    // Like Playwright swallowing TargetClosedError, the RPC's public Promise
+    // fulfills without a dialogclosed event or a reported page/context close.
+    swallowed.replyCount++;
+  };
+  const dismissed = fakeDialog('confirm', '正常取消');
+  emitDialog(page, swallowed, context);
+  emitDialog(page, dismissed, context);
+  await settle();
+  assert.equal(page.isClosed(), false);
+  assert.equal(context.isClosed(), false);
+  assert.equal(swallowed.replyCount, 1);
+  assert.deepEqual(recorder.takeDialogs(page), [
+    {
+      type: 'confirm',
+      message: '未收到驱动确认',
+      outcome: 'dismissed',
+      reason: DIALOG_REPLY_UNCONFIRMED_REASON,
+    },
+    {
+      type: 'confirm',
+      message: '正常取消',
+      outcome: 'dismissed',
+      reason: '这一步没有要求确认，默认点了取消',
+    },
+  ]);
+  await context.close();
+  assert.equal(context.listenerCount('dialogclosed'), 0);
+});
+
+for (const target of ['page', 'context']) {
+  for (const timing of ['before dispatch', 'while the reply is pending']) {
+    test(`a reply is unconfirmed when the ${target} closes ${timing}, even with dialogclosed`, async () => {
+      const context = fakeContext();
+      const page = fakePage(context);
+      const recorder = new SessionRecorder(identity());
+      recorder.attachDialogListener(context);
+      const dismiss = fakeDialog('confirm', '尝试取消');
+      const accept = fakeDialog('alert', '尝试确定');
+      const finish = Promise.withResolvers();
+      for (const [dialog, method] of [
+        [dismiss, 'dismiss'],
+        [accept, 'accept'],
+      ]) {
+        const reply = dialog[method];
+        dialog[method] = async (...args) => {
+          await reply(...args);
+          await finish.promise;
+        };
+      }
+      if (timing === 'before dispatch') {
+        if (target === 'page') await page.close();
+        // BrowserContext.isClosed() also covers closing before its close event.
+        else context.isClosed = () => true;
+      }
+      emitDialog(page, dismiss, context);
+      emitDialog(page, accept, context);
+      await settle();
+      assert.deepEqual(recorder.takeDialogs(page), []);
+      if (timing === 'while the reply is pending') {
+        await (target === 'page' ? page : context).close();
+      }
+      finish.resolve();
+      await settle();
+      const records = recorder.takeDialogs(page);
+      assert.deepEqual(
+        records.map(({ message }) => message),
+        ['尝试取消', '尝试确定'],
+      );
+      for (const record of records) {
+        assert.equal(record.outcome, 'dismissed');
+        assert.equal(record.reason, DIALOG_REPLY_UNCONFIRMED_REASON);
+      }
+      if (context.listenerCount('dialog')) await context.close();
+    });
+  }
+}
 
 test('dialog text is redacted, private sign-in hides it, and records are capped', async () => {
   const { recorder, page } = recorderWithPage();
   recorder.rememberAuthenticationValue('Secret_Pass_9');
-  page.emit('dialog', fakeDialog('alert', '密码 Secret_Pass_9 已过期'));
+  emitDialog(page, fakeDialog('alert', '密码 Secret_Pass_9 已过期'));
   await settle();
   assert.ok(!recorder.takeDialogs(page)[0].message.includes('Secret_Pass_9'));
   recorder.beginPrivateAuthentication();
-  page.emit('dialog', fakeDialog('alert', '欢迎 qa-user'));
+  emitDialog(page, fakeDialog('alert', '欢迎 qa-user'));
   await settle();
   const [hidden] = recorder.takeDialogs(page);
   assert.equal(hidden.message, '（登录过程中的弹窗，内容不记录）');
   assert.equal(hidden.outcome, 'accepted');
   recorder.endPrivateAuthentication();
   for (let i = 0; i < 15; i++)
-    page.emit('dialog', fakeDialog('alert', `第${i}条`));
+    emitDialog(page, fakeDialog('alert', `第${i}条`));
   await settle();
   const kept = recorder.takeDialogs(page);
   assert.equal(kept.length, 10);
@@ -427,11 +532,130 @@ test('each page keeps its own dialogs and answers', async () => {
   recorder.attachToPage(popup);
   recorder.answerDialogsWith(page, { kind: 'accept', canAccept: () => true });
   const onPopup = fakeDialog('confirm', '弹出页的确认');
-  popup.emit('dialog', onPopup);
+  emitDialog(popup, onPopup);
   await settle();
   assert.deepEqual(onPopup.answered, { accept: false });
   assert.equal(recorder.takeDialogs(page).length, 0);
   assert.equal(recorder.takeDialogs(popup).length, 1);
+});
+
+test('close revokes the active press grant before recording flush finishes, but still replies at context scope', async () => {
+  const ids = identity();
+  const context = fakeContext();
+  const page = fakePage(context);
+  const recorder = new SessionRecorder(ids);
+  const started = Promise.withResolvers();
+  const finishPress = Promise.withResolvers();
+  const finishFlush = Promise.withResolvers();
+  const nodeId = 'testid_confirm';
+  const inspectableDom = {
+    results: [
+      {
+        nodeId,
+        frameId: 'main',
+        role: 'button',
+        name: '确认操作',
+        text: '',
+        visible: true,
+        enabled: true,
+        bounds: { left: 0, top: 0, width: 100, height: 20 },
+      },
+    ],
+    truncated: false,
+    changed: () => false,
+  };
+  const element = {
+    evaluate: async () => ({ action: null, method: null, href: null }),
+    dispose: async () => {},
+    async press() {
+      started.resolve();
+      await finishPress.promise;
+      throw new Error('target page closed');
+    },
+  };
+  const locator = {
+    count: async () => 1,
+    isVisible: async () => true,
+    isEnabled: async () => true,
+    elementHandle: async () => element,
+  };
+  const frame = {
+    url: page.url,
+    isDetached: () => false,
+    getByRole: () => locator,
+    locator: () => locator,
+    evaluateHandle: async () => ({
+      evaluate: async (fn, arg) => fn(inspectableDom, arg),
+      dispose: async () => {},
+    }),
+  };
+  page.mainFrame = () => frame;
+  page.frames = () => [frame];
+  let flushing = false;
+  page.evaluate = () => {
+    flushing = true;
+    return finishFlush.promise;
+  };
+  const session = new BrowserSessionImpl(
+    randomUUID(),
+    {
+      ...ids,
+      mode: 'approved_workflows',
+      writeScope: [page.url()],
+      enableRecording: true,
+    },
+    context,
+    page,
+    randomUUID(),
+    recorder,
+  );
+  const { snapshotId, pageId } = await session.getSnapshot();
+  const execution = session.executeTool({
+    name: 'press',
+    args: {
+      target: { snapshotId, pageId, nodeId },
+      key: 'Enter',
+      onDialog: 'accept',
+      promptText: '不能代填',
+    },
+  });
+  let closing;
+  try {
+    await Promise.race([
+      started.promise,
+      execution.then(({ reasonCode }) =>
+        assert.fail(`press did not dispatch: ${reasonCode}`),
+      ),
+    ]);
+    closing = session.close();
+    assert.equal(flushing, true);
+    assert.equal(context.isClosed(), false);
+    const prompt = fakeDialog('prompt', '关闭期间到达的同页输入框');
+    const alert = fakeDialog('alert', '关闭期间到达的同页提示');
+    emitDialog(page, prompt, context);
+    emitDialog(page, alert, context);
+    await settle();
+    assert.deepEqual(prompt.answered, { accept: false });
+    assert.deepEqual(alert.answered, { accept: true, text: undefined });
+    assert.deepEqual([prompt.replyCount, alert.replyCount], [1, 1]);
+    assert.deepEqual(
+      recorder
+        .takeDialogs(page)
+        .map(({ outcome, reason }) => [outcome, reason]),
+      [
+        ['dismissed', '这一步没有要求确认，默认点了取消'],
+        ['accepted', '提示框只有「确定」'],
+      ],
+    );
+  } finally {
+    finishFlush.resolve();
+    await (closing ?? session.close());
+    finishPress.resolve();
+    await execution;
+  }
+  assert.equal((await execution).reasonCode, 'USER_CANCELLED');
+  assert.equal(context.isClosed(), true);
+  assert.equal(context.listenerCount('dialog'), 0);
 });
 
 test('a session replies once to dialogs from existing pages and popups without sharing page grants or evidence', async () => {
@@ -463,13 +687,13 @@ test('a session replies once to dialogs from existing pages and popups without s
     const early = fakeDialog('prompt', 'popup 刚创建即询问');
     const late = fakeDialog('alert', 'popup 关闭前的提示');
     const main = fakeDialog('prompt', '主页面询问');
-    emitContextDialog(context, existingPage, other);
-    emitContextDialog(context, popup, early);
+    emitDialog(existingPage, other, context);
+    emitDialog(popup, early, context);
     context.emit('page', popup);
-    emitContextDialog(context, popup, late);
-    popup.emit('close');
+    emitDialog(popup, late, context);
     await settle();
-    emitContextDialog(context, page, main);
+    await popup.close();
+    emitDialog(page, main, context);
     await settle();
 
     assert.deepEqual(
@@ -534,10 +758,10 @@ test('page-less dialogs get safe replies without reading messages, using grants 
       revoke();
       recorder.answerDialogsWith(page, { kind: 'navigate' });
     }
-    emitContextDialog(context, null, dialog);
+    emitDialog(null, dialog, context);
   }
   const ownedBeforeunload = fakeDialog('beforeunload', '主页面离开确认');
-  emitContextDialog(context, page, ownedBeforeunload);
+  emitDialog(page, ownedBeforeunload, context);
   await settle();
   assert.deepEqual(alert.answered, { accept: true, text: undefined });
   for (const dialog of [confirm, prompt, beforeunload])
@@ -587,8 +811,8 @@ test('manager subscribes before cookies, the temporary auth page and the main pa
   };
   temporary.goto = async () => {
     sequence.push('restore navigation');
-    emitContextDialog(context, temporary, alert);
-    emitContextDialog(context, temporary, confirm);
+    emitDialog(temporary, alert, context);
+    emitDialog(temporary, confirm, context);
   };
   temporary.evaluate = async (_callback, items) => {
     assert.deepEqual(items, localStorage);
@@ -622,7 +846,7 @@ test('manager subscribes before cookies, the temporary auth page and the main pa
     assert.deepEqual(confirm.answered, { accept: false });
     assert.equal(messageReads, 0);
     const mainAlert = fakeDialog('alert', '主页面提示');
-    emitContextDialog(context, main, mainAlert);
+    emitDialog(main, mainAlert, context);
     await settle();
     assert.deepEqual(
       (await session.getSnapshot()).dialogs?.map(({ message }) => message),
