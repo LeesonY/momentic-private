@@ -214,10 +214,11 @@ export const ZentaoSettingsCard: React.FC<ZentaoSettingsCardProps> = ({
 
     if (
       enabled &&
-      ((current.baseUrl !== null && !trimmedBaseUrl) ||
-        (current.account !== null && !trimmedAccount) ||
-        (current.productId !== null && parsedProductId === undefined))
+      (!trimmedBaseUrl || !trimmedAccount || parsedProductId === undefined)
     ) {
+      return { error: '启用禅道需要填齐地址、账号、密码和产品 ID。' };
+    }
+    if (enabled && !current.hasPassword && password.length === 0) {
       return { error: '启用禅道需要填齐地址、账号、密码和产品 ID。' };
     }
 

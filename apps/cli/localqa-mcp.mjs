@@ -49,6 +49,13 @@ class McpToolError extends Error {
   }
 }
 
+class ApiRequestTimeoutError extends McpToolError {
+  constructor(timeoutMs) {
+    super('请求 LocalQA 接口超时');
+    this.timeoutMs = timeoutMs;
+  }
+}
+
 function defaultSleep(ms) {
   return delay(ms);
 }
@@ -731,7 +738,10 @@ export function createServer({
     { body, idempotencyKey, timeoutMs = DEFAULT_API_REQUEST_TIMEOUT_MS } = {},
   ) {
     const url = new URL(path, config.apiBaseUrl);
+    const requestTimeoutMs = Math.max(1, timeoutMs);
+    const signal = createTimeoutSignal(requestTimeoutMs);
     let response;
+    let rawText;
     try {
       response = await fetchImpl(url, {
         method,
@@ -742,16 +752,15 @@ export function createServer({
         },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
         redirect: 'error',
-        signal: createTimeoutSignal(
-          Math.max(1, Math.min(timeoutMs, DEFAULT_API_REQUEST_TIMEOUT_MS)),
-        ),
+        signal,
       });
+      rawText = await response.text();
     } catch (err) {
+      if (signal.aborted) throw new ApiRequestTimeoutError(timeoutMs);
       const detail = scrub(err instanceof Error ? err.message : String(err));
       throw new McpToolError(`请求 LocalQA 接口失败: ${detail}`);
     }
 
-    const rawText = await response.text();
     if (!response.ok) {
       let parsed = null;
       if (rawText) {
@@ -909,33 +918,27 @@ export function createServer({
 
         const elapsedMs = () =>
           Math.max(virtualElapsedMs, Date.now() - startedAt);
+        const timeoutResult = (run) =>
+          [
+            `停止原因: 等待超时（已等待 ${timeoutSeconds} 秒，会话仍在进行中）`,
+            `runId: ${run?.id ?? runId}`,
+            ...(run ? [`当前状态: ${run.status}（阶段: ${run.phase}）`] : []),
+            `网页链接: ${config.webUrl}/#/workbench?runId=${runId}`,
+          ].join('\n');
 
         while (true) {
           const runTimeoutMs = budgetMs - elapsedMs();
-          if (runTimeoutMs <= 0) {
-            return [
-              `停止原因: 等待超时（已等待 ${timeoutSeconds} 秒，会话仍在进行中）`,
-              `runId: ${runId}`,
-              `网页链接: ${config.webUrl}/#/workbench?runId=${runId}`,
-            ].join('\n');
+          if (runTimeoutMs <= 0) return timeoutResult();
+
+          let run;
+          try {
+            run = await apiRequest(config, 'GET', `/api/v1/runs/${runId}`, {
+              timeoutMs: runTimeoutMs,
+            });
+          } catch (error) {
+            if (error instanceof ApiRequestTimeoutError) return timeoutResult();
+            throw error;
           }
-
-          const run = await apiRequest(config, 'GET', `/api/v1/runs/${runId}`, {
-            timeoutMs: runTimeoutMs,
-          });
-          const inputsTimeoutMs = budgetMs - elapsedMs();
-          const inputsPage =
-            inputsTimeoutMs > 0
-              ? await apiRequest(
-                  config,
-                  'GET',
-                  `/api/v1/runs/${runId}/inputs`,
-                  { timeoutMs: inputsTimeoutMs },
-                )
-              : { items: [] };
-          const { pending, text: pendingText } =
-            formatPendingInputs(inputsPage);
-
           if (TERMINAL_RUN_STATUSES.has(run.status)) {
             const stats = run.stats;
             const statsLine = stats
@@ -951,6 +954,25 @@ export function createServer({
             ].join('\n');
           }
 
+          const inputsTimeoutMs = budgetMs - elapsedMs();
+          let inputsPage = { items: [] };
+          if (inputsTimeoutMs > 0) {
+            try {
+              inputsPage = await apiRequest(
+                config,
+                'GET',
+                `/api/v1/runs/${runId}/inputs`,
+                { timeoutMs: inputsTimeoutMs },
+              );
+            } catch (error) {
+              if (error instanceof ApiRequestTimeoutError)
+                return timeoutResult(run);
+              throw error;
+            }
+          }
+          const { pending, text: pendingText } =
+            formatPendingInputs(inputsPage);
+
           if (pending.length > 0) {
             return [
               '停止原因: 出现待回答的提问',
@@ -963,12 +985,7 @@ export function createServer({
 
           const currentElapsedMs = elapsedMs();
           if (currentElapsedMs >= budgetMs) {
-            return [
-              `停止原因: 等待超时（已等待 ${timeoutSeconds} 秒，会话仍在进行中）`,
-              `runId: ${run.id}`,
-              `当前状态: ${run.status}（阶段: ${run.phase}）`,
-              `网页链接: ${config.webUrl}/#/workbench?runId=${run.id}`,
-            ].join('\n');
+            return timeoutResult(run);
           }
 
           const waitMs = Math.min(

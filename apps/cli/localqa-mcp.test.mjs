@@ -300,6 +300,81 @@ test('API requests use abort deadlines, cap wait requests to their remaining bud
     waitRequests.every(({ init }) => init.signal instanceof AbortSignal),
   );
   assert.ok(waitRequests.every(({ init }) => init.redirect === 'error'));
+
+  const longWaitDeadlines = [];
+  const longWaitPaths = [];
+  const longWaitServer = createServer({
+    env: baseEnv(),
+    createTimeoutSignal: (timeoutMs) => {
+      longWaitDeadlines.push(timeoutMs);
+      return AbortSignal.timeout(timeoutMs);
+    },
+    fetch: async (url) => {
+      const path = new URL(url).pathname;
+      longWaitPaths.push(path);
+      return path === `/api/v1/runs/${RUN_ID}`
+        ? jsonResponse(200, sampleRun({ status: 'completed' }))
+        : jsonResponse(200, { items: [] });
+    },
+  });
+  await longWaitServer.handle({
+    jsonrpc: '2.0',
+    id: 'long-wait',
+    method: 'tools/call',
+    params: {
+      name: 'wait_session',
+      arguments: { runId: RUN_ID, timeoutSeconds: 60 },
+    },
+  });
+  assert.equal(longWaitDeadlines.length, 1);
+  assert.deepEqual(longWaitPaths, [`/api/v1/runs/${RUN_ID}`]);
+  assert.ok(longWaitDeadlines[0] > 30_000 && longWaitDeadlines[0] <= 60_000);
+});
+
+test('wait_session reports its normal timeout when a run or response-body request reaches the deadline', async () => {
+  const rejectOnAbort = (signal) =>
+    new Promise((_, reject) => {
+      if (signal.aborted) reject(signal.reason);
+      else
+        signal.addEventListener('abort', () => reject(signal.reason), {
+          once: true,
+        });
+    });
+
+  for (const stalledStage of ['fetch', 'body']) {
+    const server = createServer({
+      env: baseEnv(),
+      createTimeoutSignal: () => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(new Error('request deadline')), 0);
+        return controller.signal;
+      },
+      fetch: async (_url, init) => {
+        if (stalledStage === 'fetch') return rejectOnAbort(init.signal);
+        return {
+          ok: true,
+          status: 200,
+          text: () => rejectOnAbort(init.signal),
+        };
+      },
+    });
+    const result = await server.handle({
+      jsonrpc: '2.0',
+      id: `wait-timeout-${stalledStage}`,
+      method: 'tools/call',
+      params: {
+        name: 'wait_session',
+        arguments: { runId: RUN_ID, timeoutSeconds: 1 },
+      },
+    });
+
+    assert.equal(result.result.isError, undefined, stalledStage);
+    assert.match(
+      result.result.content[0].text,
+      /停止原因: 等待超时/,
+      stalledStage,
+    );
+  }
 });
 
 test('stdio handles independent requests concurrently, lets cancel progress during wait, and preserves IDs', async () => {

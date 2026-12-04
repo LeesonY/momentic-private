@@ -336,6 +336,55 @@ test('Zentao input changes require a fresh password and strictly validate the UR
   assert.equal(updates[0].password, 'fresh-password');
 });
 
+test('enabling an unconfigured ZenTao integration requires all connection details and a password', async () => {
+  const emptySettings = zentaoSettings('project-a', {
+    enabled: false,
+    baseUrl: null,
+    account: null,
+    productId: null,
+    hasPassword: false,
+  });
+  const updates = [];
+  const client = {
+    getZentaoSettings: async () => emptySettings,
+    updateZentaoSettings: async (_projectId, payload) => {
+      updates.push(payload);
+      return emptySettings;
+    },
+    checkZentao: async () => ({
+      ok: false,
+      account: null,
+      productName: null,
+      message: '未配置',
+    }),
+  };
+  const harness = projectCardHarness(
+    'environments/ZentaoSettingsCard',
+    'ZentaoSettingsCard',
+    client,
+    { projectId: 'project-a', canEdit: true },
+  );
+  await settle(harness);
+
+  harness.change('zentao-enabled', true);
+  harness.submit('zentao-settings-form');
+  assert.equal(
+    textContent(harness.findTestId('zentao-save-error')),
+    '启用禅道需要填齐地址、账号、密码和产品 ID。',
+  );
+  assert.equal(updates.length, 0);
+
+  harness.change('zentao-base-url', 'https://zentao.example.invalid');
+  harness.change('zentao-account', 'qa-user');
+  harness.change('zentao-product-id', '1');
+  harness.submit('zentao-settings-form');
+  assert.equal(
+    textContent(harness.findTestId('zentao-save-error')),
+    '改了地址或账号需要重新填写密码',
+  );
+  assert.equal(updates.length, 0);
+});
+
 for (const action of ['save', 'clearSecret', 'test']) {
   test(`Notification project switch resets ${action} and fences stale requests`, async () => {
     const requests = { a: deferred(), b: deferred() };
