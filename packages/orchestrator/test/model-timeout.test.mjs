@@ -250,3 +250,13 @@ test('longer deadlines do not bypass exhausted run budgets', async () => {
   );
   assert.equal(calls, 0);
 });
+
+test('deeper reasoning gets a longer model deadline', () => {
+  assert.equal(modelCallTimeoutMs('plan'), 120000);
+  assert.equal(modelCallTimeoutMs('decide'), 60000);
+  assert.equal(modelCallTimeoutMs('plan', 'medium'), 120000);
+  assert.equal(modelCallTimeoutMs('plan', 'high'), 240000);
+  assert.equal(modelCallTimeoutMs('summarize', 'xhigh'), 360000);
+  assert.equal(modelCallTimeoutMs('plan', 'max'), 600000);
+  assert.equal(modelCallTimeoutMs('decide', 'max'), 300000);
+});

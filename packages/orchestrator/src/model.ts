@@ -100,10 +100,19 @@ export function inputTokenAllowance(
   return allowance === undefined ? {} : { maxInputTokens: allowance };
 }
 
+/** Deeper reasoning takes longer: a planner at "max" effort often needs more
+ * than two minutes, and one timeout ended a whole session. */
+const EFFORT_TIMEOUT_FACTOR: Partial<Record<string, number>> = {
+  high: 2,
+  xhigh: 3,
+  max: 5,
+};
 export function modelCallTimeoutMs(
   purpose: DecisionPayload['purpose'],
+  reasoningEffort?: string,
 ): number {
-  return purpose === 'plan' || purpose === 'summarize' ? 120000 : 60000;
+  const base = purpose === 'plan' || purpose === 'summarize' ? 120000 : 60000;
+  return base * (EFFORT_TIMEOUT_FACTOR[reasoningEffort ?? ''] ?? 1);
 }
 export function roleToolSchemas(
   role: AgentRoleName,
@@ -387,7 +396,7 @@ export class BoundModel {
     profile: GatewayProfile,
     budgetDenied: { current: boolean },
     signal?: AbortSignal,
-    timeoutMs = modelCallTimeoutMs('decide'),
+    timeoutMs = modelCallTimeoutMs('decide', profile.reasoningEffort),
   ): ProviderAdapter {
     const metadata = new WeakMap<
       object,
@@ -642,7 +651,7 @@ export class BoundModel {
         bound.profile,
         budgetDenied,
         signal,
-        modelCallTimeoutMs(payload.purpose),
+        modelCallTimeoutMs(payload.purpose, bound.profile.reasoningEffort),
       ),
     });
     const prompt =
@@ -658,7 +667,10 @@ export class BoundModel {
       toolSchemas: roleToolSchemas(role),
       // Longer planning/summaries share one bounded deadline across retries.
       // Lease heartbeats, cancellation and run budgets remain authoritative.
-      timeoutMs: modelCallTimeoutMs(payload.purpose),
+      timeoutMs: modelCallTimeoutMs(
+        payload.purpose,
+        bound.profile.reasoningEffort,
+      ),
       // json_object mode appends the *canonical* output schema to the prompt;
       // 4k truncated otherwise valid coordinator/planner inputs before any
       // provider call. Use the gateway's still-bounded 12k input allowance,
@@ -763,7 +775,10 @@ export class BoundModel {
       promptVersion: 'auth.ai.1',
       approvedImageIds: [],
       toolSchemas: [],
-      timeoutMs: modelCallTimeoutMs(payload.purpose),
+      timeoutMs: modelCallTimeoutMs(
+        payload.purpose,
+        bound.profile.reasoningEffort,
+      ),
       ...inputTokenAllowance('decide', bound.profile.contextWindowTokens),
       maxOutputTokens: reservedOutputTokens('decide'),
     });
@@ -801,7 +816,7 @@ export class BoundModel {
         bound.profile,
         budgetDenied,
         signal,
-        modelCallTimeoutMs(request.purpose),
+        modelCallTimeoutMs(request.purpose, bound.profile.reasoningEffort),
       ),
     });
     const record = await gateway.complete(
@@ -817,7 +832,10 @@ export class BoundModel {
         promptVersion: '1.0',
         approvedImageIds: bound.images.map((image) => image.id),
         toolSchemas: roleToolSchemas(bound.role),
-        timeoutMs: modelCallTimeoutMs(request.purpose),
+        timeoutMs: modelCallTimeoutMs(
+          request.purpose,
+          bound.profile.reasoningEffort,
+        ),
         knownEvidenceIds: bound.evidence,
         ...(bound.criterion ? { criterion: bound.criterion } : {}),
       },
