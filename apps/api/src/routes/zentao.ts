@@ -46,6 +46,33 @@ const ATTACHMENT_LIMIT = 5;
 const SYNC_LIMIT = 200;
 const submitting = new Set<string>();
 
+/**
+ * db.actor maps any non-storage error thrown in its callback to
+ * SERVICE_UNAVAILABLE. Roll back, then rethrow an ApiError as it was so a
+ * "not configured" or "already filed" answer keeps its status and message.
+ */
+async function tx<T>(
+  api: ApiContext,
+  actor: Actor,
+  work: (client: Client) => Promise<T>,
+): Promise<T> {
+  let deferred: ApiError | null = null;
+  try {
+    return await api.db.actor(actor, async (client) => {
+      try {
+        return await work(client);
+      } catch (error) {
+        if (!(error instanceof ApiError)) throw error;
+        deferred = error;
+        throw new StorageError('VALIDATION_ERROR');
+      }
+    });
+  } catch (error) {
+    if (deferred) throw deferred;
+    throw error;
+  }
+}
+
 async function readRow(
   client: Client,
   projectId: string,
@@ -201,7 +228,7 @@ export async function syncZentaoStatuses(
   actor: Actor,
   projectId: string,
 ): Promise<{ checked: number; updated: number; failed: number }> {
-  const loaded = await api.db.actor(actor, async (client) => {
+  const loaded = await tx(api, actor, async (client) => {
     await authorize(client, projectId, 'run');
     const { credentials } = await loadCredentials(api, client, projectId);
     const linked = (
@@ -242,7 +269,7 @@ export async function syncZentaoStatuses(
     }
   }
   if (changes.length)
-    await api.db.actor(actor, async (client) => {
+    await tx(api, actor, async (client) => {
       const now = new Date().toISOString();
       for (const change of changes) {
         const current = await readFinding(client, change.id, true);
@@ -280,7 +307,7 @@ export function registerZentaoRoutes(router: Router): void {
   router.get(path, async (ctx: RequestContext) => {
     await requireAuth(ctx);
     const projectId = ctx.params.projectId!;
-    const settings = await ctx.api.db.actor(ctx.actor!, async (client) => {
+    const settings = await tx(ctx.api, ctx.actor!, async (client) => {
       await projectOf(client, projectId);
       return toSettings(projectId, await readRow(client, projectId));
     });
@@ -292,7 +319,7 @@ export function registerZentaoRoutes(router: Router): void {
     await requireAuth(ctx);
     const projectId = ctx.params.projectId!;
     const input = parseContract('ZentaoSettingsUpdate', ctx.body);
-    const settings = await ctx.api.db.actor(ctx.actor!, async (client) => {
+    const settings = await tx(ctx.api, ctx.actor!, async (client) => {
       await projectOf(client, projectId);
       await authorize(client, projectId, 'config.write');
       const row = await readRow(client, projectId, true);
@@ -388,7 +415,7 @@ export function registerZentaoRoutes(router: Router): void {
   router.post(`${path}/check`, async (ctx: RequestContext) => {
     await requireAuth(ctx);
     const projectId = ctx.params.projectId!;
-    const loaded = await ctx.api.db.actor(ctx.actor!, async (client) => {
+    const loaded = await tx(ctx.api, ctx.actor!, async (client) => {
       await projectOf(client, projectId);
       await authorize(client, projectId, 'run');
       try {
@@ -430,9 +457,7 @@ export function registerZentaoRoutes(router: Router): void {
   router.post(`${path}/sync`, async (ctx: RequestContext) => {
     await requireAuth(ctx);
     const projectId = ctx.params.projectId!;
-    await ctx.api.db.actor(ctx.actor!, (client) =>
-      projectOf(client, projectId),
-    );
+    await tx(ctx.api, ctx.actor!, (client) => projectOf(client, projectId));
     const result = await syncZentaoStatuses(
       ctx.api,
       ctx.actor!,
@@ -447,7 +472,7 @@ export function registerZentaoRoutes(router: Router): void {
     async (ctx: RequestContext) => {
       await requireAuth(ctx);
       const findingId = ctx.params.findingId!;
-      const preview = await ctx.api.db.actor(ctx.actor!, async (client) => {
+      const preview = await tx(ctx.api, ctx.actor!, async (client) => {
         const { projectId, finding, version } = await readFinding(
           client,
           findingId,
@@ -520,7 +545,7 @@ export function registerZentaoRoutes(router: Router): void {
         );
       submitting.add(findingId);
       try {
-        const loaded = await ctx.api.db.actor(ctx.actor!, async (client) => {
+        const loaded = await tx(ctx.api, ctx.actor!, async (client) => {
           const current = await readFinding(client, findingId);
           await authorize(client, current.projectId, 'triage');
           if (current.version !== input.expectedVersion)
@@ -611,7 +636,7 @@ export function registerZentaoRoutes(router: Router): void {
             '提交后没能回查 Bug，请在禅道里核对指派人和模块',
           );
         }
-        const updated = await ctx.api.db.actor(ctx.actor!, async (client) => {
+        const updated = await tx(ctx.api, ctx.actor!, async (client) => {
           // The bug exists now, so it is recorded even if the finding moved on.
           const current = await readFinding(client, findingId, true);
           const finding = parseContract('Finding', {
