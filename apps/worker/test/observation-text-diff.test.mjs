@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  dialogLine,
   focusChange,
   focusChangeLine,
   focusLabel,
@@ -305,5 +306,190 @@ test('a notice seen only in the action observation is reported both ways', () =>
   assert.deepEqual(textChanges(actionResult, atReport), {
     appeared: [],
     disappeared: ['登录失败，请检查账号'],
+  });
+});
+
+test('dialogLine returns null when dialogs are undefined or empty', () => {
+  assert.equal(dialogLine(undefined), null);
+  assert.equal(dialogLine([]), null);
+});
+
+test('dialogLine formats single and multiple dialogs and flattens whitespace', () => {
+  assert.equal(
+    dialogLine([
+      {
+        type: 'confirm',
+        message: '确定删除记录 R-001 吗？',
+        outcome: 'dismissed',
+        reason: '这一步没有要求确认，默认点了取消',
+      },
+    ]),
+    '弹出确认框「确定删除记录 R-001 吗？」→ 已取消（这一步没有要求确认，默认点了取消）',
+  );
+
+  assert.equal(
+    dialogLine([
+      {
+        type: 'alert',
+        message: '  保存成功\n  编号 A-01  ',
+        outcome: 'accepted',
+        reason: '提示框只有「确定」',
+      },
+    ]),
+    '弹出提示框「保存成功 编号 A-01」→ 已确定（提示框只有「确定」）',
+  );
+
+  assert.equal(
+    dialogLine([
+      {
+        type: 'confirm',
+        message: '确定提交表单？',
+        outcome: 'accepted',
+        reason: '按这一步的要求点了确定',
+      },
+      {
+        type: 'alert',
+        message: '提交成功',
+        outcome: 'accepted',
+        reason: '提示框只有「确定」',
+      },
+    ]),
+    '弹出确认框「确定提交表单？」→ 已确定（按这一步的要求点了确定）；弹出提示框「提交成功」→ 已确定（提示框只有「确定」）',
+  );
+});
+
+test('dialogLine truncates overlong messages past 120 characters', () => {
+  const exact120 = '甲'.repeat(120);
+  assert.equal(
+    dialogLine([
+      {
+        type: 'alert',
+        message: exact120,
+        outcome: 'accepted',
+        reason: '提示框只有「确定」',
+      },
+    ]),
+    `弹出提示框「${exact120}」→ 已确定（提示框只有「确定」）`,
+  );
+
+  const overlong = `${'乙'.repeat(120)}丙丁戊己庚`;
+  assert.equal(
+    dialogLine([
+      {
+        type: 'confirm',
+        message: overlong,
+        outcome: 'dismissed',
+        reason: '默认取消',
+      },
+    ]),
+    `弹出确认框「${'乙'.repeat(120)}…」→ 已取消（默认取消）`,
+  );
+});
+
+test('dialogLine covers all four dialog types, both outcomes, and empty reason', () => {
+  assert.equal(
+    dialogLine([
+      {
+        type: 'alert',
+        message: '操作已完成',
+        outcome: 'accepted',
+        reason: '提示框只有「确定」',
+      },
+      {
+        type: 'confirm',
+        message: '确认覆盖？',
+        outcome: 'accepted',
+        reason: '按这一步的要求点了确定',
+      },
+      {
+        type: 'prompt',
+        message: '请输入新名称',
+        outcome: 'accepted',
+        reason: '按这一步的要求点了确定',
+      },
+      {
+        type: 'beforeunload',
+        message: '系统可能不会保存您所做的更改。',
+        outcome: 'accepted',
+        reason: '离开页面的确认，按继续离开处理',
+      },
+    ]),
+    [
+      '弹出提示框「操作已完成」→ 已确定（提示框只有「确定」）',
+      '弹出确认框「确认覆盖？」→ 已确定（按这一步的要求点了确定）',
+      '弹出输入框「请输入新名称」→ 已确定（按这一步的要求点了确定）',
+      '弹出离开页面确认「系统可能不会保存您所做的更改。」→ 已确定（离开页面的确认，按继续离开处理）',
+    ].join('；'),
+  );
+
+  assert.equal(
+    dialogLine([
+      {
+        type: 'alert',
+        message: '无原因说明',
+        outcome: 'dismissed',
+        reason: '',
+      },
+      {
+        type: 'confirm',
+        message: '放弃编辑？',
+        outcome: 'dismissed',
+        reason: '按这一步的要求点了取消',
+      },
+      {
+        type: 'prompt',
+        message: '请输入备注',
+        outcome: 'dismissed',
+        reason: '',
+      },
+      {
+        type: 'beforeunload',
+        message: '',
+        outcome: 'dismissed',
+        reason: '',
+      },
+    ]),
+    [
+      '弹出提示框「无原因说明」→ 已取消（）',
+      '弹出确认框「放弃编辑？」→ 已取消（按这一步的要求点了取消）',
+      '弹出输入框「请输入备注」→ 已取消（）',
+      '弹出离开页面确认「」→ 已取消（）',
+    ].join('；'),
+  );
+});
+
+test('hover action uses 悬停 in textChangeLine, focusChangeLine, and trailEntry', () => {
+  const before = withFocus(snapshot(), 'main_node_0');
+  const after = withFocus(
+    snapshot([message('submenu_item', '个人资料')]),
+    'main_node_2',
+  );
+  const changes = textChanges(before, after);
+  const focus = focusChange(before, after);
+
+  assert.equal(textChangeLine('hover', changes), '悬停后新出现：个人资料');
+  assert.equal(
+    textChangeLine('hover', textChanges(after, before)),
+    '悬停后消失：个人资料',
+  );
+  assert.equal(
+    focusChangeLine('hover', focus),
+    '悬停后焦点：请输入账号 → 登录',
+  );
+
+  const entry = trailEntry(
+    { name: 'hover', args: { target: { nodeId: 'main_node_2' } } },
+    before,
+    true,
+    null,
+    changes,
+    focus,
+  );
+  assert.deepEqual(entry, {
+    action: 'hover',
+    target: 'button 登录',
+    executed: true,
+    textChanges: '悬停后新出现：个人资料',
+    focusChange: '悬停后焦点：请输入账号 → 登录',
   });
 });

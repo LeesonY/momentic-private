@@ -1,4 +1,10 @@
-import type { Page, BrowserContext, Request, Response } from 'playwright';
+import type {
+  Page,
+  BrowserContext,
+  Dialog,
+  Request,
+  Response,
+} from 'playwright';
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -14,7 +20,25 @@ export function isValidUuid(id: unknown): id is string {
   return typeof id === 'string' && UUID_REGEX.test(id);
 }
 
+/** How the native dialogs the current action opens are answered. */
+export interface DialogAnswer {
+  accept: boolean;
+  promptText?: string;
+}
+
+/** A native dialog the page opened, and what was done with it. */
+export interface DialogRecord {
+  type: 'alert' | 'confirm' | 'prompt' | 'beforeunload';
+  message: string;
+  outcome: 'accepted' | 'dismissed';
+  reason: string;
+}
+
+const MAX_DIALOG_RECORDS = 10;
+
 export class SessionRecorder {
+  private readonly dialogAnswers = new WeakMap<Page, DialogAnswer>();
+  private readonly dialogRecords = new WeakMap<Page, DialogRecord[]>();
   private readonly maxConsoleSummary: number;
   private readonly maxNetworkSummary: number;
   private readonly maxConsoleBuffer: number;
@@ -198,6 +222,68 @@ export class SessionRecorder {
     }
   }
 
+  /**
+   * How dialogs this page opens are answered until cleared (null). Only an
+   * action that asked to confirm, inside an approved write scope, sets
+   * accept=true; otherwise confirm and prompt are dismissed.
+   */
+  public answerDialogsWith(page: Page, answer: DialogAnswer | null): void {
+    if (answer) this.dialogAnswers.set(page, answer);
+    else this.dialogAnswers.delete(page);
+  }
+
+  /** Dialogs this page opened since the last call, oldest first. */
+  public takeDialogs(page: Page): DialogRecord[] {
+    const records = this.dialogRecords.get(page) ?? [];
+    this.dialogRecords.delete(page);
+    return records;
+  }
+
+  private async answerDialog(page: Page, dialog: Dialog): Promise<void> {
+    const type = dialog.type() as DialogRecord['type'];
+    const answer = this.dialogAnswers.get(page);
+    // An alert has only OK; leaving a page is what navigation asked for.
+    const accept =
+      type === 'alert' || type === 'beforeunload' || answer?.accept === true;
+    const reason =
+      type === 'alert'
+        ? '提示框只有「确定」'
+        : type === 'beforeunload'
+          ? '离开页面的确认，按继续离开处理'
+          : accept
+            ? '按这一步的要求点了确定'
+            : answer
+              ? '按这一步的要求点了取消'
+              : '这一步没有要求确认，默认点了取消';
+    let message = '';
+    try {
+      message = this.privateAuthentication
+        ? '（登录过程中的弹窗，内容不记录）'
+        : sanitizeText(this.redactAuthenticationText(dialog.message()));
+    } catch {
+      message = '';
+    }
+    const records = this.dialogRecords.get(page) ?? [];
+    records.push({
+      type,
+      message: message.slice(0, 500),
+      outcome: accept ? 'accepted' : 'dismissed',
+      reason,
+    });
+    this.dialogRecords.set(page, records.slice(-MAX_DIALOG_RECORDS));
+    try {
+      if (accept)
+        await dialog.accept(
+          type === 'prompt'
+            ? (answer?.promptText ?? dialog.defaultValue())
+            : undefined,
+        );
+      else await dialog.dismiss();
+    } catch {
+      // The page closed or the dialog was already answered.
+    }
+  }
+
   public getActionAuditPath(): string | null {
     return this.actionAuditPath;
   }
@@ -206,6 +292,11 @@ export class SessionRecorder {
    * Attaches listeners to a new or existing Playwright page.
    */
   public attachToPage(page: Page): void {
+    // With a listener present Playwright no longer dismisses dialogs by
+    // itself, so every dialog must be answered here or the page freezes.
+    page.on('dialog', (dialog) => {
+      void this.answerDialog(page, dialog);
+    });
     page.on('console', (msg) => {
       if (this.privateAuthentication) return;
       try {

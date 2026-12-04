@@ -379,6 +379,48 @@ export class ToolExecutor {
       );
     }
 
+    // How a native confirm/prompt this action opens is answered. Confirming
+    // one is a submission, so it is refused outside an approved write scope;
+    // without an answer the recorder dismisses it (an alert is acknowledged).
+    const dialogArgs =
+      toolCall.name === 'click' || toolCall.name === 'press'
+        ? (toolCall.args as {
+            target?: { pageId?: string };
+            onDialog?: 'accept' | 'dismiss';
+            promptText?: string;
+          })
+        : null;
+    const dialogPage =
+      dialogArgs?.onDialog !== undefined
+        ? (getTargetPage(ctx, dialogArgs.target?.pageId) ?? ctx.page)
+        : null;
+    if (
+      dialogArgs?.onDialog === 'accept' &&
+      dialogPage &&
+      ctx.policy.restrictsActivation(dialogPage.url())
+    ) {
+      return this.finalizeResult(
+        {
+          requestId,
+          actionId,
+          status: 'denied',
+          // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
+          data: ctx.currentSnapshot as unknown as JsonValue,
+          reasonCode: STABLE_REASON_CODES.POLICY_DENIED,
+          evidenceRefs: [],
+        },
+        toolCall,
+        ctx.currentSnapshot,
+      );
+    }
+    if (dialogPage && dialogArgs)
+      ctx.recorder.answerDialogsWith(dialogPage, {
+        accept: dialogArgs.onDialog === 'accept',
+        ...(dialogArgs.promptText !== undefined
+          ? { promptText: dialogArgs.promptText }
+          : {}),
+      });
+
     try {
       // 4. Dispatch Tool Execution
       switch (toolCall.name) {
@@ -646,6 +688,80 @@ export class ToolExecutor {
               actionId,
               // Cancellation during dispatch does not undo a browser-side
               // click. Preserve a non-null actionId for ambiguous outcomes.
+              status: ctx.signal?.aborted ? 'cancelled' : 'succeeded',
+              // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
+              data: snapshot as unknown as JsonValue,
+              reasonCode: ctx.signal?.aborted
+                ? STABLE_REASON_CODES.USER_CANCELLED
+                : null,
+              evidenceRefs: [],
+            },
+            toolCall,
+            snapshot,
+          );
+        }
+
+        case 'hover': {
+          // Hovering opens menus and tooltips; it submits nothing, so the
+          // mutation checks a click gets do not apply.
+          const { target } = toolCall.args;
+          const targetPage = getTargetPage(ctx, target.pageId);
+          const resolved = targetPage
+            ? await resolveTarget(targetPage, target, ctx.currentSnapshot!)
+            : null;
+          if (!targetPage || !resolved || resolved.status === 'rejected') {
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'failed',
+                // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode:
+                  resolved?.status === 'rejected'
+                    ? resolved.reasonCode
+                    : STABLE_REASON_CODES.TARGET_NOT_FOUND,
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot!,
+            );
+          }
+          const domSettle = await ctx.waiter.beginDomSettle(targetPage);
+          let settled: { stable: boolean; waitedMs: number };
+          try {
+            try {
+              if (ctx.currentSnapshot)
+                ctx.waiter.assertActionPermitted(
+                  'hover',
+                  target.nodeId,
+                  ctx.waiter.computeFingerprint(ctx.currentSnapshot),
+                );
+              if (ctx.signal?.aborted)
+                throw new Error(STABLE_REASON_CODES.USER_CANCELLED);
+              await resolved.elementHandle.hover({ timeout: 15000 });
+            } finally {
+              await resolved.elementHandle.dispose().catch(() => undefined);
+            }
+            settled = await domSettle.settle(ctx.signal);
+          } finally {
+            await domSettle.stop();
+          }
+          const snapshot = await captureSettledSnapshot(
+            ctx,
+            targetPage,
+            target.pageId,
+            settled,
+          );
+          ctx.waiter.recordAction(
+            'hover',
+            target.nodeId,
+            ctx.waiter.computeFingerprint(snapshot),
+          );
+          return this.finalizeResult(
+            {
+              requestId,
+              actionId,
               status: ctx.signal?.aborted ? 'cancelled' : 'succeeded',
               // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
               data: snapshot as unknown as JsonValue,
@@ -1483,6 +1599,8 @@ export class ToolExecutor {
         toolCall,
         snapshot,
       );
+    } finally {
+      if (dialogPage) ctx.recorder.answerDialogsWith(dialogPage, null);
     }
   }
 }

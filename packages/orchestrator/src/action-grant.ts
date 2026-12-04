@@ -6,7 +6,11 @@ import type {
   ToolCall,
 } from '@localqa/contracts';
 import { hashPayload, StorageError } from '@localqa/storage';
-import { isButtonLikeNode, isNonInputInteraction, withinWriteScope } from '@localqa/browser';
+import {
+  isButtonLikeNode,
+  isNonInputInteraction,
+  withinWriteScope,
+} from '@localqa/browser';
 import {
   isHiddenInput,
   isReleasedSensitiveTool,
@@ -151,6 +155,13 @@ export function evaluateTargetGrant(
       outOfScopeMutation = true;
     }
   }
+  // Confirming a native dialog is a submission, whatever the button says.
+  if (
+    outsideWriteScope &&
+    (call.name === 'click' || call.name === 'press') &&
+    call.args.onDialog === 'accept'
+  )
+    outOfScopeMutation = true;
   if (hiddenInput)
     return {
       denial: 'HIDDEN_INPUT_FORBIDDEN',
@@ -205,12 +216,8 @@ export function actionDenied(
       ...(enterButton
         ? {
             enterButton: {
-              role: enterButton.role
-                ? enterButton.role.slice(0, 120)
-                : null,
-              name: enterButton.name
-                ? enterButton.name.slice(0, 200)
-                : null,
+              role: enterButton.role ? enterButton.role.slice(0, 120) : null,
+              name: enterButton.name ? enterButton.name.slice(0, 200) : null,
             },
           }
         : {}),

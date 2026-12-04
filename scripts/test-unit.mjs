@@ -110,6 +110,8 @@ const files = [
   'packages/orchestrator/test/g3d-process-model.test.mjs',
   'packages/orchestrator/test/regression-compiler.test.mjs',
   'packages/browser/test/auth-state.test.mjs',
+  'packages/browser/test/dialogs.test.mjs',
+  'packages/orchestrator/test/dialog-grant.test.mjs',
   'packages/browser/test/policy-origin.test.mjs',
   'packages/browser/test/enter-button-policy.test.mjs',
   'packages/browser/test/private-auth.test.mjs',

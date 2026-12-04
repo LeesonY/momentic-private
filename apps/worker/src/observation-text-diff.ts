@@ -135,6 +135,7 @@ export function focusChange(
 /** How the trail names an action, so the line reads like the report's prose. */
 const ACTION_VERBS: Record<string, string> = {
   click: '点击',
+  hover: '悬停',
   type_text: '输入',
   select_option: '选择',
   press: '按键',
@@ -142,6 +143,35 @@ const ACTION_VERBS: Record<string, string> = {
   scroll: '滚动',
   wait_for: '等待',
 };
+
+/** A native dialog as the snapshot records it. */
+export interface DialogNote {
+  type: 'alert' | 'confirm' | 'prompt' | 'beforeunload';
+  message: string;
+  outcome: 'accepted' | 'dismissed';
+  reason: string;
+}
+
+const DIALOG_LABEL: Record<DialogNote['type'], string> = {
+  alert: '提示框',
+  confirm: '确认框',
+  prompt: '输入框',
+  beforeunload: '离开页面确认',
+};
+
+/** One trail line: 「弹出确认框「确定删除？」→ 已取消（…）」 */
+export function dialogLine(
+  dialogs: readonly DialogNote[] | undefined,
+): string | null {
+  if (!dialogs?.length) return null;
+  return dialogs
+    .map((dialog) => {
+      const flat = dialog.message.replace(/\s+/g, ' ').trim();
+      const message = flat.length > 120 ? `${flat.slice(0, 120)}…` : flat;
+      return `弹出${DIALOG_LABEL[dialog.type]}「${message}」→ ${dialog.outcome === 'accepted' ? '已确定' : '已取消'}（${dialog.reason}）`;
+    })
+    .join('；');
+}
 
 /** One trail line for the report: 「按键后焦点：账号 → 密码」 */
 export function focusChangeLine(

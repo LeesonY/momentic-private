@@ -4,7 +4,14 @@
 // around them are unchanged and tested elsewhere (agent-report.test.mjs).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { renderPrompt } from '../../../packages/agents/dist/index.js';
+import {
+  AGENT_ROLES,
+  PROMPT_VERSION,
+  renderAssertionPrompt,
+  renderPrompt,
+  toolsForRole,
+  toolSchemasForRole,
+} from '../../../packages/agents/dist/index.js';
 import { reportPrompt } from '../dist/index.js';
 
 test('every browser role is told the note is mandatory and shown to the user', () => {
@@ -50,4 +57,98 @@ test('the reproduction report asks for an anchor per step, with how to pick it',
   assert.match(text, /不合法锚点只会被丢弃/);
   // Ordinary runs (no reproduction) never see the anchor field.
   assert.equal(reportPrompt(false).includes('reproStepActions'), false);
+});
+
+test('session browser tools include hover for explorer, executor, and reproducer, but not planner', () => {
+  for (const role of ['explorer', 'executor', 'reproducer']) {
+    const tools = toolsForRole(role);
+    assert.equal(tools.includes('hover'), true, `${role} tools include hover`);
+    const rendered = renderPrompt(role);
+    assert.equal(
+      rendered.allowedTools.includes('hover'),
+      true,
+      `${role} rendered allowedTools include hover`,
+    );
+    assert.deepEqual(rendered.allowedTools, tools);
+    assert.match(rendered.text, /^允许的工具：.*\bhover\b/m);
+
+    const schemas = toolSchemasForRole(role);
+    const hoverSchema = schemas.find((entry) => entry.name === 'hover');
+    assert.ok(hoverSchema, `${role} exposes a hover parameter schema`);
+    assert.deepEqual(hoverSchema.parameters.required, ['target']);
+
+    for (const actionTool of ['click', 'press']) {
+      const actionSchema = schemas.find((entry) => entry.name === actionTool);
+      assert.ok(actionSchema, `${role} exposes a ${actionTool} schema`);
+      assert.ok(actionSchema.parameters.properties?.onDialog);
+      assert.ok(actionSchema.parameters.properties?.promptText);
+    }
+  }
+
+  assert.deepEqual(toolsForRole('planner'), []);
+  assert.equal(toolsForRole('planner').includes('hover'), false);
+  assert.equal(renderPrompt('planner').allowedTools.includes('hover'), false);
+  assert.deepEqual(toolSchemasForRole('planner'), []);
+
+  for (const role of ['coordinator', 'finalizer']) {
+    assert.equal(
+      toolsForRole(role).includes('hover'),
+      false,
+      `${role} does not include hover`,
+    );
+    assert.equal(
+      renderPrompt(role).allowedTools.includes('hover'),
+      false,
+      `${role} allowedTools do not include hover`,
+    );
+  }
+});
+
+test('browser role prompts explain onDialog, promptText, and hover, while non-browser roles omit them', () => {
+  for (const role of ['explorer', 'executor', 'reproducer']) {
+    const { text } = renderPrompt(role);
+    const lines = text.split('\n');
+
+    const dialogLine = lines.find((candidate) =>
+      candidate.includes('原生弹窗'),
+    );
+    assert.ok(dialogLine, `${role} has a native dialog instruction`);
+    assert.match(dialogLine, /\bdialogs\b/);
+    assert.match(dialogLine, /\balert\b.*?\bconfirm\b.*?\bprompt\b/);
+    assert.match(dialogLine, /\bonDialog=accept\b/);
+    assert.match(dialogLine, /\bpromptText\b/);
+    assert.match(dialogLine, /\bclick\b.*?\bpress\b/);
+
+    const hoverLine = lines.find((candidate) => candidate.includes('鼠标悬停'));
+    assert.ok(hoverLine, `${role} has a hover instruction`);
+    assert.match(hoverLine, /\bhover\b/);
+    assert.match(hoverLine, /先试 hover，不要反复点击/);
+  }
+
+  for (const role of ['planner', 'coordinator', 'finalizer']) {
+    const { text } = renderPrompt(role);
+    assert.equal(text.includes('onDialog'), false, `${role}: no onDialog`);
+    assert.equal(text.includes('promptText'), false, `${role}: no promptText`);
+    assert.equal(text.includes('hover'), false, `${role}: no hover`);
+  }
+
+  const assertionText = renderAssertionPrompt().text;
+  assert.equal(assertionText.includes('onDialog'), false);
+  assert.equal(assertionText.includes('promptText'), false);
+  assert.equal(assertionText.includes('hover'), false);
+  assert.equal(renderPrompt('assertion').text.includes('onDialog'), false);
+  assert.equal(renderPrompt('assertion').text.includes('promptText'), false);
+  assert.equal(renderPrompt('assertion').text.includes('hover'), false);
+});
+
+test('prompt version is mo.14 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.14');
+  for (const role of AGENT_ROLES) {
+    const rendered = renderPrompt(role);
+    assert.equal(rendered.version, 'mo.14', `${role} version is mo.14`);
+    assert.match(rendered.text, /^promptVersion=mo\.14$/m);
+  }
+  const assertionPrompt = renderAssertionPrompt();
+  assert.equal(assertionPrompt.version, 'mo.14');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.14$/m);
 });

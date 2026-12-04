@@ -333,6 +333,9 @@ D["BrowserSnapshot"] = obj({"snapshotId": UUID, "pageId": UUID, "frameIds": arr(
 # Optional and only set when false: the page was still changing when the
 # observation was captured (the settle cap was reached).
 D["BrowserSnapshot"]["properties"]["settled"] = BOOL
+# Native dialogs (alert/confirm/prompt/beforeunload) the page opened since the
+# previous observation, with how they were answered. Optional; only when any.
+D["BrowserSnapshot"]["properties"]["dialogs"] = arr(obj({"type": enum("alert", "confirm", "prompt", "beforeunload"), "message": text(500), "outcome": enum("accepted", "dismissed"), "reason": text(200)}), 10)
 D["ToolResult"] = obj({"requestId": UUID, "actionId": nullable(UUID), "status": enum("succeeded", "failed", "denied", "blocked", "cancelled"), "data": ref("JsonValue"), "reasonCode": nullable(text(80)), "evidenceRefs": arr(UUID, 30)})
 D["Criterion"]["allOf"] = [
     {"if": {"properties": {"kind": {"enum": ["element_visible", "text_equals"]}}, "required": ["kind"]}, "then": {"required": ["locator"]}},
@@ -368,10 +371,15 @@ def tool(name, args, roles): tools[name] = obj({"name": {"const": name}, "args":
 browser_roles = ["explorer", "executor", "reproducer"]
 tool("observe", obj({"pageId": UUID}, []), browser_roles)
 tool("navigate", obj({"url": URI}), browser_roles)
-tool("click", obj({"target": ref("NodeTarget")}), browser_roles)
+# onDialog/promptText: how to answer a native confirm/prompt this action opens.
+# Without them it is dismissed; accepting only works inside an approved write
+# scope (alerts are always acknowledged).
+DIALOG_ANSWER = {"onDialog": enum("accept", "dismiss"), "promptText": text(500)}
+tool("click", obj({"target": ref("NodeTarget"), **DIALOG_ANSWER}, ["target"]), browser_roles)
+tool("hover", obj({"target": ref("NodeTarget")}), browser_roles)
 tool("type_text", obj({"target": ref("NodeTarget"), "text": text(2000)}), browser_roles)
 tool("select_option", obj({"target": ref("NodeTarget"), "value": text(500)}), browser_roles)
-tool("press", obj({"target": ref("NodeTarget"), "key": enum("Enter", "Escape", "Tab", "Shift+Tab", "ArrowUp", "ArrowDown")}), browser_roles)
+tool("press", obj({"target": ref("NodeTarget"), "key": enum("Enter", "Escape", "Tab", "Shift+Tab", "ArrowUp", "ArrowDown"), **DIALOG_ANSWER}, ["target", "key"]), browser_roles)
 tool("scroll", obj({"pageId": UUID, "direction": enum("up", "down"), "pixels": integer(1, 2000)}), browser_roles)
 tool("wait_for", obj({"pageId": UUID, "condition": enum("dom_ready", "navigation", "element_visible"), "target": ref("NodeTarget"), "timeoutMs": integer(100, 15000)}, ["pageId", "condition", "timeoutMs"]), browser_roles)
 tool("assert_criterion", obj({"criterionId": text(64)}), ["executor", "reproducer"])
@@ -382,7 +390,7 @@ tool("report_suspect", obj({"caseId": UUID, "criterionId": text(64), "actual": t
 tool("finish_case", obj({"summary": text(2000), "gaps": arr(text(1000), 30)}), ["executor"])
 tool("complete_reproduction", obj({"outcome": enum("reproduced", "not_reproduced", "blocked"), "summary": text(2000), "evidenceRefs": arr(UUID, 30)}), ["reproducer"])
 tool("request_input", obj({"kind": enum("auth_profile", "clarification", "scope_extension"), "prompt": text(2000)}), ["coordinator", *browser_roles])
-tool_results = {**{n: "BrowserSnapshot" for n in ["observe", "navigate", "click", "type_text", "select_option", "press", "scroll", "wait_for"]}, "assert_criterion": "CriterionResult", "inspect_network": "NetworkEntries", "capture": "Artifact", "submit_case": "CaseDefinition", "report_suspect": "Finding", "finish_case": "Verdict", "complete_reproduction": "Reproduction", "request_input": "InputRequest"}
+tool_results = {**{n: "BrowserSnapshot" for n in ["observe", "navigate", "click", "hover", "type_text", "select_option", "press", "scroll", "wait_for"]}, "assert_criterion": "CriterionResult", "inspect_network": "NetworkEntries", "capture": "Artifact", "submit_case": "CaseDefinition", "report_suspect": "Finding", "finish_case": "Verdict", "complete_reproduction": "Reproduction", "request_input": "InputRequest"}
 for name, result in tool_results.items(): tools[name]["x-result-schema"] = ref(result)
 D["ToolCall"] = {"oneOf": list(tools.values())}
 D["ActionReservation"]["properties"]["toolCall"] = ref("ToolCall")

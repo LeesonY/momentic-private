@@ -132,3 +132,48 @@ test("a long form's labels cannot spend the promotion budget", () => {
   assert.ok(ids.includes('message'), 'the message is promoted past the labels');
   assert.ok(ids.includes('field_230'));
 });
+
+test('actionObservation carries non-empty dialogs verbatim and omits absent or empty dialogs', () => {
+  const baseSnapshot = {
+    snapshotId: '11111111-1111-4111-8111-111111111111',
+    pageId: '22222222-2222-4222-8222-222222222222',
+    displayUrl: 'https://fixture.test/list',
+    title: 'list',
+    responseStatus: 200,
+    truncated: false,
+    consoleSummary: [],
+    nodes: [node('delete_btn', 'button', '删除')],
+  };
+
+  const withoutDialogs = actionObservation(baseSnapshot);
+  assert.equal('dialogs' in withoutDialogs, false);
+  assert.equal(withoutDialogs.dialogs, undefined);
+
+  const withEmptyDialogs = actionObservation({
+    ...baseSnapshot,
+    dialogs: [],
+  });
+  assert.equal('dialogs' in withEmptyDialogs, false);
+  assert.equal(withEmptyDialogs.dialogs, undefined);
+
+  const dialogs = [
+    {
+      type: 'confirm',
+      message: '确定删除记录 R-001 吗？',
+      outcome: 'dismissed',
+      reason: '这一步没有要求确认，默认点了取消',
+    },
+    {
+      type: 'alert',
+      message: '操作已取消',
+      outcome: 'accepted',
+      reason: '提示框只有「确定」',
+    },
+  ];
+  const withDialogs = actionObservation({
+    ...baseSnapshot,
+    dialogs,
+  });
+  assert.equal('dialogs' in withDialogs, true);
+  assert.deepEqual(withDialogs.dialogs, dialogs);
+});

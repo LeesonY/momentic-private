@@ -6858,6 +6858,47 @@
         },
         "settled": {
           "type": "boolean"
+        },
+        "dialogs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "alert",
+                  "confirm",
+                  "prompt",
+                  "beforeunload"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 500
+              },
+              "outcome": {
+                "type": "string",
+                "enum": [
+                  "accepted",
+                  "dismissed"
+                ]
+              },
+              "reason": {
+                "type": "string",
+                "maxLength": 200
+              }
+            },
+            "required": [
+              "type",
+              "message",
+              "outcome",
+              "reason"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 10,
+          "minItems": 0
         }
       },
       "required": [
@@ -7610,6 +7651,50 @@
               "properties": {
                 "target": {
                   "$ref": "#/$defs/NodeTarget"
+                },
+                "onDialog": {
+                  "type": "string",
+                  "enum": [
+                    "accept",
+                    "dismiss"
+                  ]
+                },
+                "promptText": {
+                  "type": "string",
+                  "maxLength": 500
+                }
+              },
+              "required": [
+                "target"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "name",
+            "args"
+          ],
+          "additionalProperties": false,
+          "x-roles": [
+            "explorer",
+            "executor",
+            "reproducer"
+          ],
+          "x-result-schema": {
+            "$ref": "#/$defs/BrowserSnapshot"
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "const": "hover"
+            },
+            "args": {
+              "type": "object",
+              "properties": {
+                "target": {
+                  "$ref": "#/$defs/NodeTarget"
                 }
               },
               "required": [
@@ -7730,6 +7815,17 @@
                     "ArrowUp",
                     "ArrowDown"
                   ]
+                },
+                "onDialog": {
+                  "type": "string",
+                  "enum": [
+                    "accept",
+                    "dismiss"
+                  ]
+                },
+                "promptText": {
+                  "type": "string",
+                  "maxLength": 500
                 }
               },
               "required": [

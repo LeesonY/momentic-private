@@ -552,6 +552,9 @@ export async function captureBrowserSnapshot(
       delete node.enterButtonNodeId;
   }
 
+  // Native dialogs the page opened since its previous observation.
+  const dialogs = options.recorder?.takeDialogs(page) ?? [];
+
   // Retrieve summaries from recorder
   const summaries = options.recorder
     ? options.recorder.getSnapshotSummaries()
@@ -585,6 +588,7 @@ export async function captureBrowserSnapshot(
     // an element's absence and whether the sign-in page really came back.
     truncated: isTruncated,
     ...(options.settled === false ? { settled: false } : {}),
+    ...(dialogs.length ? { dialogs } : {}),
     redacted: true,
   };
 

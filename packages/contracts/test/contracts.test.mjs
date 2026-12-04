@@ -384,7 +384,7 @@ test('every declared event type validates its matching payload and rejects misma
   assert(getValidator('RunEvent')({ ...event, id: '2', seq: 1 }));
 });
 test('all tools and result metadata resolve; unknown/shell/eval tools reject', () => {
-  assert.equal(Object.keys(toolMetadata).length, 16);
+  assert.equal(Object.keys(toolMetadata).length, 17);
   for (const tool of domain.$defs.ToolCall.oneOf) {
     const name = tool.properties.name.const;
     assert(getValidator('ToolCall')(sample(tool)), name);

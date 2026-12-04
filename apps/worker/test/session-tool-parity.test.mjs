@@ -7,6 +7,7 @@ import { validateBrowserTool } from '@localqa/domain';
 const BROWSER_TOOLS = [
   'capture',
   'click',
+  'hover',
   'navigate',
   'observe',
   'press',
@@ -32,6 +33,7 @@ const LEDGER_VALID_CALLS = {
     args: { pageId: randomUUID(), reason: 'evidence' },
   },
   click: { name: 'click', args: { target: target() } },
+  hover: { name: 'hover', args: { target: target() } },
   type_text: {
     name: 'type_text',
     args: { target: target(), text: 'smoke_value' },

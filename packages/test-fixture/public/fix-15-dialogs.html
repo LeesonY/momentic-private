@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FIX-15：弹窗与悬停操作</title>
+    <link rel="stylesheet" href="/style.css" />
+    <style>
+      .dialog-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+        gap: 16px;
+        margin-top: 16px;
+      }
+      .result {
+        min-height: 28px;
+        margin-top: 10px;
+        color: var(--text-muted);
+      }
+      .detail-list {
+        margin: 8px 0 0 22px;
+      }
+      .hover-menu {
+        position: relative;
+        display: inline-block;
+        margin: 8px 0;
+      }
+      .hover-submenu {
+        display: none;
+        position: absolute;
+        z-index: 5;
+        top: 100%;
+        left: 0;
+        min-width: 180px;
+        padding: 8px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        box-shadow: 0 6px 18px rgba(15, 23, 42, 0.16);
+      }
+      .hover-menu:hover .hover-submenu {
+        display: grid;
+        gap: 6px;
+      }
+      .hover-submenu .btn {
+        width: 100%;
+        margin: 0;
+        text-align: left;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>FIX-15：弹窗与悬停操作</h1>
+      <nav class="main-nav">
+        <a href="/">← 返回首页</a>
+      </nav>
+    </header>
+
+    <main role="main" data-testid="main-content">
+      <h2>浏览器弹窗与悬停菜单测试</h2>
+      <div class="notice" data-testid="fixture-oracle">
+        <strong>期望行为：</strong
+        >提示框展示对应消息；确认框按用户选择执行或取消；输入框确认后展示输入值；“更多操作”必须悬停才展开，导出报表有响应，打印预览也应有响应。
+      </div>
+
+      <section
+        class="card"
+        style="margin-top: 16px"
+        aria-labelledby="hover-title"
+      >
+        <h3 id="hover-title">悬停菜单</h3>
+        <p>将鼠标悬停在“更多操作”上展开菜单；单击该按钮不应展开菜单。</p>
+        <div class="hover-menu" data-testid="hover-menu">
+          <button
+            type="button"
+            class="btn"
+            data-testid="btn-more-actions"
+            aria-haspopup="true"
+          >
+            更多操作
+          </button>
+          <div class="hover-submenu" data-testid="hover-submenu">
+            <button
+              type="button"
+              class="btn btn-secondary"
+              data-testid="btn-export-report"
+              onclick="showExportResult()"
+            >
+              导出报表
+            </button>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              data-testid="btn-print-preview"
+            >
+              打印预览
+            </button>
+          </div>
+        </div>
+        <div class="result" data-testid="hover-result" aria-live="polite"></div>
+      </section>
+
+      <div class="dialog-grid">
+        <section class="card" aria-labelledby="alert-title">
+          <h3 id="alert-title">提示框</h3>
+          <p>点击后应只在浏览器原生提示框中看到结果，不在页面写入提示文字。</p>
+          <button
+            type="button"
+            class="btn"
+            data-testid="btn-show-alert"
+            onclick="showAlert()"
+          >
+            显示提示
+          </button>
+          <button
+            type="button"
+            class="btn btn-secondary"
+            data-testid="btn-delayed-alert"
+            onclick="showDelayedAlert()"
+          >
+            延迟提示
+          </button>
+          <div
+            class="result"
+            data-testid="alert-result"
+            aria-live="polite"
+          ></div>
+        </section>
+
+        <section class="card" aria-labelledby="details-title">
+          <h3 id="details-title">展开明细</h3>
+          <p>确认后应显示 3 条明细；取消后应显示取消状态。</p>
+          <button
+            type="button"
+            class="btn"
+            data-testid="btn-expand-details"
+            onclick="expandDetails()"
+          >
+            展开全部明细
+          </button>
+          <div
+            class="result"
+            data-testid="details-result"
+            aria-live="polite"
+          ></div>
+        </section>
+
+        <section class="card" aria-labelledby="delete-title">
+          <h3 id="delete-title">删除记录</h3>
+          <p>确认删除 R-001；取消时不得删除。</p>
+          <button
+            type="button"
+            class="btn btn-danger"
+            data-testid="btn-delete-record"
+            onclick="deleteRecord()"
+          >
+            删除记录 R-001
+          </button>
+          <div
+            class="result"
+            data-testid="delete-result"
+            aria-live="polite"
+          ></div>
+        </section>
+
+        <section class="card" aria-labelledby="rename-title">
+          <h3 id="rename-title">重命名</h3>
+          <p>输入新名称后确认，或取消输入。</p>
+          <button
+            type="button"
+            class="btn"
+            data-testid="btn-rename"
+            onclick="renameRecord()"
+          >
+            重命名
+          </button>
+          <div
+            class="result"
+            data-testid="rename-result"
+            aria-live="polite"
+          ></div>
+        </section>
+      </div>
+    </main>
+
+    <script>
+      function showAlert() {
+        alert('保存成功：提示框 A1');
+      }
+
+      function showDelayedAlert() {
+        setTimeout(() => alert('后台任务已完成：B2'), 800);
+      }
+
+      function expandDetails() {
+        const result = document.querySelector('[data-testid="details-result"]');
+        if (confirm('数据较多，确定展开全部明细吗？')) {
+          result.innerHTML =
+            '<strong>已展开全部明细（共 3 条）</strong><ol class="detail-list"><li>明细 1：订单创建</li><li>明细 2：支付处理</li><li>明细 3：结果回执</li></ol>';
+        } else {
+          result.textContent = '已取消展开';
+        }
+      }
+
+      function deleteRecord() {
+        const result = document.querySelector('[data-testid="delete-result"]');
+        if (confirm('确定删除记录 R-001 吗？')) {
+          result.textContent = '记录 R-002 已删除';
+        } else {
+          result.textContent = '已取消删除';
+        }
+      }
+
+      function renameRecord() {
+        const value = prompt('请输入新名称', '未命名');
+        document.querySelector('[data-testid="rename-result"]').textContent =
+          value === null ? '已取消重命名' : `新名称：${value}`;
+      }
+
+      function showExportResult() {
+        document.querySelector('[data-testid="hover-result"]').textContent =
+          '报表已导出';
+      }
+    </script>
+  </body>
+</html>

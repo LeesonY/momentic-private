@@ -526,7 +526,15 @@ export function validateBrowserTool(
       'navigate',
       'capture',
       ...(sessionInteractions
-        ? ['click', 'type_text', 'select_option', 'press', 'scroll', 'wait_for']
+        ? [
+            'click',
+            'hover',
+            'type_text',
+            'select_option',
+            'press',
+            'scroll',
+            'wait_for',
+          ]
         : []),
     ].includes(call.name)
   )

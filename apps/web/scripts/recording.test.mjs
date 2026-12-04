@@ -82,6 +82,7 @@ test('a recording window maps onto the axis and clamps at both ends', () => {
 test('steps are classified into the four lanes, everything else stays other', () => {
   assert.equal(stepLane('navigate'), 'navigate');
   assert.equal(stepLane('click'), 'click');
+  assert.equal(stepLane('hover'), 'click');
   assert.equal(stepLane('type_text'), 'type');
   assert.equal(stepLane('select_option'), 'type');
   assert.equal(stepLane('press'), 'type');

@@ -206,6 +206,14 @@ export type ToolCall =
       name: "click";
       args: {
         target: NodeTarget;
+        onDialog?: "accept" | "dismiss";
+        promptText?: string;
+      };
+    }
+  | {
+      name: "hover";
+      args: {
+        target: NodeTarget;
       };
     }
   | {
@@ -227,6 +235,8 @@ export type ToolCall =
       args: {
         target: NodeTarget;
         key: "Enter" | "Escape" | "Tab" | "Shift+Tab" | "ArrowUp" | "ArrowDown";
+        onDialog?: "accept" | "dismiss";
+        promptText?: string;
       };
     }
   | {
@@ -725,6 +735,16 @@ export interface BrowserSnapshot {
   truncated: boolean;
   redacted: boolean;
   settled?: boolean;
+  /**
+   * @minItems 0
+   * @maxItems 10
+   */
+  dialogs?: {
+    type: "alert" | "confirm" | "prompt" | "beforeunload";
+    message: string;
+    outcome: "accepted" | "dismissed";
+    reason: string;
+  }[];
 }
 export interface SnapshotNode {
   nodeId: string;
