@@ -167,6 +167,21 @@ export function sessionModelContext(
       : { expected: f.expected.slice(0, 100), actual: f.actual.slice(0, 120) }),
   });
   const known = purpose === 'plan' ? (context.knownFindings ?? []) : [];
+  // Problems marked fixed since an earlier run, to re-check (cases[].retestOf).
+  const retest = purpose === 'plan' ? (context.retestFindings ?? []) : [];
+  const retestFinding = (t: (typeof retest)[number], compact = false) => ({
+    id: t.finding.id,
+    title: t.finding.title.slice(0, compact ? 60 : 120),
+    severity: t.finding.severity,
+    fixedBy: t.finding.triageDisposition === 'closed' ? 'review' : 'zentao',
+    entryUrl: t.entryUrl,
+    requiresLogin: t.requiresLogin,
+    reproSteps: t.finding.reproSteps
+      .slice(0, compact ? 3 : 6)
+      .map((step) => step.slice(0, compact ? 80 : 160)),
+    expected: t.finding.expected.slice(0, compact ? 80 : 200),
+    ...(compact ? {} : { actual: t.finding.actual.slice(0, 160) }),
+  });
   const result: Record<string, unknown> = {
     session: {
       ...context.session,
@@ -213,8 +228,11 @@ export function sessionModelContext(
     ...(known.length
       ? { knownFindings: known.map((f) => knownFinding(f)) }
       : {}),
+    ...(retest.length
+      ? { retestFindings: retest.map((t) => retestFinding(t)) }
+      : {}),
     contextNote:
-      '上下文包含全部用例/缺陷标识、最近执行结果、重跑次数及合并关系；长文本、部分验收描述、旧观察和旧规划轮次经过裁剪。cases[].report 仅是最近一次非复现的执行尝试；新尝试无有效报告时为 null，不得套用旧报告。activeTasks 是尚未完成的任务，不要把它们判为失败、重复派工或提前报告完成。duplicate 缺陷仅供追溯，不作为独立缺陷计数或 sameAs 目标。knownFindings 是本项目之前运行报告过的问题（只读），用于判断本运行的缺陷是不是老问题。',
+      '上下文包含全部用例/缺陷标识、最近执行结果、重跑次数及合并关系；长文本、部分验收描述、旧观察和旧规划轮次经过裁剪。cases[].report 仅是最近一次非复现的执行尝试；新尝试无有效报告时为 null，不得套用旧报告。activeTasks 是尚未完成的任务，不要把它们判为失败、重复派工或提前报告完成。duplicate 缺陷仅供追溯，不作为独立缺陷计数或 sameAs 目标。knownFindings 是本项目之前运行报告过的问题（只读），用于判断本运行的缺陷是不是老问题。retestFindings 是之前报告、现已标记修复（审核关闭或禅道已解决）且本运行还没复测的问题；session.retests 是本运行已派出的复测及结果。',
   };
   const size = () => Buffer.byteLength(JSON.stringify(result), 'utf8');
   if (size() > 24000) result['observations'] = [];
@@ -222,6 +240,10 @@ export function sessionModelContext(
     result['knownFindings'] = known
       .slice(0, 15)
       .map((f) => knownFinding(f, true));
+  if (size() > 24000 && retest.length)
+    result['retestFindings'] = retest
+      .slice(0, 10)
+      .map((t) => retestFinding(t, true));
   if (size() > 24000)
     result['sources'] = context.sources
       .slice(0, 4)

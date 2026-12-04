@@ -841,10 +841,9 @@ const pageHarness = (profiles, canConfigure = true) => {
       ]),
     ),
     ...Object.fromEntries(
-      ['EnvironmentDialog', 'AuthProfileDialog'].map((name) => [
-        `../components/environments/${name}.tsx`,
-        { [name]: name },
-      ]),
+      ['EnvironmentDialog', 'AuthProfileDialog', 'ZentaoSettingsCard'].map(
+        (name) => [`../components/environments/${name}.tsx`, { [name]: name }],
+      ),
     ),
   };
   const harness = componentHarness(

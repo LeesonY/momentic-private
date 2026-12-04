@@ -60,6 +60,11 @@ D["AuthProfilePatch"] = obj({"expectedVersion": VER, "allowedOrigins": arr(URI, 
 D["Knowledge"] = obj({"id": UUID, "projectId": UUID, "title": text(200), "kind": enum("terminology", "rule", "flow", "restriction"), "text": text(20000), "approved": BOOL, "version": VER})
 D["KnowledgeCreate"] = obj({"title": text(200, minLength=1), "kind": enum("terminology", "rule", "flow", "restriction"), "text": text(20000, minLength=1)})
 D["KnowledgePatch"] = obj({"expectedVersion": VER, "title": text(200), "text": text(20000), "approved": BOOL}, ["expectedVersion"])
+# Where an entry suggested by LocalQA came from: a finding judged works-as-intended,
+# or an assumption a session made instead of asking. Drafts stay unapproved.
+D["KnowledgeOrigin"] = obj({"kind": enum("triage", "assumption"), "findingId": nullable(UUID), "runId": nullable(UUID)}, ["kind"])
+D["Knowledge"]["properties"]["origin"] = nullable(ref("KnowledgeOrigin"))
+D["KnowledgeCreate"]["properties"]["origin"] = ref("KnowledgeOrigin")
 D["ModelCapabilities"] = obj({"structuredOutput": BOOL, "nativeTools": BOOL, "imageInput": BOOL})
 D["ModelProfile"] = obj({"id": UUID, "name": text(120), "endpoint": URI, "configuredModelId": text(200, minLength=1), "adapter": enum("openai_compatible", "anthropic_messages"), "dataBoundary": enum("internal", "external"), "capabilities": ref("ModelCapabilities"), "status": enum("untested", "ready", "degraded", "disabled"), "version": VER})
 D["ModelProfileCreate"] = obj({"name": text(120, minLength=1), "endpoint": URI, "configuredModelId": text(200, minLength=1), "adapter": enum("openai_compatible", "anthropic_messages"), "dataBoundary": enum("internal", "external"), "apiKey": text(1000, writeOnly=True)}, ["name", "endpoint", "configuredModelId", "adapter", "dataBoundary"])
@@ -156,6 +161,14 @@ D["SessionReport"]["properties"]["invalidPlanStreak"] = integer(0, 64)
 # EMPTY_DISPATCH: action=dispatch with nothing to dispatch; the planner is asked once more.
 D["SessionReport"]["properties"]["lastPlanFailure"] = nullable(obj({"reasonCode": enum("MODEL_OUTPUT_TRUNCATED", "VALIDATION_ERROR", "TARGET_NOT_ALLOWED", "EMPTY_DISPATCH"), "schemaErrors": arr(text(200, pattern="^[A-Za-z0-9_./*:-]{1,200}$"), 6), "providerStatus": integer(400, 499)}, ["reasonCode", "schemaErrors"]))
 D["SessionReport"]["properties"]["title"] = nullable(text(60))
+# Re-checking problems earlier runs reported and that are now marked fixed
+# (closed in review, or resolved/closed in ZenTao). A planned case names the
+# earlier finding it re-checks; the session tracks each one to an outcome.
+D["SessionCase"]["properties"]["retestOf"] = UUID
+D["CaseDefinition"]["properties"]["retestOf"] = nullable(UUID)
+RETEST_OUTCOMES = ("pending", "fixed", "recurred", "inconclusive", "not_run")
+D["SessionRetest"] = obj({"findingId": UUID, "title": text(200), "caseId": nullable(UUID), "outcome": enum(*RETEST_OUTCOMES), "recurrenceFindingId": nullable(UUID)}, ["findingId", "title", "caseId", "outcome"])
+D["SessionReport"]["properties"]["retests"] = arr(ref("SessionRetest"), 50)
 D["Report"]["properties"]["session"] = ref("SessionReport")
 D["InputRequest"] = obj({"id": UUID, "runId": UUID, "kind": enum("auth_profile", "one_time_code", "clarification", "scope_extension", "write_action"), "status": enum("pending", "resolved", "rejected", "expired"), "prompt": text(2000), "expiresAt": DATE, "version": VER})
 D["InputRequest"]["properties"]["options"] = arr(text(120, minLength=1), 4)
@@ -170,6 +183,19 @@ D["RunMessage"] = obj({"id": UUID, "runId": UUID, "actorId": UUID, "contextVersi
 PROJECT_FINDING_STATES = ("needs_review", "open", "fixed", "dismissed")
 D["ProjectFindingRow"] = obj({"finding": ref("Finding"), "reviewState": enum(*PROJECT_FINDING_STATES), "occurrences": integer(1), "firstSeenAt": DATE, "lastSeenAt": DATE, "lastSeenRunId": UUID, "lastSeenRunTitle": nullable(text(200))})
 D["ProjectFindingPage"] = obj({"items": arr(ref("ProjectFindingRow"), 100), "nextCursor": nullable(text(2000)), "counts": obj({state: integer() for state in PROJECT_FINDING_STATES})})
+# ZenTao (禅道) integration, one per project. The password is write-only: it is
+# sealed in the project's secret vault and never returned.
+ZENTAO_BUG_TYPES = ("codeerror", "config", "install", "security", "performance", "standard", "automation", "designdefect", "others")
+D["ZentaoSettings"] = obj({"projectId": UUID, "enabled": BOOL, "baseUrl": nullable(URI), "account": nullable(text(120)), "hasPassword": BOOL, "productId": nullable(integer(1)), "moduleId": nullable(integer(0)), "openedBuild": text(120), "developerAccount": nullable(text(120)), "productOwnerAccount": nullable(text(120)), "version": integer(0)})
+D["ZentaoSettingsUpdate"] = obj({"expectedVersion": integer(0), "enabled": BOOL, "baseUrl": URI, "account": text(120, minLength=1), "password": {**text(200, minLength=1), "writeOnly": True}, "productId": integer(1), "moduleId": nullable(integer(0)), "openedBuild": text(120, minLength=1), "developerAccount": nullable(text(120)), "productOwnerAccount": nullable(text(120))}, ["expectedVersion"])
+D["ZentaoCheck"] = obj({"ok": BOOL, "account": nullable(text(120)), "productName": nullable(text(300)), "message": text(500)})
+D["ZentaoSyncResult"] = obj({"checked": integer(), "updated": integer(), "failed": integer()})
+D["ExternalIssue"] = obj({"system": enum("zentao"), "id": text(40, minLength=1), "url": URI, "status": nullable(text(40)), "resolution": nullable(text(60)), "submittedAt": DATE, "syncedAt": nullable(DATE), "attachmentErrors": arr(text(300), 10)}, ["system", "id", "url", "status", "resolution", "submittedAt", "syncedAt"])
+D["Finding"]["properties"]["externalIssue"] = nullable(ref("ExternalIssue"))
+# steps is plain text (one line per paragraph); the server turns it into ZenTao HTML.
+D["ZentaoBugDraft"] = obj({"title": text(255, minLength=1), "steps": text(20000, minLength=1), "severity": integer(1, 4), "pri": integer(1, 4), "type": enum(*ZENTAO_BUG_TYPES), "assignedTo": nullable(text(120)), "openedBuild": text(120, minLength=1), "moduleId": nullable(integer(0)), "attachmentIds": arr(UUID, 10)})
+D["ZentaoBugPreview"] = obj({"findingId": UUID, "expectedVersion": VER, "productId": integer(1), "routing": enum("developer", "product"), "routingReason": text(500), "draft": ref("ZentaoBugDraft"), "attachments": arr(obj({"artifactId": UUID, "name": text(200), "kind": text(60)}), 10)})
+D["ZentaoBugSubmit"] = obj({"expectedVersion": VER, "draft": ref("ZentaoBugDraft")})
 D["TriageInput"] = obj({"expectedVersion": VER, "disposition": enum("accepted", "duplicate", "works_as_intended", "cannot_reproduce", "closed"), "reason": text(2000, minLength=1)})
 D["TriagePreview"] = obj({"findingId": UUID, "expectedVersion": VER, "disposition": D["TriageInput"]["properties"]["disposition"], "reason": text(2000), "confirmationToken": text(1000), "expiresAt": DATE})
 D["TriageCommit"] = obj({**copy.deepcopy(D["TriageInput"]["properties"]), "confirmationToken": text(1000, minLength=1)})
@@ -530,6 +556,12 @@ operation(P+"/findings/{findingId}", "get", "getFinding", "Finding")
 operation(P+"/findings/{findingId}/triage-preview", "post", "previewTriage", "TriagePreview", "TriageInput")
 operation(P+"/findings/{findingId}/triage", "post", "commitTriage", "Finding", "TriageCommit")
 operation(P+"/projects/{projectId}/findings", "get", "listProjectFindings", "ProjectFindingPage", queries=[("state", False, enum(*PROJECT_FINDING_STATES, "all")), ("cursor", False, text(2000)), ("limit", False, integer(1, 100))])
+operation(P+"/projects/{projectId}/integrations/zentao", "get", "getZentaoSettings", "ZentaoSettings")
+operation(P+"/projects/{projectId}/integrations/zentao", "put", "updateZentaoSettings", "ZentaoSettings", "ZentaoSettingsUpdate")
+operation(P+"/projects/{projectId}/integrations/zentao/check", "post", "checkZentao", "ZentaoCheck")
+operation(P+"/projects/{projectId}/integrations/zentao/sync", "post", "syncZentaoIssues", "ZentaoSyncResult")
+operation(P+"/findings/{findingId}/zentao-draft", "post", "draftZentaoBug", "ZentaoBugPreview")
+operation(P+"/findings/{findingId}/zentao-bug", "post", "submitZentaoBug", "Finding", "ZentaoBugSubmit")
 operation(P+"/runs/{runId}/report", "get", "getReport", "Report")
 operation(P+"/runs/{runId}/exports", "post", "createExport", "Export", "ExportInput", 202)
 operation(P+"/exports/{exportId}", "get", "getExport", "Export")

@@ -6,13 +6,18 @@ import {
 } from '@localqa/contracts';
 import { displayUrl, validateTarget, DomainError } from '@localqa/domain';
 import { hashPayload } from '@localqa/storage';
+import type { RetestTarget } from './session-retests.js';
 
 export type SessionSource = {
   kind: Criterion['sourceKind'];
   ref: string;
   text: string;
 };
-export type PlannedSessionCase = CandidateCase & { entryUrl: string };
+export type PlannedSessionCase = CandidateCase & {
+  entryUrl: string;
+  /** The earlier finding (marked fixed) this case re-checks. */
+  retestOf?: string;
+};
 export interface PlanningContext {
   targetUrl: string;
   allowedOrigins: readonly string[];
@@ -25,6 +30,10 @@ export interface PlanningContext {
   /** Explored without signing in: the same URL may still be explored signed in. */
   signedOutExploredUrls?: readonly string[];
   imageInput?: boolean;
+  /** Earlier problems marked fixed that a case may re-check (retestOf). */
+  retestFindings?: readonly RetestTarget[];
+  /** Earlier findings this session already has a retest case for. */
+  claimedRetests?: readonly string[];
 }
 const normalize = (text: string) =>
   text.trim().replace(/\s+/g, ' ').toLowerCase();
@@ -207,6 +216,7 @@ export function reviewSessionProposal(
     context.existingCases.map((c) => entryTitleKey(c, context.targetUrl)),
   );
   const cases: PlannedSessionCase[] = [];
+  const claimed = new Set(context.claimedRetests ?? []);
   for (const candidate of proposal.cases) {
     const entryUrl = displayUrl(
       validateTarget(
@@ -297,7 +307,24 @@ export function reviewSessionProposal(
     }
     seen.add(fingerprint);
     seenTitles.add(titleKey);
-    cases.push(c);
+    // A retest link is kept only for a problem offered for re-checking and
+    // not already re-checked; the case itself runs either way.
+    const retestOf = candidate.retestOf?.toLowerCase();
+    const target = retestOf
+      ? context.retestFindings?.find((t) => t.finding.id === retestOf)
+      : undefined;
+    if (retestOf && !target)
+      coverageGaps.push(
+        `复测关联已忽略（${retestOf}）：不是待复测的已修复问题。`,
+      );
+    else if (retestOf && claimed.has(retestOf))
+      coverageGaps.push(
+        `复测关联已忽略：「${target!.finding.title.slice(0, 80)}」已经有复测用例。`,
+      );
+    if (retestOf && target && !claimed.has(retestOf)) {
+      claimed.add(retestOf);
+      cases.push({ ...c, retestOf });
+    } else cases.push(c);
   }
   const explored = new Set(context.exploredUrls.map(displayUrl));
   const signedOutExplored = new Set(

@@ -57,6 +57,16 @@ import type {
   TriageInput,
   TriagePreview,
   TriageCommit,
+  ZentaoSettings,
+  ZentaoSettingsUpdate,
+  ZentaoCheck,
+  ZentaoSyncResult,
+  ZentaoBugPreview,
+  ZentaoBugSubmit,
+  ZentaoBugDraft,
+  ExternalIssue,
+  SessionRetest,
+  KnowledgeOrigin,
   Report,
   Export,
   ExportInput,
@@ -172,6 +182,16 @@ export type {
   TriageInput,
   TriagePreview,
   TriageCommit,
+  ZentaoSettings,
+  ZentaoSettingsUpdate,
+  ZentaoCheck,
+  ZentaoSyncResult,
+  ZentaoBugPreview,
+  ZentaoBugSubmit,
+  ZentaoBugDraft,
+  ExternalIssue,
+  SessionRetest,
+  KnowledgeOrigin,
   Report,
   Export,
   ExportInput,
@@ -287,6 +307,12 @@ export type PublicOperationName =
   | 'previewTriage'
   | 'commitTriage'
   | 'listProjectFindings'
+  | 'getZentaoSettings'
+  | 'updateZentaoSettings'
+  | 'checkZentao'
+  | 'syncZentaoIssues'
+  | 'draftZentaoBug'
+  | 'submitZentaoBug'
   | 'getReport'
   | 'createExport'
   | 'getExport'
@@ -475,6 +501,17 @@ export interface ApiClient {
     projectId: string,
     query?: ListProjectFindingsQuery,
   ): Promise<ProjectFindingPage>;
+
+  // Integrations: ZenTao (禅道)
+  getZentaoSettings(projectId: string): Promise<ZentaoSettings>;
+  updateZentaoSettings(
+    projectId: string,
+    input: ZentaoSettingsUpdate,
+  ): Promise<ZentaoSettings>;
+  checkZentao(projectId: string): Promise<ZentaoCheck>;
+  syncZentaoIssues(projectId: string): Promise<ZentaoSyncResult>;
+  draftZentaoBug(findingId: string): Promise<ZentaoBugPreview>;
+  submitZentaoBug(findingId: string, input: ZentaoBugSubmit): Promise<Finding>;
 
   // Reports, Exports, Artifacts & Health
   getReport(runId: string): Promise<Report>;

@@ -709,6 +709,17 @@
           "type": "boolean",
           "default": true
         },
+        "retestOf": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "regression": {
           "$ref": "#/$defs/RegressionBinding"
         }
@@ -1510,6 +1521,16 @@
               "type": "null"
             }
           ]
+        },
+        "externalIssue": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalIssue"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1565,6 +1586,84 @@
           }
         }
       ]
+    },
+    "ExternalIssue": {
+      "type": "object",
+      "properties": {
+        "system": {
+          "type": "string",
+          "enum": [
+            "zentao"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 40,
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 8192,
+          "pattern": "^https?://"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 40
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resolution": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 60
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "submittedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "syncedAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attachmentErrors": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "maxItems": 10,
+          "minItems": 0
+        }
+      },
+      "required": [
+        "system",
+        "id",
+        "url",
+        "status",
+        "resolution",
+        "submittedAt",
+        "syncedAt"
+      ],
+      "additionalProperties": false
     },
     "Reproduction": {
       "type": "object",
@@ -2015,6 +2114,14 @@
               "type": "null"
             }
           ]
+        },
+        "retests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionRetest"
+          },
+          "maxItems": 50,
+          "minItems": 0
         }
       },
       "required": [
@@ -2068,6 +2175,58 @@
         "reason",
         "caseIds",
         "exploreTargets"
+      ],
+      "additionalProperties": false
+    },
+    "SessionRetest": {
+      "type": "object",
+      "properties": {
+        "findingId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "caseId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "fixed",
+            "recurred",
+            "inconclusive",
+            "not_run"
+          ]
+        },
+        "recurrenceFindingId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "findingId",
+        "title",
+        "caseId",
+        "outcome"
       ],
       "additionalProperties": false
     }

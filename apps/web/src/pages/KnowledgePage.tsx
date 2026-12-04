@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { Knowledge } from '@localqa/contracts';
 import { useAppContext } from '../state/AppContext.tsx';
 import { defaultApiClient } from '../api/index.ts';
+import { readAllPages } from '../api/pagination.ts';
 import { Page } from '../components/layout/Page.tsx';
 import { Field } from '../components/ui/Field.tsx';
 import { Alert } from '../components/ui/Alert.tsx';
@@ -89,7 +90,13 @@ const AddKnowledgeDialog: React.FC<{
         }),
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存失败，请重试');
+      setError(
+        isForbiddenKnowledgeError(err)
+          ? '当前账号无权添加知识，请联系项目所有者或管理员操作。'
+          : err instanceof Error && /[\u4e00-\u9fff]/.test(err.message)
+            ? err.message
+            : '保存失败，请重试',
+      );
       setSaving(false);
     }
   };
@@ -180,20 +187,81 @@ const AddKnowledgeDialog: React.FC<{
   );
 };
 
+export function sortKnowledgeItems(items: readonly Knowledge[]): Knowledge[] {
+  const unapproved: Knowledge[] = [];
+  const approved: Knowledge[] = [];
+  for (const item of items) {
+    if (item.approved) {
+      approved.push(item);
+    } else {
+      unapproved.push(item);
+    }
+  }
+  return [...unapproved, ...approved];
+}
+
+export function isForbiddenKnowledgeError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const record = err as { status?: unknown; code?: unknown; message?: unknown };
+  if (record.status === 403 || record.code === 'FORBIDDEN') return true;
+  if (
+    typeof record.message === 'string' &&
+    /\b(FORBIDDEN|403)\b/i.test(record.message)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function formatKnowledgeApproveError(err: unknown): string {
+  if (isForbiddenKnowledgeError(err)) {
+    return '当前账号无权批准知识，请联系项目所有者或管理员操作。';
+  }
+  if (err && typeof err === 'object') {
+    const record = err as {
+      status?: unknown;
+      code?: unknown;
+      message?: unknown;
+    };
+    if (
+      record.status === 409 ||
+      record.code === 'VERSION_CONFLICT' ||
+      (typeof record.message === 'string' &&
+        /VERSION_CONFLICT/i.test(record.message))
+    ) {
+      return '知识版本已变更，请刷新页面后重试。';
+    }
+    if (
+      typeof record.message === 'string' &&
+      /[\u4e00-\u9fff]/.test(record.message)
+    ) {
+      return record.message;
+    }
+  }
+  return '批准知识失败，请稍后重试。';
+}
+
 export const KnowledgePage: React.FC = () => {
-  const { currentProject } = useAppContext();
+  const { currentProject, setRoute } = useAppContext();
   const [items, setItems] = useState<Knowledge[] | null>(null);
   const [adding, setAdding] = useState(false);
   const [notice, setNotice] = useState('');
+  const [actionError, setActionError] = useState('');
+  const [approvingId, setApprovingId] = useState<string | null>(null);
+  const projectIdRef = useRef<string | undefined>(currentProject?.id);
+  projectIdRef.current = currentProject?.id;
 
   useEffect(() => {
     setItems(null);
+    setNotice('');
+    setActionError('');
+    setApprovingId(null);
     if (!currentProject) return;
+    const projectId = currentProject.id;
     let cancelled = false;
-    defaultApiClient
-      .listKnowledge(currentProject.id)
-      .then((res) => {
-        if (!cancelled) setItems(res.items);
+    readAllPages((query) => defaultApiClient.listKnowledge(projectId, query))
+      .then((loaded) => {
+        if (!cancelled) setItems(loaded);
       })
       .catch(() => {
         if (!cancelled) setItems([]);
@@ -203,12 +271,104 @@ export const KnowledgePage: React.FC = () => {
     };
   }, [currentProject]);
 
+  const handleApprove = async (item: Knowledge) => {
+    if (item.approved || approvingId) return;
+    const projectId = currentProject?.id;
+    setApprovingId(item.id);
+    setActionError('');
+    setNotice('');
+    try {
+      const updated = await defaultApiClient.updateKnowledge(item.id, {
+        expectedVersion: item.version,
+        approved: true,
+      });
+      if (projectIdRef.current !== projectId) return;
+      setItems((old) =>
+        (old ?? []).map((existing) =>
+          existing.id === updated.id ? updated : existing,
+        ),
+      );
+      setNotice(`已批准「${updated.title}」`);
+    } catch (err) {
+      if (projectIdRef.current !== projectId) return;
+      setActionError(formatKnowledgeApproveError(err));
+    } finally {
+      if (projectIdRef.current === projectId) {
+        setApprovingId(null);
+      }
+    }
+  };
+
+  const renderOriginBadge = (item: Knowledge) => {
+    const origin = item.origin;
+    if (!origin) return null;
+    if (origin.kind === 'triage') {
+      const findingId = origin.findingId ?? null;
+      if (findingId) {
+        return (
+          <button
+            type="button"
+            className="badge badge-info mo-knowledge-origin-link"
+            data-testid={`knowledge-origin-${item.id}`}
+            onClick={() =>
+              setRoute(
+                'finding-detail',
+                origin.runId
+                  ? { findingId, runId: origin.runId }
+                  : { findingId },
+              )
+            }
+          >
+            来自问题审核
+            <AppIcon name="arrow-right" size={11} />
+          </button>
+        );
+      }
+      return (
+        <span
+          className="badge badge-info"
+          data-testid={`knowledge-origin-${item.id}`}
+        >
+          来自问题审核
+        </span>
+      );
+    }
+    if (origin.kind === 'assumption') {
+      const runId = origin.runId ?? null;
+      if (runId) {
+        return (
+          <button
+            type="button"
+            className="badge badge-info mo-knowledge-origin-link"
+            data-testid={`knowledge-origin-${item.id}`}
+            onClick={() => setRoute('workbench', { runId })}
+          >
+            来自测试假设
+            <AppIcon name="arrow-right" size={11} />
+          </button>
+        );
+      }
+      return (
+        <span
+          className="badge badge-info"
+          data-testid={`knowledge-origin-${item.id}`}
+        >
+          来自测试假设
+        </span>
+      );
+    }
+    return null;
+  };
+
+  const sortedItems = items ? sortKnowledgeItems(items) : null;
+
   const addButton = (
     <button
       type="button"
       className="btn btn-primary"
       onClick={() => {
         setNotice('');
+        setActionError('');
         setAdding(true);
       }}
       data-testid="btn-add-knowledge"
@@ -226,8 +386,13 @@ export const KnowledgePage: React.FC = () => {
       description="告诉代理团队使用的术语、必须遵守的规则和产品的业务流程。"
       actions={currentProject && items && items.length > 0 ? addButton : null}
     >
+      {actionError && (
+        <Alert tone="danger" role="alert" testId="knowledge-action-error">
+          {actionError}
+        </Alert>
+      )}
       {notice && (
-        <Alert tone="success" role="status">
+        <Alert tone="success" role="status" testId="knowledge-notice">
           {notice}
         </Alert>
       )}
@@ -239,13 +404,17 @@ export const KnowledgePage: React.FC = () => {
               <th>类别</th>
               <th>版本</th>
               <th>状态</th>
+              <th className="cell-actions">操作</th>
             </tr>
           </thead>
           <tbody>
-            {items?.map((k) => (
+            {sortedItems?.map((k) => (
               <tr key={k.id} data-testid={`knowledge-row-${k.id}`}>
                 <td>
-                  <div className="cell-title">{k.title}</div>
+                  <div className="row row-wrap">
+                    <span className="cell-title">{k.title}</span>
+                    {renderOriginBadge(k)}
+                  </div>
                   <div className="cell-sub mo-knowledge-text">{k.text}</div>
                 </td>
                 <td>
@@ -262,6 +431,21 @@ export const KnowledgePage: React.FC = () => {
                   >
                     {k.approved ? '已启用' : '待审批'}
                   </span>
+                </td>
+                <td className="cell-actions">
+                  {!k.approved ? (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={approvingId !== null}
+                      onClick={() => void handleApprove(k)}
+                      data-testid={`btn-approve-knowledge-${k.id}`}
+                    >
+                      {approvingId === k.id ? '批准中…' : '批准'}
+                    </button>
+                  ) : (
+                    <span className="subtle text-xs">—</span>
+                  )}
                 </td>
               </tr>
             ))}
@@ -292,6 +476,7 @@ export const KnowledgePage: React.FC = () => {
           onCreated={(created) => {
             setItems((old) => [...(old ?? []), created]);
             setAdding(false);
+            setActionError('');
             setNotice(`已添加「${created.title}」（v${created.version}）`);
           }}
         />

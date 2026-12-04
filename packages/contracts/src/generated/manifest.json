@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "sourceHashes": {
-    "domain.schema.json": "59549fc2da0467a46b36b351b6c15c6c4230ad2f456cf8f2804178e079c9fb18",
-    "events.schema.json": "938883265f1de75dc2bd2fc6adce235cea87c34a892791cf4ac54e53ce8e61df",
-    "openapi.json": "d9561eafa437b88c3a650b4a6c23f2912b8413b5ad707ad184ce57d240578775",
+    "domain.schema.json": "c4a67c7123ab6a0ab2e65d4211be305ea5f3fcc93e85bcb12687959552c64fa3",
+    "events.schema.json": "774269a8ceea3e7676d20152496d8e445af0f8f2f177e2db95242fd278562af8",
+    "openapi.json": "6c221987ad30d9dbacd6239df94819ba55cfbbe96527b4d3c4356735014a31ae",
     "regression.schema.json": "3311ab392986b0253fc833e5eb97eecefd6f612b767ed308fd8edd75a086b39f",
-    "report.schema.json": "1786469fa0d706c9eee275d37f07f827437a7547843bd1b4b6c86c631087737c",
-    "tools.schema.json": "c5a7e0523e5a7c07bbbeeac1acf8f7a9f4d47f3ecc0acaa965cfc6f0ab102a92"
+    "report.schema.json": "31f4711f1934ab82032b9864256ee3e4ba911c8bacfe4a82d51679e53e7a4142",
+    "tools.schema.json": "8c897f340c185fb305871e8094f3d34c5706e0505b536a1e21fbd2e2a0bf5f9f"
   },
   "definitions": [
     "ActionPermit",
@@ -49,6 +49,7 @@
     "Error",
     "Export",
     "ExportInput",
+    "ExternalIssue",
     "Finding",
     "FindingPage",
     "FollowUpInput",
@@ -62,6 +63,7 @@
     "JsonValue",
     "Knowledge",
     "KnowledgeCreate",
+    "KnowledgeOrigin",
     "KnowledgePage",
     "KnowledgePatch",
     "Lease",
@@ -161,6 +163,7 @@
     "SessionDuplicateFinding",
     "SessionLocator",
     "SessionReport",
+    "SessionRetest",
     "SessionRound",
     "SnapshotNode",
     "Step",
@@ -181,6 +184,13 @@
     "UserPage",
     "UserPatch",
     "Verdict",
-    "WorkerClaim"
+    "WorkerClaim",
+    "ZentaoBugDraft",
+    "ZentaoBugPreview",
+    "ZentaoBugSubmit",
+    "ZentaoCheck",
+    "ZentaoSettings",
+    "ZentaoSettingsUpdate",
+    "ZentaoSyncResult"
   ]
 }

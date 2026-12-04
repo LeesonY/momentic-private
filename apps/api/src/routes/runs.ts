@@ -24,6 +24,7 @@ import { resolveRunAuth } from '../runAuth.js';
 import { selectRunModelBinding } from '../runModelSelection.js';
 import { ApiError } from '../errors.js';
 import { requireAuth } from '../auth.js';
+import { syncZentaoStatuses } from './zentao.js';
 
 /** A Mo-style session starts from the wider session defaults; a caller may still
  * override any limit explicitly. Regression runs keep DEFAULT_LIMITS. */
@@ -285,7 +286,13 @@ export function registerRunRoutes(router: Router): void {
   // POST /api/v1/runs
   router.post('/api/v1/runs', async (ctx: RequestContext) => {
     await requireAuth(ctx);
-    return startTrustedSmokeRun(ctx);
+    const run = (await startTrustedSmokeRun(ctx)) as Run;
+    // Best effort: refresh ZenTao statuses so the planner sees bugs resolved
+    // since the last run and re-checks them. Never delays or fails the run.
+    void syncZentaoStatuses(ctx.api, ctx.actor!, run.projectId).catch(
+      () => undefined,
+    );
+    return run;
   });
 
   // GET /api/v1/runs

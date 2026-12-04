@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { Finding, TriagePreview } from '@localqa/contracts';
 import { defaultApiClient } from '../../api/index.ts';
+import { useApp } from '../../state/AppContext.tsx';
 import { Modal } from '../ui/Modal.tsx';
 import { Field } from '../ui/Field.tsx';
 import { Alert } from '../ui/Alert.tsx';
@@ -20,17 +21,31 @@ type TriageDisposition =
   | 'cannot_reproduce'
   | 'closed';
 
+const WORKS_AS_INTENDED_HINT =
+  '提交后会生成一条待批准的知识草稿；批准后，之后的测试不会再把这个行为当问题报告。';
+
 export const TriageModal: React.FC<TriageModalProps> = ({
   finding,
   isOpen,
   onClose,
   onSuccess,
 }) => {
+  const { setRoute } = useApp();
   const [disposition, setDisposition] = useState<TriageDisposition>('accepted');
   const [reason, setReason] = useState<string>('');
   const [preview, setPreview] = useState<TriagePreview | null>(null);
+  const [completedWithDraft, setCompletedWithDraft] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDisposition('accepted');
+    setReason('');
+    setPreview(null);
+    setCompletedWithDraft(false);
+    setLoading(false);
+    setError(null);
+  }, [finding.id, isOpen]);
 
   if (!isOpen) return null;
 
@@ -70,12 +85,21 @@ export const TriageModal: React.FC<TriageModalProps> = ({
         reason: preview.reason,
       });
       onSuccess(updated);
-      onClose();
+      if (preview.disposition === 'works_as_intended') {
+        setCompletedWithDraft(true);
+      } else {
+        onClose();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : '确认提交审查决议失败');
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleGoToKnowledge = () => {
+    onClose();
+    setRoute('knowledge');
   };
 
   const dispositionLabels: Record<string, string> = {
@@ -86,15 +110,41 @@ export const TriageModal: React.FC<TriageModalProps> = ({
     closed: '直接关闭',
   };
 
+  const modalTitle = completedWithDraft
+    ? '审查决议已提交'
+    : preview
+      ? '确认审查决议'
+      : '人工审查缺陷';
+
   return (
     <Modal
-      title={preview ? '确认审查决议' : '人工审查缺陷'}
+      title={modalTitle}
       description={finding.title}
       onClose={onClose}
       overlayTestId="triage-modal-overlay"
       testId="triage-modal-content"
       footer={
-        !preview ? (
+        completedWithDraft ? (
+          <>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={onClose}
+              data-testid="btn-close-triage-complete"
+            >
+              关闭
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleGoToKnowledge}
+              data-testid="btn-go-to-knowledge"
+            >
+              <AppIcon name="book" size={14} />
+              前往知识库
+            </button>
+          </>
+        ) : !preview ? (
           <>
             <button type="button" className="btn btn-ghost" onClick={onClose}>
               取消
@@ -138,7 +188,13 @@ export const TriageModal: React.FC<TriageModalProps> = ({
         </Alert>
       )}
 
-      {!preview ? (
+      {completedWithDraft ? (
+        <div className="stack" data-testid="triage-knowledge-draft-complete">
+          <Alert tone="success" testId="triage-knowledge-draft-success">
+            审查决议已提交，并已生成一条待批准的知识草稿；前往项目知识库批准后，之后的测试不会再把这个行为当问题报告。
+          </Alert>
+        </div>
+      ) : !preview ? (
         <form id="triage-form" onSubmit={handleRequestPreview}>
           <Field label="审查决议" htmlFor="triage-disposition">
             <select
@@ -157,6 +213,16 @@ export const TriageModal: React.FC<TriageModalProps> = ({
               <option value="closed">直接关闭</option>
             </select>
           </Field>
+
+          {disposition === 'works_as_intended' && (
+            <Alert
+              tone="info"
+              className="lqa-modal-alert"
+              testId="triage-works-as-intended-hint"
+            >
+              {WORKS_AS_INTENDED_HINT}
+            </Alert>
+          )}
 
           <Field label="判定依据与说明" htmlFor="triage-reason">
             <textarea
@@ -188,6 +254,11 @@ export const TriageModal: React.FC<TriageModalProps> = ({
               {new Date(preview.expiresAt).toLocaleTimeString()}（300 秒内有效）
             </dd>
           </dl>
+          {preview.disposition === 'works_as_intended' && (
+            <Alert tone="info" testId="triage-works-as-intended-hint">
+              {WORKS_AS_INTENDED_HINT}
+            </Alert>
+          )}
           <Alert tone="warning">
             人工审查提交后不可撤回：确认后会写入权威审计日志并推进缺陷状态。
           </Alert>

@@ -8,6 +8,7 @@ import { EmptyState } from '../components/ui/EmptyState.tsx';
 import { AppIcon } from '../components/ui/AppIcon.tsx';
 import { EnvironmentDialog } from '../components/environments/EnvironmentDialog.tsx';
 import { AuthProfileDialog } from '../components/environments/AuthProfileDialog.tsx';
+import { ZentaoSettingsCard } from '../components/environments/ZentaoSettingsCard.tsx';
 import { canEditAuthSecrets } from '../components/environments/authProfileSecrets.ts';
 import { Modal } from '../components/ui/Modal.tsx';
 
@@ -37,12 +38,15 @@ export const EnvironmentsPage: React.FC = () => {
   const [loadError, setLoadError] = useState('');
   const [envDialog, setEnvDialog] = useState<EnvDialogState>(null);
   const [authDialogEnvId, setAuthDialogEnvId] = useState<string | null>(null);
-  const [editingAuthProfile, setEditingAuthProfile] = useState<AuthProfile | null>(null);
+  const [editingAuthProfile, setEditingAuthProfile] =
+    useState<AuthProfile | null>(null);
   const [authSecretNotice, setAuthSecretNotice] = useState('');
   const [notice, setNotice] = useState('');
   const [switchingAuthId, setSwitchingAuthId] = useState<string | null>(null);
   const [authUpdateError, setAuthUpdateError] = useState('');
-  const [editingAuthOrigins, setEditingAuthOrigins] = useState<string | null>(null);
+  const [editingAuthOrigins, setEditingAuthOrigins] = useState<string | null>(
+    null,
+  );
   const [authOriginsDraft, setAuthOriginsDraft] = useState('');
   const [authOriginsSaving, setAuthOriginsSaving] = useState(false);
   const [authOriginsError, setAuthOriginsError] = useState('');
@@ -69,25 +73,54 @@ export const EnvironmentsPage: React.FC = () => {
   const saveAuthOrigins = async () => {
     const profile = authProfiles.find((item) => item.id === editingAuthOrigins);
     const projectId = currentProject?.id;
-    if (!profile || !projectId || !canConfigure || authOriginsSaving ||
-        profile.projectId !== projectId) return;
+    if (
+      !profile ||
+      !projectId ||
+      !canConfigure ||
+      authOriginsSaving ||
+      profile.projectId !== projectId
+    )
+      return;
     setAuthOriginsError('');
-    const rawOrigins = authOriginsDraft.split(/\r?\n/).map((entry) => entry.trim()).filter(Boolean);
-    if (rawOrigins.length < 1 || rawOrigins.length > 30 || new Set(rawOrigins).size !== rawOrigins.length ||
+    const rawOrigins = authOriginsDraft
+      .split(/\r?\n/)
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    if (
+      rawOrigins.length < 1 ||
+      rawOrigins.length > 30 ||
+      new Set(rawOrigins).size !== rawOrigins.length ||
       rawOrigins.some((origin) => {
         try {
           const url = new URL(origin);
-          return !['http:', 'https:'].includes(url.protocol) || url.origin !== origin ||
-            Boolean(url.username || url.password);
-        } catch { return true; }
-      })) {
-      setAuthOriginsError('请每行填写一个完整且不重复的 HTTP(S) Origin（协议、域名/IP、端口，不含路径或参数）。');
+          return (
+            !['http:', 'https:'].includes(url.protocol) ||
+            url.origin !== origin ||
+            Boolean(url.username || url.password)
+          );
+        } catch {
+          return true;
+        }
+      })
+    ) {
+      setAuthOriginsError(
+        '请每行填写一个完整且不重复的 HTTP(S) Origin（协议、域名/IP、端口，不含路径或参数）。',
+      );
       return;
     }
-    const environment = environments.find((item) => item.id === profile.environmentId);
-    if (profile.environmentId && (!environment || rawOrigins.some((origin) =>
-      !environment.allowedOrigins.includes(origin)))) {
-      setAuthOriginsError('认证配置的 Origins 必须包含在所属测试环境的允许访问范围中；请先编辑环境。');
+    const environment = environments.find(
+      (item) => item.id === profile.environmentId,
+    );
+    if (
+      profile.environmentId &&
+      (!environment ||
+        rawOrigins.some(
+          (origin) => !environment.allowedOrigins.includes(origin),
+        ))
+    ) {
+      setAuthOriginsError(
+        '认证配置的 Origins 必须包含在所属测试环境的允许访问范围中；请先编辑环境。',
+      );
       return;
     }
     setAuthOriginsSaving(true);
@@ -97,11 +130,15 @@ export const EnvironmentsPage: React.FC = () => {
         allowedOrigins: rawOrigins as [string, ...string[]],
       });
       if (projectRef.current !== projectId) return;
-      setAuthProfiles((old) => old.map((item) => item.id === updated.id ? updated : item));
+      setAuthProfiles((old) =>
+        old.map((item) => (item.id === updated.id ? updated : item)),
+      );
       setEditingAuthOrigins(null);
     } catch (error) {
       if (projectRef.current === projectId)
-        setAuthOriginsError(error instanceof Error ? error.message : '保存失败，请刷新后重试');
+        setAuthOriginsError(
+          error instanceof Error ? error.message : '保存失败，请刷新后重试',
+        );
     } finally {
       setAuthOriginsSaving(false);
     }
@@ -321,7 +358,9 @@ export const EnvironmentsPage: React.FC = () => {
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                disabled={deleting || authOriginsSaving || Boolean(switchingAuthId)}
+                disabled={
+                  deleting || authOriginsSaving || Boolean(switchingAuthId)
+                }
                 data-testid={`btn-edit-auth-secret-${profile.id}`}
                 onClick={() => {
                   setNotice('');
@@ -591,6 +630,14 @@ export const EnvironmentsPage: React.FC = () => {
         </section>
       )}
 
+      {currentProject && (
+        <ZentaoSettingsCard
+          projectId={currentProject.id}
+          canEdit={canEdit}
+          permissionsLoading={loading}
+        />
+      )}
+
       <p className="lqa-models-footnote">
         <AppIcon name="lock" size={14} />
         凭据密钥仅支持写入或替换，由后台 SecretVault 加密保存，仅在获准的 Worker
@@ -626,24 +673,26 @@ export const EnvironmentsPage: React.FC = () => {
           }}
         />
       )}
-      {currentProject && canEdit && editingAuthProfile &&
+      {currentProject &&
+        canEdit &&
+        editingAuthProfile &&
         editingAuthProfile.projectId === currentProject.id &&
         canEditAuthSecrets(editingAuthProfile) && (
-        <AuthProfileDialog
-          key={`edit-${editingAuthProfile.id}-${editingAuthProfile.version}`}
-          projectId={currentProject.id}
-          profile={editingAuthProfile}
-          onClose={() => setEditingAuthProfile(null)}
-          onSaved={(profile, _environment, savedNotice) => {
-            if (projectRef.current !== editingAuthProfile.projectId) return;
-            setAuthProfiles((old) =>
-              old.map((item) => item.id === profile.id ? profile : item),
-            );
-            setAuthSecretNotice(savedNotice ?? '已保存为新版本。');
-            setEditingAuthProfile(null);
-          }}
-        />
-      )}
+          <AuthProfileDialog
+            key={`edit-${editingAuthProfile.id}-${editingAuthProfile.version}`}
+            projectId={currentProject.id}
+            profile={editingAuthProfile}
+            onClose={() => setEditingAuthProfile(null)}
+            onSaved={(profile, _environment, savedNotice) => {
+              if (projectRef.current !== editingAuthProfile.projectId) return;
+              setAuthProfiles((old) =>
+                old.map((item) => (item.id === profile.id ? profile : item)),
+              );
+              setAuthSecretNotice(savedNotice ?? '已保存为新版本。');
+              setEditingAuthProfile(null);
+            }}
+          />
+        )}
       {editingAuthOrigins && (
         <Modal
           title="编辑认证配置访问范围"
@@ -653,8 +702,21 @@ export const EnvironmentsPage: React.FC = () => {
           testId="edit-auth-origins-dialog"
           footer={
             <>
-              <button type="button" className="btn btn-secondary" disabled={authOriginsSaving} onClick={closeAuthOrigins}>取消</button>
-              <button type="button" className="btn btn-primary" disabled={authOriginsSaving} data-testid="btn-save-auth-origins" onClick={() => void saveAuthOrigins()}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={authOriginsSaving}
+                onClick={closeAuthOrigins}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={authOriginsSaving}
+                data-testid="btn-save-auth-origins"
+                onClick={() => void saveAuthOrigins()}
+              >
                 {authOriginsSaving ? '保存中…' : '保存访问范围'}
               </button>
             </>
@@ -662,12 +724,20 @@ export const EnvironmentsPage: React.FC = () => {
         >
           <label className="lqa-model-field">
             <span>允许访问的 Origins（每行一个）</span>
-            <textarea className="form-textarea is-mono" rows={4} value={authOriginsDraft}
+            <textarea
+              className="form-textarea is-mono"
+              rows={4}
+              value={authOriginsDraft}
               data-testid="auth-origins-editor"
               disabled={authOriginsSaving}
-              onChange={(event) => setAuthOriginsDraft(event.target.value)} />
+              onChange={(event) => setAuthOriginsDraft(event.target.value)}
+            />
           </label>
-          {authOriginsError && <Alert tone="danger" role="alert" testId="auth-origins-edit-error">{authOriginsError}</Alert>}
+          {authOriginsError && (
+            <Alert tone="danger" role="alert" testId="auth-origins-edit-error">
+              {authOriginsError}
+            </Alert>
+          )}
         </Modal>
       )}
       {deleteTarget && (

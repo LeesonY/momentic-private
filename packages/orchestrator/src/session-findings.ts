@@ -6,6 +6,7 @@ import {
   type SessionDuplicateFinding,
 } from '@localqa/contracts';
 import { appendEvent } from '@localqa/storage';
+import { reopensOnReturn, zentaoFixed } from './session-retests.js';
 
 /** Additional occurrences are not the original task's confirmation evidence.
  * Keep finding_evidence / reproduction_evidence immutable and use the existing
@@ -86,6 +87,7 @@ export async function mergeSessionFindings(
     if (source.knownFindingId || source.recurrenceOf)
       return ignored('该缺陷已关联到之前的问题');
     let earlier = await readEarlier(entry.sameAs);
+    const named = earlier;
     // Follow a merged or linked earlier finding to the one it points at.
     for (let hop = 0; earlier && hop < 3; hop++) {
       const next = earlier.duplicateOf ?? earlier.knownFindingId ?? null;
@@ -95,9 +97,12 @@ export async function mergeSessionFindings(
     if (!earlier) return ignored('之前的运行中没有这个缺陷');
     if (duplicate(earlier) || earlier.knownFindingId)
       return ignored('之前的缺陷已被合并');
-    const reopened =
-      earlier.triageDisposition === 'closed' ||
-      earlier.triageDisposition === 'cannot_reproduce';
+    // Fixed or unreproducible on the named occurrence (say, resolved in ZenTao)
+    // or on the problem it belongs to: seeing it again is a recurrence.
+    const fixedOn = [named, earlier].find(
+      (item): item is Finding => !!item && reopensOnReturn(item),
+    );
+    const reopened = !!fixedOn;
     await update(
       parseContract('Finding', {
         ...source,
@@ -109,7 +114,7 @@ export async function mergeSessionFindings(
     );
     const reason = entry.reason.trim().slice(0, 1000);
     return reopened
-      ? `缺陷再次出现：${source.id} 与之前${earlier.triageDisposition === 'closed' ? '已关闭' : '无法复现'}的 ${earlier.id} 相同，按新问题待审核；${reason}`
+      ? `缺陷再次出现：${source.id} 与之前${fixedOn && zentaoFixed(fixedOn) ? '禅道已解决' : fixedOn?.triageDisposition === 'closed' ? '已关闭' : '无法复现'}的 ${earlier.id} 相同，按新问题待审核；${reason}`
       : `已知问题：${source.id} 与之前运行中的 ${earlier.id} 是同一个问题；${reason}`;
   };
   for (const entry of entries) {

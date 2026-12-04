@@ -23,6 +23,7 @@ import {
   earlierLink,
   findingStatusLabel,
   severityLabel,
+  zentaoBadgeText,
 } from './findingLabels.ts';
 import { isRunActive } from '../sessions/sessionMeta.ts';
 import { latestTaskStepSignal } from './taskStepSignal.ts';
@@ -283,6 +284,12 @@ const CaseList: React.FC<{
   );
 };
 
+const zentaoPillTone = (status: string | null | undefined): string => {
+  if (status === 'resolved') return 'is-success';
+  if (status === 'closed') return 'is-muted';
+  return 'is-info';
+};
+
 const BugList: React.FC<{ findings: Finding[]; runId: string }> = ({
   findings,
   runId,
@@ -337,6 +344,14 @@ const BugList: React.FC<{ findings: Finding[]; runId: string }> = ({
             </span>
             <span className="mo-card-meta">
               <span>{findingStatusLabel[group.finding.status]}</span>
+              {group.finding.externalIssue && (
+                <span
+                  className={`mo-pill ${zentaoPillTone(group.finding.externalIssue.status)}`}
+                  data-testid={`finding-zentao-${group.finding.id}`}
+                >
+                  {zentaoBadgeText(group.finding.externalIssue)}
+                </span>
+              )}
               {group.finding.actual && (
                 <span className="mo-card-text">{group.finding.actual}</span>
               )}
@@ -371,6 +386,14 @@ const BugList: React.FC<{ findings: Finding[]; runId: string }> = ({
                   <span className="mo-chip">
                     {severityLabel[merged.severity]}
                   </span>
+                  {merged.externalIssue && (
+                    <span
+                      className={`mo-pill ${zentaoPillTone(merged.externalIssue.status)}`}
+                      data-testid={`finding-zentao-${merged.id}`}
+                    >
+                      {zentaoBadgeText(merged.externalIssue)}
+                    </span>
+                  )}
                   <span className="mo-pill is-muted">重复</span>
                 </button>
               ))}

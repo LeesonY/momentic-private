@@ -296,6 +296,40 @@ export function sessionFixture(extra = {}, options = {}) {
             .filter((f) => f.id === params[1] && f.document.runId !== params[2])
             .map((f) => ({ document: f.document })),
         );
+      // Earlier problems marked fixed (closed, or resolved/closed in ZenTao),
+      // not recurred and not verified by another session (state.otherRetests).
+      if (sql.includes("document->'retests'")) {
+        const recurred = new Set(
+          [...state.findings.values()]
+            .map((f) => f.document.recurrenceOf)
+            .filter(Boolean),
+        );
+        const settled = new Set(
+          (state.otherRetests ?? [])
+            .filter((r) => ['fixed', 'recurred'].includes(r.outcome))
+            .map((r) => r.findingId),
+        );
+        return rows(
+          [...state.findings.values()]
+            .filter(
+              (f) =>
+                f.document.runId !== params[1] &&
+                f.document.triageDisposition !== 'duplicate' &&
+                !f.document.duplicateOf &&
+                (f.document.triageDisposition === 'closed' ||
+                  (['resolved', 'closed'].includes(
+                    f.document.externalIssue?.status,
+                  ) &&
+                    f.document.externalIssue?.resolution === 'fixed')) &&
+                !recurred.has(f.id) &&
+                !settled.has(f.id),
+            )
+            .map((f) => ({
+              document: f.document,
+              first_case: state.cases.get(f.document.caseIds[0]) ?? null,
+            })),
+        );
+      }
       if (sql.includes('JOIN runs r ON r.project_id=f.project_id'))
         return rows(
           [...state.findings.values()]

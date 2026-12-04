@@ -14,9 +14,16 @@ import { appendEvent, hashPayload, StorageError } from '@localqa/storage';
 import type { Coordinator, JobRow } from './core.js';
 import {
   reviewSessionProposal,
+  sessionEntryUrl,
   type SessionSource,
 } from './session-planning.js';
 import { mergeSessionFindings } from './session-findings.js';
+import {
+  RETEST_LIMIT,
+  closeRetests,
+  refreshRetests,
+  type RetestTarget,
+} from './session-retests.js';
 import {
   readCaseRetries,
   retrySessionCases,
@@ -105,6 +112,9 @@ export interface SessionContext {
   /** Unique problems reported by earlier runs of this project, newest first.
    * Loaded only while this run has a finding not yet merged or linked. */
   knownFindings?: Finding[];
+  /** Earlier problems now marked fixed (closed in review, or resolved/closed
+   * in ZenTao) that this session has not re-checked yet. */
+  retestFindings?: RetestTarget[];
   activeTasks: Array<{
     id: string;
     role: JobRow['role'];
@@ -343,6 +353,47 @@ export class SessionAgent {
           )
         ).rows.map((row) => parseContract('Finding', row.document))
       : [];
+    // Earlier problems marked fixed since, not yet re-checked by this session,
+    // not verified (or seen back) by another one, and not already recurred.
+    const claimed = new Set((session.retests ?? []).map((r) => r.findingId));
+    const retestFindings: RetestTarget[] = (
+      await client.query<{
+        document: unknown;
+        first_case: unknown;
+      }>(
+        `SELECT f.document, c.document AS first_case FROM findings f
+         JOIN runs r ON r.project_id=f.project_id AND r.id=f.run_id
+         LEFT JOIN run_cases c ON c.project_id=f.project_id
+           AND c.id::text=f.document->'caseIds'->>0
+         WHERE f.project_id=$1 AND f.run_id<>$2
+           AND COALESCE(f.document->>'triageDisposition','open')<>'duplicate'
+           AND f.document->>'duplicateOf' IS NULL
+           AND (f.document->>'triageDisposition'='closed'
+             OR (f.document->'externalIssue'->>'status' IN ('resolved','closed')
+               AND f.document->'externalIssue'->>'resolution'='fixed'))
+           AND NOT EXISTS (SELECT 1 FROM findings g WHERE g.project_id=f.project_id
+             AND g.document->>'recurrenceOf'=f.id::text)
+           AND NOT EXISTS (SELECT 1 FROM run_sessions s WHERE s.project_id=f.project_id
+             AND s.run_id<>$2 AND run_visible(s.project_id,s.run_id) AND (
+               s.document->'retests' @> jsonb_build_array(jsonb_build_object('findingId',f.id::text,'outcome','fixed'))
+               OR s.document->'retests' @> jsonb_build_array(jsonb_build_object('findingId',f.id::text,'outcome','recurred'))))
+         ORDER BY r.created_at DESC,f.id LIMIT $3`,
+        [run.projectId, run.id, RETEST_LIMIT + claimed.size],
+      )
+    ).rows
+      .map((row) => {
+        const finding = parseContract('Finding', row.document);
+        const first = row.first_case
+          ? parseContract('CaseDefinition', row.first_case)
+          : null;
+        return {
+          finding,
+          entryUrl: first ? sessionEntryUrl(first, run.targetUrl) : null,
+          requiresLogin: first ? first.requiresLogin !== false : true,
+        };
+      })
+      .filter((target) => !claimed.has(target.finding.id))
+      .slice(0, RETEST_LIMIT);
     const activeTasks = (
       await client.query<JobRow>(
         "SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2 AND role IN ('explorer','executor','reproducer') AND status IN ('queued','running','waiting') ORDER BY available_at,id",
@@ -422,6 +473,7 @@ export class SessionAgent {
       caseRetries: await readCaseRetries(client, run),
       findings,
       ...(knownFindings.length ? { knownFindings } : {}),
+      ...(retestFindings.length ? { retestFindings } : {}),
       activeTasks,
       concurrency: run.effectiveConfig.budget.concurrency,
       remainingCases: Math.max(
@@ -561,6 +613,9 @@ export class SessionAgent {
           exploredUrls: context.session.exploredUrls,
           signedOutExploredUrls: context.session.signedOutExploredUrls ?? [],
           imageInput: context.assertionCapabilities.imageInput,
+          claimedRetests: (context.session.retests ?? []).map(
+            (r) => r.findingId,
+          ),
         });
       } catch (error) {
         // A model's invalid source attribution or unauthorized proposed case
@@ -594,11 +649,39 @@ export class SessionAgent {
         };
       }
     }
-    const reviewNotes = await mergeSessionFindings(
-      client,
-      run,
-      accepted.duplicateFindings ?? [],
+    // A problem reported by a retest case is the earlier one coming back:
+    // link it even when the planner did not say so.
+    const retestOfCase = new Map(
+      (context.session.retests ?? [])
+        .filter((r) => r.caseId)
+        .map((r) => [r.caseId!, r.findingId]),
     );
+    const named = new Set(
+      (accepted.duplicateFindings ?? []).map((d) => d.findingId),
+    );
+    const recurrences = context.findings.flatMap((finding) => {
+      const earlier = finding.caseIds
+        .map((id) => retestOfCase.get(id))
+        .find(Boolean);
+      return earlier &&
+        !named.has(finding.id) &&
+        finding.triageDisposition !== 'duplicate' &&
+        !finding.duplicateOf &&
+        !finding.knownFindingId &&
+        !finding.recurrenceOf
+        ? [
+            {
+              findingId: finding.id,
+              sameAs: earlier,
+              reason: '复测已修复问题时再次出现。',
+            },
+          ]
+        : [];
+    });
+    const reviewNotes = await mergeSessionFindings(client, run, [
+      ...(accepted.duplicateFindings ?? []),
+      ...recurrences,
+    ]);
     const retries = await retrySessionCases(
       client,
       this.coordinator,
@@ -623,6 +706,7 @@ export class SessionAgent {
       );
       caseIds.push(c.id);
     }
+    const retestsAdded: NonNullable<SessionReport['retests']> = [];
     for (const candidate of accepted.cases) {
       const { entryUrl, ...data } = candidate;
       const definition = parseContract('CaseDefinition', {
@@ -646,6 +730,19 @@ export class SessionAgent {
           { entryUrl },
         );
       caseIds.push(definition.id);
+      const target = candidate.retestOf
+        ? context.retestFindings?.find(
+            (t) => t.finding.id === candidate.retestOf,
+          )
+        : undefined;
+      if (target)
+        retestsAdded.push({
+          findingId: target.finding.id,
+          title: target.finding.title.slice(0, 200),
+          caseId: definition.id,
+          outcome: 'pending',
+          recurrenceFindingId: null,
+        });
     }
     for (const url of planningOnly ? [] : accepted.exploreTargets)
       await this.coordinator.enqueue(
@@ -787,6 +884,15 @@ export class SessionAgent {
           exploreTargets: accepted.exploreTargets,
         },
       ].slice(-SESSION_HISTORY_LIMIT),
+      ...(context.session.retests?.length || retestsAdded.length
+        ? {
+            retests: refreshRetests(
+              [...(context.session.retests ?? []), ...retestsAdded],
+              context.cases,
+              context.findings,
+            ).slice(-50),
+          }
+        : {}),
     };
     await this.write(client, run, document);
   }
@@ -797,14 +903,22 @@ export class SessionAgent {
     const ids = new Set(context.cases.map((c) => c.definition.id));
     if (conclusion.caseComments.some((comment) => !ids.has(comment.caseId)))
       throw new StorageError('VALIDATION_ERROR');
+    const retests = closeRetests(
+      context.session,
+      context.retestFindings ?? [],
+      context.cases,
+      context.findings,
+    );
     await this.write(client, run, {
       ...context.session,
       status: 'complete',
       summary: clean(conclusion.overview),
+      ...(retests.retests.length ? { retests: retests.retests } : {}),
       coverageGaps: [
         ...new Set([
           ...context.session.coverageGaps,
           ...conclusion.coverageGaps.map(clean),
+          ...retests.gaps,
           ...context.cases
             .filter((c) => !['passed', 'issue_found'].includes(c.outcome))
             .map((c) => `尚未验证：${c.definition.title}（${c.outcome}）`),

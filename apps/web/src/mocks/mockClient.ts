@@ -64,6 +64,12 @@ import type {
   FindingPage,
   ProjectFindingPage,
   ProjectFindingRow,
+  ZentaoSettings,
+  ZentaoSettingsUpdate,
+  ZentaoCheck,
+  ZentaoSyncResult,
+  ZentaoBugPreview,
+  ZentaoBugSubmit,
   Step,
   StepPage,
   TaskRecording,
@@ -132,6 +138,8 @@ import type {
 } from '../api/types.ts';
 import {
   mockCurrentUser,
+  mockOperatorUser,
+  mockViewerUser,
   mockProject,
   MOCK_PROJECT_ID,
   LEGACY_MOCK_PROJECT_ID,
@@ -143,6 +151,9 @@ import {
   mockRuns,
   mockCases,
   mockFindings,
+  mockHistoricalFindings,
+  MOCK_ZENTAO_SCREENSHOT_ARTIFACT_ID,
+  mockZentaoSettings,
   mockSteps,
   mockTasks,
   mockArtifacts,
@@ -326,7 +337,120 @@ async function computeCanonicalDocSha256(doc: unknown): Promise<string> {
     .join('');
 }
 
+export function truncateMockKnowledgeString(
+  value: string,
+  maxLength: number,
+): string {
+  const codePoints = Array.from(value);
+  let result =
+    codePoints.length > maxLength
+      ? codePoints.slice(0, maxLength).join('')
+      : value;
+  if (result.length > maxLength) {
+    result = result.slice(0, maxLength);
+    const last = result.charCodeAt(result.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff) {
+      result = result.slice(0, -1);
+    }
+  }
+  return result;
+}
+
+function formatMockTriageField(value: string | null | undefined): string {
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  return trimmed.length > 0 ? trimmed : '（无）';
+}
+
+export function buildMockTriageKnowledgeDraft(
+  finding: Pick<Finding, 'id' | 'runId' | 'title' | 'actual' | 'expected'>,
+  disposition: string,
+  reason: string,
+): Omit<Knowledge, 'id' | 'projectId' | 'version'> | null {
+  if (disposition !== 'works_as_intended') return null;
+  const title = truncateMockKnowledgeString(
+    `符合预期：${finding.title ?? ''}`,
+    200,
+  );
+  const rawText = [
+    '以下行为经人工审核确认为产品设计如此，不是缺陷，测试时不要再作为问题报告：',
+    `实际表现：${formatMockTriageField(finding.actual)}`,
+    `原以为的期望：${formatMockTriageField(finding.expected)}`,
+    `审核理由：${formatMockTriageField(reason)}`,
+  ].join('\n');
+  const text = truncateMockKnowledgeString(rawText, 20000);
+  return {
+    title,
+    kind: 'rule',
+    text,
+    approved: false,
+    origin: {
+      kind: 'triage',
+      findingId: finding.id,
+      runId: finding.runId ?? null,
+    },
+  };
+}
+
+const MOCK_PNG_1X1_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+const MOCK_ZENTAO_SEVERITY: Record<Finding['severity'], number> = {
+  critical: 1,
+  high: 2,
+  medium: 3,
+  low: 4,
+  info: 4,
+};
+
+function stripMockLocalPaths(text: string): string {
+  return text
+    .replace(
+      /(?<![\w.:/\-])(?:\/Users|\/home|\/private|\/tmp|\/var\/folders|\/data|\/root)\/[^\s，。；、)）"'`]+/g,
+      '[本地路径已省略]',
+    )
+    .replace(/(?<![\w])[A-Za-z]:\\[^\s，。；、)）"'`]+/g, '[本地路径已省略]');
+}
+
+function routeMockFinding(finding: Finding): {
+  routing: 'developer' | 'product';
+  reason: string;
+} {
+  switch (finding.expectedSource) {
+    case 'user_spec':
+      return {
+        routing: 'developer',
+        reason: '期望来自需求说明，属于实现与需求不符，提给开发。',
+      };
+    case 'project_knowledge':
+      return {
+        routing: 'developer',
+        reason: '期望来自已批准的项目规则，提给开发。',
+      };
+    case 'generic_smoke':
+      return {
+        routing: 'developer',
+        reason: '页面报错、崩溃或基本功能不可用，不依赖需求条款，提给开发。',
+      };
+    case 'saved_case':
+      return {
+        routing: 'product',
+        reason: '期望只来自用例，需求文档没有明确条款，先转产品确认。',
+      };
+    default:
+      return {
+        routing: 'product',
+        reason: '期望是测试按常理推断的，需求文档没有明确条款，先转产品确认。',
+      };
+  }
+}
+
 export class MockApiClient implements ApiClient {
+  private activeUser: User = { ...mockCurrentUser };
+  private users: User[] = [
+    { ...mockCurrentUser },
+    { ...mockOperatorUser },
+    { ...mockViewerUser },
+  ];
   private models = [...mockModelProfiles];
   /** Soft-deleted projects stay in memory but disappear from every listing. */
   private deletedProjects = new Set<string>();
@@ -336,8 +460,28 @@ export class MockApiClient implements ApiClient {
     ...member,
   }));
   private cases: CaseRecord[] = [...mockCases];
-  private findings: Finding[] = [...mockFindings];
-  private knowledge: Knowledge[] = [...mockKnowledge];
+  private findings: Finding[] = mockFindings.map((finding) => ({
+    ...finding,
+    externalIssue: finding.externalIssue
+      ? { ...finding.externalIssue }
+      : finding.externalIssue,
+  }));
+  private historicalFindings: Finding[] = mockHistoricalFindings.map(
+    (finding) => ({
+      ...finding,
+      externalIssue: finding.externalIssue
+        ? { ...finding.externalIssue }
+        : finding.externalIssue,
+    }),
+  );
+  private zentaoByProject: Record<string, ZentaoSettings> = {
+    [MOCK_PROJECT_ID]: { ...mockZentaoSettings },
+  };
+  private nextZentaoBugId = 1025;
+  private knowledge: Knowledge[] = mockKnowledge.map((item) => ({
+    ...item,
+    origin: item.origin ? { ...item.origin } : null,
+  }));
   private savedCases: SavedCase[] = mockSavedCases.map((c) => ({ ...c }));
   private savedCaseVersions: Record<string, SavedCaseVersion[]> =
     Object.fromEntries(
@@ -375,9 +519,96 @@ export class MockApiClient implements ApiClient {
     text?: string;
   }[] = [];
 
-  public async login(_input: LoginInput): Promise<LoginResult> {
+  public setMockActor(user: User): void {
+    this.activeUser = { ...user };
+    const idx = this.users.findIndex((u) => isSameId(u.id, user.id));
+    if (idx >= 0) {
+      this.users[idx] = { ...user };
+    } else {
+      this.users.push({ ...user });
+    }
+  }
+
+  private resolveActorKnowledgeRole(
+    projectId: string,
+  ): Member['role'] | 'admin' | null {
+    if (this.deletedProjects.has(projectId)) return null;
+    if (this.activeUser.globalRole === 'admin') return 'admin';
+    const member = this.projectMembers.find((m) =>
+      isSameId(m.userId, this.activeUser.id),
+    );
+    return member?.role ?? null;
+  }
+
+  private hasKnowledgeCapability(
+    projectId: string,
+    capability: 'knowledge.write' | 'knowledge.approve',
+  ): boolean {
+    const role = this.resolveActorKnowledgeRole(projectId);
+    if (!role) return false;
+    if (capability === 'knowledge.write') {
+      return role === 'admin' || role === 'owner' || role === 'operator';
+    }
+    return role === 'admin' || role === 'owner';
+  }
+
+  private resolveMockProjectId(projectId: string): string | null {
+    if (this.deletedProjects.has(projectId)) return null;
+    const found = this.projects.find(
+      (p) =>
+        matchesProjectId(p.id, projectId) && !this.deletedProjects.has(p.id),
+    );
+    return found ? found.id : null;
+  }
+
+  private requireMockProjectId(projectId: string): string {
+    const resolved = this.resolveMockProjectId(projectId);
+    if (!resolved) {
+      throw Object.assign(new Error('项目不存在 (404)'), {
+        status: 404,
+        code: 'NOT_FOUND',
+      });
+    }
+    return resolved;
+  }
+
+  private canManageProjectConfig(projectId: string): boolean {
+    const role = this.resolveActorKnowledgeRole(projectId);
+    return role === 'admin' || role === 'owner';
+  }
+
+  private canTriageProject(projectId: string): boolean {
+    const role = this.resolveActorKnowledgeRole(projectId);
+    return role === 'admin' || role === 'owner' || role === 'operator';
+  }
+
+  private resolveFindingScreenshotIds(finding: Finding): string[] {
+    const ids: string[] = [];
+    for (const refId of finding.evidenceRefs) {
+      const art = mockArtifacts[refId];
+      if (
+        art &&
+        art.kind === 'screenshot' &&
+        (art.status === 'available' || art.status === 'degraded')
+      ) {
+        const canonicalId = UUID_REGEX.test(art.id)
+          ? art.id
+          : MOCK_ZENTAO_SCREENSHOT_ARTIFACT_ID;
+        if (!ids.includes(canonicalId)) {
+          ids.push(canonicalId);
+        }
+      }
+    }
+    return ids.slice(-5);
+  }
+
+  public async login(input: LoginInput): Promise<LoginResult> {
+    const matched = this.users.find(
+      (u) => u.email.toLowerCase() === input.email.trim().toLowerCase(),
+    );
+    this.activeUser = matched ? { ...matched } : { ...mockCurrentUser };
     return {
-      user: mockCurrentUser,
+      user: { ...this.activeUser },
       expiresAt: new Date(Date.now() + 86400000).toISOString(),
     };
   }
@@ -387,15 +618,18 @@ export class MockApiClient implements ApiClient {
   }
 
   public async currentUser(): Promise<User> {
-    return mockCurrentUser;
+    return { ...this.activeUser };
   }
 
   public async listUsers(_query?: PaginationQuery): Promise<UserPage> {
-    return { items: [mockCurrentUser], nextCursor: null };
+    return {
+      items: this.users.map((u) => ({ ...u })),
+      nextCursor: null,
+    };
   }
 
   public async createUser(input: UserCreate): Promise<User> {
-    return {
+    const created: User = {
       id: `usr_mock_${Date.now()}`,
       email: input.email,
       displayName: input.displayName,
@@ -403,10 +637,19 @@ export class MockApiClient implements ApiClient {
       disabled: false,
       version: 1,
     };
+    this.users.push(created);
+    return { ...created };
   }
 
-  public async updateUser(_userId: string, input: UserPatch): Promise<User> {
-    return { ...mockCurrentUser, ...input };
+  public async updateUser(userId: string, input: UserPatch): Promise<User> {
+    const idx = this.users.findIndex((u) => isSameId(u.id, userId));
+    const base = idx >= 0 ? this.users[idx]! : this.activeUser;
+    const updated: User = { ...base, ...input, version: base.version + 1 };
+    if (idx >= 0) this.users[idx] = updated;
+    if (isSameId(this.activeUser.id, userId)) {
+      this.activeUser = { ...updated };
+    }
+    return { ...updated };
   }
 
   public async listProjects(_query?: PaginationQuery): Promise<ProjectPage> {
@@ -730,36 +973,128 @@ export class MockApiClient implements ApiClient {
   }
 
   public async listKnowledge(
-    _projectId: string,
-    _query?: PaginationQuery,
+    projectId: string,
+    query?: PaginationQuery,
   ): Promise<KnowledgePage> {
-    return { items: this.knowledge, nextCursor: null };
+    const filtered = this.knowledge
+      .filter((k) => matchesProjectId(k.projectId, projectId))
+      .map((k) => ({
+        ...k,
+        origin: k.origin ? { ...k.origin } : null,
+      }));
+    return paginateMock(filtered, query);
   }
 
   public async createKnowledge(
     projectId: string,
     input: KnowledgeCreate,
   ): Promise<Knowledge> {
+    if (!this.hasKnowledgeCapability(projectId, 'knowledge.write')) {
+      throw Object.assign(new Error('FORBIDDEN: 当前账号无权写入知识'), {
+        status: 403,
+        code: 'FORBIDDEN',
+      });
+    }
+    if (
+      typeof input.title !== 'string' ||
+      input.title.length < 1 ||
+      Array.from(input.title).length > 200 ||
+      typeof input.text !== 'string' ||
+      input.text.length < 1 ||
+      Array.from(input.text).length > 20000 ||
+      !['terminology', 'rule', 'flow', 'restriction'].includes(input.kind)
+    ) {
+      throw Object.assign(new Error('VALIDATION_ERROR: 知识字段校验失败'), {
+        status: 422,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    if (
+      input.origin !== undefined &&
+      (!input.origin || !['triage', 'assumption'].includes(input.origin.kind))
+    ) {
+      throw Object.assign(new Error('VALIDATION_ERROR: 知识来源格式无效'), {
+        status: 422,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    const origin = input.origin
+      ? {
+          kind: input.origin.kind,
+          findingId: input.origin.findingId ?? null,
+          runId: input.origin.runId ?? null,
+        }
+      : null;
     const newK: Knowledge = {
-      id: `kn_mock_${Date.now()}`,
+      id: generateMockUuid(),
       projectId,
       title: input.title,
       text: input.text,
       kind: input.kind,
       approved: false,
       version: 1,
+      origin,
     };
     this.knowledge.push(newK);
-    return newK;
+    return {
+      ...newK,
+      origin: newK.origin ? { ...newK.origin } : null,
+    };
   }
 
   public async updateKnowledge(
     knowledgeId: string,
     input: KnowledgePatch,
   ): Promise<Knowledge> {
-    const found = this.knowledge.find((k) => k.id === knowledgeId);
-    if (!found) throw new Error('知识条目未找到');
-    return { ...found, ...input };
+    const { expectedVersion, ...patch } = parseContract(
+      'KnowledgePatch',
+      input,
+    );
+    const idx = this.knowledge.findIndex((k) => k.id === knowledgeId);
+    if (idx < 0) {
+      throw Object.assign(new Error('知识条目未找到'), {
+        status: 404,
+        code: 'NOT_FOUND',
+      });
+    }
+    const existing = this.knowledge[idx]!;
+    if (!this.hasKnowledgeCapability(existing.projectId, 'knowledge.write')) {
+      throw Object.assign(new Error('FORBIDDEN: 当前账号无权修改知识'), {
+        status: 403,
+        code: 'FORBIDDEN',
+      });
+    }
+    if (existing.version !== expectedVersion) {
+      throw Object.assign(new Error('VERSION_CONFLICT'), {
+        status: 409,
+        code: 'VERSION_CONFLICT',
+      });
+    }
+    if (
+      patch.approved !== undefined &&
+      !this.hasKnowledgeCapability(existing.projectId, 'knowledge.approve')
+    ) {
+      throw Object.assign(new Error('FORBIDDEN: 当前账号无权批准知识'), {
+        status: 403,
+        code: 'FORBIDDEN',
+      });
+    }
+    const preservedOrigin = existing.origin ? { ...existing.origin } : null;
+    const updated: Knowledge = {
+      ...existing,
+      ...(patch.title !== undefined ? { title: patch.title } : {}),
+      ...(patch.text !== undefined ? { text: patch.text } : {}),
+      approved:
+        patch.approved ??
+        (patch.text === undefined ? existing.approved : false),
+      version: expectedVersion + 1,
+      origin: preservedOrigin,
+    };
+    this.knowledge[idx] = updated;
+    return {
+      ...updated,
+      origin: updated.origin ? { ...updated.origin } : null,
+    };
   }
 
   public async listModels(_query?: PaginationQuery): Promise<ModelProfilePage> {
@@ -1223,25 +1558,448 @@ export class MockApiClient implements ApiClient {
     return { ...page, counts };
   }
 
+  public async getZentaoSettings(projectId: string): Promise<ZentaoSettings> {
+    const resolvedId = this.requireMockProjectId(projectId);
+    const current = this.zentaoByProject[resolvedId] ?? {
+      projectId: resolvedId,
+      enabled: false,
+      baseUrl: null,
+      account: null,
+      hasPassword: false,
+      productId: null,
+      moduleId: null,
+      openedBuild: 'trunk',
+      developerAccount: null,
+      productOwnerAccount: null,
+      version: 0,
+    };
+    const cloned: ZentaoSettings = { ...current, projectId: resolvedId };
+    return UUID_REGEX.test(resolvedId)
+      ? parseContract('ZentaoSettings', cloned)
+      : cloned;
+  }
+
+  public async updateZentaoSettings(
+    projectId: string,
+    input: ZentaoSettingsUpdate,
+  ): Promise<ZentaoSettings> {
+    const resolvedId = this.requireMockProjectId(projectId);
+    if (!this.canManageProjectConfig(resolvedId)) {
+      throw Object.assign(new Error('仅项目所有者可修改禅道配置'), {
+        status: 403,
+        code: 'FORBIDDEN',
+      });
+    }
+    const current = await this.getZentaoSettings(resolvedId);
+    if (
+      typeof input.expectedVersion !== 'number' ||
+      !Number.isInteger(input.expectedVersion) ||
+      input.expectedVersion < 0
+    ) {
+      throw Object.assign(new Error('expectedVersion 无效'), {
+        status: 422,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    if (input.expectedVersion !== current.version) {
+      throw Object.assign(new Error('禅道配置已被修改，请刷新页面后重试。'), {
+        status: 409,
+        code: 'VERSION_CONFLICT',
+      });
+    }
+
+    const { password, expectedVersion: _expectedVersion, ...fields } = input;
+    const rawBaseUrl =
+      fields.baseUrl !== undefined
+        ? fields.baseUrl.trim().replace(/\/+$/, '') || null
+        : current.baseUrl;
+    const nextAccount =
+      fields.account !== undefined
+        ? fields.account.trim() || null
+        : current.account;
+    const nextProductId =
+      fields.productId !== undefined ? fields.productId : current.productId;
+    const nextHasPassword =
+      current.hasPassword || Boolean(password && password.length > 0);
+    const nextEnabled = fields.enabled ?? current.enabled;
+
+    if (
+      nextEnabled &&
+      (!rawBaseUrl ||
+        !/^https?:\/\//.test(rawBaseUrl) ||
+        !nextAccount ||
+        typeof nextProductId !== 'number' ||
+        !Number.isInteger(nextProductId) ||
+        nextProductId < 1 ||
+        !nextHasPassword)
+    ) {
+      throw Object.assign(
+        new Error('启用禅道需要填齐地址、账号、密码和产品 ID。'),
+        {
+          status: 422,
+          code: 'VALIDATION_ERROR',
+        },
+      );
+    }
+
+    const contractCheck = validateContract('ZentaoSettingsUpdate', input);
+    if (!contractCheck.success) {
+      throw Object.assign(new Error('禅道配置字段格式不正确，请检查输入。'), {
+        status: 422,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const updated: ZentaoSettings = {
+      projectId: resolvedId,
+      enabled: nextEnabled,
+      baseUrl: rawBaseUrl,
+      account: nextAccount,
+      hasPassword: nextHasPassword,
+      productId: nextProductId,
+      moduleId:
+        fields.moduleId !== undefined ? fields.moduleId : current.moduleId,
+      openedBuild:
+        fields.openedBuild !== undefined
+          ? fields.openedBuild.trim() || 'trunk'
+          : current.openedBuild,
+      developerAccount:
+        fields.developerAccount !== undefined
+          ? fields.developerAccount?.trim() || null
+          : current.developerAccount,
+      productOwnerAccount:
+        fields.productOwnerAccount !== undefined
+          ? fields.productOwnerAccount?.trim() || null
+          : current.productOwnerAccount,
+      version: current.version + 1,
+    };
+
+    const validated = UUID_REGEX.test(resolvedId)
+      ? parseContract('ZentaoSettings', updated)
+      : updated;
+    this.zentaoByProject[resolvedId] = validated;
+    return { ...validated };
+  }
+
+  public async checkZentao(projectId: string): Promise<ZentaoCheck> {
+    const settings = await this.getZentaoSettings(projectId);
+    if (
+      !settings.enabled ||
+      !settings.baseUrl ||
+      !settings.account ||
+      !settings.productId ||
+      !settings.hasPassword
+    ) {
+      return parseContract('ZentaoCheck', {
+        ok: false,
+        account: null,
+        productName: null,
+        message: '禅道还没有启用，或地址、账号、密码、产品没有配全。',
+      });
+    }
+    const productName = `演示产品 #${settings.productId}`;
+    return parseContract('ZentaoCheck', {
+      ok: true,
+      account: settings.account,
+      productName,
+      message: `已连接禅道，产品「${productName}」（离线演示）。`,
+    });
+  }
+
+  public async syncZentaoIssues(projectId: string): Promise<ZentaoSyncResult> {
+    const settings = await this.getZentaoSettings(projectId);
+    if (
+      !settings.enabled ||
+      !settings.baseUrl ||
+      !settings.account ||
+      !settings.productId ||
+      !settings.hasPassword
+    ) {
+      throw Object.assign(
+        new Error(
+          '这个项目还没有启用禅道，或禅道地址、账号、密码、产品没有配全。',
+        ),
+        {
+          status: 409,
+          code: 'VALIDATION_ERROR',
+        },
+      );
+    }
+    const now = new Date().toISOString();
+    let checked = 0;
+    this.findings = this.findings.map((f) => {
+      if (f.externalIssue?.system !== 'zentao') return f;
+      checked += 1;
+      return {
+        ...f,
+        externalIssue: {
+          ...f.externalIssue,
+          syncedAt: now,
+        },
+      };
+    });
+    return parseContract('ZentaoSyncResult', {
+      checked,
+      updated: 0,
+      failed: 0,
+    });
+  }
+
+  public async draftZentaoBug(findingId: string): Promise<ZentaoBugPreview> {
+    const finding = await this.getFinding(findingId);
+    const run = this.runs.find((r) => r.id === finding.runId);
+    const projectId =
+      this.resolveMockProjectId(run?.projectId ?? MOCK_PROJECT_ID) ??
+      MOCK_PROJECT_ID;
+    if (!this.canTriageProject(projectId)) {
+      throw Object.assign(new Error('当前账号无权提交禅道缺陷'), {
+        status: 403,
+        code: 'FORBIDDEN',
+      });
+    }
+    if (finding.externalIssue) {
+      throw Object.assign(
+        new Error(`这个问题已经提交到禅道 Bug #${finding.externalIssue.id}。`),
+        {
+          status: 409,
+          code: 'VERSION_CONFLICT',
+        },
+      );
+    }
+    const settings = await this.getZentaoSettings(projectId);
+    if (!settings.enabled || !settings.productId) {
+      throw Object.assign(new Error('这个项目还没有启用禅道。'), {
+        status: 409,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const route = routeMockFinding(finding);
+    const clean = (val: string) => stripMockLocalPaths(val).trim();
+    const matchedCases = this.cases
+      .filter((c) => finding.caseIds.includes(c.definition.id))
+      .map((c) => c.definition);
+    const preconditions = [
+      ...new Set(
+        matchedCases
+          .flatMap((c) => c.preconditions)
+          .map(clean)
+          .filter(Boolean),
+      ),
+    ].slice(0, 5);
+    const steps = finding.reproSteps.map(clean).filter(Boolean).slice(0, 20);
+    const basis = matchedCases
+      .flatMap((c) => c.criteria)
+      .filter((k) => k.sourceKind === finding.expectedSource)
+      .map((k) => clean(k.description))
+      .filter(Boolean)
+      .slice(0, 3);
+    const numbered = (items: string[]) =>
+      items.map((item, idx) => `${idx + 1}. ${item}`);
+
+    const shotIds = this.resolveFindingScreenshotIds(finding);
+    const lines =
+      route.routing === 'developer'
+        ? [
+            ...(preconditions.length ? ['【前置条件】', ...preconditions] : []),
+            '【步骤】',
+            ...(steps.length ? numbered(steps) : ['（见附件截图）']),
+            '【实际结果】',
+            clean(finding.actual),
+            '【期望结果】',
+            clean(finding.expected),
+            ...(basis.length ? ['【依据】', ...basis] : []),
+          ]
+        : [
+            '【现状】',
+            clean(finding.actual),
+            '【需求怎么写】',
+            `需求文档没有明确条款；测试按${finding.expectedSource === 'saved_case' ? '用例' : '常理'}期望：${clean(finding.expected)}`,
+            '【复现步骤】',
+            ...(steps.length ? numbered(steps) : ['（见附件截图）']),
+            '【请确认】',
+            '以上表现能否接受？如需修改，请明确需求。',
+          ];
+    const severity = MOCK_ZENTAO_SEVERITY[finding.severity];
+    const clip = (val: string, max: number) =>
+      val.length > max ? `${val.slice(0, max - 1)}…` : val;
+
+    const preview: ZentaoBugPreview = {
+      findingId,
+      expectedVersion: finding.version,
+      productId: settings.productId,
+      routing: route.routing,
+      routingReason: route.reason,
+      draft: {
+        title: clip(clean(finding.title) || '未命名问题', 255),
+        steps: clip(lines.join('\n'), 20000),
+        severity,
+        pri: severity,
+        type: route.routing === 'developer' ? 'codeerror' : 'designdefect',
+        assignedTo:
+          (route.routing === 'developer'
+            ? settings.developerAccount
+            : settings.productOwnerAccount) ?? null,
+        openedBuild: settings.openedBuild || 'trunk',
+        moduleId: settings.moduleId ?? null,
+        attachmentIds: shotIds.slice(0, 10),
+      },
+      attachments: shotIds.map((id, i) => ({
+        artifactId: id,
+        name: `截图${i + 1}`,
+        kind: 'screenshot',
+      })),
+    };
+
+    parseContract('ZentaoBugPreview', {
+      ...preview,
+      findingId: UUID_REGEX.test(findingId)
+        ? findingId
+        : '00000000-0000-4000-8000-0000000000f1',
+    });
+    return preview;
+  }
+
+  public async submitZentaoBug(
+    findingId: string,
+    input: ZentaoBugSubmit,
+  ): Promise<Finding> {
+    const submitCheck = validateContract('ZentaoBugSubmit', input);
+    if (!submitCheck.success) {
+      throw Object.assign(new Error('提交的禅道 Bug 参数格式不正确。'), {
+        status: 422,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    const finding = await this.getFinding(findingId);
+    const run = this.runs.find((r) => r.id === finding.runId);
+    const projectId =
+      this.resolveMockProjectId(run?.projectId ?? MOCK_PROJECT_ID) ??
+      MOCK_PROJECT_ID;
+    if (!this.canTriageProject(projectId)) {
+      throw Object.assign(new Error('当前账号无权提交禅道缺陷'), {
+        status: 403,
+        code: 'FORBIDDEN',
+      });
+    }
+    if (finding.externalIssue) {
+      throw Object.assign(
+        new Error(`这个问题已经提交到禅道 Bug #${finding.externalIssue.id}。`),
+        {
+          status: 409,
+          code: 'VERSION_CONFLICT',
+        },
+      );
+    }
+    if (finding.version !== input.expectedVersion) {
+      throw Object.assign(new Error('问题版本冲突，请刷新后重试。'), {
+        status: 409,
+        code: 'VERSION_CONFLICT',
+      });
+    }
+    const settings = await this.getZentaoSettings(projectId);
+    if (
+      !settings.enabled ||
+      !settings.baseUrl ||
+      !settings.account ||
+      !settings.productId ||
+      !settings.hasPassword
+    ) {
+      throw Object.assign(
+        new Error(
+          '这个项目还没有启用禅道，或禅道地址、账号、密码、产品没有配全。',
+        ),
+        {
+          status: 409,
+          code: 'VALIDATION_ERROR',
+        },
+      );
+    }
+
+    const allowedShotIds = this.resolveFindingScreenshotIds(finding);
+    for (const attId of input.draft.attachmentIds) {
+      if (!allowedShotIds.includes(attId)) {
+        throw Object.assign(new Error('附件只能是这个问题的截图。'), {
+          status: 422,
+          code: 'VALIDATION_ERROR',
+        });
+      }
+    }
+
+    const bugId = String(this.nextZentaoBugId++);
+    const externalIssue: NonNullable<Finding['externalIssue']> = {
+      system: 'zentao',
+      id: bugId,
+      url: `${settings.baseUrl.replace(/\/+$/, '')}/bug-view-${bugId}.html`,
+      status: 'active',
+      resolution: null,
+      submittedAt: new Date().toISOString(),
+      syncedAt: null,
+    };
+    const updated: Finding = {
+      ...finding,
+      version: finding.version + 1,
+      externalIssue,
+    };
+    this.findings = this.findings.map((f) =>
+      f.id === findingId ? updated : f,
+    );
+    this.historicalFindings = this.historicalFindings.map((f) =>
+      f.id === findingId ? updated : f,
+    );
+    return {
+      ...updated,
+      externalIssue: { ...externalIssue },
+    };
+  }
+
   public async getFinding(findingId: string): Promise<Finding> {
-    const found = this.findings.find((f) => f.id === findingId);
-    if (!found) throw new Error(`缺陷 ${findingId} 未找到`);
-    return found;
+    const found =
+      this.findings.find((f) => f.id === findingId) ??
+      this.historicalFindings.find((f) => f.id === findingId);
+    if (!found) {
+      throw Object.assign(new Error(`缺陷 ${findingId} 未找到`), {
+        status: 404,
+        code: 'NOT_FOUND',
+      });
+    }
+    return {
+      ...found,
+      externalIssue: found.externalIssue
+        ? { ...found.externalIssue }
+        : found.externalIssue,
+    };
   }
 
   public async previewTriage(
-    _findingId: string,
-    _dispositionOrInput:
+    findingId: string,
+    dispositionOrInput:
       | TriageInput
       | 'accepted'
       | 'duplicate'
       | 'works_as_intended'
       | 'cannot_reproduce'
       | 'closed',
-    _reason?: string,
-    _expectedVersion?: number,
+    reason?: string,
+    expectedVersion?: number,
   ): Promise<TriagePreview> {
-    return mockTriagePreview;
+    const payload: TriageInput =
+      typeof dispositionOrInput === 'object'
+        ? dispositionOrInput
+        : {
+            disposition: dispositionOrInput,
+            reason: reason ?? mockTriagePreview.reason,
+            expectedVersion:
+              expectedVersion ?? mockTriagePreview.expectedVersion,
+          };
+    return {
+      ...mockTriagePreview,
+      findingId,
+      disposition: payload.disposition,
+      reason: payload.reason,
+      expectedVersion: payload.expectedVersion,
+      expiresAt: new Date(Date.now() + 300000).toISOString(),
+    };
   }
 
   public async commitTriage(
@@ -1256,22 +2014,61 @@ export class MockApiClient implements ApiClient {
           : 'unconfirmed';
 
     const idx = this.findings.findIndex((f) => f.id === findingId);
+    let updatedFinding: Finding;
     if (idx !== -1) {
-      this.findings[idx] = {
-        ...this.findings[idx],
+      updatedFinding = {
+        ...this.findings[idx]!,
         status: nextStatus,
-        version: this.findings[idx].version + 1,
+        triageDisposition: input.disposition,
+        version: this.findings[idx]!.version + 1,
       };
-      return this.findings[idx];
+      this.findings[idx] = updatedFinding;
+    } else {
+      updatedFinding = {
+        ...this.findings[0]!,
+        id: findingId,
+        status: nextStatus,
+        triageDisposition: input.disposition,
+      };
     }
-    return {
-      ...this.findings[0],
-      status: nextStatus,
-    };
+
+    const draft = buildMockTriageKnowledgeDraft(
+      updatedFinding,
+      input.disposition,
+      input.reason,
+    );
+    if (draft) {
+      const run = this.runs.find((r) => r.id === updatedFinding.runId);
+      const projectId =
+        run?.projectId ?? this.projects[0]?.id ?? MOCK_PROJECT_ID;
+      if (this.hasKnowledgeCapability(projectId, 'knowledge.write')) {
+        const alreadyExists = this.knowledge.some(
+          (k) => k.origin?.findingId === findingId,
+        );
+        if (!alreadyExists) {
+          this.knowledge.push({
+            id: generateMockUuid(),
+            projectId,
+            ...draft,
+            version: 1,
+          });
+        }
+      }
+    }
+
+    return updatedFinding;
   }
 
   public async getReport(_runId: string): Promise<Report> {
-    return mockReport;
+    return {
+      ...mockReport,
+      findings: this.findings.map((f) => ({
+        ...f,
+        externalIssue: f.externalIssue
+          ? { ...f.externalIssue }
+          : f.externalIssue,
+      })),
+    };
   }
 
   public async createExport(
@@ -1335,6 +2132,18 @@ export class MockApiClient implements ApiClient {
       return new Blob([JSON.stringify(mockNetworkLines)], {
         type: 'application/json',
       });
+    if (
+      artifactId === MOCK_ZENTAO_SCREENSHOT_ARTIFACT_ID ||
+      artifactId === 'art_mock_screenshot_error' ||
+      mockArtifacts[artifactId]?.kind === 'screenshot'
+    ) {
+      const binary = atob(MOCK_PNG_1X1_BASE64);
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index += 1) {
+        bytes[index] = binary.charCodeAt(index);
+      }
+      return new Blob([bytes], { type: 'image/png' });
+    }
     return new Blob(['mock artifact content'], { type: 'text/plain' });
   }
 

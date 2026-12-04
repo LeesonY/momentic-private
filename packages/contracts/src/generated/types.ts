@@ -41,6 +41,7 @@ export type Contract =
   | Error
   | Export
   | ExportInput
+  | ExternalIssue
   | Finding
   | FindingPage
   | FollowUpInput
@@ -54,6 +55,7 @@ export type Contract =
   | JsonValue
   | Knowledge
   | KnowledgeCreate
+  | KnowledgeOrigin
   | KnowledgePage
   | KnowledgePatch
   | Lease
@@ -153,6 +155,7 @@ export type Contract =
   | SessionDuplicateFinding
   | SessionLocator
   | SessionReport
+  | SessionRetest
   | SessionRound
   | SnapshotNode
   | Step
@@ -173,7 +176,14 @@ export type Contract =
   | UserPage
   | UserPatch
   | Verdict
-  | WorkerClaim;
+  | WorkerClaim
+  | ZentaoBugDraft
+  | ZentaoBugPreview
+  | ZentaoBugSubmit
+  | ZentaoCheck
+  | ZentaoSettings
+  | ZentaoSettingsUpdate
+  | ZentaoSyncResult;
 export type ToolCall =
   | {
       name: "observe";
@@ -445,6 +455,7 @@ export type Finding = {
       at: string;
     }[];
   } | null;
+  externalIssue?: ExternalIssue | null;
 };
 export type ModelPart =
   | {
@@ -852,6 +863,7 @@ export interface CaseDefinition {
    */
   criteria: [Criterion, ...Criterion[]];
   requiresLogin?: boolean;
+  retestOf?: string | null;
   regression?: RegressionBinding;
 }
 export interface RegressionBinding {
@@ -1010,6 +1022,20 @@ export interface ExportInput {
   includeArtifacts?: boolean;
   requireTerminal?: boolean;
 }
+export interface ExternalIssue {
+  system: "zentao";
+  id: string;
+  url: string;
+  status: string | null;
+  resolution: string | null;
+  submittedAt: string;
+  syncedAt: string | null;
+  /**
+   * @minItems 0
+   * @maxItems 10
+   */
+  attachmentErrors?: string[];
+}
 export interface FindingPage {
   /**
    * @minItems 0
@@ -1076,11 +1102,18 @@ export interface Knowledge {
   text: string;
   approved: boolean;
   version: number;
+  origin?: KnowledgeOrigin | null;
+}
+export interface KnowledgeOrigin {
+  kind: "triage" | "assumption";
+  findingId?: string | null;
+  runId?: string | null;
 }
 export interface KnowledgeCreate {
   title: string;
   kind: "terminology" | "rule" | "flow" | "restriction";
   text: string;
+  origin?: KnowledgeOrigin;
 }
 export interface KnowledgePage {
   /**
@@ -1700,6 +1733,11 @@ export interface SessionReport {
     providerStatus?: number;
   } | null;
   title?: string | null;
+  /**
+   * @minItems 0
+   * @maxItems 50
+   */
+  retests?: SessionRetest[];
 }
 export interface SessionRound {
   round: number;
@@ -1714,6 +1752,13 @@ export interface SessionRound {
    * @maxItems 30
    */
   exploreTargets: string[];
+}
+export interface SessionRetest {
+  findingId: string;
+  title: string;
+  caseId: string | null;
+  outcome: "pending" | "fixed" | "recurred" | "inconclusive" | "not_run";
+  recurrenceFindingId?: string | null;
 }
 export interface ReviewCommit {
   expectedVersion: number;
@@ -1945,6 +1990,7 @@ export interface SessionCase {
   criteria: [SessionCriterion, ...SessionCriterion[]];
   entryUrl: string;
   requiresLogin?: boolean;
+  retestOf?: string;
 }
 export interface SessionCriterion {
   id: string;
@@ -2146,6 +2192,87 @@ export interface WorkerClaim {
    */
   capabilities: ["chromium" | "images" | "recording", ...("chromium" | "images" | "recording")[]];
 }
+export interface ZentaoBugDraft {
+  title: string;
+  steps: string;
+  severity: number;
+  pri: number;
+  type:
+    | "codeerror"
+    | "config"
+    | "install"
+    | "security"
+    | "performance"
+    | "standard"
+    | "automation"
+    | "designdefect"
+    | "others";
+  assignedTo: string | null;
+  openedBuild: string;
+  moduleId: number | null;
+  /**
+   * @minItems 0
+   * @maxItems 10
+   */
+  attachmentIds: string[];
+}
+export interface ZentaoBugPreview {
+  findingId: string;
+  expectedVersion: number;
+  productId: number;
+  routing: "developer" | "product";
+  routingReason: string;
+  draft: ZentaoBugDraft;
+  /**
+   * @minItems 0
+   * @maxItems 10
+   */
+  attachments: {
+    artifactId: string;
+    name: string;
+    kind: string;
+  }[];
+}
+export interface ZentaoBugSubmit {
+  expectedVersion: number;
+  draft: ZentaoBugDraft;
+}
+export interface ZentaoCheck {
+  ok: boolean;
+  account: string | null;
+  productName: string | null;
+  message: string;
+}
+export interface ZentaoSettings {
+  projectId: string;
+  enabled: boolean;
+  baseUrl: string | null;
+  account: string | null;
+  hasPassword: boolean;
+  productId: number | null;
+  moduleId: number | null;
+  openedBuild: string;
+  developerAccount: string | null;
+  productOwnerAccount: string | null;
+  version: number;
+}
+export interface ZentaoSettingsUpdate {
+  expectedVersion: number;
+  enabled?: boolean;
+  baseUrl?: string;
+  account?: string;
+  password?: string;
+  productId?: number;
+  moduleId?: number | null;
+  openedBuild?: string;
+  developerAccount?: string | null;
+  productOwnerAccount?: string | null;
+}
+export interface ZentaoSyncResult {
+  checked: number;
+  updated: number;
+  failed: number;
+}
 
 export interface ContractTypes {
   ActionPermit: ActionPermit;
@@ -2188,6 +2315,7 @@ export interface ContractTypes {
   Error: Error;
   Export: Export;
   ExportInput: ExportInput;
+  ExternalIssue: ExternalIssue;
   Finding: Finding;
   FindingPage: FindingPage;
   FollowUpInput: FollowUpInput;
@@ -2201,6 +2329,7 @@ export interface ContractTypes {
   JsonValue: JsonValue;
   Knowledge: Knowledge;
   KnowledgeCreate: KnowledgeCreate;
+  KnowledgeOrigin: KnowledgeOrigin;
   KnowledgePage: KnowledgePage;
   KnowledgePatch: KnowledgePatch;
   Lease: Lease;
@@ -2300,6 +2429,7 @@ export interface ContractTypes {
   SessionDuplicateFinding: SessionDuplicateFinding;
   SessionLocator: SessionLocator;
   SessionReport: SessionReport;
+  SessionRetest: SessionRetest;
   SessionRound: SessionRound;
   SnapshotNode: SnapshotNode;
   Step: Step;
@@ -2321,4 +2451,11 @@ export interface ContractTypes {
   UserPatch: UserPatch;
   Verdict: Verdict;
   WorkerClaim: WorkerClaim;
+  ZentaoBugDraft: ZentaoBugDraft;
+  ZentaoBugPreview: ZentaoBugPreview;
+  ZentaoBugSubmit: ZentaoBugSubmit;
+  ZentaoCheck: ZentaoCheck;
+  ZentaoSettings: ZentaoSettings;
+  ZentaoSettingsUpdate: ZentaoSettingsUpdate;
+  ZentaoSyncResult: ZentaoSyncResult;
 }

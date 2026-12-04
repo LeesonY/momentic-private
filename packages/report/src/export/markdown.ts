@@ -164,7 +164,11 @@ export function renderMarkdownReport(
         );
       if (f.recurrenceOf)
         lines.push(
-          `- **Recurrence**: same problem as \`${f.recurrenceOf}\`, which had been closed or could not be reproduced`,
+          `- **Recurrence**: same problem as \`${f.recurrenceOf}\`, which had been closed, resolved in ZenTao or could not be reproduced`,
+        );
+      if (f.externalIssue)
+        lines.push(
+          `- **ZenTao**: [Bug #${f.externalIssue.id}](${f.externalIssue.url}) (${f.externalIssue.status ?? 'unknown'})`,
         );
       lines.push(
         `- **Related Cases**: ${f.caseIds.map((id) => `\`${id}\``).join(', ')}`,
@@ -244,6 +248,42 @@ export function renderMarkdownReport(
     lines.push('');
     for (const item of assumptions) lines.push(`- ${item}`);
     lines.push('');
+  }
+  // Compared with earlier runs: what is new, what came back, what is fixed.
+  const unique = report.findings.filter(
+    (f) => f.triageDisposition !== 'duplicate' && !f.duplicateOf,
+  );
+  const retests = report.session?.retests ?? [];
+  if (
+    retests.length ||
+    unique.some((f) => f.knownFindingId || f.recurrenceOf)
+  ) {
+    const outcome = (name: string) =>
+      retests.filter((r) => r.outcome === name).length;
+    lines.push(`### Compared with earlier runs`);
+    lines.push('');
+    lines.push(
+      `- New problems: ${unique.filter((f) => !f.knownFindingId && !f.recurrenceOf).length}`,
+    );
+    lines.push(
+      `- Known problems seen again: ${unique.filter((f) => f.knownFindingId).length}`,
+    );
+    lines.push(
+      `- Fixed problems that came back: ${unique.filter((f) => f.recurrenceOf).length}`,
+    );
+    lines.push(`- Fixes verified by a retest: ${outcome('fixed')}`);
+    if (outcome('inconclusive') + outcome('pending'))
+      lines.push(
+        `- Retests without a result: ${outcome('inconclusive') + outcome('pending')}`,
+      );
+    if (outcome('not_run'))
+      lines.push(`- Fixed problems not retested: ${outcome('not_run')}`);
+    lines.push('');
+    for (const retest of retests)
+      lines.push(
+        `- \`${retest.outcome}\` ${retest.title} (\`${retest.findingId}\`)`,
+      );
+    if (retests.length) lines.push('');
   }
 
   // Section 7: Warnings & Environment Notes

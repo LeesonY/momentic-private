@@ -198,7 +198,7 @@ test('the planner sees earlier problems only while something can be linked', asy
   fixture.addFinding(record, { runId: randomUUID(), title: '之前的问题' });
   const loads = () =>
     fixture.state.queries.filter((q) =>
-      q.sql.includes('JOIN runs r ON r.project_id=f.project_id'),
+      q.sql.includes("f.document->>'knownFindingId' IS NULL"),
     ).length;
   const quiet = await fixture.agent.context(fixture.client, fixture.run);
   assert.equal(quiet.knownFindings, undefined);

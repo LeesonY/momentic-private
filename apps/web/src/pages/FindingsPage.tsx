@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { ProjectFindingPage, ProjectFindingRow } from '@localqa/contracts';
 import { defaultApiClient } from '../api/index.ts';
 import { useApp } from '../state/AppContext.tsx';
@@ -11,10 +11,23 @@ import {
   findingStatusLabel,
   reviewStateLabel,
   severityLabel,
+  zentaoBadgeText,
   type ReviewState,
 } from '../components/session/findingLabels.ts';
 
 const STATES: ReviewState[] = ['needs_review', 'open', 'fixed', 'dismissed'];
+
+function isConflictError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const candidate = err as { status?: unknown; code?: unknown };
+  return candidate.status === 409 || candidate.code === 'CONFLICT';
+}
+
+const zentaoPillTone = (status: string | null | undefined): string => {
+  if (status === 'resolved') return 'is-success';
+  if (status === 'closed') return 'is-muted';
+  return 'is-info';
+};
 
 /** Every unique problem the project's sessions found, across releases: a
  * problem seen again in a later session is one row with an occurrence count,
@@ -25,25 +38,110 @@ export const FindingsPage: React.FC = () => {
   const [page, setPage] = useState<ProjectFindingPage | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
+  const [zentaoEnabled, setZentaoEnabled] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [syncNotice, setSyncNotice] = useState('');
   const projectId = currentProject?.id;
+
+  const stateRef = useRef<ReviewState>(state);
+  stateRef.current = state;
+  const fetchSeqRef = useRef(0);
 
   useEffect(() => {
     setPage(null);
     setError('');
     if (!projectId) return;
     let cancelled = false;
+    const seq = ++fetchSeqRef.current;
     defaultApiClient
       .listProjectFindings(projectId, { state, limit: 100 })
       .then((next) => {
-        if (!cancelled) setPage(next);
+        if (!cancelled && seq === fetchSeqRef.current) setPage(next);
       })
       .catch(() => {
-        if (!cancelled) setError('问题列表读取失败，请刷新后重试');
+        if (!cancelled && seq === fetchSeqRef.current) {
+          setError('问题列表读取失败，请刷新后重试');
+        }
       });
     return () => {
       cancelled = true;
     };
   }, [projectId, state]);
+
+  useEffect(() => {
+    setZentaoEnabled(false);
+    setSyncing(false);
+    setSyncNotice('');
+    if (!projectId) return;
+    let cancelled = false;
+    defaultApiClient
+      .getZentaoSettings(projectId)
+      .then(async (settings) => {
+        if (cancelled) return;
+        setZentaoEnabled(settings.enabled);
+        if (!settings.enabled) return;
+        try {
+          const syncRes = await defaultApiClient.syncZentaoIssues(projectId);
+          if (cancelled || syncRes.updated <= 0) return;
+          const seq = ++fetchSeqRef.current;
+          const next = await defaultApiClient.listProjectFindings(projectId, {
+            state: stateRef.current,
+            limit: 100,
+          });
+          if (!cancelled && seq === fetchSeqRef.current) {
+            setPage(next);
+          }
+        } catch {
+          // Entering the page syncs silently; never disturb the user on error.
+        }
+      })
+      .catch(() => {
+        // Ignore Zentao settings read failure on findings list load.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId]);
+
+  const handleSyncZentao = async () => {
+    if (!projectId || syncing) return;
+    setSyncing(true);
+    setSyncNotice('');
+    setError('');
+    try {
+      const res = await defaultApiClient.syncZentaoIssues(projectId);
+      setSyncNotice(
+        res.failed > 0
+          ? `检查 ${res.checked} 条，更新 ${res.updated} 条（失败 ${res.failed} 条）`
+          : `检查 ${res.checked} 条，更新 ${res.updated} 条`,
+      );
+      const seq = ++fetchSeqRef.current;
+      const next = await defaultApiClient.listProjectFindings(projectId, {
+        state: stateRef.current,
+        limit: 100,
+      });
+      if (seq === fetchSeqRef.current) {
+        setPage(next);
+      }
+    } catch (err) {
+      if (isConflictError(err)) {
+        setZentaoEnabled(false);
+        setError(
+          err instanceof Error && err.message
+            ? err.message
+            : '当前项目未启用禅道集成',
+        );
+      } else {
+        setError(
+          err instanceof Error && err.message
+            ? err.message
+            : '同步禅道状态失败，请稍后重试',
+        );
+      }
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   const loadMore = async () => {
     if (!projectId || !page?.nextCursor || loadingMore) return;
@@ -79,7 +177,25 @@ export const FindingsPage: React.FC = () => {
     });
 
   return (
-    <Page testId="findings-page" title="问题" width="wide">
+    <Page
+      testId="findings-page"
+      title="问题"
+      width="wide"
+      actions={
+        currentProject && zentaoEnabled ? (
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={syncing}
+            onClick={() => void handleSyncZentao()}
+            data-testid="btn-sync-zentao"
+          >
+            <AppIcon name="refresh" size={14} />
+            {syncing ? '同步中…' : '同步禅道状态'}
+          </button>
+        ) : undefined
+      }
+    >
       {!currentProject ? (
         <EmptyState icon="folder" title="请先选择或创建项目" />
       ) : (
@@ -100,6 +216,15 @@ export const FindingsPage: React.FC = () => {
               </button>
             ))}
           </div>
+          {syncNotice && (
+            <Alert
+              tone="info"
+              role="status"
+              testId="findings-zentao-sync-notice"
+            >
+              {syncNotice}
+            </Alert>
+          )}
           {error && (
             <Alert tone="danger" role="alert">
               {error}
@@ -139,6 +264,17 @@ export const FindingsPage: React.FC = () => {
                           >
                             再次出现
                           </span>
+                        )}
+                        {row.finding.externalIssue && (
+                          <>
+                            {' '}
+                            <span
+                              className={`mo-pill ${zentaoPillTone(row.finding.externalIssue.status)}`}
+                              data-testid={`finding-zentao-${row.finding.id}`}
+                            >
+                              {zentaoBadgeText(row.finding.externalIssue)}
+                            </span>
+                          </>
                         )}
                       </span>
                       <span className="mo-chip">

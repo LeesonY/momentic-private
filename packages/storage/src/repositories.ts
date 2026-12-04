@@ -246,12 +246,13 @@ export class ProjectRepository {
         case 'version_conflict':
           throw new StorageError('VERSION_CONFLICT');
         case 'active_runs': {
-          const active = (
-            await client.query<{ count: number }>(
-              "SELECT count(*)::integer AS count FROM runs WHERE project_id=$1 AND status NOT IN ('completed','cancelled','failed')",
-              [id],
-            )
-          ).rows[0]?.count ?? 0;
+          const active =
+            (
+              await client.query<{ count: number }>(
+                "SELECT count(*)::integer AS count FROM runs WHERE project_id=$1 AND status NOT IN ('completed','cancelled','failed')",
+                [id],
+              )
+            ).rows[0]?.count ?? 0;
           throw new StorageError(
             'CONFIG_IN_USE',
             `项目还有 ${active} 个会话没结束，请先停止后再删除`,
@@ -948,19 +949,30 @@ export class ConfigurationRepository {
         // A credential cannot expand past its bound environment. This check
         // happens under the same actor transaction and config.write grant.
         const environment = await versionDocument(
-          client, 'Environment', projectId, old.environmentId,
+          client,
+          'Environment',
+          projectId,
+          old.environmentId,
         );
         const environmentOrigins = new Set(
           environment.allowedOrigins.map((origin) => new URL(origin).origin),
         );
-        if (effectiveOrigins.some((origin) =>
-          !environmentOrigins.has(new URL(origin).origin),
-        )) throw new StorageError('TARGET_NOT_ALLOWED');
+        if (
+          effectiveOrigins.some(
+            (origin) => !environmentOrigins.has(new URL(origin).origin),
+          )
+        )
+          throw new StorageError('TARGET_NOT_ALLOWED');
       }
       const configuredLoginUrl =
-        patch.agentConfig?.loginUrl ?? old.agentConfig?.loginUrl ??
-        patch.formConfig?.loginUrl ?? old.formConfig?.loginUrl;
-      if (configuredLoginUrl && !allowedOriginSet.has(new URL(configuredLoginUrl).origin))
+        patch.agentConfig?.loginUrl ??
+        old.agentConfig?.loginUrl ??
+        patch.formConfig?.loginUrl ??
+        old.formConfig?.loginUrl;
+      if (
+        configuredLoginUrl &&
+        !allowedOriginSet.has(new URL(configuredLoginUrl).origin)
+      )
         throw new StorageError('TARGET_NOT_ALLOWED');
       if (
         old.mode === 'storage_state' &&
@@ -1060,6 +1072,7 @@ export class ConfigurationRepository {
         projectId,
         approved: false,
         version: 1,
+        origin: data.origin ?? null,
       });
       await client.query('INSERT INTO knowledge(id,project_id) VALUES($1,$2)', [
         dto.id,
@@ -1097,6 +1110,7 @@ export class ConfigurationRepository {
         approved:
           patch.approved ?? (patch.text === undefined ? old.approved : false),
         version: expectedVersion + 1,
+        origin: old.origin ?? null,
       });
       await client.query(
         'INSERT INTO knowledge_versions(id,project_id,knowledge_id,version,document,author_id) VALUES($1,$2,$3,$4,$5,$6)',
@@ -1372,8 +1386,12 @@ export class ModelRepository {
         // A protocol change must never keep an incompatible wire response
         // format from the former adapter. Require a fresh capability probe.
         ...(adapterChanged
-          ? { responseFormat: patch.adapter === 'anthropic_messages'
-              ? 'json_object' : 'json_schema' }
+          ? {
+              responseFormat:
+                patch.adapter === 'anthropic_messages'
+                  ? 'json_object'
+                  : 'json_schema',
+            }
           : {}),
         ...(typeof contextWindowTokens === 'number'
           ? { contextWindowTokens }

@@ -3146,6 +3146,306 @@
         }
       }
     },
+    "/api/v1/projects/{projectId}/integrations/zentao": {
+      "get": {
+        "operationId": "getZentaoSettings",
+        "tags": [
+          "P0"
+        ],
+        "summary": "getZentaoSettings",
+        "security": [
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "getZentaoSettings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZentaoSettings"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Stable, redacted error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "updateZentaoSettings",
+        "tags": [
+          "P0"
+        ],
+        "summary": "updateZentaoSettings",
+        "security": [
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "updateZentaoSettings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZentaoSettings"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Stable, redacted error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ZentaoSettingsUpdate"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/integrations/zentao/check": {
+      "post": {
+        "operationId": "checkZentao",
+        "tags": [
+          "P0"
+        ],
+        "summary": "checkZentao",
+        "security": [
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "checkZentao",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZentaoCheck"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Stable, redacted error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{projectId}/integrations/zentao/sync": {
+      "post": {
+        "operationId": "syncZentaoIssues",
+        "tags": [
+          "P0"
+        ],
+        "summary": "syncZentaoIssues",
+        "security": [
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "syncZentaoIssues",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZentaoSyncResult"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Stable, redacted error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/findings/{findingId}/zentao-draft": {
+      "post": {
+        "operationId": "draftZentaoBug",
+        "tags": [
+          "P0"
+        ],
+        "summary": "draftZentaoBug",
+        "security": [
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "findingId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "draftZentaoBug",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZentaoBugPreview"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Stable, redacted error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/findings/{findingId}/zentao-bug": {
+      "post": {
+        "operationId": "submitZentaoBug",
+        "tags": [
+          "P0"
+        ],
+        "summary": "submitZentaoBug",
+        "security": [
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "findingId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "submitZentaoBug",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Finding"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Stable, redacted error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ZentaoBugSubmit"
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/runs/{runId}/report": {
       "get": {
         "operationId": "getReport",
@@ -6941,6 +7241,17 @@
             "type": "boolean",
             "default": true
           },
+          "retestOf": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "regression": {
             "$ref": "#/components/schemas/RegressionBinding"
           }
@@ -7406,6 +7717,16 @@
           "version": {
             "type": "integer",
             "minimum": 1
+          },
+          "origin": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/KnowledgeOrigin"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -7440,6 +7761,9 @@
             "type": "string",
             "maxLength": 20000,
             "minLength": 1
+          },
+          "origin": {
+            "$ref": "#/components/schemas/KnowledgeOrigin"
           }
         },
         "required": [
@@ -7470,6 +7794,44 @@
         },
         "required": [
           "expectedVersion"
+        ],
+        "additionalProperties": false
+      },
+      "KnowledgeOrigin": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "triage",
+              "assumption"
+            ]
+          },
+          "findingId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "runId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "kind"
         ],
         "additionalProperties": false
       },
@@ -8673,6 +9035,16 @@
                 "type": "null"
               }
             ]
+          },
+          "externalIssue": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExternalIssue"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -9198,6 +9570,10 @@
           "requiresLogin": {
             "type": "boolean",
             "default": true
+          },
+          "retestOf": {
+            "type": "string",
+            "format": "uuid"
           }
         },
         "required": [
@@ -9600,6 +9976,14 @@
                 "type": "null"
               }
             ]
+          },
+          "retests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionRetest"
+            },
+            "maxItems": 50,
+            "minItems": 0
           }
         },
         "required": [
@@ -9612,6 +9996,58 @@
           "coverageGaps",
           "summary",
           "history"
+        ],
+        "additionalProperties": false
+      },
+      "SessionRetest": {
+        "type": "object",
+        "properties": {
+          "findingId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "caseId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "fixed",
+              "recurred",
+              "inconclusive",
+              "not_run"
+            ]
+          },
+          "recurrenceFindingId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "findingId",
+          "title",
+          "caseId",
+          "outcome"
         ],
         "additionalProperties": false
       },
@@ -9909,6 +10345,501 @@
           "items",
           "nextCursor",
           "counts"
+        ],
+        "additionalProperties": false
+      },
+      "ZentaoSettings": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "baseUrl": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uri",
+                "maxLength": 8192,
+                "pattern": "^https?://"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "account": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hasPassword": {
+            "type": "boolean"
+          },
+          "productId": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "moduleId": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "openedBuild": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "developerAccount": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "productOwnerAccount": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "projectId",
+          "enabled",
+          "baseUrl",
+          "account",
+          "hasPassword",
+          "productId",
+          "moduleId",
+          "openedBuild",
+          "developerAccount",
+          "productOwnerAccount",
+          "version"
+        ],
+        "additionalProperties": false
+      },
+      "ZentaoSettingsUpdate": {
+        "type": "object",
+        "properties": {
+          "expectedVersion": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "baseUrl": {
+            "type": "string",
+            "format": "uri",
+            "maxLength": 8192,
+            "pattern": "^https?://"
+          },
+          "account": {
+            "type": "string",
+            "maxLength": 120,
+            "minLength": 1
+          },
+          "password": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1,
+            "writeOnly": true
+          },
+          "productId": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "moduleId": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "openedBuild": {
+            "type": "string",
+            "maxLength": 120,
+            "minLength": 1
+          },
+          "developerAccount": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "productOwnerAccount": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "expectedVersion"
+        ],
+        "additionalProperties": false
+      },
+      "ZentaoCheck": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "account": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "productName": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 300
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 500
+          }
+        },
+        "required": [
+          "ok",
+          "account",
+          "productName",
+          "message"
+        ],
+        "additionalProperties": false
+      },
+      "ZentaoSyncResult": {
+        "type": "object",
+        "properties": {
+          "checked": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "updated": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "checked",
+          "updated",
+          "failed"
+        ],
+        "additionalProperties": false
+      },
+      "ExternalIssue": {
+        "type": "object",
+        "properties": {
+          "system": {
+            "type": "string",
+            "enum": [
+              "zentao"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 40,
+            "minLength": 1
+          },
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "maxLength": 8192,
+            "pattern": "^https?://"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 40
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resolution": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 60
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "submittedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "syncedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "attachmentErrors": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 300
+            },
+            "maxItems": 10,
+            "minItems": 0
+          }
+        },
+        "required": [
+          "system",
+          "id",
+          "url",
+          "status",
+          "resolution",
+          "submittedAt",
+          "syncedAt"
+        ],
+        "additionalProperties": false
+      },
+      "ZentaoBugDraft": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 1
+          },
+          "steps": {
+            "type": "string",
+            "maxLength": 20000,
+            "minLength": 1
+          },
+          "severity": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4
+          },
+          "pri": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "codeerror",
+              "config",
+              "install",
+              "security",
+              "performance",
+              "standard",
+              "automation",
+              "designdefect",
+              "others"
+            ]
+          },
+          "assignedTo": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "openedBuild": {
+            "type": "string",
+            "maxLength": 120,
+            "minLength": 1
+          },
+          "moduleId": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "attachmentIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "maxItems": 10,
+            "minItems": 0
+          }
+        },
+        "required": [
+          "title",
+          "steps",
+          "severity",
+          "pri",
+          "type",
+          "assignedTo",
+          "openedBuild",
+          "moduleId",
+          "attachmentIds"
+        ],
+        "additionalProperties": false
+      },
+      "ZentaoBugPreview": {
+        "type": "object",
+        "properties": {
+          "findingId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "expectedVersion": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "productId": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "routing": {
+            "type": "string",
+            "enum": [
+              "developer",
+              "product"
+            ]
+          },
+          "routingReason": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "draft": {
+            "$ref": "#/components/schemas/ZentaoBugDraft"
+          },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "artifactId": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "name": {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                "kind": {
+                  "type": "string",
+                  "maxLength": 60
+                }
+              },
+              "required": [
+                "artifactId",
+                "name",
+                "kind"
+              ],
+              "additionalProperties": false
+            },
+            "maxItems": 10,
+            "minItems": 0
+          }
+        },
+        "required": [
+          "findingId",
+          "expectedVersion",
+          "productId",
+          "routing",
+          "routingReason",
+          "draft",
+          "attachments"
+        ],
+        "additionalProperties": false
+      },
+      "ZentaoBugSubmit": {
+        "type": "object",
+        "properties": {
+          "expectedVersion": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "draft": {
+            "$ref": "#/components/schemas/ZentaoBugDraft"
+          }
+        },
+        "required": [
+          "expectedVersion",
+          "draft"
         ],
         "additionalProperties": false
       },

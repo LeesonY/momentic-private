@@ -56,6 +56,16 @@ import type {
   TriageInput,
   TriagePreview,
   TriageCommit,
+  ZentaoSettings,
+  ZentaoSettingsUpdate,
+  ZentaoCheck,
+  ZentaoSyncResult,
+  ZentaoBugPreview,
+  ZentaoBugSubmit,
+  ZentaoBugDraft,
+  ExternalIssue,
+  SessionRetest,
+  KnowledgeOrigin,
   Report,
   Export,
   ExportInput,
@@ -826,6 +836,61 @@ export class HttpApiClient implements ApiClient {
       `/projects/${encodeURIComponent(projectId)}/findings${qs}`,
       { method: 'GET' },
       'ProjectFindingPage',
+    );
+  }
+
+  // 45b. ZenTao integration
+  public async getZentaoSettings(projectId: string): Promise<ZentaoSettings> {
+    return this.request<ZentaoSettings>(
+      `/projects/${encodeURIComponent(projectId)}/integrations/zentao`,
+      { method: 'GET' },
+      'ZentaoSettings',
+    );
+  }
+
+  public async updateZentaoSettings(
+    projectId: string,
+    input: ZentaoSettingsUpdate,
+  ): Promise<ZentaoSettings> {
+    return this.request<ZentaoSettings>(
+      `/projects/${encodeURIComponent(projectId)}/integrations/zentao`,
+      { method: 'PUT', body: JSON.stringify(input) },
+      'ZentaoSettings',
+    );
+  }
+
+  public async checkZentao(projectId: string): Promise<ZentaoCheck> {
+    return this.request<ZentaoCheck>(
+      `/projects/${encodeURIComponent(projectId)}/integrations/zentao/check`,
+      { method: 'POST' },
+      'ZentaoCheck',
+    );
+  }
+
+  public async syncZentaoIssues(projectId: string): Promise<ZentaoSyncResult> {
+    return this.request<ZentaoSyncResult>(
+      `/projects/${encodeURIComponent(projectId)}/integrations/zentao/sync`,
+      { method: 'POST' },
+      'ZentaoSyncResult',
+    );
+  }
+
+  public async draftZentaoBug(findingId: string): Promise<ZentaoBugPreview> {
+    return this.request<ZentaoBugPreview>(
+      `/findings/${encodeURIComponent(findingId)}/zentao-draft`,
+      { method: 'POST' },
+      'ZentaoBugPreview',
+    );
+  }
+
+  public async submitZentaoBug(
+    findingId: string,
+    input: ZentaoBugSubmit,
+  ): Promise<Finding> {
+    return this.request<Finding>(
+      `/findings/${encodeURIComponent(findingId)}/zentao-bug`,
+      { method: 'POST', body: JSON.stringify(input) },
+      'Finding',
     );
   }
 

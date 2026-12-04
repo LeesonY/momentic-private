@@ -20,6 +20,7 @@ import type {
 } from '@localqa/contracts';
 import {
   StorageError,
+  authorize,
   hashToken,
   hashPayload,
   newToken,
@@ -30,6 +31,10 @@ import {
 import { REPLAY_ASSET_MEDIA_TYPES } from '@localqa/orchestrator';
 import { requireAuth } from '../auth.js';
 import { ApiError } from '../errors.js';
+import {
+  buildTriageKnowledgeDraft,
+  hasKnowledgeForFinding,
+} from '../knowledgeSuggestions.js';
 import { parsePagination, paginate, type Router } from '../router.js';
 import {
   PROJECT_FINDING_STATES,
@@ -801,6 +806,79 @@ export function registerExecutionRoutes(router: Router): void {
             previewRow.project_id,
             nextVersion,
           );
+
+          const knowledgeDraft = buildTriageKnowledgeDraft({
+            finding: updatedDoc,
+            disposition: input.disposition,
+            reason: input.reason,
+            runId: findingRow.run_id,
+          });
+          if (knowledgeDraft) {
+            await client.query('SAVEPOINT triage_knowledge_draft');
+            try {
+              await authorize(client, previewRow.project_id, 'knowledge.write');
+              const existingRows = await client.query<{ document: unknown }>(
+                `SELECT v.document
+                 FROM knowledge k
+                 JOIN knowledge_versions v
+                   ON v.project_id = k.project_id
+                  AND v.knowledge_id = k.id
+                  AND v.version = k.version
+                 WHERE k.project_id = $1`,
+                [previewRow.project_id],
+              );
+              const existingKnowledge = existingRows.rows.map((r) =>
+                parseContract('Knowledge', r.document),
+              );
+              if (!hasKnowledgeForFinding(existingKnowledge, findingId)) {
+                const knowledgeDoc = parseContract('Knowledge', {
+                  id: randomUUID(),
+                  projectId: previewRow.project_id,
+                  title: knowledgeDraft.title,
+                  kind: knowledgeDraft.kind,
+                  text: knowledgeDraft.text,
+                  approved: knowledgeDraft.approved,
+                  version: 1,
+                  origin: knowledgeDraft.origin,
+                });
+                await client.query(
+                  'INSERT INTO knowledge(id, project_id) VALUES($1, $2)',
+                  [knowledgeDoc.id, previewRow.project_id],
+                );
+                await client.query(
+                  'INSERT INTO knowledge_versions(id, project_id, knowledge_id, version, document, author_id) VALUES($1, $2, $3, 1, $4, $5)',
+                  [
+                    randomUUID(),
+                    previewRow.project_id,
+                    knowledgeDoc.id,
+                    knowledgeDoc,
+                    ctx.actor!.userId,
+                  ],
+                );
+                await audit(
+                  client,
+                  'knowledge.created',
+                  knowledgeDoc.id,
+                  previewRow.project_id,
+                );
+              }
+              await client.query('RELEASE SAVEPOINT triage_knowledge_draft');
+            } catch (error) {
+              await client.query(
+                'ROLLBACK TO SAVEPOINT triage_knowledge_draft',
+              );
+              await client.query('RELEASE SAVEPOINT triage_knowledge_draft');
+              const sqlCode = (error as { code?: string })?.code;
+              if (
+                !(
+                  error instanceof StorageError && error.code === 'FORBIDDEN'
+                ) &&
+                sqlCode !== '42501'
+              ) {
+                throw error;
+              }
+            }
+          }
 
           return updatedDoc;
         },

@@ -15,6 +15,7 @@ import type {
   Member,
   TriagePreview,
   InputRequest,
+  ZentaoSettings,
 } from '@localqa/contracts';
 import type {
   SavedCase,
@@ -38,6 +39,24 @@ export const mockCurrentUser: User = {
   email: 'admin@localqa.fixture',
   displayName: '系统管理员 (Mock)',
   globalRole: 'admin',
+  disabled: false,
+  version: 1,
+};
+
+export const mockOperatorUser: User = {
+  id: 'usr_mock_operator_002',
+  email: 'operator@localqa.fixture',
+  displayName: '测试工程师 (Mock)',
+  globalRole: 'member',
+  disabled: false,
+  version: 1,
+};
+
+export const mockViewerUser: User = {
+  id: 'usr_mock_viewer_003',
+  email: 'viewer@localqa.fixture',
+  displayName: '只读访客 (Mock)',
+  globalRole: 'member',
   disabled: false,
   version: 1,
 };
@@ -167,6 +186,7 @@ export const mockKnowledge: Knowledge[] = [
     text: '实收金额必须严格等于：单价 * 数量 - 折扣。若计算结果为负数，实收金额最低下限为 0.00 元。若页面呈现实收金额高于应付或未扣除折扣，严格判定为 issue_found。',
     approved: true,
     version: 1,
+    origin: null,
   },
   {
     id: 'kno_mock_forbid_delete',
@@ -176,6 +196,36 @@ export const mockKnowledge: Knowledge[] = [
     text: '在非测试专用沙箱页面中，严禁点击具有 delete/remove/destroy 语义的危险红色操作按钮。',
     approved: true,
     version: 1,
+    origin: null,
+  },
+  {
+    id: 'kno_mock_triage_draft_01',
+    projectId: 'proj_mock_ecommerce_01',
+    kind: 'rule',
+    title: '符合预期：首页折叠面板首次打开默认处于收起态',
+    text: '以下行为经人工审核确认为产品设计如此，不是缺陷，测试时不要再作为问题报告：\n实际表现：首次进入首页时，补充说明折叠组件默认处于收起态，点击后才展开正文。\n原以为的期望：首页所有补充说明区域在首次进入时默认展开显示。\n审核理由：产品交互规范要求次要说明默认收起以减少首屏信息干扰。',
+    approved: false,
+    version: 1,
+    origin: {
+      kind: 'triage',
+      findingId: 'find_mock_04_expected_fold',
+      runId: 'run_mock_001_completed',
+    },
+  },
+  {
+    id: 'kno_mock_assumption_01',
+    projectId: 'proj_mock_ecommerce_01',
+    kind: 'rule',
+    title:
+      '测试假设：未登录访客默认允许浏览商品列表与优惠说明，无需提前触发认证拦截。',
+    text: '未登录访客默认允许浏览商品列表与优惠说明，无需提前触发认证拦截。',
+    approved: true,
+    version: 2,
+    origin: {
+      kind: 'assumption',
+      findingId: null,
+      runId: 'run_mock_001_completed',
+    },
   },
 ];
 
@@ -778,6 +828,107 @@ export const mockCases: CaseRecord[] = [
   },
 ];
 
+export const MOCK_ZENTAO_SCREENSHOT_ARTIFACT_ID =
+  '00000000-0000-4000-8000-0000000000a1';
+export const MOCK_RETEST_FIXED_FINDING_ID =
+  '00000000-0000-4000-8000-0000000000e1';
+export const MOCK_RETEST_RECURRED_ORIGIN_ID =
+  '00000000-0000-4000-8000-0000000000e2';
+export const MOCK_RETEST_INCONCLUSIVE_FINDING_ID =
+  '00000000-0000-4000-8000-0000000000e3';
+export const MOCK_RETEST_NOT_RUN_FINDING_ID =
+  '00000000-0000-4000-8000-0000000000e4';
+export const MOCK_RECURRENCE_FINDING_ID =
+  '00000000-0000-4000-8000-0000000000f5';
+
+export const mockZentaoSettings: ZentaoSettings = {
+  projectId: MOCK_PROJECT_ID,
+  enabled: true,
+  baseUrl: 'http://zentao.example.invalid/zentao',
+  account: 'qa_bot',
+  hasPassword: true,
+  productId: 1,
+  moduleId: null,
+  openedBuild: 'trunk',
+  developerAccount: 'dev_lead',
+  productOwnerAccount: 'pm_owner',
+  version: 1,
+};
+
+export const mockHistoricalFindings: Finding[] = [
+  {
+    id: MOCK_RETEST_FIXED_FINDING_ID,
+    runId: 'run_mock_000_previous',
+    caseIds: ['00000000-0000-4000-8000-0000000000c1'],
+    kind: 'functional',
+    status: 'confirmed',
+    title: '登录态失效后结账按钮点击无响应',
+    severity: 'high',
+    expected: '登录态失效时点击结账按钮应跳转登录页并给出过期提示。',
+    actual: '点击结账按钮页面无任何反馈，控制台抛出未捕获 401 异常。',
+    expectedSource: 'user_spec',
+    reproSteps: ['1. 进入结算页并清理会话 Cookie', '2. 点击 [去结账] 按钮'],
+    evidenceRefs: [],
+    reproductionRef: null,
+    triageDisposition: 'closed',
+    version: 2,
+  },
+  {
+    id: MOCK_RETEST_RECURRED_ORIGIN_ID,
+    runId: 'run_mock_000_previous',
+    caseIds: ['00000000-0000-4000-8000-0000000000c2'],
+    kind: 'functional',
+    status: 'confirmed',
+    title: '满减优惠券与会员折扣叠加时实收金额异常放大',
+    severity: 'high',
+    expected: '满减与会员折扣叠加后实收金额应按规则折算扣减。',
+    actual: '之前版本曾修复，但本次回归中叠加折扣后金额再次计算错误。',
+    expectedSource: 'project_knowledge',
+    reproSteps: [
+      '1. 登录会员测试账号进入结算页',
+      '2. 同时勾选满减券与会员折扣并查看实收金额',
+    ],
+    evidenceRefs: [MOCK_ZENTAO_SCREENSHOT_ARTIFACT_ID],
+    reproductionRef: null,
+    triageDisposition: 'closed',
+    version: 3,
+  },
+  {
+    id: MOCK_RETEST_INCONCLUSIVE_FINDING_ID,
+    runId: 'run_mock_000_previous',
+    caseIds: ['00000000-0000-4000-8000-0000000000c3'],
+    kind: 'functional',
+    status: 'suspected',
+    title: '弱网下分页切换偶发重复渲染旧种子数据',
+    severity: 'medium',
+    expected: '切换分页后列表仅展示目标页数据。',
+    actual: '受限于靶场延迟波动，本次复测未能稳定复现亦无法确认完全修复。',
+    expectedSource: 'generic_smoke',
+    reproSteps: ['1. 打开列表页', '2. 连续快速点击下一页分页按钮'],
+    evidenceRefs: [],
+    reproductionRef: null,
+    triageDisposition: 'accepted',
+    version: 1,
+  },
+  {
+    id: MOCK_RETEST_NOT_RUN_FINDING_ID,
+    runId: 'run_mock_000_previous',
+    caseIds: [],
+    kind: 'functional',
+    status: 'confirmed',
+    title: '导出报表接口在超长筛选条件下超时',
+    severity: 'low',
+    expected: '导出请求应在 5 秒内返回报表文件。',
+    actual: '筛选条件超过 10 项时接口响应超时。',
+    expectedSource: 'inferred',
+    reproSteps: ['1. 打开报表页配置筛选条件', '2. 点击导出按钮'],
+    evidenceRefs: [],
+    reproductionRef: null,
+    triageDisposition: 'accepted',
+    version: 1,
+  },
+];
+
 export const mockFindings: Finding[] = [
   {
     id: 'find_mock_01_calc_error',
@@ -811,6 +962,15 @@ export const mockFindings: Finding[] = [
       ],
     },
     triageDisposition: 'open',
+    externalIssue: {
+      system: 'zentao',
+      id: '1024',
+      url: 'http://zentao.example.invalid/zentao/bug-view-1024.html',
+      status: 'active',
+      resolution: null,
+      submittedAt: '2026-10-02T08:05:00.000Z',
+      syncedAt: '2026-10-02T08:10:00.000Z',
+    },
     version: 1,
   },
   {
@@ -825,7 +985,7 @@ export const mockFindings: Finding[] = [
     actual: '点击后跳转 /fix-09/broken-404 返回 HTTP 404 Not Found。',
     expectedSource: 'generic_smoke',
     reproSteps: ['1. 导航至首页底部', '2. 点击 [帮助与开发者文档] 链接'],
-    evidenceRefs: ['art_mock_screenshot_error'],
+    evidenceRefs: [MOCK_ZENTAO_SCREENSHOT_ARTIFACT_ID],
     reproductionRef: null,
     triageDisposition: 'open',
     version: 1,
@@ -852,6 +1012,48 @@ export const mockFindings: Finding[] = [
     duplicateOf: 'find_mock_01_calc_error',
     version: 2,
   } as Finding & { duplicateOf?: string | null },
+  {
+    id: 'find_mock_04_expected_fold',
+    runId: 'run_mock_001_completed',
+    caseIds: ['case_mock_01'],
+    kind: 'functional',
+    status: 'unconfirmed',
+    title: '首页折叠面板首次打开默认处于收起态',
+    severity: 'low',
+    expected: '首页所有补充说明区域在首次进入时默认展开显示。',
+    actual:
+      '首次进入首页时，补充说明折叠组件默认处于收起态，点击后才展开正文。',
+    expectedSource: 'generic_smoke',
+    reproSteps: [
+      '1. 打开受控靶场首页 /',
+      '2. 查看补充说明 details 折叠区域初始状态',
+    ],
+    evidenceRefs: [],
+    reproductionRef: null,
+    triageDisposition: 'works_as_intended',
+    version: 2,
+  },
+  {
+    id: MOCK_RECURRENCE_FINDING_ID,
+    runId: 'run_mock_001_completed',
+    caseIds: ['case_mock_10'],
+    kind: 'functional',
+    status: 'confirmed',
+    title: '满减优惠券与会员折扣叠加时实收金额再次放大',
+    severity: 'high',
+    expected: '叠加满减券与会员折扣后，实收金额应准确扣除两项优惠。',
+    actual: '结算页未扣减会员折扣部分，之前已关闭的问题在当前版本再次出现。',
+    expectedSource: 'project_knowledge',
+    reproSteps: [
+      '1. 访问结算页 /fix-10-rules.html',
+      '2. 同时勾选满减优惠券与会员折扣并点击计算',
+    ],
+    evidenceRefs: [MOCK_ZENTAO_SCREENSHOT_ARTIFACT_ID],
+    reproductionRef: null,
+    triageDisposition: 'open',
+    recurrenceOf: MOCK_RETEST_RECURRED_ORIGIN_ID,
+    version: 1,
+  },
 ];
 
 export const mockSteps: Step[] = [
@@ -1099,6 +1301,24 @@ export const mockArtifacts: Record<string, Artifact> = {
     caseId: 'case_mock_10',
     snapshotId: 'snap_mock_10_err',
   },
+  [MOCK_ZENTAO_SCREENSHOT_ARTIFACT_ID]: {
+    id: MOCK_ZENTAO_SCREENSHOT_ARTIFACT_ID,
+    projectId: MOCK_PROJECT_ID,
+    runId: 'run_mock_001_completed',
+    kind: 'screenshot',
+    status: 'available',
+    bytes: 68,
+    sha256: 'ef797c8118f02dfb649607dd5d3f8c7623048c9c063d532cc95c5ed7a898a64f',
+    contentUrl:
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    redaction: 'applied',
+    error: null,
+    createdAt: '2026-10-02T08:01:36.000Z',
+    taskId: 'task_mock_exec_01',
+    stepId: 'step_mock_03',
+    caseId: 'case_mock_01',
+    snapshotId: 'snap_mock_02_dead_link',
+  },
 };
 
 export const mockReport: Report = {
@@ -1132,7 +1352,10 @@ export const mockReport: Report = {
       createdAt: '2026-10-02T08:02:15.000Z',
     },
   ],
-  artifacts: [mockArtifacts.art_mock_screenshot_error],
+  artifacts: [
+    mockArtifacts.art_mock_screenshot_error,
+    mockArtifacts[MOCK_ZENTAO_SCREENSHOT_ARTIFACT_ID],
+  ],
   modelUsage: [
     {
       profileId: 'model_mock_gpt4o',
@@ -1145,6 +1368,55 @@ export const mockReport: Report = {
     },
   ],
   coverageGaps: [],
+  session: {
+    objective: '对核心电商首页与订单优惠结算流程执行冒烟测试',
+    round: 2,
+    status: 'complete',
+    plan: '覆盖主导航结构、延迟渲染、结算金额核算与登录态结账流程。',
+    caseIds: [],
+    exploredUrls: [
+      'http://localhost:8080/',
+      'http://localhost:8080/fix-10-rules.html',
+    ],
+    coverageGaps: [],
+    summary: '已完成 5 条用例验证，确认优惠结算异常与历史缺陷复测结果。',
+    history: [],
+    assumptions: [
+      '未登录访客默认允许浏览商品列表与优惠说明，无需提前触发认证拦截。',
+      '订单金额满 99 元时默认免除基础运费，偏远地区附加费需在结算页单独计算。',
+      '优惠券输入框仅支持单个优惠码，输入新码会覆盖此前已选中的优惠券。',
+    ],
+    retests: [
+      {
+        findingId: MOCK_RETEST_FIXED_FINDING_ID,
+        title: '登录态失效后结账按钮点击无响应',
+        caseId: '00000000-0000-4000-8000-0000000000c1',
+        outcome: 'fixed',
+        recurrenceFindingId: null,
+      },
+      {
+        findingId: MOCK_RETEST_RECURRED_ORIGIN_ID,
+        title: '满减优惠券与会员折扣叠加时实收金额异常放大',
+        caseId: '00000000-0000-4000-8000-0000000000c2',
+        outcome: 'recurred',
+        recurrenceFindingId: MOCK_RECURRENCE_FINDING_ID,
+      },
+      {
+        findingId: MOCK_RETEST_INCONCLUSIVE_FINDING_ID,
+        title: '弱网下分页切换偶发重复渲染旧种子数据',
+        caseId: '00000000-0000-4000-8000-0000000000c3',
+        outcome: 'inconclusive',
+        recurrenceFindingId: null,
+      },
+      {
+        findingId: MOCK_RETEST_NOT_RUN_FINDING_ID,
+        title: '导出报表接口在超长筛选条件下超时',
+        caseId: null,
+        outcome: 'not_run',
+        recurrenceFindingId: null,
+      },
+    ],
+  },
   cleanupStatus: 'not_required',
   warnings: [],
 };

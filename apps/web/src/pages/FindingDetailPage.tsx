@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useApp } from '../state/AppContext.tsx';
 import { defaultApiClient } from '../api/index.ts';
-import type { Finding } from '@localqa/contracts';
+import type { Finding, ZentaoBugPreview } from '@localqa/contracts';
 import { Page } from '../components/layout/Page.tsx';
 import { StatusBadge } from '../components/ui/Badge.tsx';
 import { Section } from '../components/ui/Section.tsx';
@@ -12,6 +12,7 @@ import { FindingEvidencePanel } from '../components/workbench/FindingEvidencePan
 import { RecordingPlayer } from '../components/recording/RecordingPlayer.tsx';
 import { useTaskRecording } from '../components/recording/useTaskRecording.ts';
 import { TriageModal } from '../components/workbench/TriageModal.tsx';
+import { ZentaoBugModal } from '../components/findings/ZentaoBugModal.tsx';
 import {
   findingDuplicateOf,
   isDuplicateFinding,
@@ -19,6 +20,7 @@ import {
 import {
   earlierLink,
   triageLabel,
+  zentaoStatusLabel,
 } from '../components/session/findingLabels.ts';
 
 /** Older findings carry no reproduction recording (`Finding.recording`). */
@@ -45,12 +47,22 @@ export const FindingDetailPage: React.FC = () => {
   const [earlier, setEarlier] = useState<Finding | null>(null);
   const [loading, setLoading] = useState(true);
   const [isTriageOpen, setIsTriageOpen] = useState(false);
+  const [zentaoPreview, setZentaoPreview] = useState<ZentaoBugPreview | null>(
+    null,
+  );
+  const [zentaoDraftLoading, setZentaoDraftLoading] = useState(false);
+  const [zentaoDraftError, setZentaoDraftError] = useState<string | null>(null);
+  const [zentaoNeedsConfig, setZentaoNeedsConfig] = useState(false);
 
   useEffect(() => {
     async function load() {
       setLoading(true);
       setRetainedTarget(null);
       setEarlier(null);
+      setZentaoPreview(null);
+      setZentaoDraftLoading(false);
+      setZentaoDraftError(null);
+      setZentaoNeedsConfig(false);
       try {
         const f = await defaultApiClient.getFinding(findingId);
         setFinding(f);
@@ -94,6 +106,62 @@ export const FindingDetailPage: React.FC = () => {
         };
   const link = finding ? earlierLink(finding) : null;
 
+  const handleOpenZentaoDraft = async () => {
+    if (!finding || zentaoDraftLoading) return;
+    setZentaoDraftLoading(true);
+    setZentaoDraftError(null);
+    setZentaoNeedsConfig(false);
+    try {
+      const preview = await defaultApiClient.draftZentaoBug(finding.id);
+      setZentaoPreview(preview);
+    } catch (err) {
+      const status = (err as { status?: number } | null)?.status;
+      const code = (err as { code?: string } | null)?.code;
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : '生成禅道提交草稿失败';
+
+      let alreadySubmitted = false;
+      if (status === 409 || message.includes('已经提交')) {
+        const refreshed = await defaultApiClient
+          .getFinding(finding.id)
+          .catch(() => null);
+        if (refreshed) {
+          setFinding(refreshed);
+          if (refreshed.externalIssue) {
+            alreadySubmitted = true;
+          }
+        }
+      }
+
+      const isNotEnabled =
+        !alreadySubmitted &&
+        (status === 409 ||
+          code === 'VALIDATION_ERROR' ||
+          message.includes('启用禅道') ||
+          message.includes('未启用'));
+
+      setZentaoDraftError(message);
+      setZentaoNeedsConfig(isNotEnabled);
+    } finally {
+      setZentaoDraftLoading(false);
+    }
+  };
+
+  const handleZentaoSubmitted = async (updated: Finding) => {
+    setFinding(updated);
+    setZentaoPreview(null);
+    setZentaoDraftError(null);
+    setZentaoNeedsConfig(false);
+    const refreshed = await defaultApiClient
+      .getFinding(updated.id)
+      .catch(() => null);
+    if (refreshed) {
+      setFinding(refreshed);
+    }
+  };
+
   if (loading) {
     return (
       <Page back={back}>
@@ -121,14 +189,28 @@ export const FindingDetailPage: React.FC = () => {
       }
       title={finding.title}
       actions={
-        <button
-          className="btn btn-primary"
-          onClick={() => setIsTriageOpen(true)}
-          data-testid="btn-open-triage"
-        >
-          <AppIcon name="flag" size={14} />
-          人工审查决议
-        </button>
+        <>
+          {!finding.externalIssue && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void handleOpenZentaoDraft()}
+              disabled={zentaoDraftLoading}
+              data-testid="btn-draft-zentao"
+            >
+              <AppIcon name="send" size={14} />
+              {zentaoDraftLoading ? '提到禅道（准备中…）' : '提到禅道'}
+            </button>
+          )}
+          <button
+            className="btn btn-primary"
+            onClick={() => setIsTriageOpen(true)}
+            data-testid="btn-open-triage"
+          >
+            <AppIcon name="flag" size={14} />
+            人工审查决议
+          </button>
+        </>
       }
     >
       <div className="row row-wrap lqa-finding-badges">
@@ -139,6 +221,33 @@ export const FindingDetailPage: React.FC = () => {
         <span className="badge badge-info">
           审查状态 {triageLabel[finding.triageDisposition]}
         </span>
+        {finding.externalIssue && (
+          <>
+            <a
+              href={finding.externalIssue.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="badge badge-primary"
+              data-testid="zentao-issue-link"
+            >
+              禅道 Bug #{finding.externalIssue.id}
+              <AppIcon name="external-link" size={12} />
+            </a>
+            {zentaoStatusLabel(finding.externalIssue.status) && (
+              <span
+                className={`badge ${
+                  finding.externalIssue.status === 'resolved' ||
+                  finding.externalIssue.status === 'closed'
+                    ? 'badge-success'
+                    : 'badge-warning'
+                }`}
+                data-testid="zentao-issue-status"
+              >
+                {zentaoStatusLabel(finding.externalIssue.status)}
+              </span>
+            )}
+          </>
+        )}
         {link && (
           <span
             className="badge badge-info"
@@ -157,6 +266,45 @@ export const FindingDetailPage: React.FC = () => {
         )}
         <span className="subtle text-xs">所属运行 {runId}</span>
       </div>
+
+      {zentaoDraftError && (
+        <Alert
+          tone={zentaoNeedsConfig ? 'warning' : 'danger'}
+          role="alert"
+          testId="zentao-draft-error"
+          action={
+            zentaoNeedsConfig ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setRoute('environments')}
+                data-testid="btn-go-zentao-settings"
+              >
+                前往「环境与认证」配置
+                <AppIcon name="arrow-right" size={12} />
+              </button>
+            ) : undefined
+          }
+        >
+          {zentaoDraftError}
+          {zentaoNeedsConfig ? ' 请前往「环境与认证」页面启用并配置禅道。' : ''}
+        </Alert>
+      )}
+
+      {finding.externalIssue?.attachmentErrors &&
+        finding.externalIssue.attachmentErrors.length > 0 && (
+          <Alert
+            tone="warning"
+            title="部分附件或字段未同步到禅道"
+            testId="zentao-attachment-errors"
+          >
+            <ul className="lqa-bullets">
+              {finding.externalIssue.attachmentErrors.map((errText, idx) => (
+                <li key={idx}>{errText}</li>
+              ))}
+            </ul>
+          </Alert>
+        )}
 
       {isDuplicateFinding(finding) && (
         <Alert tone="info" testId="finding-duplicate-banner">
@@ -355,6 +503,15 @@ export const FindingDetailPage: React.FC = () => {
         onClose={() => setIsTriageOpen(false)}
         onSuccess={(updated) => setFinding(updated)}
       />
+
+      {zentaoPreview && (
+        <ZentaoBugModal
+          findingId={finding.id}
+          preview={zentaoPreview}
+          onClose={() => setZentaoPreview(null)}
+          onSubmitted={(updated) => void handleZentaoSubmitted(updated)}
+        />
+      )}
     </Page>
   );
 };
