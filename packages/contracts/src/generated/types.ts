@@ -34,6 +34,7 @@ export type Contract =
   | CredentialMaterial
   | Criterion
   | CriterionResult
+  | DownloadNote
   | Environment
   | EnvironmentCreate
   | EnvironmentPage
@@ -745,6 +746,11 @@ export interface BrowserSnapshot {
     outcome: "accepted" | "dismissed";
     reason: string;
   }[];
+  /**
+   * @minItems 0
+   * @maxItems 10
+   */
+  downloads?: DownloadNote[];
 }
 export interface SnapshotNode {
   nodeId: string;
@@ -774,6 +780,12 @@ export interface NetworkEntry {
   failed: boolean;
   durationMs: number | null;
   summary?: string;
+}
+export interface DownloadNote {
+  suggestedFilename: string;
+  url: string;
+  status: "started" | "completed" | "failed";
+  failureReason: string | null;
 }
 export interface BudgetLimits {
   maxCases: number;
@@ -2390,6 +2402,7 @@ export interface ContractTypes {
   CredentialMaterial: CredentialMaterial;
   Criterion: Criterion;
   CriterionResult: CriterionResult;
+  DownloadNote: DownloadNote;
   Environment: Environment;
   EnvironmentCreate: EnvironmentCreate;
   EnvironmentPage: EnvironmentPage;

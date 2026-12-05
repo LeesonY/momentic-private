@@ -878,6 +878,14 @@
           },
           "maxItems": 10,
           "minItems": 0
+        },
+        "downloads": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DownloadNote"
+          },
+          "maxItems": 10,
+          "minItems": 0
         }
       },
       "required": [
@@ -1070,6 +1078,45 @@
         "status",
         "failed",
         "durationMs"
+      ],
+      "additionalProperties": false
+    },
+    "DownloadNote": {
+      "type": "object",
+      "properties": {
+        "suggestedFilename": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "url": {
+          "type": "string",
+          "maxLength": 8192
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "started",
+            "completed",
+            "failed"
+          ]
+        },
+        "failureReason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 300
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "suggestedFilename",
+        "url",
+        "status",
+        "failureReason"
       ],
       "additionalProperties": false
     },

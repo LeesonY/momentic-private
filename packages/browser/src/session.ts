@@ -22,7 +22,7 @@ import { ReplayAssetCollector } from './replay-assets.js';
 import { WaitAndRecoveryManager } from './waiter.js';
 import { ToolExecutor } from './executor.js';
 import { captureBrowserSnapshot } from './snapshot.js';
-import { sanitizeText } from './redaction.js';
+import { sanitizeText, sanitizeUrl } from './redaction.js';
 import {
   resolveRegressionLocator,
   resolveCachedRegressionLocator,
@@ -495,6 +495,18 @@ export class BrowserSessionImpl implements BrowserSession {
         url: text(entry.url),
         summary: text(entry.summary ?? ''),
       })),
+      ...(snapshot.downloads !== undefined
+        ? {
+            downloads: snapshot.downloads.map((download) => ({
+              ...download,
+              suggestedFilename: text(download.suggestedFilename),
+              url: sanitizeUrl(text(download.url)),
+              ...(download.failureReason !== null
+                ? { failureReason: dialogText(download.failureReason) }
+                : {}),
+            })),
+          }
+        : {}),
       ...(snapshot.dialogs !== undefined
         ? {
             // A second pass must also cover dialog text (including any future

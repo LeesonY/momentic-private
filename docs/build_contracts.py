@@ -343,6 +343,10 @@ D["BrowserSnapshot"]["properties"]["settled"] = BOOL
 # Native dialogs (alert/confirm/prompt/beforeunload) the page opened since the
 # previous observation, with how they were answered. Optional; only when any.
 D["BrowserSnapshot"]["properties"]["dialogs"] = arr(obj({"type": enum("alert", "confirm", "prompt", "beforeunload"), "message": text(500), "outcome": enum("accepted", "dismissed"), "reason": text(200)}), 10)
+# Optional browser download events since the prior observation. Files are never
+# copied into LocalQA artifacts; status describes the browser transfer itself.
+D["DownloadNote"] = obj({"suggestedFilename": text(260), "url": text(8192), "status": enum("started", "completed", "failed"), "failureReason": nullable(text(300))})
+D["BrowserSnapshot"]["properties"]["downloads"] = arr(ref("DownloadNote"), 10)
 D["ToolResult"] = obj({"requestId": UUID, "actionId": nullable(UUID), "status": enum("succeeded", "failed", "denied", "blocked", "cancelled"), "data": ref("JsonValue"), "reasonCode": nullable(text(80)), "evidenceRefs": arr(UUID, 30)})
 D["Criterion"]["allOf"] = [
     {"if": {"properties": {"kind": {"enum": ["element_visible", "text_equals"]}}, "required": ["kind"]}, "then": {"required": ["locator"]}},

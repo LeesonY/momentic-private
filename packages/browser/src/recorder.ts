@@ -4,12 +4,18 @@ import type {
   Dialog,
   Request,
   Response,
+  Download,
 } from 'playwright';
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { Artifact, ConsoleEntry, NetworkEntry } from '@localqa/contracts';
+import type {
+  Artifact,
+  ConsoleEntry,
+  DownloadNote,
+  NetworkEntry,
+} from '@localqa/contracts';
 import { validateContract } from '@localqa/contracts';
 import { sanitizeUrl, sanitizeText } from './redaction.js';
 import type { RecorderOptions } from './types.js';
@@ -50,11 +56,20 @@ export interface DialogRecord {
 
 export const DIALOG_REPLY_UNCONFIRMED_REASON = '答复失败（页面可能已关闭）';
 
+interface TrackedDownload {
+  note: DownloadNote;
+  queued: boolean;
+}
+
 const MAX_DIALOG_RECORDS = 10;
+const MAX_DOWNLOAD_RECORDS = 10;
+const DOWNLOAD_SETTLE_WAIT_MS = 150;
 
 export class SessionRecorder {
   private readonly dialogAnswers = new WeakMap<Page, DialogWindow>();
   private readonly dialogRecords = new WeakMap<Page, DialogRecord[]>();
+  private readonly downloadQueues = new WeakMap<Page, TrackedDownload[]>();
+  private readonly pendingDownloads = new WeakMap<Page, Set<Promise<void>>>();
   private readonly closedDialogs = new WeakSet<Dialog>();
   private readonly onDialogClosed = (dialog: Dialog): void => {
     this.closedDialogs.add(dialog);
@@ -273,6 +288,117 @@ export class SessionRecorder {
     return records;
   }
 
+  /** Browser download facts since the last observation; never reads file bytes. */
+  public async takeDownloads(
+    page: Page,
+    waitMs = DOWNLOAD_SETTLE_WAIT_MS,
+  ): Promise<DownloadNote[]> {
+    const pending = [...(this.pendingDownloads.get(page) ?? [])];
+    if (pending.length && waitMs > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(pending),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, waitMs);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    const queue = this.downloadQueues.get(page) ?? [];
+    this.downloadQueues.delete(page);
+    for (const record of queue) record.queued = false;
+    return queue.map(({ note }) => ({ ...note }));
+  }
+
+  private safeDownloadUrl(value: string): string {
+    try {
+      const url = new URL(sanitizeUrl(this.redactAuthenticationText(value)));
+      if (url.protocol !== 'http:' && url.protocol !== 'https:')
+        return '[non-http download URL]';
+      url.username = '';
+      url.password = '';
+      url.hash = '';
+      return sanitizeText(url.toString()).slice(0, 8192);
+    } catch {
+      return '[download URL unavailable]';
+    }
+  }
+
+  private enqueueDownload(page: Page, record: TrackedDownload): void {
+    if (record.queued) return;
+    const queue = this.downloadQueues.get(page) ?? [];
+    queue.push(record);
+    while (queue.length > MAX_DOWNLOAD_RECORDS) {
+      const removed = queue.shift();
+      if (removed) removed.queued = false;
+    }
+    record.queued = queue.includes(record);
+    this.downloadQueues.set(page, queue);
+  }
+
+  private recordDownload(page: Page, download: Download): void {
+    const filename = (() => {
+      try {
+        return sanitizeText(
+          this.redactAuthenticationText(download.suggestedFilename()),
+        ).slice(0, 260);
+      } catch {
+        return 'download';
+      }
+    })();
+    const record: TrackedDownload = {
+      note: {
+        suggestedFilename: filename || 'download',
+        url: this.safeDownloadUrl(download.url()),
+        status: 'started',
+        failureReason: null,
+      },
+      queued: false,
+    };
+    this.enqueueDownload(page, record);
+    const pending = this.pendingDownloads.get(page) ?? new Set<Promise<void>>();
+    let task!: Promise<void>;
+    task = (async () => {
+      try {
+        const failure = await download.failure();
+        if (failure) {
+          record.note.status = 'failed';
+          record.note.failureReason = sanitizeText(
+            this.redactAuthenticationText(failure),
+          ).slice(0, 300);
+        } else {
+          record.note.status = 'completed';
+          record.note.failureReason = null;
+        }
+      } catch {
+        record.note.status = 'failed';
+        record.note.failureReason = '浏览器未能确认下载结果';
+      }
+      // Playwright's temporary download is removed; file bytes never enter
+      // the artifact store or the observation payload.
+      try {
+        await download.delete();
+      } catch {
+        // Context shutdown also removes Playwright's temporary downloads.
+      }
+      this.enqueueDownload(page, record);
+      pending.delete(task);
+    })();
+    pending.add(task);
+    this.pendingDownloads.set(page, pending);
+  }
+
+  private discardDownload(download: Download): void {
+    void Promise.resolve()
+      .then(() => download.failure())
+      .catch(() => undefined)
+      .then(() => download.delete())
+      .catch(() => undefined);
+  }
+
   /** Subscribe at context scope even if none of its pages exist yet. */
   public attachDialogListener(context: BrowserContext): void {
     if (this.dialogContext === context) return;
@@ -388,6 +514,14 @@ export class SessionRecorder {
           void this.answerDialog(page, dialog, page.context());
       });
     }
+    page.on('download', (download: Download) => {
+      try {
+        if (this.privateAuthentication) this.discardDownload(download);
+        else this.recordDownload(page, download);
+      } catch {
+        this.discardDownload(download);
+      }
+    });
     page.on('console', (msg) => {
       if (this.privateAuthentication) return;
       try {

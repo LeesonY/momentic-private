@@ -552,8 +552,9 @@ export async function captureBrowserSnapshot(
       delete node.enterButtonNodeId;
   }
 
-  // Native dialogs the page opened since its previous observation.
+  // Native dialogs and browser downloads since the previous observation.
   const dialogs = options.recorder?.takeDialogs(page) ?? [];
+  const downloads = (await options.recorder?.takeDownloads(page)) ?? [];
 
   // Retrieve summaries from recorder
   const summaries = options.recorder
@@ -589,6 +590,7 @@ export async function captureBrowserSnapshot(
     truncated: isTruncated,
     ...(options.settled === false ? { settled: false } : {}),
     ...(dialogs.length ? { dialogs } : {}),
+    ...(downloads.length ? { downloads } : {}),
     redacted: true,
   };
 

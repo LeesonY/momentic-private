@@ -18,7 +18,12 @@ import {
   redactMessages,
 } from '@localqa/model-gateway';
 import { roleToolSchemas } from '@localqa/orchestrator';
-import { compactObservation, reportPrompt, Worker } from '../dist/index.js';
+import {
+  actionObservation,
+  compactObservation,
+  reportPrompt,
+  Worker,
+} from '../dist/index.js';
 import { dialogLine } from '../dist/observation-text-diff.js';
 
 const pageId = '22222222-2222-4222-8222-222222222222';
@@ -36,7 +41,7 @@ const node = (nodeId, extra) =>
     ...extra,
   });
 
-function snapshot(nodes, dialogs) {
+function snapshot(nodes, dialogs, downloads) {
   seed += 1;
   return parseContract('BrowserSnapshot', {
     snapshotId: randomUUID(),
@@ -56,6 +61,7 @@ function snapshot(nodes, dialogs) {
     networkSummary: [],
     consoleSummary: [],
     ...(dialogs ? { dialogs } : {}),
+    ...(downloads ? { downloads } : {}),
     truncated: false,
     redacted: true,
   });
@@ -963,6 +969,55 @@ test('report keeps entry, recovery, and final dialogs before recent ordinary act
   assert.equal(ordinary.length, 27);
   assert.equal(ordinary[0].target, '普通动作 18');
   assert.equal(ordinary.at(-1).target, '普通动作 44');
+});
+
+test('download events flow into action observation and the report trail with status and safe source', async () => {
+  const download = parseContract('DownloadNote', {
+    suggestedFilename: '季度报表.csv',
+    url: 'https://fixture.test/reports/export?token=%5Bredacted%5D',
+    status: 'completed',
+    failureReason: null,
+  });
+  const failedDownload = parseContract('DownloadNote', {
+    suggestedFilename: '季度报表.csv',
+    url: download.url,
+    status: 'failed',
+    failureReason: 'HTTP 500',
+  });
+  const observed = snapshot([account], undefined, [download, failedDownload]);
+  assert.deepEqual(actionObservation(observed).downloads, [
+    download,
+    failedDownload,
+  ]);
+  assert.deepEqual(compactObservation(observed).downloads, [
+    '下载「季度报表.csv」：浏览器下载完成；来源 https://fixture.test/reports/export?token=%5Bredacted%5D',
+    '下载「季度报表.csv」：下载失败；来源 https://fixture.test/reports/export?token=%5Bredacted%5D；原因 HTTP 500',
+  ]);
+
+  let packed;
+  const worker = reportWorker((request) => {
+    packed = JSON.parse(request.messages[1].content[0].text);
+    return { requestResult: 'ok', data: sampleReport };
+  });
+  const trail = [
+    {
+      action: 'click',
+      executed: true,
+      seq: 9,
+      downloads: [download, failedDownload],
+    },
+  ];
+  await worker.agentReport(
+    {},
+    'executor',
+    { definition },
+    observed,
+    trail,
+    new AbortController().signal,
+  );
+  assert.ok(packed.actions[0].downloads[0].includes('浏览器下载完成'));
+  assert.ok(packed.actions[0].downloads[1].includes('HTTP 500'));
+  assert.ok(packed.finalObservation.downloads[0].includes('季度报表.csv'));
 });
 
 for (const contextWindowTokens of [undefined, 16_000]) {

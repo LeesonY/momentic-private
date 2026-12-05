@@ -80,6 +80,23 @@ test('execution and report prompts treat dialog text as untrusted page evidence'
   }
 });
 
+test('execution prompts explain browser download evidence and completion boundaries', () => {
+  for (const role of ['executor', 'reproducer']) {
+    const text = renderPrompt(role).text;
+    assert.match(text, /downloads 记录浏览器实际检测到的下载/);
+    assert.match(text, /只有 completed 可支持该结论/);
+    assert.match(text, /仍在 started 则写 unknown\/gap/);
+    assert.match(text, /下载文件内容没有被读取/);
+  }
+  for (const reproducing of [false, true]) {
+    const text = reportPrompt(reproducing);
+    assert.match(text, /下载事件是浏览器观测到的证据/);
+    assert.match(text, /started 表示下载已触发但未确认完成/);
+    assert.match(text, /completed 表示浏览器报告下载完成但不验证文件内容/);
+    assert.match(text, /failed 表示浏览器报告失败/);
+  }
+});
+
 test('session browser tools include hover for explorer, executor, and reproducer, but not planner', () => {
   for (const role of ['explorer', 'executor', 'reproducer']) {
     const tools = toolsForRole(role);
@@ -165,14 +182,14 @@ test('browser role prompts explain onDialog, promptText, and hover, while non-br
   assert.equal(renderPrompt('assertion').text.includes('hover'), false);
 });
 
-test('prompt version is mo.18 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.18');
+test('prompt version is mo.19 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.19');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.18', `${role} version is mo.18`);
-    assert.match(rendered.text, /^promptVersion=mo\.18$/m);
+    assert.equal(rendered.version, 'mo.19', `${role} version is mo.19`);
+    assert.match(rendered.text, /^promptVersion=mo\.19$/m);
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.18');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.18$/m);
+  assert.equal(assertionPrompt.version, 'mo.19');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.19$/m);
 });
