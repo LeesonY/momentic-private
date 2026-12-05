@@ -338,10 +338,10 @@ test('canonical ToolCall check still rejects a non-uuid after a schema without f
 
   const formatted = harness('json_schema', [JSON.stringify(call)]);
   const stillBad = await decide(formatted.gateway, DECISION_SCHEMA);
-  assert.equal(formatted.sent(), 2);
+  assert.equal(formatted.sent(), 3);
   assert.equal(stillBad.requestResult, 'malformed');
   assert.equal(stillBad.errorCode, 'VALIDATION_ERROR');
   assert.equal(stillBad.data, null);
-  assert.equal(stillBad.repairCount, 1);
-  assert.equal(stillBad.providerCalls, 2);
+  assert.equal(stillBad.repairCount, 2);
+  assert.equal(stillBad.providerCalls, 3);
 });

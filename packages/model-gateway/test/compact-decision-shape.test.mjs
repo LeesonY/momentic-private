@@ -118,7 +118,8 @@ test('a decision schema without a note keeps the previous description', async ()
     prompt,
     /必须返回 \{"done":boolean,"toolCalls":\[\{"name":工具名,"args":参数对象\}\]\}；无工具调用时 toolCalls=\[\]。仅使用列出的工具名称及其参数，禁止增加其他字段。/,
   );
-  assert.equal(prompt.includes('note'), false);
+  assert.match(prompt, /\/:additionalProperties/);
+  assert.doesNotMatch(prompt, /note/);
   assert.deepEqual(compact.required, ['done', 'toolCalls']);
   assert.deepEqual(Object.keys(compact.properties), ['done', 'toolCalls']);
 });

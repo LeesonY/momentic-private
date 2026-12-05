@@ -1246,11 +1246,33 @@ export function createGateway(options: {
         outputShapeTrace.push(classifyOutputShape(response.raw));
         schemaErrorTrace.push(...parsed.errors);
       }
-      if (!parsed.ok && repairCount < 1) {
-        repairCount += 1;
+      // Every provider attempt has its own budget reservation; each also uses
+      // the original call deadline in sendOnce(). Only structured decide
+      // schemas can receive a second repair, and only while the current reply
+      // is still valid JSON with a schema mismatch. Other calls and a second
+      // invalid-JSON reply keep the single-repair policy.
+      const requiredOutputFields = Array.isArray(input.outputSchema['required'])
+        ? (input.outputSchema['required'] as unknown[])
+        : [];
+      const isDecisionSchema =
+        requiredOutputFields.includes('done') &&
+        requiredOutputFields.includes('toolCalls');
+      const initialFailureKind = parsed.ok ? null : parsed.kind;
+      const allowSecondDecisionRepair =
+        input.purpose === 'decide' &&
+        isDecisionSchema &&
+        initialFailureKind === 'schema_mismatch';
+      const maxRepairs = allowSecondDecisionRepair ? 2 : 1;
+      while (
+        !parsed.ok &&
+        repairCount < maxRepairs &&
+        (repairCount === 0 ||
+          (allowSecondDecisionRepair && parsed.kind === 'schema_mismatch'))
+      ) {
+        repairCount++;
         const repair = messageFromText(
           'user',
-          formatRepairInstruction(input, parsed.kind),
+          formatRepairInstruction(input, parsed.kind, parsed.errors),
         );
         pinned.add(repair);
         messages = [...messages, repair];
@@ -1718,6 +1740,7 @@ function classifyOutputShape(
 function formatRepairInstruction(
   input: CallInput,
   kind: 'invalid_json' | 'schema_mismatch',
+  errors: readonly string[] = [],
 ): string {
   const syntax =
     kind === 'invalid_json'
@@ -1733,14 +1756,48 @@ function formatRepairInstruction(
   // The frozen schema may also require the `note` annotation; the rewrite has to
   // name it, or the model would drop it and fail the same schema again.
   const noteRequired = decision && required.includes('note');
+  const safeErrors =
+    kind === 'schema_mismatch'
+      ? [
+          ...new Set(
+            errors.map((error) =>
+              error.replace(
+                /:additionalProperties:[A-Za-z_][A-Za-z0-9_]{0,63}$/,
+                ':additionalProperties',
+              ),
+            ),
+          ),
+        ]
+          .filter(
+            (error) =>
+              error.length <= 200 &&
+              /^\/[A-Za-z0-9_./*-]{0,160}:[A-Za-z][A-Za-z0-9_-]{0,40}(?::[A-Za-z_][A-Za-z0-9_]{0,63})?$/.test(
+                error,
+              ),
+          )
+          .slice(0, 4)
+      : [];
+  const diagnostics = safeErrors.length
+    ? [
+        `本次校验错误（仅结构路径和规则，不含字段值或页面原文）：\n${safeErrors.map((error) => `- ${error}`).join('\n')}`,
+      ]
+    : [];
   return [
     REPAIR_MARK,
     syntax,
     '必须输出一个完整且可直接 JSON.parse 的 JSON 对象；不要 Markdown、代码块、解释、前后缀或推理文本。',
+    ...diagnostics,
     decision
-      ? `严格只用这些顶层字段：{"done":boolean,"toolCalls":[{"name":"工具名","args":{}}]${noteRequired ? ',"note":"一句话说明这一步做什么"' : ''}}。如无工具调用则 toolCalls=[]；工具名称和参数必须来自原请求批准的 tools，不能臆造目标、参数或权限。`
+      ? [
+          `严格只用这些顶层字段：{"done":boolean,"toolCalls":[{"name":"工具名","args":{}}]${noteRequired ? ',"note":"一句话说明这一步做什么"' : ''}}。如无工具调用则 toolCalls=[]；工具名称和参数必须来自原请求批准的 tools，不能臆造目标、参数或权限。`,
+          ...(noteRequired
+            ? [
+                '常见错位：note 必须与 done、toolCalls 一样放在顶层；toolCalls 必须是数组；每项只能包含 name 和 args；args 只能包含该工具定义的参数（如 target、url 或 text），不能把 note、done 或 toolCalls 放进 args。',
+              ]
+            : []),
+        ].join('\n')
       : '必须完全满足原请求已经批准的 outputSchema，不能改写测试期望。',
-    '这是原授权请求最多一次的结构化重写，不允许增加工具执行或自行修改断言。',
+    '这是原授权请求内有界的结构化重写，不允许增加工具执行或自行修改断言。',
   ].join('\n');
 }
 

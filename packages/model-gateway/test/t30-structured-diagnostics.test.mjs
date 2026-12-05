@@ -106,7 +106,7 @@ test('T30 permanently invalid JSON after one repair is classified without model 
   );
 });
 
-test('T30 Schema mismatch after bounded repair is distinct from invalid JSON', async () => {
+test('T30 Schema mismatch remains bounded after two decision repairs', async () => {
   const h = fixture([
     () => envelope('{"done":"yes","toolCalls":[]}'),
     () => envelope('{"done":12,"toolCalls":[]}'),
@@ -117,9 +117,10 @@ test('T30 Schema mismatch after bounded repair is distinct from invalid JSON', a
   assert.deepEqual(out.outputShapeTrace, [
     'json_object_balanced_invalid',
     'json_object_balanced_invalid',
+    'json_object_balanced_invalid',
   ]);
-  assert.equal(out.repairCount, 1);
-  assert.equal(out.providerCalls, 2);
+  assert.equal(out.repairCount, 2);
+  assert.equal(out.providerCalls, 3);
 });
 
 test('T30 canonical tool target check fails locally with no extra provider retry', async () => {

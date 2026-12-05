@@ -113,7 +113,7 @@ test('a written note is kept as the model sent it', async () => {
   );
 });
 
-test('an empty note is filled too, and other schema breaches still repair', async () => {
+test('an empty note is filled too, and other schema breaches receive bounded decision repairs', async () => {
   const empty = fixture([
     () => envelope('{"done":true,"toolCalls":[],"note":null}'),
   ]);
@@ -133,8 +133,8 @@ test('an empty note is filled too, and other schema breaches still repair', asyn
   assert.equal(out.requestResult, 'malformed');
   assert.equal(out.errorCode, 'VALIDATION_ERROR');
   assert.equal(out.validationFailureKind, 'schema_mismatch');
-  assert.equal(out.repairCount, 1);
-  assert.equal(h.calls(), 2);
+  assert.equal(out.repairCount, 2);
+  assert.equal(h.calls(), 3);
   // The rewrite instruction names the note, or the model would omit it again.
   const repair = JSON.stringify(h.sent.at(-1));
   assert.match(repair, /note/);
