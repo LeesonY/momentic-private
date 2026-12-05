@@ -278,6 +278,37 @@ test('structured redaction keeps public numeric tokens exact when another field 
   );
 });
 
+test('assignment scans keep their boundaries and restart for each decoded leaf', () => {
+  const word = 'R'.repeat(12_000);
+  const known = 'fixture-known-value';
+  const original = [
+    `${word}token=public_literal; page_token=kept; 页面password=fixture-first; done=ok`,
+    '._x . a_p i . k_e y=fixture-alias; tab=kept',
+    String.raw`prefix "public\u0044ata": token=fixture-after-public; "api\u002ekey":"fixture-escaped"; status: kept`,
+    'https://fixture.test/?api.key=fixture-query;page=2&filter=kept#access_token=[redacted]',
+    'Cookie: sid=fixture-cookie; theme=dark\nAuthorization: api.key: fixture-peer',
+    `Basic abcdef012345 eyJabcdefghi.abcdefghi.abcdefghi ${known}`,
+    'password=fixture-next-leaf',
+  ];
+  const expected = [
+    `${word}token=public_literal; page_token=kept; 页面password=[redacted]; done=ok`,
+    '._x . a_p i . k_e y=[redacted]; tab=kept',
+    String.raw`prefix "public\u0044ata": token=[redacted]; "api\u002ekey":"[redacted]"; status: kept`,
+    'https://fixture.test/?api.key=[redacted];page=2&filter=kept#access_token=[redacted]',
+    'Cookie: [redacted]; theme=dark\nAuthorization: api.key: [redacted]',
+    'Basic [redacted] [redacted] [redacted]',
+    'password=[redacted]',
+  ];
+  const encode = (entries) => JSON.stringify({ entries, status: 'kept' });
+  const messages = [{ role: 'tool', content: [textPart(encode(original))] }];
+  for (let iteration = 0; iteration < 2; iteration++) {
+    const result = redactMessages(messages, [], [known]);
+    assert.equal(result.messages[0].content[0].text, encode(expected));
+    assert.equal(result.redactionCount, 1);
+    assert.equal(redactText('未配置凭据 ' + known), '未配置凭据 ' + known);
+  }
+});
+
 test('structure, free-text layers and known values stay covered together', () => {
   const known = 'fixture "known"/认证';
   const input = JSON.stringify({

@@ -103,15 +103,17 @@ export function isSensitiveKey(key: string): boolean {
 // Use the same normalized names, prefixes and separators in text (the
 // matchers are case-insensitive). The legacy branch keeps spellings such as
 // pass and legacy suffix matches. Neither branch inspects JSON structure.
-// A separator run is consumed whole, not split between two whitespace rules.
-const KEY_GAP = `${KEY_SEPARATORS.source}*(?!${KEY_SEPARATORS.source})`;
+// Gaps between required ASCII letters cannot consume the next letter. Only
+// the trailing gap needs the guard against backtracking into label whitespace.
+const INTER_LETTER_GAP = `${KEY_SEPARATORS.source}*`;
+const KEY_GAP = `${INTER_LETTER_GAP}(?!${KEY_SEPARATORS.source})`;
 const formatAliases = (names: Iterable<string>) =>
-  Array.from(names, (name) => [...name].join(KEY_GAP)).join('|');
-const NORMALIZED_TEXT_KEY = `(?:(?:${formatAliases(KEY_PREFIXES)})${KEY_GAP})?(?:${formatAliases(SENSITIVE_KEY_NAMES)})${KEY_GAP}`;
+  Array.from(names, (name) => [...name].join(INTER_LETTER_GAP)).join('|');
+const NORMALIZED_TEXT_KEY = `(?:(?:${formatAliases(KEY_PREFIXES)})${INTER_LETTER_GAP})?(?:${formatAliases(SENSITIVE_KEY_NAMES)})${KEY_GAP}`;
 const LEGACY_TEXT_KEY = `(?:(?:(?:${KEY_PREFIXES.join('|')})[-_.]?)?${SENSITIVE_KEY.source}|one time (?:code|password)|verification code)`;
 // A normalized quoted alias must occupy the entire quoted label. Bare
 // aliases cannot borrow the closing quote of a public key.
-const QUOTED_KEY = String.raw`(?<quote>\\?["'])${KEY_GAP}${NORMALIZED_TEXT_KEY}\k<quote>`;
+const QUOTED_KEY = String.raw`(?<quote>\\?["'])${INTER_LETTER_GAP}${NORMALIZED_TEXT_KEY}\k<quote>`;
 const BARE_KEY = `(?<![A-Za-z0-9_.-])[-_.]*${NORMALIZED_TEXT_KEY}`;
 const LEGACY_KEY = `${KEY_BOUNDARY_START}["']?(?:\\\\["'])?${LEGACY_TEXT_KEY}(?<legacyQuote>(?:\\\\["'])?["']?)`;
 // Take only a quoted key token, with at least one escape. Decode that token
@@ -141,15 +143,23 @@ const QUOTED_VALUE =
   '`(?:[^`\\\\]|\\\\.)*`';
 const ESCAPED_VALUE = String.raw`\\"(?:[^\\\n]|\\\\|\\(?!"))*\\"|\\'(?:[^\\\n]|\\\\|\\(?!'))*\\'`;
 const BARE_VALUE = String.raw`[^\s,;&)\]}<>]+`;
-const KEY_VALUE = new RegExp(
+// Every assignment starts at a quote/escape, a bare leading separator, or
+// the start of an ASCII word. Neither bare rule can start inside that word
+// (the lookbehind rejects it). Skip whole runs but validate each candidate
+// against the original text at its exact offset.
+const KEY_START = /[\\"'.-]|\w+/g;
+const KEY_VALUE_AT = new RegExp(
   `(?<label>${KEY_LABEL})(?<gap>\\s*)(?!\\[redacted\\])(?<value>${QUOTED_VALUE}|${ESCAPED_VALUE}|${BARE_VALUE})`,
-  'gi',
+  'iy',
 );
 const HEADER_VALUE = String.raw`(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\n"',}\];]*)`;
+const KEY_LABEL_AT = new RegExp(KEY_LABEL, 'iy');
 const HEADERS = new RegExp(
   `((?<![A-Za-z0-9_-])(?:(?:set-)?cookie|authorization)(?![A-Za-z0-9_-])\\s*[:=]\\s*)(${HEADER_VALUE})`,
   'gi',
 );
+const MAY_HAVE_HEADER = /(?:cookie|authorization)\s*[:=]/i;
+const MAY_HAVE_QUERY = /[?&#]/u;
 const BEARER = /\b(?:Bearer|Basic)\s+([A-Za-z0-9\-._~+/=]{8,})/gi;
 const JWT = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
 // Preserve the old URL bound for existing names. For new aliases, also
@@ -259,40 +269,54 @@ function credentialValueEnd(text: string, start: number): number {
   return text.length;
 }
 
-function redactProse(
-  text: string,
-  policy: TextPolicy,
-  ranges = knownRanges(text, policy),
-): string {
-  // Collect exact and syntactic hits on the original text. Mutating a known
-  // substring first can hide a label (e.g. "token" in "access_token") from
-  // the syntax pass; transforming first can break the original exact match.
-  const add = (start: number, end: number, replacement = REDACTED) => {
-    ranges.push({ start, end, replacement });
-  };
-  const assignments = new RegExp(KEY_VALUE);
-  const adjacent = new RegExp(ADJACENT_LABEL);
-  const nextBareLabel = new RegExp(KEY_LABEL, 'iy');
-  const labelEndAt = (start: number) => {
-    adjacent.lastIndex = start;
-    const groups = adjacent.exec(text)?.groups;
-    if (groups?.['escapedKey'] !== undefined)
-      return isSensitiveEscapedKey(groups['escapedKey'])
-        ? adjacent.lastIndex
-        : 0;
-    const key = groups?.['quoted'] ?? groups?.['bare'];
-    if (key !== undefined && isSensitiveKey(key)) return adjacent.lastIndex;
-    // Keep the existing bare rules for multi-word aliases; the legacy rule
-    // allows unpaired quotes, so don't use it to look inside a quoted value.
-    if (/^\\?["']/.test(text.slice(start, start + 2))) return 0;
-    nextBareLabel.lastIndex = start;
-    return nextBareLabel.test(text) ? nextBareLabel.lastIndex : 0;
-  };
-  const maskedThrough = new Map<number, number>();
+type AddRange = (start: number, end: number, replacement?: string) => void;
+
+function adjacentLabelEnd(text: string, start: number): number {
+  ADJACENT_LABEL.lastIndex = start;
+  const groups = ADJACENT_LABEL.exec(text)?.groups;
+  if (groups?.['escapedKey'] !== undefined)
+    return isSensitiveEscapedKey(groups['escapedKey'])
+      ? ADJACENT_LABEL.lastIndex
+      : 0;
+  const key = groups?.['quoted'] ?? groups?.['bare'];
+  if (key !== undefined && isSensitiveKey(key)) return ADJACENT_LABEL.lastIndex;
+  // Keep the existing bare rules for multi-word aliases; the legacy rule
+  // allows unpaired quotes, so don't use it to look inside a quoted value.
+  if (/^\\?["']/.test(text.slice(start, start + 2))) return 0;
+  KEY_LABEL_AT.lastIndex = start;
+  return KEY_LABEL_AT.test(text) ? KEY_LABEL_AT.lastIndex : 0;
+}
+
+function nextAssignment(text: string, from: number, lastSeparator: number) {
+  // None of the sticky matchers can match a label beyond its final separator.
+  if (from >= lastSeparator) return null;
+  KEY_START.lastIndex = from;
   for (
-    let match = assignments.exec(text);
+    let start = KEY_START.exec(text);
+    start && start.index < lastSeparator;
+    start = KEY_START.exec(text)
+  ) {
+    KEY_VALUE_AT.lastIndex = start.index;
+    const match = KEY_VALUE_AT.exec(text);
+    if (match) return match;
+  }
+  return null;
+}
+
+function redactAssignments(
+  text: string,
+  lastSeparator: number,
+  add: AddRange,
+): void {
+  // The matchers are reused across decoded JSON leaves. Their scans never
+  // recurse into redaction and every global/sticky cursor is set before use.
+  const maskedThrough = MAY_HAVE_HEADER.test(text)
+    ? new Map<number, number>()
+    : undefined;
+  for (
+    let match = nextAssignment(text, 0, lastSeparator);
     match;
-    match = assignments.exec(text)
+    match = nextAssignment(text, KEY_VALUE_AT.lastIndex, lastSeparator)
   ) {
     const {
       label = '',
@@ -305,46 +329,45 @@ function redactProse(
     if (escapedKey !== undefined && !isSensitiveEscapedKey(escapedKey)) {
       // A public or malformed key isn't a recognized assignment. In
       // particular, don't skip an independent sensitive label after it.
-      assignments.lastIndex = match.index + 1;
+      KEY_VALUE_AT.lastIndex = match.index + 1;
       continue;
     }
     const labelEnd = match.index + label.length;
     const start = labelEnd + gap.length;
-    // A second label immediately after the separator means this field is
-    // empty, on the same line or across a line break. Consume neither the
-    // label nor its value as part of the empty field.
-    if (labelEndAt(start)) {
-      assignments.lastIndex = start;
+    // An adjacent sensitive label owns its value, even across a newline.
+    if (start < lastSeparator && adjacentLabelEnd(text, start)) {
+      KEY_VALUE_AT.lastIndex = start;
       continue;
     }
     const end = /^[{[]/.test(value)
       ? credentialValueEnd(text, start)
       : // The bare assignment can itself be inside a quoted sentence/field.
-        assignments.lastIndex - Number(/^[^"'\\]+["']$/.test(value));
-    if (end > assignments.lastIndex) assignments.lastIndex = end;
+        KEY_VALUE_AT.lastIndex - Number(/^[^"'\\]+["']$/.test(value));
+    if (end > KEY_VALUE_AT.lastIndex) KEY_VALUE_AT.lastIndex = end;
     const closingQuote = escapedKey ? '"' : (quote ?? legacyQuote ?? '');
     const replacement = closingQuote.includes('\\"')
       ? `\\"${REDACTED}\\"`
       : closingQuote
         ? `"${REDACTED}"`
         : REDACTED;
-    maskedThrough.set(labelEnd, end);
+    maskedThrough?.set(labelEnd, end);
     add(start, end, replacement);
   }
-  const headers = new RegExp(HEADERS);
-  for (let match = headers.exec(text); match; match = headers.exec(text)) {
+  if (!maskedThrough) return;
+  HEADERS.lastIndex = 0;
+  for (let match = HEADERS.exec(text); match; match = HEADERS.exec(text)) {
     const start = match.index + match[1]!.length;
     const value = match[2]!;
     const valueIsBounded = /^(?:["']|\[redacted\])/u.test(value);
     const opening = valueIsBounded ? undefined : /[[{]/u.exec(value)?.index;
     const end =
       opening === undefined
-        ? headers.lastIndex
+        ? HEADERS.lastIndex
         : Math.max(
-            headers.lastIndex,
+            HEADERS.lastIndex,
             credentialValueEnd(text, start + opening),
           );
-    const peer = labelEndAt(start);
+    const peer = start < lastSeparator ? adjacentLabelEnd(text, start) : 0;
     // A cookie pair is a header value, not a separate label. For other
     // adjacent labels, defer to the assignment only if its mask covers the
     // existing header bound; retain that bound for opaque multi-word values.
@@ -355,35 +378,62 @@ function redactProse(
         !text.slice(covered, end).trim() ||
         text.slice(peer, end).trim() === REDACTED
       ) {
-        headers.lastIndex = start;
+        HEADERS.lastIndex = start;
         continue;
       }
     }
-    if (end > headers.lastIndex) headers.lastIndex = end;
+    if (end > HEADERS.lastIndex) HEADERS.lastIndex = end;
     add(start, end);
   }
-  const query = new RegExp(QUERY_SECRET);
-  for (let match = query.exec(text); match; match = query.exec(text)) {
+}
+
+function redactQuery(text: string, add: AddRange): void {
+  QUERY_SECRET.lastIndex = 0;
+  for (
+    let match = QUERY_SECRET.exec(text);
+    match;
+    match = QUERY_SECRET.exec(text)
+  ) {
     const start =
       match.index +
       (match.groups?.['legacy'] ?? match.groups?.['normalized'] ?? '').length;
-    // An otherwise malformed query can put a bracketed value immediately
-    // after an existing marker. Only follow delimiters at this parameter's
-    // value boundary, not brackets elsewhere in the URL or prose.
+    // Only follow bracketed values at this parameter's value boundary.
     let end = start;
     while (text[end] === '[' || text[end] === '{')
       end = credentialValueEnd(text, end);
-    query.lastIndex = Math.max(query.lastIndex, end);
-    add(start, query.lastIndex);
+    QUERY_SECRET.lastIndex = Math.max(QUERY_SECRET.lastIndex, end);
+    add(start, QUERY_SECRET.lastIndex);
   }
+}
+
+function redactProse(
+  text: string,
+  policy: TextPolicy,
+  ranges = knownRanges(text, policy),
+): string {
+  // Collect all hits on the original text. Replacing a known substring
+  // first can hide its label (e.g. "token" in "access_token").
+  const add: AddRange = (start, end, replacement = REDACTED) => {
+    ranges.push({ start, end, replacement });
+  };
+  // Assignments, headers, query parameters and data URLs all require a
+  // separator. Still scan bare credentials (Bearer/Basic, JWT) and retain
+  // exact known hits when a decoded leaf has no separator.
+  const colon = text.lastIndexOf(':');
+  const equals = text.lastIndexOf('=');
+  const lastSeparator = Math.max(colon, equals);
+  if (lastSeparator >= 0) redactAssignments(text, lastSeparator, add);
+  if (equals >= 0 && MAY_HAVE_QUERY.test(text)) redactQuery(text, add);
   for (const match of text.matchAll(BEARER)) {
     const end = match.index + match[0].length;
     add(end - match[1]!.length, end);
   }
   for (const match of text.matchAll(JWT))
     add(match.index, match.index + match[0].length);
-  for (const match of text.matchAll(policy.image))
-    add(match.index, match.index + match[0].length, REDACTED_IMAGE);
+  if (colon >= 0) {
+    for (const match of text.matchAll(policy.image))
+      add(match.index, match.index + match[0].length, REDACTED_IMAGE);
+  }
   return applyRanges(text, ranges);
 }
 
