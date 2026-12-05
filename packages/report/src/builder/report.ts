@@ -304,10 +304,10 @@ export class ReportBuilder {
     ];
 
     if (run.budgetUsed.actions >= run.effectiveConfig.budget.maxActions) {
-      warnings.push('Run reached maximum configured action budget limit');
+      warnings.push('会话已用完配置的动作预算。');
     }
     if (run.budgetUsed.modelCalls >= run.effectiveConfig.budget.maxModelCalls) {
-      warnings.push('Run reached maximum configured model call budget limit');
+      warnings.push('会话已用完配置的模型调用预算。');
     }
 
     // 15. Coverage gaps calculation
@@ -317,27 +317,23 @@ export class ReportBuilder {
         .filter((c) => c.outcome === 'not_run')
         .map((c) => c.definition.title);
       coverageGaps.push(
-        `${summary.notRun} planned test case(s) were not started: ${notRunTitles.slice(0, 5).join(', ')}${notRunTitles.length > 5 ? '...' : ''}`,
+        `${summary.notRun} 条计划用例没有开始：${notRunTitles.slice(0, 5).join('、')}${notRunTitles.length > 5 ? '…' : ''}`,
       );
     }
     if (summary.blocked > 0) {
       coverageGaps.push(
-        `${summary.blocked} test case(s) were blocked by environmental or condition constraints`,
+        `${summary.blocked} 条用例因账号、权限、数据或环境原因受阻`,
       );
     }
     if (summary.inconclusive > 0) {
-      coverageGaps.push(
-        `${summary.inconclusive} test case(s) ended with inconclusive evidence`,
-      );
+      coverageGaps.push(`${summary.inconclusive} 条用例证据不足，没有结论`);
     }
     if (run.terminationReason && run.terminationReason !== 'normal') {
-      coverageGaps.push(
-        `Execution stopped early due to termination reason: ${run.terminationReason}`,
-      );
+      coverageGaps.push(`会话提前结束，原因：${run.terminationReason}`);
     }
     if (coverageGaps.length === 0) {
       coverageGaps.push(
-        `All ${summary.planned} planned case(s) were executed and evaluated in scope. Deeper paths beyond maxDepth=${run.effectiveConfig.budget.maxDepth} or unapproved origins were excluded by policy.`,
+        `${summary.planned} 条计划用例全部执行并判定。超过最大深度 ${run.effectiveConfig.budget.maxDepth} 的路径和未授权的来源按策略未测。`,
       );
     }
 
@@ -368,14 +364,10 @@ export class ReportBuilder {
         '本次允许业务操作，尚无独立的测试数据清理证据，请核对并清理测试数据。',
       );
     for (const value of resolvedCleanup.unrecognized) {
-      warnings.push(
-        `Finalizer cleanup status "${value}" is not a report cleanup status; recorded as manual_required`,
-      );
+      warnings.push(`收尾清理状态「${value}」无法识别，按「需人工清理」记录。`);
     }
     if (cleanupStatus === 'failed') {
-      warnings.push(
-        'Cleanup failed and is recorded on cleanupStatus; it is not success',
-      );
+      warnings.push('测试数据清理失败（已记在清理状态里），不算成功。');
     }
 
     const reportData: Report = {

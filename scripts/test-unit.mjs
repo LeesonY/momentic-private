@@ -46,6 +46,7 @@ const files = [
   'packages/orchestrator/test/session-login-context.test.mjs',
   'apps/worker/test/session-dedup-retry.test.mjs',
   'packages/report/test/dedup-retry.test.mjs',
+  'packages/report/test/markdown-zh.test.mjs',
   'packages/orchestrator/test/model-timeout.test.mjs',
   'packages/orchestrator/test/model-output-cap.test.mjs',
   'packages/orchestrator/test/model-reserve-retry.test.mjs',

@@ -332,7 +332,7 @@ test('Markdown export contains zero external CDN links and respects snapshot ban
 
   const mdRunning = renderMarkdownReport(mockReport);
   // Must have snapshot banner
-  assert.ok(mdRunning.includes('[SNAPSHOT / PARTIAL EXPORT]'));
+  assert.ok(mdRunning.includes('[快照 / 未完成时导出]'));
   // Must NOT contain external CDN links
   assert.ok(
     !/https?:\/\/(?!localhost\b)[\w.-]+\/(?:css|js|cdn|static)/i.test(
@@ -350,7 +350,7 @@ test('Markdown export contains zero external CDN links and respects snapshot ban
     },
   };
   const mdCompleted = renderMarkdownReport(terminalReport);
-  assert.ok(!mdCompleted.includes('[SNAPSHOT / PARTIAL EXPORT]'));
+  assert.ok(!mdCompleted.includes('[快照 / 未完成时导出]'));
 });
 
 test('Replay degradation: traces missing degrades to step events and screenshots', () => {

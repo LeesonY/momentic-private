@@ -95,18 +95,18 @@ test('Markdown counts only independent findings and keeps duplicateOf links in a
     ...sample,
     findings: [root, duplicate],
   });
-  assert.match(markdown, /Findings & Reproductions \(1 unique finding\(s\)\)/);
-  assert.equal((markdown.match(/Finding:/g) ?? []).length, 1);
-  assert.ok(!markdown.includes(`Finding: ${duplicate.title}`));
-  assert.match(markdown, /Merged duplicate references \(not counted\)/);
-  assert.ok(markdown.includes(`Duplicate \`${duplicate.id}\``));
+  assert.match(markdown, /发现的问题与复现（1 个独立问题）/);
+  assert.equal((markdown.match(/问题：/g) ?? []).length, 1);
+  assert.ok(!markdown.includes(`问题：${duplicate.title}`));
+  assert.match(markdown, /已合并的重复问题（不计数）/);
+  assert.ok(markdown.includes(`重复 \`${duplicate.id}\``));
   assert.ok(markdown.includes(`→ \`${root.id}\``));
   const duplicatesOnly = renderMarkdownReport({
     ...sample,
     findings: [duplicate],
   });
-  assert.match(duplicatesOnly, /0 unique finding/);
-  assert.match(duplicatesOnly, /No independent findings/);
+  assert.match(duplicatesOnly, /（0 个独立问题）/);
+  assert.match(duplicatesOnly, /本次没有记录独立的问题/);
 });
 
 test('ReportBuilder retains duplicate records for traceability but excludes them from run stats, not failed-case counts', async () => {
@@ -137,7 +137,7 @@ test('ReportBuilder retains duplicate records for traceability but excludes them
     report.findings.find((finding) => finding.id === root.id).caseIds.length,
     2,
   );
-  assert.match(renderMarkdownReport(report), /1 unique finding/);
+  assert.match(renderMarkdownReport(report), /（1 个独立问题）/);
 });
 
 test('ReportBuilder and Markdown use the newest execution report after retry and do not count old blocks', async () => {

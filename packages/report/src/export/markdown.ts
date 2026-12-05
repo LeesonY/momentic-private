@@ -1,6 +1,91 @@
 import type { Report } from '@localqa/contracts';
 import type { ManifestMap } from '../artifacts/types.js';
 
+// Chinese labels for the codes a reader meets in the export. The code stays
+// next to the label so a report can still be matched with logs and the API.
+const LABELS = {
+  runStatus: {
+    queued: '排队中',
+    running: '运行中',
+    awaiting_input: '等待回答',
+    cancelling: '取消中',
+    completed: '已完成',
+    cancelled: '已取消',
+    failed: '失败',
+  },
+  outcome: {
+    passed: '通过',
+    issue_found: '发现问题',
+    blocked: '受阻',
+    inconclusive: '无结论',
+    not_run: '未执行',
+  },
+  criterion: {
+    passed: '通过',
+    failed: '未通过',
+    not_evaluated: '未评估',
+    unknown: '未知',
+  },
+  findingStatus: {
+    suspected: '疑似',
+    confirmed: '已复现确认',
+    unconfirmed: '未能复现',
+    blocked: '复现受阻',
+  },
+  severity: {
+    critical: '严重',
+    high: '高',
+    medium: '中',
+    low: '低',
+    info: '提示',
+  },
+  triage: {
+    open: '待审核',
+    accepted: '已确认',
+    duplicate: '重复',
+    works_as_intended: '符合预期',
+    cannot_reproduce: '无法复现',
+    closed: '已关闭',
+  },
+  source: {
+    generic_smoke: '通用冒烟',
+    user_spec: '用户需求',
+    project_knowledge: '项目知识',
+    saved_case: '已保存用例',
+    inferred: '推断',
+  },
+  retest: {
+    fixed: '已修复',
+    recurred: '又出现',
+    inconclusive: '无结论',
+    pending: '待定',
+    not_run: '未复测',
+  },
+  cleanup: {
+    not_required: '无需清理',
+    pending: '待清理',
+    running: '清理中',
+    succeeded: '已清理',
+    failed: '清理失败',
+    manual_required: '需人工清理',
+  },
+  usage: {
+    reported: '服务商返回',
+    estimated: '估算',
+    mixed: '混合',
+    unknown: '未知',
+  },
+} satisfies Record<string, Record<string, string>>;
+const textOf = (kind: keyof typeof LABELS, code: string): string | undefined =>
+  (LABELS[kind] as Record<string, string>)[code];
+
+/** "已完成（`completed`）", or the bare code when it has no label. */
+function label(kind: keyof typeof LABELS, code: string | null | undefined) {
+  if (code === null || code === undefined || code === '') return '无';
+  const text = textOf(kind, code);
+  return text ? `${text}（\`${code}\`）` : `\`${code}\``;
+}
+
 export function renderMarkdownReport(
   report: Report,
   manifest?: ManifestMap,
@@ -9,129 +94,128 @@ export function renderMarkdownReport(
   const isTerminal = ['completed', 'cancelled', 'failed'].includes(
     report.run.status,
   );
+  const title = report.session?.title || report.run.title;
 
-  lines.push(`# LocalQA Test Execution Report`);
+  lines.push(`# LocalQA 测试报告${title ? `：${title}` : ''}`);
   lines.push('');
 
   if (!isTerminal) {
-    lines.push(`> **[SNAPSHOT / PARTIAL EXPORT]**`);
+    lines.push(`> **[快照 / 未完成时导出]**`);
     lines.push(
-      `> This report was exported while the run was still in progress (\`status: ${report.run.status}\`, \`phase: ${report.run.phase}\`). Metrics and case findings represent an active point-in-time snapshot and are not final.`,
+      `> 导出时会话仍在进行（状态 ${label('runStatus', report.run.status)}，阶段 \`${report.run.phase}\`），下面的数字和结论只代表导出那一刻，不是最终结果。`,
     );
     lines.push('');
   }
 
   // Section 1: Run Metadata
-  lines.push(`## 1. Run Overview`);
+  lines.push(`## 1. 会话概况`);
   lines.push('');
-  lines.push(`| Property | Value |`);
+  lines.push(`| 项目 | 内容 |`);
   lines.push(`| :--- | :--- |`);
-  lines.push(`| **Run ID** | \`${report.run.id}\` |`);
-  lines.push(`| **Project ID** | \`${report.run.projectId}\` |`);
-  lines.push(`| **Target URL** | \`${report.run.targetUrl}\` |`);
-  lines.push(`| **Status** | \`${report.run.status}\` |`);
-  lines.push(`| **Phase** | \`${report.run.phase}\` |`);
-  lines.push(`| **Completion** | \`${report.run.completion}\` |`);
+  lines.push(`| **会话 ID** | \`${report.run.id}\` |`);
+  lines.push(`| **项目 ID** | \`${report.run.projectId}\` |`);
+  lines.push(`| **目标地址** | \`${report.run.targetUrl}\` |`);
+  lines.push(`| **状态** | ${label('runStatus', report.run.status)} |`);
+  lines.push(`| **阶段** | \`${report.run.phase}\` |`);
+  lines.push(`| **完成度** | \`${report.run.completion}\` |`);
   lines.push(
-    `| **Termination Reason** | \`${report.run.terminationReason ?? 'none'}\` |`,
+    `| **结束原因** | ${report.run.terminationReason ? `\`${report.run.terminationReason}\`` : '无'} |`,
   );
-  lines.push(`| **Created At** | ${report.run.createdAt} |`);
-  lines.push(`| **Generated At** | ${report.generatedAt} |`);
+  lines.push(
+    `| **允许业务操作** | ${report.run.effectiveConfig.actionPolicy === 'approved_workflows' ? '是' : '否（只读）'} |`,
+  );
+  lines.push(`| **创建时间** | ${report.run.createdAt} |`);
+  lines.push(`| **报告生成时间** | ${report.generatedAt} |`);
   lines.push('');
+
+  if (report.session?.summary) {
+    lines.push(`### 会话总结`);
+    lines.push('');
+    lines.push(report.session.summary);
+    lines.push('');
+  }
 
   // Section 2: Deterministic Summary
   const s = report.summary;
-  lines.push(`## 2. Summary`);
+  lines.push(`## 2. 统计`);
   lines.push('');
-  lines.push(`| Metric | Count / Value | Description |`);
+  lines.push(`| 指标 | 数值 | 说明 |`);
   lines.push(`| :--- | :--- | :--- |`);
+  lines.push(`| **计划用例** | ${s.planned} | 本次范围内计划的用例数 |`);
+  lines.push(`| **通过** | ${s.passed} | 全部验收标准通过的用例 |`);
+  lines.push(`| **发现问题** | ${s.issueFound} | 确认与验收标准不符的用例 |`);
   lines.push(
-    `| **Planned** | ${s.planned} | Total in-scope test cases planned |`,
+    `| **受阻** | ${s.blocked} | 因账号、权限、数据、环境等没能判定的用例 |`,
   );
   lines.push(
-    `| **Passed** | ${s.passed} | Cases where all fixed criteria passed |`,
+    `| **无结论** | ${s.inconclusive} | 结果不明确或执行被中断的用例 |`,
+  );
+  lines.push(`| **未执行** | ${s.notRun} | 计划了但没有开始的用例 |`);
+  lines.push(`| **已执行** | ${s.attempted} | 至少执行过一次的用例 |`);
+  lines.push(
+    `| **已判定** | ${s.evaluated} | 有明确结论的用例（通过 + 发现问题） |`,
   );
   lines.push(
-    `| **Issue Found** | ${s.issueFound} | Cases with verified failure |`,
+    `| **通过率** | ${s.passRate !== null ? `${(s.passRate * 100).toFixed(1)}%` : '无（已判定为 0）'} | 通过 / 已判定 |`,
   );
   lines.push(
-    `| **Blocked** | ${s.blocked} | Cases prevented from evaluating |`,
-  );
-  lines.push(
-    `| **Inconclusive** | ${s.inconclusive} | Cases with ambiguous or interrupted outcome |`,
-  );
-  lines.push(`| **Not Run** | ${s.notRun} | Cases planned but not started |`);
-  lines.push(
-    `| **Attempted** | ${s.attempted} | Total cases with at least one execution attempt |`,
-  );
-  lines.push(
-    `| **Evaluated** | ${s.evaluated} | Decisive cases (passed + issueFound) |`,
-  );
-  lines.push(
-    `| **Pass Rate** | ${s.passRate !== null ? `${(s.passRate * 100).toFixed(1)}%` : 'N/A (evaluated=0)'} | passed / evaluated |`,
-  );
-  lines.push(
-    `| **Attempt Rate** | ${s.attemptRate !== null ? `${(s.attemptRate * 100).toFixed(1)}%` : 'N/A (planned=0)'} | attempted / planned |`,
+    `| **执行率** | ${s.attemptRate !== null ? `${(s.attemptRate * 100).toFixed(1)}%` : '无（计划为 0）'} | 已执行 / 计划 |`,
   );
   lines.push('');
 
   // Section 3: Test Cases
-  lines.push(`## 3. Test Cases (${report.cases.length})`);
+  lines.push(`## 3. 测试用例（${report.cases.length} 条）`);
   lines.push('');
   let caseIndex = 1;
   for (const c of report.cases) {
-    const icon =
-      c.outcome === 'passed'
-        ? '[PASSED]'
-        : c.outcome === 'issue_found'
-          ? '[ISSUE FOUND]'
-          : c.outcome === 'blocked'
-            ? '[BLOCKED]'
-            : c.outcome === 'not_run'
-              ? '[NOT RUN]'
-              : '[INCONCLUSIVE]';
-
-    lines.push(`### 3.${caseIndex++} ${icon} ${c.definition.title}`);
+    const tag = textOf('outcome', c.outcome) ?? c.outcome;
+    lines.push(`### 3.${caseIndex++} 【${tag}】${c.definition.title}`);
     lines.push('');
-    lines.push(`- **Case ID**: \`${c.definition.id}\``);
-    lines.push(`- **Outcome**: \`${c.outcome}\``);
-    lines.push(`- **Summary**: ${c.definition.summary}`);
+    lines.push(`- **用例 ID**：\`${c.definition.id}\``);
+    lines.push(`- **结论**：${label('outcome', c.outcome)}`);
+    lines.push(`- **说明**：${c.definition.summary}`);
     if (c.definition.outline && c.definition.outline.length > 0) {
-      lines.push(`- **Outline**:`);
+      lines.push(`- **步骤**：`);
       for (const step of c.definition.outline) {
-        lines.push(`  - ${step}`);
+        lines.push(
+          `  - ${step.startsWith('Navigate ') ? `打开 ${step.slice(9)}` : step}`,
+        );
       }
     }
 
     if (c.verdict) {
-      lines.push(`- **Verdict ID**: \`${c.verdict.id}\``);
+      lines.push(`- **判定 ID**：\`${c.verdict.id}\``);
       if (c.verdict.summary)
-        lines.push(`- **Latest Execution Report**: ${c.verdict.summary}`);
-      lines.push(`- **Criteria Results**:`);
+        lines.push(`- **最近一次执行报告**：${c.verdict.summary}`);
+      lines.push(`- **验收标准**：`);
       for (const cr of c.verdict.criterionResults) {
         lines.push(
-          `  - Criterion \`${cr.criterionId}\`: **${cr.result}** (${cr.reason})`,
+          `  - \`${cr.criterionId}\`：**${textOf('criterion', cr.result) ?? cr.result}**（${cr.reason}）`,
         );
         if (cr.evidenceRefs.length > 0) {
-          lines.push(`    - Evidence:`);
+          lines.push(`    - 证据：`);
           for (const ref of cr.evidenceRefs) {
             const m = manifest?.get(ref);
             if (m && m.status === 'available' && m.relativePath) {
               lines.push(
-                `      - [Artifact ${ref}](${m.relativePath}) (\`${m.kind}\`, ${m.bytes} bytes)`,
+                `      - [证据 ${ref}](${m.relativePath})（\`${m.kind}\`，${m.bytes} 字节）`,
               );
             } else if (m) {
               lines.push(
-                `      - Artifact \`${ref}\` (${m.kind}, ${m.status}: ${m.error ?? 'omitted'})`,
+                `      - 证据 \`${ref}\`（${m.kind}，${m.status}：${m.error ?? '未包含'}）`,
               );
             } else {
-              lines.push(`      - Artifact \`${ref}\``);
+              lines.push(`      - 证据 \`${ref}\``);
             }
           }
         }
       }
+      if (c.verdict.gaps?.length) {
+        lines.push(`- **未能确认**：`);
+        for (const gap of c.verdict.gaps) lines.push(`  - ${gap}`);
+      }
     } else {
-      lines.push(`- **Verdict**: None (outcome: \`${c.outcome}\`)`);
+      lines.push(`- **判定**：无（结论：${label('outcome', c.outcome)}）`);
     }
     lines.push('');
   }
@@ -143,63 +227,61 @@ export function renderMarkdownReport(
   const duplicates = report.findings.filter(
     (f) => f.triageDisposition === 'duplicate',
   );
-  lines.push(
-    `## 4. Findings & Reproductions (${findings.length} unique finding(s))`,
-  );
+  lines.push(`## 4. 发现的问题与复现（${findings.length} 个独立问题）`);
   lines.push('');
   if (findings.length === 0) {
-    lines.push(`No independent findings recorded for this run.`);
+    lines.push(`本次没有记录独立的问题。`);
   } else {
     let findingIndex = 1;
     for (const f of findings) {
-      lines.push(`### 4.${findingIndex++} Finding: ${f.title}`);
+      lines.push(`### 4.${findingIndex++} 问题：${f.title}`);
       lines.push('');
-      lines.push(`- **Finding ID**: \`${f.id}\``);
-      lines.push(`- **Status**: \`${f.status}\``);
-      lines.push(`- **Severity**: \`${f.severity}\``);
-      lines.push(`- **Triage**: \`${f.triageDisposition}\``);
+      lines.push(`- **问题 ID**：\`${f.id}\``);
+      lines.push(`- **状态**：${label('findingStatus', f.status)}`);
+      lines.push(`- **严重程度**：${label('severity', f.severity)}`);
+      lines.push(`- **审核**：${label('triage', f.triageDisposition)}`);
       if (f.knownFindingId)
         lines.push(
-          `- **Known issue**: same problem as \`${f.knownFindingId}\` from an earlier run`,
+          `- **已知问题**：与之前会话的 \`${f.knownFindingId}\` 是同一个问题`,
         );
       if (f.recurrenceOf)
         lines.push(
-          `- **Recurrence**: same problem as \`${f.recurrenceOf}\`, which had been closed, resolved in ZenTao or could not be reproduced`,
+          `- **又出现**：与 \`${f.recurrenceOf}\` 是同一个问题，它之前已关闭、在禅道里已解决或无法复现`,
         );
       if (f.externalIssue)
         lines.push(
-          `- **ZenTao**: [Bug #${f.externalIssue.id}](${f.externalIssue.url}) (${f.externalIssue.status ?? 'unknown'})`,
+          `- **禅道**：[Bug #${f.externalIssue.id}](${f.externalIssue.url})（${f.externalIssue.status ?? '状态未知'}）`,
         );
       lines.push(
-        `- **Related Cases**: ${f.caseIds.map((id) => `\`${id}\``).join(', ')}`,
+        `- **相关用例**：${f.caseIds.map((id) => `\`${id}\``).join('、')}`,
       );
       lines.push(
-        `- **Expected**: ${f.expected} (Source: \`${f.expectedSource}\`)`,
+        `- **期望结果**：${f.expected}（依据：${label('source', f.expectedSource)}）`,
       );
-      lines.push(`- **Actual**: ${f.actual}`);
+      lines.push(`- **实际结果**：${f.actual}`);
       if (f.reproSteps.length > 0) {
-        lines.push(`- **Repro Steps**:`);
-        for (const s of f.reproSteps) {
-          lines.push(`  - ${s}`);
-        }
+        lines.push(`- **复现步骤**：`);
+        f.reproSteps.forEach((step, index) =>
+          lines.push(
+            `  ${index + 1}. ${step.startsWith('Navigate ') ? `打开 ${step.slice(9)}` : step}`,
+          ),
+        );
       }
       if (f.reproductionRef) {
-        lines.push(`- **Reproduction Ref**: \`${f.reproductionRef}\``);
+        lines.push(`- **复现记录**：\`${f.reproductionRef}\``);
       }
       if (f.evidenceRefs.length > 0) {
-        lines.push(`- **Evidence**:`);
+        lines.push(`- **证据**：`);
         for (const ref of f.evidenceRefs) {
           const m = manifest?.get(ref);
           if (m && m.status === 'available' && m.relativePath) {
-            lines.push(
-              `  - [Evidence ${ref}](${m.relativePath}) (\`${m.kind}\`)`,
-            );
+            lines.push(`  - [证据 ${ref}](${m.relativePath})（\`${m.kind}\`）`);
           } else if (m) {
             lines.push(
-              `  - Evidence \`${ref}\` (${m.status}: ${m.error ?? 'omitted'})`,
+              `  - 证据 \`${ref}\`（${m.status}：${m.error ?? '未包含'}）`,
             );
           } else {
-            lines.push(`  - Evidence \`${ref}\``);
+            lines.push(`  - 证据 \`${ref}\``);
           }
         }
       }
@@ -207,44 +289,45 @@ export function renderMarkdownReport(
     }
   }
   if (duplicates.length) {
-    lines.push(`### Merged duplicate references (not counted)`);
+    lines.push(`### 已合并的重复问题（不计数）`);
     lines.push('');
     for (const duplicate of duplicates)
       lines.push(
-        `- Duplicate \`${duplicate.id}\` (${duplicate.title}) → ${duplicate.duplicateOf ? `\`${duplicate.duplicateOf}\`` : 'retained finding not specified'}`,
+        `- 重复 \`${duplicate.id}\`（${duplicate.title}）→ ${duplicate.duplicateOf ? `\`${duplicate.duplicateOf}\`` : '未指定保留的问题'}`,
       );
     lines.push('');
   }
   lines.push('');
 
   // Section 5: Model Usage
-  lines.push(`## 5. Model Usage`);
+  lines.push(`## 5. 模型用量`);
   lines.push('');
   if (report.modelUsage.length === 0) {
-    lines.push(`No external or stub model calls were recorded.`);
+    lines.push(`没有记录到模型调用。`);
   } else {
     lines.push(
-      `| Profile ID | Configured Model | Reported Model | Requests | Input Tokens | Output Tokens | Usage Source |`,
+      `| 模型配置 ID | 配置的模型 | 服务商返回的模型 | 请求数 | 输入 tokens | 输出 tokens | 用量来源 |`,
     );
     lines.push(`| :--- | :--- | :--- | :--- | :--- | :--- | :--- |`);
     for (const u of report.modelUsage) {
       lines.push(
-        `| \`${u.profileId}\` | \`${u.configuredModelId}\` | \`${u.reportedModelId ?? 'same'}\` | ${u.requests} | ${u.inputTokens ?? 0} | ${u.outputTokens ?? 0} | \`${u.usageSource}\` |`,
+        `| \`${u.profileId}\` | \`${u.configuredModelId}\` | ${u.reportedModelId ? `\`${u.reportedModelId}\`` : '未返回'} | ${u.requests} | ${u.inputTokens ?? '未知'} | ${u.outputTokens ?? '未知'} | ${label('usage', u.usageSource)} |`,
       );
     }
   }
   lines.push('');
 
   // Section 6: Coverage Gaps
-  lines.push(`## 6. Coverage Gaps`);
+  lines.push(`## 6. 覆盖缺口`);
   lines.push('');
+  if (report.coverageGaps.length === 0) lines.push(`没有记录覆盖缺口。`);
   for (const gap of report.coverageGaps) {
     lines.push(`- ${gap}`);
   }
   lines.push('');
   const assumptions = report.session?.assumptions ?? [];
   if (assumptions.length) {
-    lines.push(`### Assumptions made instead of asking`);
+    lines.push(`### 测试假设（AI 未询问而自行采用的默认做法，请核对）`);
     lines.push('');
     for (const item of assumptions) lines.push(`- ${item}`);
     lines.push('');
@@ -260,38 +343,38 @@ export function renderMarkdownReport(
   ) {
     const outcome = (name: string) =>
       retests.filter((r) => r.outcome === name).length;
-    lines.push(`### Compared with earlier runs`);
+    lines.push(`### 与之前版本对比`);
     lines.push('');
     lines.push(
-      `- New problems: ${unique.filter((f) => !f.knownFindingId && !f.recurrenceOf).length}`,
+      `- 新问题：${unique.filter((f) => !f.knownFindingId && !f.recurrenceOf).length}`,
     );
     lines.push(
-      `- Known problems seen again: ${unique.filter((f) => f.knownFindingId).length}`,
+      `- 再次出现的已知问题：${unique.filter((f) => f.knownFindingId).length}`,
     );
     lines.push(
-      `- Fixed problems that came back: ${unique.filter((f) => f.recurrenceOf).length}`,
+      `- 已修复又出现：${unique.filter((f) => f.recurrenceOf).length}`,
     );
-    lines.push(`- Fixes verified by a retest: ${outcome('fixed')}`);
+    lines.push(`- 复测确认已修复：${outcome('fixed')}`);
     if (outcome('inconclusive') + outcome('pending'))
       lines.push(
-        `- Retests without a result: ${outcome('inconclusive') + outcome('pending')}`,
+        `- 复测没有结论：${outcome('inconclusive') + outcome('pending')}`,
       );
     if (outcome('not_run'))
-      lines.push(`- Fixed problems not retested: ${outcome('not_run')}`);
+      lines.push(`- 已修复但未复测：${outcome('not_run')}`);
     lines.push('');
     for (const retest of retests)
       lines.push(
-        `- \`${retest.outcome}\` ${retest.title} (\`${retest.findingId}\`)`,
+        `- ${label('retest', retest.outcome)} ${retest.title}（\`${retest.findingId}\`）`,
       );
     if (retests.length) lines.push('');
   }
 
   // Section 7: Warnings & Environment Notes
-  lines.push(`## 7. Warnings & Environment Notes`);
+  lines.push(`## 7. 警告与环境说明`);
   lines.push('');
-  lines.push(`- **Cleanup Status**: \`${report.cleanupStatus}\``);
+  lines.push(`- **测试数据清理**：${label('cleanup', report.cleanupStatus)}`);
   if (report.warnings.length === 0) {
-    lines.push(`- No warnings recorded.`);
+    lines.push(`- 没有警告。`);
   } else {
     for (const w of report.warnings) {
       lines.push(`- ${w}`);

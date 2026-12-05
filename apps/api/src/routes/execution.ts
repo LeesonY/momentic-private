@@ -43,6 +43,46 @@ import {
 } from '../projectFindings.js';
 import type { RequestContext } from '../types.js';
 
+/** One line per kind of model failure, for a reader of the report. */
+function modelFailureWarnings(
+  diagnostics: readonly Record<string, unknown>[],
+): string[] {
+  return [
+    ...new Set(
+      diagnostics.flatMap((diagnostic): string[] => {
+        const code = diagnostic['errorCode'];
+        if (code === 'MODEL_TIMEOUT') {
+          const timeout = diagnostic['timeoutMs'];
+          const seconds =
+            typeof timeout === 'number' &&
+            Number.isFinite(timeout) &&
+            timeout > 0
+              ? ` ${timeout / 1000} 秒`
+              : '';
+          return [
+            `MODEL_TIMEOUT：模型请求超过${seconds}响应等待上限，请稍后重试或检查服务商响应速度。`,
+          ];
+        }
+        if (code === 'SERVICE_UNAVAILABLE')
+          return [
+            'SERVICE_UNAVAILABLE：模型服务未能完成响应，请检查服务商连接状态。',
+          ];
+        if (code === 'RATE_LIMITED')
+          return [
+            'RATE_LIMITED：模型服务商返回 HTTP 429，渠道繁忙或请求受到限流，请稍后重试或检查服务商并发额度。',
+          ];
+        if (code === 'MODEL_NOT_CONFIGURED')
+          return [
+            'MODEL_NOT_CONFIGURED：模型服务商拒绝认证，请检查 API Key 和模型权限。',
+          ];
+        if (code === 'MODEL_BILLING_REQUIRED')
+          return ['MODEL_BILLING_REQUIRED：模型服务商提示余额或计费异常。'];
+        return [];
+      }),
+    ),
+  ];
+}
+
 export function registerExecutionRoutes(router: Router): void {
   // GET /api/v1/runs/{runId}/cases
   router.get('/api/v1/runs/{runId}/cases', async (ctx: RequestContext) => {
@@ -1094,42 +1134,7 @@ export function registerExecutionRoutes(router: Router): void {
               ]
             : []),
           ...(run.terminationReason === 'model_failure'
-            ? [
-                ...new Set(
-                  usageRows.rows.flatMap(({ diagnostic }) => {
-                    const code = diagnostic['errorCode'];
-                    if (code === 'MODEL_TIMEOUT') {
-                      const timeout = diagnostic['timeoutMs'];
-                      const seconds =
-                        typeof timeout === 'number' &&
-                        Number.isFinite(timeout) &&
-                        timeout > 0
-                          ? ` ${timeout / 1000} 秒`
-                          : '';
-                      return [
-                        `MODEL_TIMEOUT：模型请求超过${seconds}响应等待上限，请稍后重试或检查服务商响应速度。`,
-                      ];
-                    }
-                    if (code === 'SERVICE_UNAVAILABLE')
-                      return [
-                        'SERVICE_UNAVAILABLE：模型服务未能完成响应，请检查服务商连接状态。',
-                      ];
-                    if (code === 'RATE_LIMITED')
-                      return [
-                        'RATE_LIMITED：模型服务商返回 HTTP 429，渠道繁忙或请求受到限流，请稍后重试或检查服务商并发额度。',
-                      ];
-                    if (code === 'MODEL_NOT_CONFIGURED')
-                      return [
-                        'MODEL_NOT_CONFIGURED：模型服务商拒绝认证，请检查 API Key 和模型权限。',
-                      ];
-                    if (code === 'MODEL_BILLING_REQUIRED')
-                      return [
-                        'MODEL_BILLING_REQUIRED：模型服务商提示余额或计费异常。',
-                      ];
-                    return [];
-                  }),
-                ),
-              ]
+            ? modelFailureWarnings(usageRows.rows.map((row) => row.diagnostic))
             : []),
         ],
       });
@@ -1156,8 +1161,40 @@ export function registerExecutionRoutes(router: Router): void {
       ).rows[0];
       if (!runRow) throw new StorageError('NOT_FOUND');
       const projectId = runRow.project_id;
-      const report = await new ReportBuilder().build(client, projectId, runId, {
+      const built = await new ReportBuilder().build(client, projectId, runId, {
         artifactStore: store,
+      });
+      // The export carries what the report page shows: the session's summary,
+      // assumptions, retests and gaps, and why the models failed.
+      const sessionRow = (
+        await client.query<{ document: unknown }>(
+          'SELECT document FROM run_sessions WHERE project_id=$1 AND run_id=$2',
+          [projectId, runId],
+        )
+      ).rows[0];
+      const session = sessionRow
+        ? parseContract('SessionReport', sessionRow.document)
+        : null;
+      const diagnostics =
+        built.run.terminationReason === 'model_failure'
+          ? (
+              await client.query<{ diagnostic: Record<string, unknown> }>(
+                'SELECT redacted_diagnostic AS diagnostic FROM model_requests WHERE project_id=$1 AND run_id=$2 ORDER BY request_id',
+                [projectId, runId],
+              )
+            ).rows.map((row) => row.diagnostic)
+          : [];
+      const report = parseContract('Report', {
+        ...built,
+        ...(session ? { session } : {}),
+        coverageGaps: distinctGaps([
+          ...(session?.coverageGaps ?? []),
+          ...(session?.plannerGaps ?? []),
+          ...built.coverageGaps,
+        ]),
+        warnings: [
+          ...new Set([...built.warnings, ...modelFailureWarnings(diagnostics)]),
+        ],
       });
       const refs = await validateEvidenceReferences(
         projectId,
