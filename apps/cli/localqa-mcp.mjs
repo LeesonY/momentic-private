@@ -318,6 +318,7 @@ function formatReport(report, runId, webUrl, maxChars) {
   const assumptions = Array.isArray(session?.assumptions)
     ? session.assumptions
     : [];
+  const warnings = Array.isArray(report?.warnings) ? report.warnings : [];
 
   const title = run.title ?? session.title ?? '（未命名会话）';
   const effectiveRunId = run.id ?? runId;
@@ -401,15 +402,27 @@ function formatReport(report, runId, webUrl, maxChars) {
 
   const gapLines = coverageGaps.map((g) => `- ${compactText(g, 240)}`);
   const assumptionLines = assumptions.map((a) => `- ${compactText(a, 200)}`);
+  const warningLines = warnings.map((w) => `- ${compactText(w, 240)}`);
 
   const sections = [
     headerLines.join('\n'),
-    renderFindingsSection(Math.floor(limit * 0.42)),
+    // Model failures and budget stops explain blocked or missing cases.
+    ...(warningLines.length
+      ? [
+          renderSection(
+            `警告 (${warnings.length})`,
+            warningLines,
+            240,
+            Math.floor(limit * 0.08),
+          ),
+        ]
+      : []),
+    renderFindingsSection(Math.floor(limit * 0.38)),
     renderSection(
       `用例结论 (${cases.length})`,
       caseLines,
       300,
-      Math.floor(limit * 0.24),
+      Math.floor(limit * 0.22),
     ),
     renderSection(
       `复测结果 (${retests.length})`,
@@ -615,13 +628,18 @@ const TOOLS = [
   {
     name: 'retest_finding',
     description:
-      '针对单条问题发起复测会话（自动沿用原会话的环境与登录认证配置），返回新会话 runId 与网页链接。',
+      '针对单条问题发起复测会话（自动沿用原会话的环境与登录认证配置；模型默认沿用原会话，原模型不可用时可用 modelProfileId 换一个），返回新会话 runId 与网页链接。',
     inputSchema: {
       type: 'object',
       properties: {
         findingId: {
           type: 'string',
           description: '要复测的问题 UUID。',
+        },
+        modelProfileId: {
+          type: 'string',
+          description:
+            '可选：本次复测使用的模型配置 UUID（须已授权给该项目）；不填则沿用原会话的模型。',
         },
       },
       required: ['findingId'],
@@ -1201,10 +1219,15 @@ export function createServer({
 
       case 'retest_finding': {
         const findingId = assertUuid(args.findingId, 'findingId');
+        const modelProfileId =
+          args.modelProfileId === undefined
+            ? undefined
+            : assertUuid(args.modelProfileId, 'modelProfileId');
         const run = await apiRequest(
           config,
           'POST',
           `/api/v1/findings/${findingId}/retest`,
+          modelProfileId ? { body: { modelProfileId } } : {},
         );
         const webLink = `${config.webUrl}/#/workbench?runId=${run.id}`;
         return [

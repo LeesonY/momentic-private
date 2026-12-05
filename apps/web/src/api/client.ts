@@ -901,10 +901,15 @@ export class HttpApiClient implements ApiClient {
   }
 
   // 45c. Single-finding retest
-  public async retestFinding(findingId: string): Promise<Run> {
+  public async retestFinding(
+    findingId: string,
+    modelProfileId?: string,
+  ): Promise<Run> {
     return this.request<Run>(
       `/findings/${encodeURIComponent(findingId)}/retest`,
-      { method: 'POST' },
+      modelProfileId
+        ? { method: 'POST', body: JSON.stringify({ modelProfileId }) }
+        : { method: 'POST' },
       'Run',
     );
   }

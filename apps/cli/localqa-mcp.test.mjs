@@ -852,7 +852,7 @@ test('get_report formats cases, findings, Zentao ID, origin, coverageGaps, assum
     modelUsage: [],
     coverageGaps: ['未覆盖跨境币种结算场景'],
     cleanupStatus: 'not_required',
-    warnings: [],
+    warnings: ['模型服务连续失败（MODEL_NOT_CONFIGURED），1 条用例未执行'],
     session: {
       objective: '验证优惠券结算流程',
       round: 2,
@@ -906,6 +906,8 @@ test('get_report formats cases, findings, Zentao ID, origin, coverageGaps, assum
   assert.ok(text.includes('测试账号默认拥有两张测试券'));
   assert.ok(text.includes('仍能复现'));
   assert.ok(text.includes(RECURRENCE_ID));
+  assert.ok(text.includes('## 警告 (1)'));
+  assert.ok(text.includes('模型服务连续失败（MODEL_NOT_CONFIGURED）'));
 
   // Huge report must still be strictly <= 8000 chars
   currentReport = {
@@ -941,6 +943,7 @@ test('get_report formats cases, findings, Zentao ID, origin, coverageGaps, assum
   );
   assert.ok(hugeText.includes('覆盖缺口'));
   assert.ok(hugeText.includes('测试假设'));
+  assert.ok(hugeText.includes('## 警告 (1)'));
 });
 
 test('list_findings, get_finding, retest_finding, answer_question, send_message, and cancel_session work per contracts', async () => {
@@ -1147,6 +1150,18 @@ test('list_findings, get_finding, retest_finding, answer_question, send_message,
       `https://web.localqa.test/#/workbench?runId=${RETEST_RUN_ID}`,
     ),
   );
+  assert.equal(requests.at(-1).body, undefined, 'no model named, no body');
+  const otherModel = '77777777-7777-4777-8777-777777777777';
+  await server.handle({
+    jsonrpc: '2.0',
+    id: 44,
+    method: 'tools/call',
+    params: {
+      name: 'retest_finding',
+      arguments: { findingId: FINDING_ID, modelProfileId: otherModel },
+    },
+  });
+  assert.deepEqual(requests.at(-1).body, { modelProfileId: otherModel });
 
   // answer_question
   const answerRes = await server.handle({
@@ -1201,6 +1216,11 @@ test('list_findings, get_finding, retest_finding, answer_question, send_message,
       method: 'POST',
       pathWithQuery: `/api/v1/findings/${FINDING_ID}/retest`,
       body: undefined,
+    },
+    {
+      method: 'POST',
+      pathWithQuery: `/api/v1/findings/${FINDING_ID}/retest`,
+      body: { modelProfileId: '77777777-7777-4777-8777-777777777777' },
     },
     {
       method: 'GET',

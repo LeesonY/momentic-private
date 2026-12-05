@@ -33,6 +33,29 @@ export function retestOutcome(
   return dispatched ? 'inconclusive' : 'not_run';
 }
 
+/**
+ * The model a retest runs with: the one named in the request, else the
+ * reporting run's coordinator model. A retest outlives its run's model often
+ * enough (a channel out of quota, a retired profile) that the caller must be
+ * able to name another; the grant check on run creation still applies.
+ */
+export function retestModelProfileId(
+  body: unknown,
+  original: string | undefined,
+): string | undefined {
+  const named =
+    body && typeof body === 'object'
+      ? (body as Record<string, unknown>)['modelProfileId']
+      : undefined;
+  if (named === undefined || named === null) return original;
+  if (
+    typeof named !== 'string' ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(named)
+  )
+    throw new StorageError('VALIDATION_ERROR', 'modelProfileId 必须是 UUID');
+  return named;
+}
+
 export function registerRetestRoutes(router: Router): void {
   // Start a small session that re-checks one finding, whatever its state,
   // with the environment, sign-in and models of the run that reported it.
@@ -66,6 +89,10 @@ export function registerRetestRoutes(router: Router): void {
       });
       const { row, finding, run } = source;
       const config = run.effectiveConfig;
+      const modelProfileId = retestModelProfileId(
+        ctx.body,
+        config.models?.coordinator?.profileId,
+      );
       const steps = finding.reproSteps
         .slice(0, 8)
         .map((step, i) => `${i + 1}. ${step}`)
@@ -84,9 +111,7 @@ export function registerRetestRoutes(router: Router): void {
         taskIntent: 'reproduce',
         ...(row.environment_id ? { environmentId: row.environment_id } : {}),
         ...(row.auth_profile_id ? { authProfileId: row.auth_profile_id } : {}),
-        ...(config.models?.coordinator?.profileId
-          ? { modelProfileId: config.models.coordinator.profileId }
-          : {}),
+        ...(modelProfileId ? { modelProfileId } : {}),
         actionPolicy: config.actionPolicy,
         ...(config.actionPolicy === 'approved_workflows' && config.writeScope
           ? { writeScope: config.writeScope }
