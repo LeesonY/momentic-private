@@ -321,7 +321,11 @@ export class SessionRecorder {
       url.username = '';
       url.password = '';
       url.hash = '';
-      return sanitizeText(url.toString()).slice(0, 8192);
+      // URL serialization percent-encodes the redaction marker; show it as
+      // the plain [redacted] the model reads everywhere else.
+      return sanitizeText(url.toString())
+        .replace(/%5Bredacted%5D/gi, '[redacted]')
+        .slice(0, 8192);
     } catch {
       return '[download URL unavailable]';
     }

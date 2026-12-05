@@ -500,7 +500,11 @@ export class BrowserSessionImpl implements BrowserSession {
             downloads: snapshot.downloads.map((download) => ({
               ...download,
               suggestedFilename: text(download.suggestedFilename),
-              url: sanitizeUrl(text(download.url)),
+              // Re-sanitizing re-encodes the marker; keep it readable.
+              url: sanitizeUrl(text(download.url)).replace(
+                /%5Bredacted%5D/gi,
+                '[redacted]',
+              ),
               ...(download.failureReason !== null
                 ? { failureReason: dialogText(download.failureReason) }
                 : {}),
