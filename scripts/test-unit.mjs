@@ -120,6 +120,7 @@ const files = [
   'packages/orchestrator/test/regression-compiler.test.mjs',
   'packages/browser/test/auth-state.test.mjs',
   'packages/browser/test/dialogs.test.mjs',
+  'packages/browser/test/session-dialog-redaction.test.mjs',
   'packages/orchestrator/test/dialog-grant.test.mjs',
   'packages/orchestrator/test/planning-nodes.test.mjs',
   'packages/orchestrator/test/planner-gaps.test.mjs',

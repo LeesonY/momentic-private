@@ -22,6 +22,7 @@ import { ReplayAssetCollector } from './replay-assets.js';
 import { WaitAndRecoveryManager } from './waiter.js';
 import { ToolExecutor } from './executor.js';
 import { captureBrowserSnapshot } from './snapshot.js';
+import { sanitizeText } from './redaction.js';
 import {
   resolveRegressionLocator,
   resolveCachedRegressionLocator,
@@ -457,6 +458,19 @@ export class BrowserSessionImpl implements BrowserSession {
   ): BrowserSnapshot {
     const text = (value: string) =>
       this.recorder.redactAuthenticationText(value);
+    const dialogText = (value: string) => sanitizeText(text(value));
+    const dialogTextFields = (value: unknown): unknown => {
+      if (typeof value === 'string') return dialogText(value);
+      if (Array.isArray(value)) return value.map(dialogTextFields);
+      if (value && typeof value === 'object')
+        return Object.fromEntries(
+          Object.entries(value).map(([key, child]) => [
+            key,
+            dialogTextFields(child),
+          ]),
+        );
+      return value;
+    };
     return {
       ...snapshot,
       displayUrl: text(snapshot.displayUrl),
@@ -481,6 +495,18 @@ export class BrowserSessionImpl implements BrowserSession {
         url: text(entry.url),
         summary: text(entry.summary ?? ''),
       })),
+      ...(snapshot.dialogs !== undefined
+        ? {
+            // A second pass must also cover dialog text (including any future
+            // prompt/default-value fields) added after the first capture pass.
+            dialogs: snapshot.dialogs.map(
+              (dialog) =>
+                dialogTextFields(dialog) as NonNullable<
+                  BrowserSnapshot['dialogs']
+                >[number],
+            ),
+          }
+        : {}),
     };
   }
 
