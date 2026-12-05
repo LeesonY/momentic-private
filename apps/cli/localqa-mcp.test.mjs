@@ -237,6 +237,43 @@ test('start_session builds RunCreate request, Idempotency-Key header, allowBusin
   assert.ok(!text.includes(SECRET_TOKEN));
 });
 
+test('start_session leaves the business-operation default to the API unless allowBusinessOps is set', async () => {
+  const bodies = [];
+  const server = createServer({
+    env: baseEnv({
+      LOCALQA_DEFAULT_TARGET_URL: 'https://app.example.test/checkout',
+      LOCALQA_ENVIRONMENT_ID: ENV_ID,
+    }),
+    fetch: async (_url, init) => {
+      bodies.push(JSON.parse(init.body));
+      return jsonResponse(
+        202,
+        sampleRun({ status: 'queued', phase: 'preflight' }),
+      );
+    },
+  });
+  const call = (id, extra) =>
+    server.handle({
+      jsonrpc: '2.0',
+      id,
+      method: 'tools/call',
+      params: {
+        name: 'start_session',
+        arguments: { objective: '浏览订单列表', ...extra },
+      },
+    });
+  // allowBusinessOps omitted: no actionPolicy, so the API default applies
+  assert.equal((await call(30, {})).result.isError, undefined);
+  assert.equal('actionPolicy' in bodies[0], false);
+  assert.equal(bodies[0].environmentId, ENV_ID);
+  // allowBusinessOps=false forces a read-only run
+  assert.equal(
+    (await call(31, { allowBusinessOps: false })).result.isError,
+    undefined,
+  );
+  assert.equal(bodies[1].actionPolicy, 'non_submitting');
+});
+
 test('API requests use abort deadlines, cap wait requests to their remaining budget, and reject redirects', async () => {
   const regularRequests = [];
   const regularDeadlines = [];

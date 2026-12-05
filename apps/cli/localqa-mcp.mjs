@@ -510,7 +510,7 @@ const TOOLS = [
         allowBusinessOps: {
           type: 'boolean',
           description:
-            '是否允许执行已批准的业务提交操作（设为 true 时必须提供 environmentId，并将 actionPolicy 设为 approved_workflows）。',
+            '是否允许业务操作（创建、修改、清理测试数据）。不传时：有测试环境且你有项目配置权限就默认允许，否则只读；设为 false 强制只读；设为 true 时必须提供 environmentId。',
         },
       },
       required: ['objective'],
@@ -963,7 +963,9 @@ export function createServer({
             : {}),
           ...(args.allowBusinessOps === true
             ? { actionPolicy: 'approved_workflows' }
-            : {}),
+            : args.allowBusinessOps === false
+              ? { actionPolicy: 'non_submitting' }
+              : {}),
         };
 
         const run = await apiRequest(config, 'POST', '/api/v1/runs', {

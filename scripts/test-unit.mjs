@@ -30,6 +30,7 @@ const files = [
   'apps/api/test/zentao.test.mjs',
   'apps/api/test/retest-outcome.test.mjs',
   'apps/api/test/internal-claim-project.test.mjs',
+  'apps/api/test/default-action-policy.test.mjs',
   'apps/api/test/notify.test.mjs',
   'apps/web/scripts/findingQueueNotificationWatcherFixes.test.mjs',
   'apps/web/scripts/lqa14-workbench-fixes.test.mjs',

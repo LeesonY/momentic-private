@@ -37,6 +37,31 @@ export function resolveSessionBudget(
 import { parsePagination, paginate, type Router } from '../router.js';
 import type { RequestContext } from '../types.js';
 
+/**
+ * Business writes are the default wherever a test environment is chosen, as in
+ * the web composer. A run without an environment, a plan-only session or a
+ * caller who may not configure the project stays read-only; an explicit
+ * actionPolicy is always honoured (and still checked below).
+ */
+export async function defaultActionPolicy(
+  ctx: Pick<RequestContext, 'api' | 'actor'>,
+  input: { projectId: string; environmentId?: string; taskIntent?: string },
+): Promise<RunConfig['actionPolicy']> {
+  if (!input.environmentId || input.taskIntent === 'plan')
+    return 'non_submitting';
+  const mayWrite = await ctx.api.db.actor(ctx.actor!, async (client) => {
+    try {
+      await authorize(client, input.projectId, 'config.write');
+      return true;
+    } catch (error) {
+      if (error instanceof StorageError && error.code === 'FORBIDDEN')
+        return false;
+      throw error;
+    }
+  });
+  return mayWrite ? 'approved_workflows' : 'non_submitting';
+}
+
 /** Trusted dispatch reuses exactly the ordinary API admission path. Caller must authenticate independently. */
 export async function startTrustedSmokeRun(
   ctx: RequestContext,
@@ -58,7 +83,8 @@ export async function startTrustedSmokeRun(
 
   const input = parseContract('RunCreate', ctx.body);
   const projectId = input.projectId;
-  const actionPolicy = input.actionPolicy ?? 'non_submitting';
+  const actionPolicy =
+    input.actionPolicy ?? (await defaultActionPolicy(ctx, input));
   if (
     ['spec', 'changes', 'reproduce'].includes(input.taskIntent ?? '') &&
     !input.brief?.trim()
