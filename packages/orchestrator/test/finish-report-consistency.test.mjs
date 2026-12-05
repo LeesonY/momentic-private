@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { parseContract } from '@localqa/contracts';
-import { criteriaHash } from '@localqa/domain';
+import { criteriaHash, taskKey } from '@localqa/domain';
 import { StorageError } from '@localqa/storage';
 import { Coordinator } from '../dist/core.js';
 
@@ -476,6 +476,10 @@ function finishFixture({
         resultsFor(modelReport),
       ),
     coordinator,
+    client,
+    job,
+    runDto,
+    findingDocument,
     run,
     activeTransactions: () => activeTransactions,
     leaseValidations: () => leaseValidations,
@@ -485,6 +489,246 @@ function finishFixture({
     },
   };
 }
+
+async function lateHeldReproductionFinish(mode) {
+  const f = finishFixture({ role: 'reproducer' });
+  const { client, job, runDto, findingId } = f;
+  const { id: runId, projectId } = runDto;
+  const now = new Date('2026-10-18T06:54:00.000Z');
+  Object.assign(runDto, { status: 'running', phase: 'reproduce' });
+  Object.assign(job, {
+    project_id: projectId,
+    run_id: runId,
+    fencing_token: 1,
+    unique_key: taskKey(runId, 'reproducer', `reproduce:${findingId}`, 1),
+  });
+  Object.assign(f.run, runDto);
+  let hold = 'pending';
+  let abandoned;
+  let budgetReads = 0;
+  const receipts = [];
+  const scheduled = [];
+  const advanceStates = [];
+  let foreignJob;
+  const peerTask = randomUUID();
+  const query = client.query.bind(client);
+  const rows = (items = []) => ({ rows: items, rowCount: items.length });
+  client.query = (sql, params = []) => {
+    // There is no hold at the pre-verdict decision check. The exact peer
+    // becomes pending after the verdict write, while retry admission runs.
+    if (
+      sql.includes('a.business_write_kind AS kind') &&
+      Array.isArray(params[1]) &&
+      f.verdicts.length
+    ) {
+      assert.deepEqual(params.slice(0, 2), [projectId, [findingId]]);
+      return rows([
+        {
+          subject_id: findingId,
+          outcome: hold,
+          task_id: peerTask,
+          step_id: randomUUID(),
+          seq: 1,
+          tool_name: 'click',
+          kind: 'save',
+        },
+      ]);
+    }
+    if (sql === 'SELECT clock_timestamp() AS now') return rows([{ now }]);
+    if (sql.includes('SELECT f.*,a.task_id AS original_task_id')) {
+      assert.deepEqual(params, [projectId, runId]);
+      const document = f.findingUpdates.at(-1)?.document ?? f.findingDocument;
+      return document.status === 'suspected' && !abandoned
+        ? rows([{ id: findingId, case_id: job.case_id, document }])
+        : rows();
+    }
+    if (sql.includes('SELECT * FROM run_budgets')) {
+      budgetReads++;
+      return rows([
+        {
+          limits: runDto.effectiveConfig.budget,
+          used: runDto.budgetUsed,
+          reserved: {},
+        },
+      ]);
+    }
+    if (sql.includes('UPDATE run_budgets SET reserved'))
+      assert.fail('the held or unknown retry must never reserve budget');
+    if (sql.includes('SELECT * FROM jobs') && sql.includes('id<>$4'))
+      return rows(foreignJob ? [foreignJob] : []);
+    if (sql.startsWith('SELECT * FROM jobs WHERE project_id') && foreignJob)
+      return rows([job, foreignJob]);
+    if (sql.startsWith('SELECT c.id,v.document'))
+      return rows([{ id: job.case_id, status: 'inconclusive', started: true }]);
+    if (sql.startsWith('UPDATE runs SET status=')) {
+      assert.deepEqual(params.slice(0, 2), [projectId, runId]);
+      const [, , status, phase, terminationReason, completion] = params;
+      Object.assign(runDto, { status, phase, terminationReason, completion });
+      return rows();
+    }
+    if (sql.startsWith("UPDATE jobs SET status='succeeded'")) {
+      assert.equal(params[0], job.id);
+      assert.equal(job.status, 'running', 'terminal jobs cannot be rewritten');
+      Object.assign(job, {
+        status: 'succeeded',
+        finished_at: now,
+        result: params[1],
+        result_hash: params[2],
+      });
+      return rows([{ started_at: now, finished_at: now }]);
+    }
+    if (
+      sql.includes('SELECT id,document FROM findings') &&
+      sql.includes("status='suspected'")
+    ) {
+      assert.deepEqual(params, [projectId, runId, findingId, job.case_id]);
+      return abandoned
+        ? rows()
+        : rows([{ id: findingId, document: f.findingUpdates.at(-1).document }]);
+    }
+    if (sql.includes("UPDATE findings SET status='blocked'")) {
+      assert.equal(params[0], findingId);
+      assert.equal(abandoned, undefined);
+      abandoned = params[1];
+      return rows();
+    }
+    if (sql.includes("'reproduction.scheduling'")) {
+      assert.deepEqual(params.slice(0, 2), [projectId, runId]);
+      if (sql.includes('INSERT INTO audit_log')) {
+        receipts.push(params[2]);
+        return rows();
+      }
+      return rows(receipts.map((redacted_summary) => ({ redacted_summary })));
+    }
+    if (
+      sql.startsWith('SELECT r.id FROM runs r') ||
+      sql.startsWith('SELECT id FROM runs WHERE')
+    )
+      return rows([{ id: runId }]);
+    if (
+      sql.includes('id <> ALL') ||
+      sql.includes('FROM input_requests i') ||
+      sql.startsWith('SELECT j.* FROM jobs j WHERE') ||
+      sql.startsWith('UPDATE steps s') ||
+      sql.startsWith('UPDATE model_requests m')
+    )
+      return rows();
+    if (sql.includes('INSERT INTO jobs')) {
+      assert.equal(params[5], 'finalizer');
+      scheduled.push(params[7]);
+      return rows([{ id: params[0] }]);
+    }
+    return query(sql, params);
+  };
+  // The SQLite suite exercises actual SessionAgent.advance. Here drive its
+  // finalizer entry point to assert the finish gate, without fake job status.
+  f.coordinator.sessions.advance = async (sql, current, jobs) => {
+    advanceStates.push(jobs[0].status);
+    if (!scheduled.length)
+      await f.coordinator.enqueue(
+        sql,
+        current,
+        'finalizer',
+        'finalize',
+        'fixture',
+        null,
+      );
+    return true;
+  };
+  const modelReport = f.report({
+    status: 'blocked',
+    focusVisible: 'not_evaluated',
+    bug: null,
+  });
+  await f.coordinator.finish(
+    f.scope,
+    f.proof,
+    {
+      stage: 'reproduce',
+      oracle: 'agent_report',
+      agentReport: modelReport,
+      failure: { code: 'MODEL_TIMEOUT', detail: 'timeout: synthetic detail' },
+    },
+    f.resultsFor(modelReport),
+    'MODEL_TIMEOUT',
+  );
+  const [initial] = f.findingUpdates;
+  assert.equal(initial.status, 'suspected');
+  assert.equal(initial.reproductionId, f.reproductions[0].id);
+  assert.equal(f.reproductions[0].outcome, 'blocked');
+  assert.equal(job.status, 'succeeded');
+  assert.equal(job.result.failure.code, 'MODEL_TIMEOUT');
+  assert.deepEqual(
+    advanceStates,
+    ['succeeded'],
+    'the scheduler reads the real state',
+  );
+  assert.equal(
+    scheduled.length,
+    0,
+    'own finish must not publish over a pending retry',
+  );
+  assert.ok(
+    budgetReads > 0,
+    'a wait requires capacity, but does not charge it',
+  );
+  const terminal = structuredClone(job);
+  if (mode === 'cancel') runDto.status = 'cancelling';
+  else if (mode === 'budget')
+    runDto.budgetUsed.activeSeconds =
+      runDto.effectiveConfig.budget.maxActiveSeconds;
+  else hold = 'unknown';
+  if (mode === 'foreign summary') {
+    // A compatibility completion can write result.findingId, but it cannot
+    // make a different case and reproduction key part of this source.
+    const otherFinding = randomUUID();
+    foreignJob = {
+      ...job,
+      id: randomUUID(),
+      case_id: randomUUID(),
+      unique_key: taskKey(runId, 'reproducer', `reproduce:${otherFinding}`, 1),
+      result: {
+        ...job.result,
+        failure: {
+          code: 'WORKER_FAILURE',
+          detail: 'fixture-unrelated'.repeat(400),
+        },
+      },
+    };
+  }
+  await f.coordinator.tick(projectId);
+  assert.equal(abandoned.status, 'blocked');
+  assert.equal(abandoned.reproductionRef, initial.reproductionId);
+  if (mode === 'cancel' || mode === 'budget') {
+    assert.match(abandoned.actual, /MODEL_TIMEOUT[\s\S]*未满足复现重试条件/u);
+    const blocked = f.events.findIndex(
+      ({ type, payload }) =>
+        type === 'finding.updated' && payload.status === 'blocked',
+    );
+    assert.ok(
+      blocked >= 0 &&
+        blocked < f.events.findIndex(({ type }) => type === 'report.ready'),
+    );
+    assert.equal(
+      runDto.terminationReason,
+      mode === 'cancel' ? 'user_cancel' : 'budget_limit',
+    );
+    assert.equal(runDto.status, mode === 'cancel' ? 'cancelled' : 'completed');
+    assert.equal(scheduled.length, 0);
+  } else {
+    assert.match(abandoned.actual, /MODEL_TIMEOUT[\s\S]*写操作结果未知/u);
+    assert.doesNotMatch(abandoned.actual, /fixture-unrelated|WORKER_FAILURE/u);
+    assert.equal(scheduled.length, 1);
+  }
+  assert.equal(receipts.filter(({ closed }) => closed).length, 1);
+  assert.deepEqual(job, terminal, 'abandonment must not rewrite the source');
+}
+
+test('#10: a blocked reproduction finish preserves its evidence while a late write hold defers retry', () =>
+  lateHeldReproductionFinish('unknown'));
+for (const mode of ['cancel', 'budget', 'foreign summary'])
+  test(`#10 extra: disposing of a blocked reproduction retry after ${mode}`, () =>
+    lateHeldReproductionFinish(mode));
 
 test('issue_found without a failed criterion or a bug is recorded inconclusive', async () => {
   const fixture = finishFixture();

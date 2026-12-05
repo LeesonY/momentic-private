@@ -12,6 +12,8 @@ import {
   readCaseWriteHolds,
   readFindingWriteHolds,
 } from '@localqa/storage';
+import { Coordinator } from '../dist/core.js';
+import { WRITE_HOLD_WAIT_MS } from '../dist/write-safety.js';
 import { sessionFixture } from './fixtures/session.mjs';
 
 const rows = (items = []) => ({ rows: items, rowCount: items.length });
@@ -23,6 +25,10 @@ const migration = readFileSync(
   'utf8',
 );
 
+const writeHoldQuery = (sql) =>
+  sql.includes('a.business_write_kind AS kind') ||
+  sql.includes('SELECT a.subject_id,a.finding_id,m.member_id');
+
 function writeLedger(t, fixture = sessionFixture({ phase: 'execute' })) {
   const { run, client, state } = fixture;
   run.effectiveConfig.actionPolicy = 'approved_workflows';
@@ -31,13 +37,15 @@ function writeLedger(t, fixture = sessionFixture({ phase: 'execute' })) {
   t.after(() => db.close());
   db.exec(`
     CREATE TABLE run_cases(id PRIMARY KEY,project_id,run_id,document,frozen INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE case_attempts(id PRIMARY KEY,project_id,run_id,case_id,status,started_at,finished_at);
-    CREATE TABLE findings(id PRIMARY KEY,project_id,run_id,case_id,original_attempt_id,document);
+    CREATE TABLE case_attempts(id PRIMARY KEY,project_id,run_id,case_id,task_id,status,started_at,finished_at);
+    CREATE TABLE findings(id PRIMARY KEY,project_id,run_id,case_id,original_attempt_id,document,status,version,reproduction_id);
     CREATE TABLE run_sessions(project_id,run_id,document,PRIMARY KEY(project_id,run_id));
     CREATE TABLE run_events(project_id,run_id,seq,type,payload,PRIMARY KEY(run_id,seq));
-    CREATE TABLE jobs(id PRIMARY KEY,project_id,run_id,case_id);
+    CREATE TABLE jobs(id PRIMARY KEY,project_id,run_id,case_id,unique_key UNIQUE,role,
+      status DEFAULT 'queued',attempt,document,result,result_hash,fencing_token INTEGER DEFAULT 1,
+      worker_id,lease_until,started_at,finished_at,available_at DEFAULT '1970-01-01T00:00:00.000Z');
     CREATE TABLE steps(id,project_id,run_id,task_id,action_id,seq,document);
-    CREATE TABLE action_intents(id PRIMARY KEY,project_id,run_id,task_id,auth_session_id,tool_call,outcome);
+    CREATE TABLE action_intents(id PRIMARY KEY,project_id,run_id,task_id,auth_session_id,tool_call,outcome,execution_state,fencing_token);
   `);
   db.exec(migration);
   const addCaseRow = (definition) =>
@@ -53,7 +61,9 @@ function writeLedger(t, fixture = sessionFixture({ phase: 'execute' })) {
       );
   const addJobRow = (id, caseId, projectId, runId) =>
     db
-      .prepare('INSERT OR IGNORE INTO jobs VALUES(?,?,?,?)')
+      .prepare(
+        'INSERT OR IGNORE INTO jobs(id,project_id,run_id,case_id) VALUES(?,?,?,?)',
+      )
       .run(id, projectId, runId, caseId);
   const insertIntent = ({
     id = randomUUID(),
@@ -66,7 +76,9 @@ function writeLedger(t, fixture = sessionFixture({ phase: 'execute' })) {
     outcome = 'unknown',
   }) => {
     addJobRow(taskId, caseId, projectId, runId);
-    db.prepare('INSERT INTO action_intents VALUES(?,?,?,?,?,?,?,?)').run(
+    db.prepare(
+      'INSERT INTO action_intents(id,project_id,run_id,task_id,auth_session_id,tool_call,outcome,business_write_kind) VALUES(?,?,?,?,?,?,?,?)',
+    ).run(
       id,
       projectId,
       runId,
@@ -97,11 +109,7 @@ function writeLedger(t, fixture = sessionFixture({ phase: 'execute' })) {
       );
   const original = client.query.bind(client);
   client.query = async (sql, params = []) => {
-    if (
-      !sql.includes('a.business_write_kind AS kind') &&
-      !sql.includes('SELECT a.subject_id,a.finding_id,m.member_id')
-    )
-      return original(sql, params);
+    if (!writeHoldQuery(sql)) return original(sql, params);
     for (const c of state.cases.values()) addCaseRow(c);
     const sqlite = sql
       .replace(
@@ -1162,12 +1170,21 @@ test('first, retried and automatic reproduction skip only held case budgets/jobs
       );
     } else if (retry) {
       assert.equal(
-        await f.coordinator.retryReproduction(f.client, f.run, retry, {
-          code: 'TASK_INTERRUPTED',
-          detail: 'interrupted',
-        }),
-        false,
+        await f.coordinator.enqueueReproductions(
+          f.client,
+          f.run,
+          jobs,
+          undefined,
+          {
+            findingId: heldFinding.id,
+            caseId: a.definition.id,
+            probe: true,
+          },
+        ),
+        0,
       );
+      assert.equal(f.state.enqueued.length, 0);
+      assert.equal(f.state.budget.reserved.reproductions ?? 0, 0);
       assert.equal(
         await f.coordinator.enqueueReproductions(f.client, f.run, jobs),
         1,
@@ -1186,4 +1203,1417 @@ test('first, retried and automatic reproduction skip only held case budgets/jobs
     );
     assert.equal(f.state.budget.reserved.reproductions, 1, mode);
   }
+});
+
+// Keep jobs, leases, Findings and reproduction charges in SQLite too. The
+// shared fixture supplies the initial documents and service authorization;
+// the SQL below only translates dialect, not the retry/advance decisions.
+function reproductionRetryFixture(
+  t,
+  { session = true, maxReproductions = 6 } = {},
+) {
+  const f = writeLedger(t);
+  const { db, client, run, state } = f;
+  run.effectiveConfig.actionPolicy = 'non_submitting';
+  // By default leave room for an erroneous third attempt to be observable.
+  run.effectiveConfig.budget.maxReproductions = maxReproductions;
+  state.session.status = 'finalizing';
+  state.session.planningStopped = true;
+  let now = Date.parse(run.updatedAt);
+  const timestamp = () => new Date(now).toISOString();
+  db.function('clock_timestamp', timestamp);
+  db.function('add_seconds', (at, seconds) =>
+    new Date(Date.parse(at) + seconds * 1000).toISOString(),
+  );
+  db.function('actor_id', () => run.creatorId);
+  // Transactions in this fixture are serial; only the claim SQL is under test.
+  db.function('pg_try_advisory_xact_lock', (key) => {
+    assert.equal(key, 741005);
+    return 1;
+  });
+  db.exec(`
+    CREATE TABLE projects(id PRIMARY KEY,deleted_at);
+    CREATE TABLE runs(id PRIMARY KEY,project_id,status,phase,termination_reason,completion,version,updated_at,
+      context_version INTEGER,execution_mode,effective_config,auth_profile_id,auth_profile_version,environment_id,event_seq DEFAULT 0);
+    CREATE TABLE task_leases(id,project_id,task_id,worker_id,fencing_token INTEGER,lease_until,token_hash,released_at,PRIMARY KEY(task_id,fencing_token));
+    CREATE TABLE run_budgets(run_id PRIMARY KEY,project_id,limits,used,reserved);
+    CREATE TABLE budget_reservations(id PRIMARY KEY,project_id,run_id,task_id,request_id,fencing_token,kind,reserved,status,charged);
+    CREATE TABLE input_requests(id,project_id,run_id,document,version);
+    CREATE TABLE auth_otp_challenges(input_id,project_id,run_id,task_id,status,ciphertext,nonce,auth_tag,key_version);
+    CREATE TABLE run_auth_scopes(project_id,run_id,auth_profile_id,auth_profile_version,context_version,auth_epoch,status);
+    CREATE TABLE auth_execution_sessions(id,project_id,run_id,task_id,worker_id,fencing_token INTEGER,context_version,
+      context_id,auth_profile_id,auth_profile_version,auth_epoch,purpose,status,activation_ticket_hash,
+      activation_ticket_issued_at,expires_at,ended_at,end_reason);
+    CREATE TABLE auth_profile_run_locks(id,auth_session_id,auth_profile_id,auth_epoch,project_id,run_id,status,phase,
+      held_at,released_at,release_reason);
+    CREATE UNIQUE INDEX one_fixture_lock ON auth_profile_run_locks(project_id,auth_profile_id) WHERE status='held';
+    CREATE TABLE auth_profiles(id,project_id,version,deleted_at,revoked INTEGER);
+    CREATE TABLE auth_profile_versions(auth_profile_id,project_id,version,document);
+    CREATE TABLE verdicts(attempt_id,project_id);
+    CREATE TABLE model_requests(project_id,task_id,reservation_id,status,redacted_diagnostic);
+    CREATE TABLE page_snapshots(id,project_id,run_id,task_id,document,auth_session_id);
+    CREATE TABLE run_messages(id,project_id,run_id,actor_id,created_at);
+    CREATE TABLE audit_log(id INTEGER PRIMARY KEY,project_id,actor_id,action,object_id,result,redacted_summary,created_at DEFAULT (clock_timestamp()));
+    CREATE TRIGGER advance_event_seq AFTER INSERT ON run_events BEGIN
+      UPDATE runs SET event_seq=NEW.seq WHERE id=NEW.run_id AND project_id=NEW.project_id;
+    END;
+    -- No taskRecording is attached in these scenarios. A terminal job is
+    -- not writable scratch space for a deferred retry.
+    CREATE TRIGGER immutable_terminal_job BEFORE UPDATE ON jobs
+      WHEN OLD.status IN ('succeeded','failed','cancelled','interrupted') BEGIN
+        SELECT RAISE(ABORT, 'TERMINAL_TASK');
+      END;
+  `);
+  db.prepare('INSERT INTO projects(id) VALUES(?)').run(run.projectId);
+  db.prepare(
+    `INSERT INTO runs(id,project_id,status,phase,termination_reason,completion,version,updated_at,context_version,execution_mode,effective_config)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+  ).run(
+    run.id,
+    run.projectId,
+    run.status,
+    run.phase,
+    run.terminationReason,
+    run.completion,
+    run.version,
+    run.updatedAt,
+    run.contextVersion,
+    run.executionMode,
+    JSON.stringify(run.effectiveConfig),
+  );
+  const writeSession = (document) =>
+    db
+      .prepare('INSERT OR REPLACE INTO run_sessions VALUES(?,?,?)')
+      .run(run.projectId, run.id, JSON.stringify(document));
+  if (session) writeSession(state.session);
+  db.prepare('INSERT INTO run_budgets VALUES(?,?,?,?,?)').run(
+    run.id,
+    run.projectId,
+    JSON.stringify(state.budget.limits),
+    JSON.stringify(state.budget.used),
+    '{}',
+  );
+  const seedJob = (job, status = job.status) =>
+    db
+      .prepare(
+        'INSERT INTO jobs(id,project_id,run_id,case_id,role,status,attempt,document,result,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+      )
+      .run(
+        job.id,
+        job.project_id,
+        job.run_id,
+        job.case_id,
+        job.role,
+        status,
+        job.attempt,
+        JSON.stringify({ ...job.document, status }),
+        JSON.stringify(job.result),
+        status === 'succeeded' ? timestamp() : null,
+      );
+  seedJob(f.manager, 'succeeded');
+  const addFinding = (patch) => {
+    const record = f.addCase('issue_found');
+    const finding = f.addFinding(record, patch);
+    const source = state.findings.get(finding.id);
+    seedJob(state.jobs.get(source.original_task_id));
+    f.addCaseRow(record.definition);
+    db.prepare('INSERT INTO case_attempts VALUES(?,?,?,?,?,?,?,?)').run(
+      source.original_attempt_id,
+      run.projectId,
+      run.id,
+      source.case_id,
+      source.original_task_id,
+      'completed',
+      timestamp(),
+      timestamp(),
+    );
+    db.prepare(
+      'INSERT INTO findings(id,project_id,run_id,case_id,original_attempt_id,document,status,version) VALUES(?,?,?,?,?,?,?,?)',
+    ).run(
+      finding.id,
+      run.projectId,
+      run.id,
+      source.case_id,
+      source.original_attempt_id,
+      JSON.stringify(finding),
+      finding.status,
+      finding.version,
+    );
+    return finding;
+  };
+
+  const decode = (row) =>
+    Object.fromEntries(
+      Object.entries(row).map(([key, value]) => [
+        key,
+        value === null
+          ? null
+          : [
+                'document',
+                'result',
+                'limits',
+                'used',
+                'reserved',
+                'redacted_summary',
+                'effective_config',
+              ].includes(key)
+            ? JSON.parse(value)
+            : [
+                  'started_at',
+                  'finished_at',
+                  'lease_until',
+                  'expires_at',
+                  'now',
+                ].includes(key)
+              ? new Date(value)
+              : [
+                    'active',
+                    'lease_active',
+                    'expired',
+                    'budget_closed',
+                    'revoked',
+                    'holder_running',
+                  ].includes(key)
+                ? Boolean(value)
+                : value,
+      ]),
+    );
+  const budget = () =>
+    decode(
+      db
+        .prepare('SELECT used,reserved FROM run_budgets WHERE run_id=?')
+        .get(run.id),
+    );
+  const sqlTrace = [];
+  const skippedFindingLocks = new Set();
+  const original = client.query.bind(client);
+  client.query = async (sql, params = []) => {
+    sqlTrace.push({ sql, params });
+    if (
+      skippedFindingLocks.has(params[2]) &&
+      /^SELECT id,document FROM findings\b[\s\S]*\bFOR UPDATE\b/.test(sql)
+    ) {
+      // SQLite cannot model PG row locks. Exercise the real tick's skip
+      // branch with only the locked read hidden, not the existence read.
+      assert.match(sql, /FOR UPDATE SKIP LOCKED/u);
+      return rows();
+    }
+    if (
+      writeHoldQuery(sql) ||
+      sql.startsWith('SELECT CASE WHEN is_admin()') ||
+      sql === 'SELECT is_admin() AS allowed'
+    )
+      return original(sql, params);
+    if (sql.startsWith("SELECT jsonb_build_object('id',id,'projectId'")) {
+      const persisted = db
+        .prepare('SELECT * FROM runs WHERE project_id=? AND id=?')
+        .get(...params);
+      return rows(
+        persisted
+          ? [
+              {
+                dto: {
+                  ...run,
+                  status: persisted.status,
+                  phase: persisted.phase,
+                  terminationReason: persisted.termination_reason,
+                  completion: persisted.completion,
+                  version: persisted.version,
+                  contextVersion: persisted.context_version,
+                  effectiveConfig: JSON.parse(persisted.effective_config),
+                  updatedAt: persisted.updated_at,
+                  budgetUsed: budget().used,
+                },
+              },
+            ]
+          : [],
+      );
+    }
+    const sqlite = sql
+      .replace(
+        /\s+FOR (?:(?:NO KEY )?UPDATE|SHARE)(?: OF [a-z,]+)?(?: SKIP LOCKED)?/g,
+        '',
+      )
+      .replace(
+        'id <> ALL($3::uuid[])',
+        'id NOT IN (SELECT value FROM json_each($3))',
+      )
+      .replace(
+        /=\s*ANY\((\$\d+)::uuid\[\]\)/g,
+        ' IN (SELECT value FROM json_each($1))',
+      )
+      .replace(/::(?:jsonb|text|int|integer|boolean|timestamptz|uuid)\b/g, '')
+      .replace(
+        /clock_timestamp\(\)\+(\$\d+)\*interval '1 second'/g,
+        'add_seconds(clock_timestamp(),$1)',
+      )
+      .replace(
+        /\((\w+\.payload->>'updatedAt')\) \+ interval '45 seconds'/g,
+        'add_seconds($1,45)',
+      )
+      .replace(/\bUPDATE (\w+) ([a-z])\s+SET/g, 'UPDATE $1 AS $2 SET')
+      .replace(/\bRETURNING [a-z]\.document/g, 'RETURNING document')
+      .replace(
+        /COALESCE\(result,'\{\}'\)\|\|(\$\d+)/g,
+        "json_patch(COALESCE(result,'{}'),$1)",
+      )
+      .replace(
+        /(result|\w\.document|redacted_diagnostic)\|\|(\$\d+|'[^']*')/g,
+        'json_patch($1,$2)',
+      )
+      .replaceAll('jsonb_set(', 'json_set(')
+      .replaceAll('to_jsonb(', '(')
+      .replace(/'\{(\w+)\}'/g, "'$.$1'")
+      .replace(
+        'extract(epoch FROM clock_timestamp())',
+        "unixepoch(clock_timestamp(),'subsec')",
+      );
+    const statement = db.prepare(sqlite);
+    const bindings = Object.fromEntries(
+      [...new Set(sqlite.match(/\$\d+/g) ?? [])].map((key) => {
+        const value = params[Number(key.slice(1)) - 1];
+        return [
+          key,
+          value instanceof Date
+            ? value.toISOString()
+            : typeof value === 'boolean'
+              ? Number(value)
+              : value !== null && typeof value === 'object'
+                ? JSON.stringify(value)
+                : value,
+        ];
+      }),
+    );
+    return statement.columns().length
+      ? rows(statement.all(bindings).map(decode))
+      : { rows: [], rowCount: Number(statement.run(bindings).changes) };
+  };
+  const restart = () =>
+    new Coordinator({
+      db: {
+        actor: async (_actor, work) => {
+          db.exec('BEGIN');
+          try {
+            const result = await work(client);
+            db.exec('COMMIT');
+            return result;
+          } catch (error) {
+            db.exec('ROLLBACK');
+            throw error;
+          }
+        },
+      },
+      vault: {},
+      serviceActor: { userId: run.creatorId },
+    });
+  const job = (id) =>
+    decode(db.prepare('SELECT * FROM jobs WHERE id=?').get(id));
+  const reproductions = (finding) =>
+    db
+      .prepare(
+        "SELECT * FROM jobs WHERE project_id=? AND run_id=? AND role='reproducer' AND result->>'findingId'=? ORDER BY attempt",
+      )
+      .all(run.projectId, run.id, finding.id)
+      .map(decode);
+  const attempts = (finding) =>
+    reproductions(finding).map((source) => source.attempt);
+  const snapshot = (finding) => {
+    const persisted = decode(
+      db
+        .prepare('SELECT status,document FROM findings WHERE id=?')
+        .get(finding.id),
+    );
+    assert.equal(persisted.document.status, persisted.status);
+    const { used, reserved } = budget();
+    return {
+      finding: persisted.status,
+      attempts: attempts(finding),
+      finalizers: db
+        .prepare(
+          "SELECT count(*) AS n FROM jobs WHERE project_id=? AND run_id=? AND role='finalizer'",
+        )
+        .get(run.projectId, run.id).n,
+      budget: [used.reproductions, reserved.reproductions ?? 0],
+    };
+  };
+  const scope = { projectId: run.projectId, workerId: 'fixture-worker' };
+  const claim = () => restart().claim(scope);
+  const claimJob = async (id) => {
+    const lease = await claim();
+    assert.equal(lease?.task.id, id);
+    return {
+      taskId: id,
+      fencingToken: lease.fencingToken,
+      leaseToken: lease.leaseToken,
+      contextVersion: lease.contextVersion,
+    };
+  };
+  const addWorker = ({ id, ...options }, caseId = null) => {
+    const queued = f.addJob(caseId, { ...options, status: 'queued' });
+    const taskId = id ?? queued.id;
+    seedJob({
+      ...queued,
+      id: taskId,
+      document: { ...queued.document, id: taskId },
+    });
+    return claimJob(taskId);
+  };
+  const allocateExclusiveAuth = async (proof) => {
+    const profileId = randomUUID();
+    const profile = {
+      id: profileId,
+      projectId: run.projectId,
+      environmentId: null,
+      name: 'Fixture exclusive account',
+      mode: 'form',
+      allowedOrigins: run.effectiveConfig.allowedOrigins,
+      sharingPolicy: 'exclusive_run',
+      hasSecret: true,
+      version: 1,
+      status: 'active',
+      formConfig: { detectionMode: 'ai', loginUrl: run.targetUrl },
+    };
+    db.prepare('INSERT INTO auth_profiles VALUES(?,?,1,NULL,0)').run(
+      profileId,
+      run.projectId,
+    );
+    db.prepare('INSERT INTO auth_profile_versions VALUES(?,?,1,?)').run(
+      profileId,
+      run.projectId,
+      JSON.stringify(profile),
+    );
+    db.prepare(
+      "UPDATE runs SET auth_profile_id=?,auth_profile_version=1,effective_config=json_set(effective_config,'$.authProfileVersion',1) WHERE id=?",
+    ).run(profileId, run.id);
+    db.prepare(
+      "UPDATE jobs SET result=json_set(result,'$.authContextId',?) WHERE id=?",
+    ).run(randomUUID(), proof.taskId);
+    const binding = await restart().allocateAuthSession(scope, proof);
+    const state = () =>
+      db
+        .prepare(
+          `SELECT l.status,l.phase,l.released_at,l.release_reason,s.status AS session_status,s.task_id
+       FROM auth_profile_run_locks l JOIN auth_execution_sessions s ON s.id=l.auth_session_id
+       WHERE l.project_id=? AND l.auth_session_id=?`,
+        )
+        .get(run.projectId, binding.sessionId);
+    assert.deepEqual(
+      { ...state() },
+      {
+        status: 'held',
+        phase: 'initializing',
+        released_at: null,
+        release_reason: null,
+        session_status: 'allocated',
+        task_id: proof.taskId,
+      },
+    );
+    return state;
+  };
+  const holdFinding = (finding) => {
+    // This is another run's exact retest, not a write by the reproducer.
+    const peer = {
+      id: randomUUID(),
+      projectId: run.projectId,
+      runId: randomUUID(),
+      retestOf: finding.id,
+    };
+    f.addCaseRow(peer);
+    const pending = f.insertIntent({
+      caseId: peer.id,
+      runId: peer.runId,
+      outcome: 'pending',
+    });
+    return {
+      intentOutcome: () =>
+        db.prepare('SELECT outcome FROM action_intents WHERE id=?').get(pending)
+          .outcome,
+      settle: (outcome) =>
+        assert.equal(
+          db
+            .prepare(
+              "UPDATE action_intents SET outcome=?,execution_state='completed' WHERE id=? AND outcome='pending'",
+            )
+            .run(outcome, pending).changes,
+          1,
+        ),
+    };
+  };
+  const arm = async ({ hold = true } = {}) => {
+    const coordinator = restart();
+    const finding = addFinding();
+    await coordinator.tick(run.projectId);
+    const [first] = reproductions(finding);
+    assert.deepEqual(snapshot(finding), {
+      finding: 'suspected',
+      attempts: [1],
+      finalizers: 0,
+      budget: [0, 1],
+    });
+    assert.equal(first.status, 'queued');
+    const proof = await claimJob(first.id);
+    // Case-attempt allocation normally follows claim when the Worker opens
+    // its context. No browser or context bootstrap is needed for these jobs.
+    db.prepare(
+      'INSERT INTO case_attempts(id,project_id,run_id,case_id,task_id,status,started_at) VALUES(?,?,?,?,?,?,?)',
+    ).run(
+      randomUUID(),
+      run.projectId,
+      run.id,
+      first.case_id,
+      first.id,
+      'running',
+      timestamp(),
+    );
+    const peer = hold ? holdFinding(finding) : null;
+    return {
+      finding,
+      first,
+      proof,
+      ...peer,
+      stop: async (outcome = 'timeout') => {
+        const code = outcome === 'refused' ? 'MODEL_FAILURE' : 'MODEL_TIMEOUT';
+        await coordinator.stopTask(scope, proof, 'model_failure', {
+          code,
+          outcome,
+        });
+        const source = job(first.id);
+        assert.equal(source.status, 'interrupted');
+        assert.equal(source.finished_at.toISOString(), timestamp());
+        assert.equal(source.lease_until, null);
+        assert.equal(source.result.failure.code, code);
+        assert.ok(source.result.failure.detail.startsWith(`${outcome}:`));
+        if (peer) assert.equal(peer.intentOutcome(), 'pending');
+        return source;
+      },
+    };
+  };
+  const clarification = () => {
+    const input = {
+      id: randomUUID(),
+      runId: run.id,
+      kind: 'clarification',
+      status: 'pending',
+      prompt: '核对独立用例的测试范围',
+      expiresAt: new Date(now + 90_000).toISOString(),
+      version: 1,
+    };
+    const waiter = f.addJob(null, {
+      role: 'coordinator',
+      stage: 'plan',
+      status: 'waiting',
+      result: { inputId: input.id },
+    });
+    seedJob(waiter);
+    db.prepare('INSERT INTO input_requests VALUES(?,?,?,?,?)').run(
+      input.id,
+      run.projectId,
+      run.id,
+      JSON.stringify(input),
+      input.version,
+    );
+    return () => {
+      // Model the unrelated input resolution, not another retry decision.
+      db.prepare(
+        'UPDATE input_requests SET document=?,version=2 WHERE id=?',
+      ).run(
+        JSON.stringify({ ...input, status: 'resolved', version: 2 }),
+        input.id,
+      );
+      db.prepare(
+        "UPDATE jobs SET status='queued' WHERE id=? AND status='waiting'",
+      ).run(waiter.id);
+      assert.equal(
+        db
+          .prepare(
+            "UPDATE runs SET status='running' WHERE id=? AND status='awaiting_input'",
+          )
+          .run(run.id).changes,
+        1,
+      );
+    };
+  };
+  return {
+    addFinding,
+    addWorker,
+    allocateExclusiveAuth,
+    arm,
+    attempts,
+    claim,
+    claimJob,
+    holdFinding,
+    job,
+    snapshot,
+    clarification,
+    sqlTrace,
+    addActedExecutor: async () => {
+      const { definition } = f.addCase('not_run');
+      f.addCaseRow(definition);
+      const proof = await addWorker(
+        {
+          role: 'executor',
+          stage: 'execute',
+          id: 'ffffffff-ffff-4fff-bfff-ffffffffffff',
+        },
+        definition.id,
+      );
+      // An expired executor with an action is recovered, not requeued.
+      f.insertIntent({
+        taskId: proof.taskId,
+        caseId: definition.id,
+        kind: null,
+        outcome: 'succeeded',
+      });
+      return proof;
+    },
+    legacyCleanupSnapshot: (taskId) => {
+      // Recreate the durable state written before scheduling receipts existed;
+      // all other cleanup rows come from the real stopTask transaction.
+      db.prepare(
+        `DELETE FROM audit_log WHERE project_id=? AND object_id=?
+        AND action='reproduction.scheduling' AND redacted_summary->>'taskId'=?`,
+      ).run(run.projectId, run.id, taskId);
+    },
+    recoveriesOf: (id) =>
+      db
+        .prepare(
+          `SELECT status FROM jobs WHERE project_id=? AND run_id=?
+      AND document->>'summary'='recover' AND result->>'previousTaskId'=?`,
+        )
+        .all(run.projectId, run.id, id)
+        .map(({ status }) => status),
+    skipLockedFinding: (id) => {
+      skippedFindingLocks.add(id);
+      return () => skippedFindingLocks.delete(id);
+    },
+    now: () => now,
+    reap: () => restart().leases.recoverExpired(scope),
+    stopWorker: (proof) => restart().stopTask(scope, proof, 'worker_failure'),
+    finishExplorer: (proof) =>
+      restart().finish(scope, proof, { stage: 'explore' }),
+    waitForInput: (proof) =>
+      restart().waitForInput(
+        scope,
+        proof,
+        'clarification',
+        '核对独立用例的测试范围',
+        90_000,
+      ),
+    inputStatus: (id) =>
+      decode(
+        db.prepare('SELECT document FROM input_requests WHERE id=?').get(id),
+      ).document.status,
+    completeInterrupted: (proof, result) =>
+      restart().leases.complete(scope, proof, {
+        fencingToken: proof.fencingToken,
+        status: 'interrupted',
+        result,
+        resultHash: hashPayload(result),
+      }),
+    seedLegacySuccessor: (finding, caseId) => {
+      const coordinator = restart();
+      return coordinator.tx(async (client) => {
+        // Seed dispatch by an older scheduler, without cleaning attempt 1.
+        const id = await coordinator.enqueue(
+          client,
+          run,
+          'reproducer',
+          'reproduce',
+          finding.id,
+          caseId,
+          2,
+          { findingId: finding.id, entryUrl: run.targetUrl },
+        );
+        db.prepare(
+          "UPDATE run_budgets SET reserved=json_set(reserved,'$.reproductions',COALESCE(reserved->>'reproductions',0)+1) WHERE run_id=?",
+        ).run(run.id);
+        db.prepare(
+          `INSERT INTO budget_reservations(id,project_id,run_id,task_id,request_id,kind,reserved,status)
+           VALUES(?,?,?,?,?,'reproduction','{"reproductions":1}','reserved')`,
+        ).run(randomUUID(), run.projectId, run.id, id, randomUUID());
+        return job(id);
+      });
+    },
+    caseAttempt: (id) =>
+      decode(
+        db
+          .prepare(
+            'SELECT status,finished_at FROM case_attempts WHERE task_id=?',
+          )
+          .get(id),
+      ),
+    invalidPlanWithReviewedChildren: () => {
+      const children = db
+        .prepare(
+          "SELECT id,status FROM jobs WHERE project_id=? AND run_id=? AND role IN ('executor','explorer','reproducer')",
+        )
+        .all(run.projectId, run.id);
+      assert.ok(children.length >= 2);
+      for (const child of children)
+        assert.ok(
+          ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(
+            child.status,
+          ),
+        );
+      writeSession({
+        ...state.session,
+        status: 'reviewing',
+        planningStopped: false,
+        invalidPlanStreak: 1,
+        reviewedTaskIds: children.map((child) => child.id),
+      });
+    },
+    queuedPlanRounds: () =>
+      db
+        .prepare(
+          "SELECT result->>'sessionRound' AS round FROM jobs WHERE project_id=? AND run_id=? AND role='coordinator' AND status='queued' ORDER BY round",
+        )
+        .all(run.projectId, run.id)
+        .map(({ round }) => round),
+    schedulingReceipts: (id) =>
+      db
+        .prepare(
+          `SELECT redacted_summary,created_at FROM audit_log WHERE project_id=? AND object_id=?
+         AND action='reproduction.scheduling' AND redacted_summary->>'taskId'=? ORDER BY audit_log.id`,
+        )
+        .all(run.projectId, run.id, id)
+        .map(decode),
+    runStatus: () =>
+      db.prepare('SELECT status FROM runs WHERE id=?').get(run.id).status,
+    terminationReason: () =>
+      db.prepare('SELECT termination_reason FROM runs WHERE id=?').get(run.id)
+        .termination_reason,
+    releasedAt: (id) =>
+      db.prepare('SELECT released_at FROM task_leases WHERE task_id=?').get(id)
+        .released_at,
+    interruptions: (id) =>
+      db
+        .prepare(
+          `SELECT count(*) AS n FROM run_events WHERE project_id=? AND run_id=? AND type='task.updated'
+       AND payload->>'id'=? AND payload->>'status'='interrupted'`,
+        )
+        .get(run.projectId, run.id, id).n,
+    tick: () => restart().tick(run.projectId),
+    elapse: (ms) => {
+      now += ms;
+    },
+  };
+}
+
+test('#10 v3 #1: cleanup of a historical blocked reproduction leaves an independent auth holder untouched', async (t) => {
+  const f = reproductionRetryFixture(t);
+  const { finding, first, stop } = await f.arm({ hold: false });
+  const interrupted = await stop('refused');
+  f.legacyCleanupSnapshot(first.id);
+  const attempt = f.caseAttempt(first.id);
+  const releasedAt = f.releasedAt(first.id);
+  assert.equal(attempt.status, 'interrupted');
+  assert.equal(f.interruptions(first.id), 1);
+  const blocked = {
+    finding: 'blocked',
+    attempts: [1],
+    finalizers: 0,
+    budget: [1, 0],
+  };
+  assert.deepEqual(f.snapshot(finding), blocked);
+  const sibling = await f.addWorker({ role: 'explorer', stage: 'explore' });
+  const auth = await f.allocateExclusiveAuth(sibling);
+  const held = auth();
+  const before = f.sqlTrace.length;
+  f.elapse(100);
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(
+    auth(),
+    held,
+    'no release of the unrelated live task’s exclusive credential',
+  );
+  assert.equal(f.job(sibling.taskId).status, 'running');
+  assert.deepEqual(f.snapshot(finding), blocked);
+  assert.deepEqual(f.job(first.id), interrupted);
+  assert.deepEqual(f.caseAttempt(first.id), attempt);
+  assert.equal(f.releasedAt(first.id), releasedAt);
+  assert.equal(f.interruptions(first.id), 1);
+  assert.deepEqual(f.schedulingReceipts(first.id), []);
+  assert.equal(
+    f.sqlTrace
+      .slice(before)
+      .some(
+        ({ sql, params }) =>
+          params.includes(first.id) &&
+          sql.startsWith('UPDATE auth_execution_sessions'),
+      ),
+    false,
+    'the three legacy facts suppress actual re-cleanup, not just its notification',
+  );
+});
+
+test('#10 v3 #1: cleaning an interrupted predecessor does not release attempt two’s credential', async (t) => {
+  const f = reproductionRetryFixture(t);
+  const { finding, first, stop } = await f.arm({ hold: false });
+  await stop();
+  // On the old scheduler the successor was dispatched in stopTask; otherwise
+  // model that old queued row in the same fixture without a new v2 receipt.
+  if (f.attempts(finding).length === 1)
+    await f.seedLegacySuccessor(finding, first.case_id);
+  f.legacyCleanupSnapshot(first.id);
+  const second = await f.claim();
+  assert.equal(second.task.role, 'reproducer');
+  assert.equal(second.task.attempt, 2);
+  const auth = await f.allocateExclusiveAuth({
+    ...second,
+    taskId: second.task.id,
+  });
+  const held = auth();
+  f.elapse(100);
+  await f.tick();
+  assert.deepEqual(auth(), held);
+  assert.equal(f.job(second.task.id).status, 'running');
+  assert.equal(f.interruptions(first.id), 1);
+  assert.deepEqual(f.snapshot(finding), {
+    finding: 'suspected',
+    attempts: [1, 2],
+    finalizers: 0,
+    budget: [1, 1],
+  });
+});
+
+test('#10 v3 control: an actual reproducer stop still ends its own exclusive sign-in', async (t) => {
+  const f = reproductionRetryFixture(t);
+  const { proof, stop } = await f.arm({ hold: false });
+  const auth = await f.allocateExclusiveAuth(proof);
+  f.elapse(100);
+  await stop('refused');
+  assert.deepEqual(
+    { ...auth() },
+    {
+      status: 'released',
+      phase: 'initializing',
+      released_at: new Date(f.now()).toISOString(),
+      release_reason: 'interrupted',
+      session_status: 'ended',
+      task_id: proof.taskId,
+    },
+  );
+});
+
+test('#10 v3 #2: a sibling worker_failure does not invalidate a ready reproduction retry', async (t) => {
+  const f = reproductionRetryFixture(t);
+  const { finding, first, stop } = await f.arm({ hold: false });
+  const explorer = await f.addWorker({ role: 'explorer', stage: 'explore' });
+  const terminal = await stop();
+  if (f.attempts(finding).length === 1) {
+    assert.deepEqual(
+      f
+        .schedulingReceipts(first.id)
+        .map(({ redacted_summary }) => redacted_summary),
+      [
+        {
+          taskId: first.id,
+          fence: String(terminal.fencing_token),
+          cleaned: true,
+          retry: {},
+        },
+      ],
+    );
+  }
+  await f.stopWorker(explorer);
+  assert.equal(f.terminationReason(), 'worker_failure');
+  assert.equal(f.runStatus(), 'running');
+  await f.tick();
+  const snapshot = f.snapshot(finding);
+  const lease = await f.claim();
+  assert.deepEqual(
+    { snapshot, claimed: [lease?.task.role, lease?.task.attempt] },
+    {
+      snapshot: {
+        finding: 'suspected',
+        attempts: [1, 2],
+        finalizers: 0,
+        budget: [1, 1],
+      },
+      claimed: ['reproducer', 2],
+    },
+  );
+  await f.tick();
+  assert.deepEqual(f.snapshot(finding), snapshot);
+  assert.deepEqual(f.job(first.id), terminal);
+  assert.equal(f.terminationReason(), 'worker_failure');
+});
+
+test('#10 v3 #2: reaper admission survives a worker_failure added by recovery in the same tick', async (t) => {
+  const f = reproductionRetryFixture(t);
+  const { finding, first } = await f.arm({ hold: false });
+  const sibling = await f.addActedExecutor();
+  // In the baseline tick the first reproduction's admission precedes the
+  // worker_failure transition. Pin the same row order in every A/B arm.
+  assert.ok(first.id < sibling.taskId);
+  f.elapse(45_000);
+  await f.tick();
+  assert.equal(f.terminationReason(), 'worker_failure');
+  assert.deepEqual(f.recoveriesOf(sibling.taskId), ['queued']);
+  assert.equal(f.job(sibling.taskId).status, 'interrupted');
+  assert.equal(f.job(first.id).status, 'interrupted');
+  assert.deepEqual(f.snapshot(finding), {
+    finding: 'suspected',
+    attempts: [1, 2],
+    finalizers: 0,
+    budget: [1, 1],
+  });
+});
+
+test('#10 v3 control: worker_failure still prevents first admission without a receipt', async (t) => {
+  const f = reproductionRetryFixture(t);
+  const { finding, first, stop } = await f.arm({ hold: false });
+  const explorer = await f.addWorker({ role: 'explorer', stage: 'explore' });
+  await f.stopWorker(explorer);
+  assert.equal(f.terminationReason(), 'worker_failure');
+  await stop();
+  assert.equal(
+    f
+      .schedulingReceipts(first.id)
+      .some(({ redacted_summary }) => !!redacted_summary.retry),
+    false,
+  );
+  assert.deepEqual(f.snapshot(finding), {
+    finding: 'blocked',
+    attempts: [1],
+    finalizers: 0,
+    budget: [1, 0],
+  });
+});
+
+test('#10: a late exact peer defers a transient retry, not an independent reproduction', async (t) => {
+  const f = reproductionRetryFixture(t);
+  const { finding, first, settle, stop } = await f.arm();
+  const independent = f.addFinding();
+  const terminal = await stop();
+  const releasedAt = f.releasedAt(first.id);
+  assert.equal(f.interruptions(first.id), 1);
+  const stopped = f.snapshot(finding);
+  f.elapse(WRITE_HOLD_WAIT_MS - 1);
+  await f.tick();
+  const receipts = f.schedulingReceipts(first.id);
+  const waiting = f.snapshot(finding);
+  const beforeSettlement = f.attempts(independent);
+  settle('succeeded');
+  await f.tick();
+  const resumed = f.snapshot(finding);
+  await f.tick();
+  f.elapse(WRITE_HOLD_WAIT_MS);
+  await f.tick();
+  assert.deepEqual(f.job(first.id), terminal);
+  assert.equal(f.releasedAt(first.id), releasedAt);
+  assert.deepEqual(
+    f
+      .schedulingReceipts(first.id)
+      .filter(({ redacted_summary }) => !redacted_summary.closed),
+    receipts,
+  );
+  assert.equal(f.interruptions(first.id), 1);
+  assert.deepEqual(
+    {
+      stopped,
+      waiting,
+      beforeSettlement,
+      resumed,
+      repeated: f.snapshot(finding),
+      independent: f.attempts(independent),
+    },
+    {
+      stopped: {
+        finding: 'suspected',
+        attempts: [1],
+        finalizers: 0,
+        budget: [1, 0],
+      },
+      waiting: {
+        finding: 'suspected',
+        attempts: [1],
+        finalizers: 0,
+        budget: [1, 1],
+      },
+      beforeSettlement: [1],
+      resumed: {
+        finding: 'suspected',
+        attempts: [1, 2],
+        finalizers: 0,
+        budget: [1, 2],
+      },
+      repeated: {
+        finding: 'suspected',
+        attempts: [1, 2],
+        finalizers: 0,
+        budget: [1, 2],
+      },
+      independent: [1],
+    },
+  );
+});
+
+for (const terminalHold of ['unknown', 'expired', 'cleared after expiry']) {
+  test(`#10: a deferred retry abandoned on ${terminalHold} never re-arms`, async (t) => {
+    const f = reproductionRetryFixture(t);
+    const { finding, first, settle, stop } = await f.arm();
+    const terminal = await stop();
+    f.elapse(WRITE_HOLD_WAIT_MS - 1);
+    await f.tick();
+    assert.deepEqual(
+      f.snapshot(finding),
+      {
+        finding: 'suspected',
+        attempts: [1],
+        finalizers: 0,
+        budget: [1, 0],
+      },
+      'even with no active sibling, do not enqueue a finalizer during the wait',
+    );
+    if (terminalHold === 'unknown') settle('unknown');
+    else f.elapse(terminalHold === 'expired' ? 1 : 2);
+    if (terminalHold === 'cleared after expiry') settle('succeeded');
+    await f.tick();
+    const abandoned = {
+      finding: 'blocked',
+      attempts: [1],
+      finalizers: 1,
+      budget: [1, 0],
+    };
+    assert.deepEqual(f.snapshot(finding), abandoned);
+    if (terminalHold === 'expired') settle('succeeded');
+    f.elapse(WRITE_HOLD_WAIT_MS);
+    await f.tick();
+    assert.deepEqual(f.snapshot(finding), abandoned);
+    assert.deepEqual(f.job(first.id), terminal);
+  });
+}
+
+test('#10: fallback finalization also waits for the deferred retry with no session', async (t) => {
+  const f = reproductionRetryFixture(t, { session: false });
+  const { finding, settle, stop } = await f.arm();
+  await stop();
+  f.elapse(4000);
+  await f.tick();
+  assert.deepEqual(f.snapshot(finding), {
+    finding: 'suspected',
+    attempts: [1],
+    finalizers: 0,
+    budget: [1, 0],
+  });
+  settle('succeeded');
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(f.snapshot(finding), {
+    finding: 'suspected',
+    attempts: [1, 2],
+    finalizers: 0,
+    budget: [1, 1],
+  });
+});
+
+test('#10: recovering an expired reproducer keeps the retry through an unrelated input pause', async (t) => {
+  const f = reproductionRetryFixture(t);
+  const { finding, first, settle } = await f.arm();
+  const resolve = f.clarification();
+  f.elapse(45_000);
+  await f.tick();
+  const terminal = f.job(first.id);
+  const releasedAt = f.releasedAt(first.id);
+  assert.equal(terminal.status, 'interrupted');
+  assert.equal(terminal.result.failure.code, 'LEASE_EXPIRED');
+  assert.equal(f.runStatus(), 'awaiting_input');
+  f.elapse(1000);
+  await f.tick();
+  assert.deepEqual(f.snapshot(finding), {
+    finding: 'suspected',
+    attempts: [1],
+    finalizers: 0,
+    budget: [1, 0],
+  });
+  settle('succeeded');
+  // Clear ledger alone cannot enqueue while this unrelated input is pending.
+  await f.tick();
+  assert.deepEqual(f.attempts(finding), [1]);
+  resolve();
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(f.snapshot(finding), {
+    finding: 'suspected',
+    attempts: [1, 2],
+    finalizers: 0,
+    budget: [1, 1],
+  });
+  assert.deepEqual(f.job(first.id), terminal);
+  assert.equal(f.releasedAt(first.id), releasedAt);
+  assert.equal(f.interruptions(first.id), 1);
+});
+
+test('#10: a refused model failure is ineligible even when the exact peer is pending', async (t) => {
+  const f = reproductionRetryFixture(t);
+  const { finding, first, settle, stop } = await f.arm();
+  const terminal = await stop('refused');
+  assert.deepEqual(f.snapshot(finding), {
+    finding: 'blocked',
+    attempts: [1],
+    finalizers: 0,
+    budget: [1, 0],
+  });
+  settle('succeeded');
+  await f.tick();
+  assert.deepEqual(f.snapshot(finding), {
+    finding: 'blocked',
+    attempts: [1],
+    finalizers: 1,
+    budget: [1, 0],
+  });
+  assert.deepEqual(f.job(first.id), terminal);
+});
+
+// The review probes keep the earlier A/B assertions independently from the
+// new guarantees about when a deferred retry can be admitted.
+for (const afterFinishMs of [14_999, 15_001]) {
+  test(`pi-b review: clear ledger at first reaper cleanup after ${afterFinishMs} ms`, async (t) => {
+    const f = reproductionRetryFixture(t);
+    const { finding, first } = await f.arm({ hold: false });
+    f.elapse(45_000);
+    assert.deepEqual(await f.reap(), { requeued: 0, interrupted: 1 });
+    const terminal = f.job(first.id);
+    assert.equal(terminal.status, 'interrupted');
+    assert.equal(terminal.result.failure.code, 'LEASE_EXPIRED');
+    assert.equal(terminal.finished_at.getTime(), f.now());
+    assert.equal(f.interruptions(first.id), 0);
+    f.elapse(afterFinishMs);
+    await f.tick();
+    assert.deepEqual(
+      f.snapshot(finding),
+      {
+        finding: 'suspected',
+        attempts: [1, 2],
+        finalizers: 0,
+        budget: [1, 1],
+      },
+      'first cleanup of an unheld transient source should keep its normal immediate retry',
+    );
+    await f.tick();
+    assert.equal(f.interruptions(first.id), 1);
+    assert.deepEqual(f.job(first.id), terminal);
+  });
+}
+
+test('pi-b review: sibling finish between reaper and per-run cleanup keeps exactly one interruption event', async (t) => {
+  const f = reproductionRetryFixture(t);
+  const { finding, first } = await f.arm({ hold: false });
+  f.elapse(45_000);
+  assert.deepEqual(await f.reap(), { requeued: 0, interrupted: 1 });
+  assert.equal(f.interruptions(first.id), 0);
+  const explorer = await f.addWorker({ role: 'explorer', stage: 'explore' });
+  const liveSibling = await f.addWorker({ role: 'explorer', stage: 'explore' });
+  await f.finishExplorer(explorer);
+  const afterFinish = f.attempts(finding);
+  assert.equal(f.job(liveSibling.taskId).status, 'running');
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(
+    {
+      afterFinish,
+      afterTick: f.attempts(finding),
+      interrupts: f.interruptions(first.id),
+    },
+    { afterFinish: [1], afterTick: [1, 2], interrupts: 1 },
+  );
+});
+
+test('#10 extra: a skipped Finding lock defers first cleanup, not just its notification', async (t) => {
+  const f = reproductionRetryFixture(t);
+  const { finding, first } = await f.arm({ hold: false });
+  f.elapse(45_000);
+  assert.deepEqual(await f.reap(), { requeued: 0, interrupted: 1 });
+  const terminal = f.job(first.id);
+  const release = f.skipLockedFinding(finding.id);
+  await f.tick();
+  assert.deepEqual(f.snapshot(finding), {
+    finding: 'suspected',
+    attempts: [1],
+    finalizers: 0,
+    budget: [1, 0],
+  });
+  assert.deepEqual(f.schedulingReceipts(first.id), []);
+  assert.equal(f.interruptions(first.id), 0);
+  release();
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(f.snapshot(finding), {
+    finding: 'suspected',
+    attempts: [1, 2],
+    finalizers: 0,
+    budget: [1, 1],
+  });
+  assert.equal(
+    f
+      .schedulingReceipts(first.id)
+      .filter(({ redacted_summary }) => redacted_summary.cleaned).length,
+    1,
+  );
+  assert.equal(f.interruptions(first.id), 1);
+  assert.deepEqual(f.job(first.id), terminal);
+});
+
+test('#10 extra: a legacy successor does not stand in for source cleanup', async (t) => {
+  const f = reproductionRetryFixture(t);
+  const { finding, first } = await f.arm({ hold: false });
+  f.elapse(45_000);
+  assert.deepEqual(await f.reap(), { requeued: 0, interrupted: 1 });
+  const terminal = f.job(first.id);
+  const releasedAt = f.releasedAt(first.id);
+  const successor = await f.seedLegacySuccessor(finding, first.case_id);
+  const expected = {
+    finding: 'suspected',
+    attempts: [1, 2],
+    finalizers: 0,
+    budget: [1, 1],
+  };
+  assert.equal(successor.status, 'queued');
+  assert.deepEqual(f.snapshot(finding), expected);
+  assert.equal(f.interruptions(first.id), 0);
+  assert.deepEqual(f.schedulingReceipts(first.id), []);
+
+  f.elapse(1000);
+  await f.tick();
+  const receipts = f.schedulingReceipts(first.id);
+  assert.deepEqual(
+    receipts.map(({ redacted_summary }) => redacted_summary),
+    [
+      {
+        taskId: first.id,
+        fence: String(terminal.fencing_token),
+        cleaned: true,
+      },
+    ],
+  );
+  assert.equal(f.interruptions(first.id), 1);
+  for (let i = 0; i < 2; i++) {
+    f.elapse(1000);
+    await f.tick();
+    assert.deepEqual(f.schedulingReceipts(first.id), receipts);
+    assert.equal(f.interruptions(first.id), 1);
+    assert.deepEqual(f.snapshot(finding), expected);
+    assert.deepEqual(f.job(successor.id), successor);
+    assert.deepEqual(f.job(first.id), terminal);
+    assert.equal(f.releasedAt(first.id), releasedAt);
+  }
+});
+
+test('pi-b review: a generic completion event does not stand in for reproduction cleanup', async (t) => {
+  const f = reproductionRetryFixture(t);
+  const { finding, first, proof, intentOutcome } = await f.arm();
+  // The compatibility API may return interrupted with no Coordinator failure
+  // diagnosis. Its event is real but that path does not settle reproduction.
+  const completed = await f.completeInterrupted(proof, first.result);
+  assert.equal(completed.status, 'interrupted');
+  assert.equal(f.interruptions(first.id), 1);
+  assert.equal(f.caseAttempt(first.id).status, 'running');
+  assert.deepEqual(f.snapshot(finding).budget, [0, 1]);
+  const terminal = f.job(first.id);
+  await f.tick();
+  const afterCleanup = f.caseAttempt(first.id);
+  const releasedAt = f.releasedAt(first.id);
+  const receipts = f.schedulingReceipts(first.id);
+  const events = f.interruptions(first.id);
+  f.elapse(1000);
+  await f.tick();
+  assert.equal(intentOutcome(), 'pending');
+  assert.deepEqual(
+    { status: f.caseAttempt(first.id).status, ...f.snapshot(finding) },
+    {
+      status: 'interrupted',
+      finding: 'blocked',
+      attempts: [1],
+      finalizers: 1,
+      budget: [1, 0],
+    },
+  );
+  assert.deepEqual(f.caseAttempt(first.id), afterCleanup);
+  assert.equal(f.releasedAt(first.id), releasedAt);
+  assert.deepEqual(f.schedulingReceipts(first.id), receipts);
+  assert.equal(f.interruptions(first.id), events);
+  assert.deepEqual(f.job(first.id), terminal);
+});
+
+test('pi-b review: last independent finish cannot bypass pending clarification', async (t) => {
+  const f = reproductionRetryFixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: f.now() });
+  const { finding, settle, stop } = await f.arm();
+  const explorer = await f.addWorker({ role: 'explorer', stage: 'explore' });
+  const manager = await f.addWorker({
+    role: 'coordinator',
+    stage: 'plan',
+    result: { sessionRound: 2 },
+  });
+  const input = await f.waitForInput(manager);
+  assert.equal(input.status, 'pending');
+  assert.equal(f.job(manager.taskId).status, 'waiting');
+  assert.equal(f.runStatus(), 'running', 'live siblings keep the run running');
+  await stop();
+  settle('succeeded');
+  await f.finishExplorer(explorer);
+  const afterFinish = f.attempts(finding);
+  await f.tick();
+  const actual = { runStatus: f.runStatus(), attempts: f.attempts(finding) };
+  // Real Coordinator.claim (including claimTask and slot bookkeeping), not
+  // just a report projection. Do not resolve input or execute any claim.
+  const claimed = await f.claim();
+  assert.equal(f.inputStatus(input.id), 'pending');
+  assert.deepEqual(
+    { afterFinish, actual, claimed: claimed?.task ?? null },
+    {
+      afterFinish: [1],
+      actual: { runStatus: 'awaiting_input', attempts: [1] },
+      claimed: null,
+    },
+  );
+});
+
+test('pi-b review: unrelated finish does not lock another abandoned Finding', async (t) => {
+  const f = reproductionRetryFixture(t);
+  const { finding, settle, stop } = await f.arm();
+  const explorer = await f.addWorker({ role: 'explorer', stage: 'explore' });
+  await stop();
+  settle('unknown');
+  const from = f.sqlTrace.length;
+  await f.finishExplorer(explorer);
+  const finishQueries = f.sqlTrace.slice(from);
+  // Inspect the PostgreSQL statements before translation strips row locks.
+  const runLock = finishQueries.findIndex(({ sql }) =>
+    /\bFROM runs\b[\s\S]*\bFOR UPDATE\b/.test(sql),
+  );
+  const findLock = finishQueries.findIndex(
+    ({ sql, params }) =>
+      params.includes(finding.id) &&
+      /\bFROM findings\b[\s\S]*\bFOR UPDATE\b/.test(sql),
+  );
+  assert.notEqual(runLock, -1);
+  assert.equal(findLock, -1);
+  await f.tick();
+  assert.equal(f.snapshot(finding).finding, 'blocked');
+});
+
+test('pi-b review: a deferred reproducer cannot delay the independent invalid-plan retry', async (t) => {
+  const f = reproductionRetryFixture(t);
+  const { stop } = await f.arm();
+  await stop();
+  // No unreviewed result (or new message) can independently cause a replan.
+  f.invalidPlanWithReviewedChildren();
+  assert.deepEqual(f.queuedPlanRounds(), []);
+  await f.tick();
+  const initial = f.queuedPlanRounds();
+  f.elapse(15_001);
+  await f.tick();
+  assert.deepEqual(
+    { initial, afterDeadline: f.queuedPlanRounds() },
+    { initial: [2], afterDeadline: [2] },
+  );
+});
+
+async function readyRetryAndIndependentFinding(t) {
+  const f = reproductionRetryFixture(t, { session: false });
+  const { finding: retry, settle, stop } = await f.arm();
+  await stop();
+  const independent = f.addFinding();
+  settle('succeeded');
+  await f.tick();
+  return { retry: f.attempts(retry), independent: f.attempts(independent) };
+}
+
+test('pi-b review: ready retry without a session does not suppress an independent first attempt in the idle tick', async (t) => {
+  const { independent } = await readyRetryAndIndependentFinding(t);
+  assert.deepEqual(independent, [1]);
+});
+
+test('#10 extra: the same idle tick also dispatches the cleared retry without a session', async (t) => {
+  const { retry } = await readyRetryAndIndependentFinding(t);
+  assert.deepEqual(retry, [1, 2]);
+});
+
+test('pi-b review: zero reproduction capacity with a preceding clear Finding does not wait on a later initial hold', async (t) => {
+  const f = reproductionRetryFixture(t, { maxReproductions: 0 });
+  // Keep the pre-redo SessionReport wait's wall clock aligned with the DB
+  // clock, so the historical regression is first-tick 0, after deadline 1.
+  t.mock.timers.enable({ apis: ['Date'], now: f.now() });
+  const clear = f.addFinding({ id: '00000000-0000-4000-8000-000000000001' });
+  const held = f.addFinding({ id: '00000000-0000-4000-8000-000000000002' });
+  const { intentOutcome } = f.holdFinding(held);
+  await f.tick();
+  const initial = f.snapshot(held);
+  f.elapse(15_001);
+  t.mock.timers.tick(15_001);
+  await f.tick();
+  const afterDeadline = f.snapshot(held);
+  assert.equal(intentOutcome(), 'pending');
+  assert.deepEqual(f.attempts(clear), []);
+  const unfunded = {
+    finding: 'suspected',
+    attempts: [],
+    finalizers: 1,
+    budget: [0, 0],
+  };
+  assert.deepEqual(
+    { initial, afterDeadline },
+    { initial: unfunded, afterDeadline: unfunded },
+  );
+});
+
+test('#10 extra: the first pending observation starts a fresh window after delayed reaper cleanup', async (t) => {
+  const f = reproductionRetryFixture(t);
+  const { finding, first, settle, intentOutcome } = await f.arm();
+  f.elapse(45_000);
+  assert.deepEqual(await f.reap(), { requeued: 0, interrupted: 1 });
+  const terminal = f.job(first.id);
+  const releasedAt = f.releasedAt(first.id);
+  assert.equal(f.interruptions(first.id), 0);
+  assert.deepEqual(f.schedulingReceipts(first.id), []);
+  f.elapse(15_001);
+  const firstObservation = f.now();
+  await f.tick();
+  const waiting = {
+    finding: 'suspected',
+    attempts: [1],
+    finalizers: 0,
+    budget: [1, 0],
+  };
+  assert.deepEqual(f.snapshot(finding), waiting);
+  assert.equal(intentOutcome(), 'pending');
+  const receipts = f.schedulingReceipts(first.id);
+  assert.equal(
+    receipts.filter(({ redacted_summary: r }) => r.cleaned).length,
+    1,
+  );
+  assert.deepEqual(
+    receipts.flatMap(({ redacted_summary: r, created_at }) =>
+      r.retry?.deadlineMs === undefined
+        ? []
+        : [{ deadlineMs: r.retry.deadlineMs, created_at, fence: r.fence }],
+    ),
+    [
+      {
+        deadlineMs: firstObservation + 15_000,
+        created_at: new Date(firstObservation).toISOString(),
+        fence: String(terminal.fencing_token),
+      },
+    ],
+  );
+  f.elapse(14_999);
+  await f.tick();
+  assert.deepEqual(f.snapshot(finding), waiting);
+  assert.deepEqual(f.schedulingReceipts(first.id), receipts);
+  settle('succeeded');
+  await f.tick();
+  f.elapse(2);
+  await f.tick();
+  assert.deepEqual(f.snapshot(finding), {
+    ...waiting,
+    attempts: [1, 2],
+    budget: [1, 1],
+  });
+  assert.deepEqual(f.job(first.id), terminal);
+  assert.equal(f.releasedAt(first.id), releasedAt);
+  assert.equal(f.interruptions(first.id), 1);
 });

@@ -334,6 +334,12 @@ test(
           await f.fail(f.first);
           await f.fail(f.first); // Same submitted payload remains idempotent after diagnostic normalization.
           assert.equal((await f.finding()).status, 'suspected');
+          assert.equal(
+            (await f.attempts()).length,
+            1,
+            'finish does not dispatch',
+          );
+          await coordinator.tick(f.project.id);
           assert.equal((await f.attempts()).length, 2);
           const second = await f.runtime.claim();
           assert.equal(second.task.role, 'reproducer');
@@ -386,6 +392,7 @@ test(
         async () => {
           const f = await candidate();
           await f.fail(f.first);
+          await coordinator.tick(f.project.id);
           const second = await f.runtime.claim();
           await f.runtime.work(proof(second));
           await f.fail(second, 'WORKER_FAILURE', 'provider_error');
@@ -433,6 +440,7 @@ test(
         async () => {
           const f = await candidate();
           await f.fail(f.first);
+          await coordinator.tick(f.project.id);
           const second = await f.runtime.claim();
           await f.runtime.work(proof(second));
           await f.runtime.finish(
@@ -577,6 +585,8 @@ test(
             const f = await candidate();
             await f.runtime.stop(proof(f.first), reason, { code, outcome });
             assert.equal((await f.finding()).status, 'suspected');
+            assert.equal((await f.attempts()).length, 1);
+            await coordinator.tick(f.project.id);
             const attempts = await f.attempts();
             assert.equal(attempts.length, 2);
             assert.equal(attempts[0].result.failure.code, code);
@@ -591,6 +601,7 @@ test(
           const f = await candidate();
           await coordinator.stopTask(f.scope, proof(f.first), 'worker_failure');
           assert.equal((await f.finding()).status, 'suspected');
+          await coordinator.tick(f.project.id);
           assert.equal((await f.attempts()).length, 2);
           assert.equal((await f.row()).terminationReason, null);
           const g = await candidate();
