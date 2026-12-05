@@ -402,22 +402,22 @@ function formatReport(report, runId, webUrl, maxChars) {
 
   const gapLines = coverageGaps.map((g) => `- ${compactText(g, 240)}`);
   const assumptionLines = assumptions.map((a) => `- ${compactText(a, 200)}`);
-  const warningLines = warnings.map((w) => `- ${compactText(w, 240)}`);
+  const warningLines = warnings.map((w) => `- ${compactText(w, 160)}`);
 
   const sections = [
     headerLines.join('\n'),
+    renderFindingsSection(Math.floor(limit * 0.38)),
     // Model failures and budget stops explain blocked or missing cases.
     ...(warningLines.length
       ? [
           renderSection(
             `警告 (${warnings.length})`,
             warningLines,
-            240,
+            160,
             Math.floor(limit * 0.08),
           ),
         ]
       : []),
-    renderFindingsSection(Math.floor(limit * 0.38)),
     renderSection(
       `用例结论 (${cases.length})`,
       caseLines,

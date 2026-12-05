@@ -971,6 +971,48 @@ test('report keeps entry, recovery, and final dialogs before recent ordinary act
   assert.equal(ordinary.at(-1).target, '普通动作 44');
 });
 
+test('a dialog-heavy trail is bounded and still produces a report with an omission count', async () => {
+  const trail = Array.from({ length: 50 }, (_, entryIndex) => ({
+    action: 'click',
+    ...(entryIndex === 0 ? { phase: 'initial_observation' } : {}),
+    executed: true,
+    seq: entryIndex + 1,
+    dialogs: Array.from({ length: 10 }, (_, dialogIndex) => ({
+      ...actionAlert,
+      message: `批次${entryIndex}-弹窗${dialogIndex}-${'页面提示'.repeat(45)}`,
+      reason: `页面答复说明 ${'结果'.repeat(25)}`,
+    })),
+  }));
+  let packed;
+  const worker = reportWorker((request) => {
+    packed = JSON.parse(request.messages[1].content[0].text);
+    return { requestResult: 'ok', data: sampleReport };
+  });
+
+  const report = await worker.agentReport(
+    {},
+    'executor',
+    { definition, finding: findingWithSteps(definition.outline) },
+    snapshot([account]),
+    trail,
+    new AbortController().signal,
+  );
+
+  assert.equal(report.status, 'blocked');
+  assert.equal(packed.dialogTrailOmitted, 480);
+  assert.equal(
+    packed.actions.reduce(
+      (sum, action) =>
+        sum + (action.dialogs ? action.dialogs.split('；').length : 0),
+      0,
+    ),
+    20,
+    'retain the earliest few and newest events within the hard cap',
+  );
+  assert.equal(packed.actions[0].seq, 1);
+  assert.equal(packed.actions.at(-1).seq, 50);
+});
+
 test('download events flow into action observation and the report trail with status and safe source', async () => {
   const download = parseContract('DownloadNote', {
     suggestedFilename: '季度报表.csv',

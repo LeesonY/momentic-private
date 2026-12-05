@@ -104,15 +104,17 @@ export function registerInternalRoutes(router: Router): void {
     await requireServiceIdentity(ctx);
     const claimInput = parseContract('WorkerClaim', ctx.body);
 
-    // Project ID can be explicitly provided or queried from queued jobs
-    let projectId =
+    // Project ID can be explicitly provided or queried from queued jobs.
+    // The unscoped scan is only a bounded candidate list: claimTask rechecks
+    // slot, credential and run gates, so try the next project when this
+    // project's candidate set is full or changed while it was being selected.
+    const requestedProjectId =
       (ctx.headers['x-project-id'] as string) || ctx.query['projectId'];
+    let projectIds = requestedProjectId ? [requestedProjectId] : [];
 
-    if (!projectId) {
-      projectId = await ctx.api.db.actor(ctx.api.adminActor, async (client) => {
-        // The same run gates as claimTask, so an earlier project whose only
-        // queued work claimTask would refuse cannot hide later claimable work.
-        const row = (
+    if (!requestedProjectId) {
+      projectIds = await ctx.api.db.actor(ctx.api.adminActor, async (client) =>
+        (
           await client.query<{ project_id: string }>(
             `SELECT DISTINCT j.project_id
              FROM jobs j
@@ -121,31 +123,24 @@ export function registerInternalRoutes(router: Router): void {
              WHERE j.status = 'queued' AND j.available_at <= clock_timestamp() AND r.status IN ('queued', 'running')
                AND ${claimGateSql(true)}
              ORDER BY j.project_id
-             LIMIT 1`,
+             LIMIT 10`,
           )
-        ).rows[0];
-        return row?.project_id;
-      });
+        ).rows.map(({ project_id }) => project_id),
+      );
     }
 
-    if (!projectId) {
-      ctx.res.statusCode = 204;
-      return null;
+    for (const projectId of projectIds) {
+      const lease = await ctx.api.coordinator.claim(
+        { workerId: claimInput.workerId, projectId },
+        45,
+      );
+      if (!lease) continue;
+      ctx.res.statusCode = 200;
+      return parseContract('Lease', lease);
     }
 
-    const scope: WorkerScope = {
-      workerId: claimInput.workerId,
-      projectId,
-    };
-
-    const lease = await ctx.api.coordinator.claim(scope, 45);
-    if (!lease) {
-      ctx.res.statusCode = 204;
-      return null;
-    }
-
-    ctx.res.statusCode = 200;
-    return parseContract('Lease', lease);
+    ctx.res.statusCode = 204;
+    return null;
   });
 
   // POST /internal/v1/tasks/{taskId}/heartbeat
@@ -397,7 +392,11 @@ export function registerInternalRoutes(router: Router): void {
     if (scope.workerId !== workerId) throw new StorageError('LEASE_EXPIRED');
     // Legacy material resolution is run-frozen, never the private self-sign-in
     // path. Self tasks use authMaterial with their allocated session instead.
-    const frozen = await ctx.api.coordinator.authProfile(scope, proof, 'frozen');
+    const frozen = await ctx.api.coordinator.authProfile(
+      scope,
+      proof,
+      'frozen',
+    );
     if (
       !frozen ||
       frozen.id !== input.authProfileId ||

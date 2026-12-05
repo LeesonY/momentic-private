@@ -61,3 +61,58 @@ test('budget_limit still rejects an ordinary executor finish', async () => {
     { code: 'BUDGET_EXCEEDED' },
   );
 });
+
+test('budget_limit rejects new model reservations and requests heartbeat cancellation without extending the lease', async () => {
+  const reserved = fixtureFor('executor', 'execute');
+  await assert.rejects(
+    reserved.fixture.coordinator.reserve(
+      reserved.fixture.client,
+      reserved.scope,
+      reserved.proof,
+      'model',
+      { modelCalls: 1 },
+    ),
+    { code: 'BUDGET_EXCEEDED' },
+  );
+
+  const { fixture, job, scope, proof } = fixtureFor('executor', 'recover');
+
+  const rows = (value = []) => ({ rows: value, rowCount: value.length });
+  const query = fixture.client.query.bind(fixture.client);
+  let leaseExtended = false;
+  fixture.client.query = async (sql, params = []) => {
+    if (sql.includes('AS lease_active FROM jobs j JOIN runs r'))
+      return rows([
+        {
+          ...job,
+          lease_until: new Date(Date.now() + 30_000),
+          lease_active: true,
+        },
+      ]);
+    if (
+      sql.includes('SELECT context_version,status,termination_reason FROM runs')
+    )
+      return rows([
+        {
+          context_version: fixture.run.contextVersion,
+          status: 'running',
+          termination_reason: 'budget_limit',
+        },
+      ]);
+    if (sql.startsWith('UPDATE jobs SET lease_until=')) {
+      leaseExtended = true;
+      return rows([{ lease_until: new Date(Date.now() + 45_000) }]);
+    }
+    return query(sql, params);
+  };
+  fixture.coordinator.leases.db = {
+    actor: (_actor, work) => work(fixture.client),
+  };
+  const heartbeat = await fixture.coordinator.leases.heartbeat(
+    scope,
+    proof,
+    45,
+  );
+  assert.equal(heartbeat.cancelRequested, true);
+  assert.equal(leaseExtended, false);
+});

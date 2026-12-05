@@ -58,7 +58,7 @@ test('a duplicate address reports that its observation is present in the project
   );
 });
 
-test('a successful address clipped after the fourth observation is reported as not attached this round', async () => {
+test('a fifth observation retained in sources is recognized even when observations only carries four', async () => {
   const fixture = sessionFixture();
   const urls = Array.from(
     { length: 5 },
@@ -99,10 +99,10 @@ test('a successful address clipped after the fourth observation is reported as n
     proposal({ exploreTargets: [urls[4]] }),
   );
   assert.ok(
-    fixture.state.session.coverageGaps.some(
-      (gap) =>
-        gap.includes(urls[4]) && gap.includes('本轮规划上下文投影未附观察'),
+    !fixture.state.session.coverageGaps.some(
+      (gap) => gap.includes(urls[4]) && gap.includes('规划上下文投影未附观察'),
     ),
+    'the fifth snapshot is still attached in sources[].text',
   );
   assert.ok(
     !fixture.state.enqueued.some(
@@ -141,19 +141,34 @@ function mockPageSnapshots(fixture, snapshots) {
   fixture.client.query = async (sql, params = []) => {
     if (sql.includes('FROM page_snapshots') && sql.includes('task_id=ANY')) {
       const taskIds = params[2];
-      // The query reads only the URL and the redaction flag.
+      // The query reads only the URL/redaction fields and excludes private
+      // authentication observations.
       return {
         rows: snapshots
-          .filter(({ task_id }) => taskIds.includes(task_id))
-          .map(({ task_id, document }) => ({
+          .filter(
+            ({ task_id, auth_session_id }) =>
+              taskIds.includes(task_id) &&
+              (!sql.includes('auth_session_id IS NULL') ||
+                auth_session_id == null),
+          )
+          .map(({ task_id, document, auth_session_id }) => ({
             task_id,
             display_url: document?.displayUrl ?? null,
             redacted: document?.redacted ?? null,
+            sign_in: auth_session_id != null,
           })),
       };
     }
     if (sql.includes('SELECT document FROM page_snapshots'))
-      return { rows: snapshots.map(({ document }) => ({ document })) };
+      return {
+        rows: snapshots
+          .filter(
+            ({ auth_session_id }) =>
+              !sql.includes('auth_session_id IS NULL') ||
+              auth_session_id == null,
+          )
+          .map(({ document }) => ({ document })),
+      };
     return query(sql, params);
   };
 }
@@ -191,7 +206,10 @@ test('a target that redirected counts as explored once its task saved a valid sn
     },
   ]);
   const context = await fixture.agent.context(fixture.client, fixture.run);
-  assert.deepEqual([...context.session.exploredUrls].sort(), [landed, entry].sort());
+  assert.deepEqual(
+    [...context.session.exploredUrls].sort(),
+    [landed, entry].sort(),
+  );
   const reviewed = reviewSessionProposal(
     decision({ exploreTargets: [entry] }),
     {
@@ -203,7 +221,93 @@ test('a target that redirected counts as explored once its task saved a valid sn
       existingCases: [],
     },
   );
-  assert.deepEqual(reviewed.exploreTargets, [], 'no second dispatch of the same target');
+  assert.deepEqual(
+    reviewed.exploreTargets,
+    [],
+    'no second dispatch of the same target',
+  );
+});
+
+const fullSnapshot = (displayUrl) => ({
+  snapshotId: randomUUID(),
+  pageId: randomUUID(),
+  frameIds: ['main'],
+  displayUrl,
+  title: '页面',
+  responseStatus: 200,
+  capturedAt: new Date().toISOString(),
+  stateVersion: 1,
+  viewport: { width: 1280, height: 720 },
+  nodes: [],
+  screenshotRef: null,
+  networkSummary: [],
+  consoleSummary: [],
+  truncated: false,
+  redacted: true,
+});
+
+test('a sign-in that never left the login page does not mark the explore target as seen', async () => {
+  const fixture = sessionFixture();
+  const entry = 'https://fixture.test/reports';
+  const login = 'https://fixture.test/login';
+  fixture.state.session.exploredUrls = [entry];
+  const blocked = fixture.addJob(null, {
+    role: 'explorer',
+    stage: 'explore',
+    status: 'succeeded',
+    result: {
+      entryUrl: entry,
+      warnings: ['登录失败，未到达目标页面'],
+    },
+  });
+  mockPageSnapshots(fixture, [
+    {
+      task_id: blocked.id,
+      auth_session_id: randomUUID(),
+      document: fullSnapshot(login),
+    },
+  ]);
+  const context = await fixture.agent.context(fixture.client, fixture.run);
+  assert.deepEqual(context.session.exploredUrls, [login], 'the login page was seen; the target was not');
+
+  fixture.manager.status = 'succeeded';
+  await fixture.agent.advance(fixture.client, fixture.run, [
+    blocked,
+    fixture.manager,
+  ]);
+  assert.ok(
+    fixture.state.session.coverageGaps.some(
+      (gap) => gap.includes(entry) && gap.includes('未取得有效观察'),
+    ),
+  );
+});
+
+test('the landing page after signing in is an observation of the explore target', async () => {
+  const fixture = sessionFixture();
+  const entry = 'https://fixture.test/login';
+  const landing = 'https://fixture.test/dashboard';
+  const job = fixture.addJob(null, {
+    role: 'explorer',
+    stage: 'explore',
+    status: 'succeeded',
+    result: { entryUrl: entry },
+  });
+  const signIn = randomUUID();
+  mockPageSnapshots(fixture, [
+    { task_id: job.id, auth_session_id: signIn, document: fullSnapshot(entry) },
+    { task_id: job.id, auth_session_id: signIn, document: fullSnapshot(landing) },
+  ]);
+  const context = await fixture.agent.context(fixture.client, fixture.run);
+  assert.deepEqual([...context.session.exploredUrls].sort(), [landing, entry].sort());
+  assert.ok(
+    context.observations.some((o) => o.displayUrl === landing),
+    'the planner still sees the landing page',
+  );
+  fixture.manager.status = 'succeeded';
+  await fixture.agent.advance(fixture.client, fixture.run, [job, fixture.manager]);
+  assert.ok(
+    !fixture.state.session.coverageGaps.some((gap) => gap.includes('未取得有效观察')),
+  );
 });
 
 test('an in-flight explore target reserves capacity without entering the explored lists', async () => {

@@ -43,14 +43,19 @@ export function retestModelProfileId(
   body: unknown,
   original: string | undefined,
 ): string | undefined {
-  const named =
-    body && typeof body === 'object'
-      ? (body as Record<string, unknown>)['modelProfileId']
-      : undefined;
-  if (named === undefined || named === null) return original;
+  if (body === undefined) return original;
+  if (!body || typeof body !== 'object' || Array.isArray(body))
+    throw new StorageError(
+      'VALIDATION_ERROR',
+      '复测请求体必须是包含 modelProfileId 的对象',
+    );
+  const named = (body as Record<string, unknown>)['modelProfileId'];
+  if (named === undefined) return original;
   if (
     typeof named !== 'string' ||
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(named)
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      named,
+    )
   )
     throw new StorageError('VALIDATION_ERROR', 'modelProfileId 必须是 UUID');
   return named;

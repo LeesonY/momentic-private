@@ -909,6 +909,32 @@ test('get_report formats cases, findings, Zentao ID, origin, coverageGaps, assum
   assert.ok(text.includes('## 警告 (1)'));
   assert.ok(text.includes('模型服务连续失败（MODEL_NOT_CONFIGURED）'));
 
+  currentReport = { ...baseReport, warnings: ['W'.repeat(1000)] };
+  const shortRes = await server.handle({
+    jsonrpc: '2.0',
+    id: 32,
+    method: 'tools/call',
+    params: {
+      name: 'get_report',
+      arguments: { runId: RUN_ID, maxChars: 500 },
+    },
+  });
+  const shortText = shortRes.result.content[0].text;
+  assert.ok(shortText.length <= 500);
+  assert.ok(
+    shortText.includes('## 问题列表'),
+    'short reports keep the findings section heading before optional warnings',
+  );
+
+  const warningRes = await server.handle({
+    jsonrpc: '2.0',
+    id: 33,
+    method: 'tools/call',
+    params: { name: 'get_report', arguments: { runId: RUN_ID } },
+  });
+  const warningText = warningRes.result.content[0].text;
+  assert.equal(warningText.match(/W+/)?.[0]?.length, 157);
+
   // Huge report must still be strictly <= 8000 chars
   currentReport = {
     ...baseReport,

@@ -117,57 +117,68 @@ async function observedExplorationUrls(
       byTask: new Map(),
     };
   const byId = new Map(explorers.map((job) => [job.id, job]));
-  const rows = (
-    // Every tick advances the session: read the two fields, not the snapshot.
-    await client.query<{
-      task_id: string;
-      display_url: string | null;
-      redacted: boolean | null;
-    }>(
-      `SELECT task_id,document->>'displayUrl' AS display_url,
-              (document->>'redacted')::boolean AS redacted
+  const rows =
+    // Every tick advances the session: read three fields, not the snapshot.
+    (
+      await client.query<{
+        task_id: string;
+        display_url: string | null;
+        redacted: boolean | null;
+        sign_in: boolean;
+      }>(
+        `SELECT task_id,document->>'displayUrl' AS display_url,
+              (document->>'redacted')::boolean AS redacted,
+              auth_session_id IS NOT NULL AS sign_in
        FROM page_snapshots
        WHERE project_id=$1 AND run_id=$2 AND task_id=ANY($3::uuid[])
        ORDER BY task_id,document->>'capturedAt',id`,
-      [run.projectId, run.id, explorers.map((job) => job.id)],
-    )
-  ).rows;
+        [run.projectId, run.id, explorers.map((job) => job.id)],
+      )
+    ).rows;
   const signedIn = new Set<string>();
   const signedOut = new Set<string>();
-  const byTask = new Map<string, Set<string>>();
-  for (const { task_id: taskId, display_url: shown, redacted } of rows) {
+  const seen = new Map<string, Set<string>>();
+  const pastSignIn = new Set<string>();
+  for (const { task_id: taskId, display_url: shown, redacted, sign_in } of rows) {
     if (!byId.has(taskId) || redacted !== true || typeof shown !== 'string')
       continue;
     try {
       const url = displayUrl(shown);
       const job = byId.get(taskId)!;
+      // Every page a snapshot shows was seen, sign-in pages included (the
+      // last sign-in snapshot is often the landing page after signing in).
       (job.result?.['signedOut'] === true ? signedOut : signedIn).add(url);
-      const urls = byTask.get(taskId) ?? new Set<string>();
+      const urls = seen.get(taskId) ?? new Set<string>();
       urls.add(url);
-      byTask.set(taskId, urls);
+      seen.set(taskId, urls);
+      if (!sign_in) pastSignIn.add(taskId);
     } catch {
       // A malformed snapshot URL cannot prove that a page was observed.
     }
   }
-  // A target that redirected (to a login page, a trailing slash, a default
-  // tab) was still explored once its task saved a valid snapshot; without its
-  // entry URL the planner would dispatch the same target again and again.
-  for (const taskId of byTask.keys()) {
+  // The task's own target counts as explored only when the task got past
+  // signing in or a snapshot shows that very address. A target that
+  // redirected elsewhere is then not dispatched again, and a sign-in that
+  // never left the login page does not mark the target as seen.
+  const byTask = new Map<string, string[]>();
+  for (const [taskId, urls] of seen) {
     const job = byId.get(taskId)!;
     const entry = job.result?.['entryUrl'];
-    if (typeof entry !== 'string') continue;
+    let target: string | null = null;
     try {
-      (job.result?.['signedOut'] === true ? signedOut : signedIn).add(
-        displayUrl(entry),
-      );
+      target = typeof entry === 'string' ? displayUrl(entry) : null;
     } catch {
-      // An unreadable entry URL adds nothing.
+      target = null;
     }
+    if (!pastSignIn.has(taskId) && !(target && urls.has(target))) continue;
+    if (target)
+      (job.result?.['signedOut'] === true ? signedOut : signedIn).add(target);
+    byTask.set(taskId, [...urls]);
   }
   return {
     exploredUrls: [...signedIn],
     signedOutExploredUrls: [...signedOut],
-    byTask: new Map([...byTask].map(([taskId, urls]) => [taskId, [...urls]])),
+    byTask,
   };
 }
 
@@ -220,13 +231,40 @@ function reconcileExploredUrls(
 }
 
 function observationUrlsInPlanContext(context: SessionContext): string[] {
-  const observations = sessionModelContext(context, 'plan')['observations'];
-  if (!Array.isArray(observations)) return [];
-  return observations.flatMap((observation) => {
-    if (!observation || typeof observation !== 'object') return [];
-    const url = (observation as Record<string, unknown>)['displayUrl'];
-    return typeof url === 'string' ? [url] : [];
-  });
+  const projection = sessionModelContext(context, 'plan');
+  const urls = new Set<string>();
+  const observations = projection['observations'];
+  if (Array.isArray(observations))
+    for (const observation of observations) {
+      if (!observation || typeof observation !== 'object') continue;
+      const url = (observation as Record<string, unknown>)['displayUrl'];
+      if (typeof url === 'string') urls.add(url);
+    }
+
+  // The planner also receives observation citations in sources[]. The legacy
+  // context compactor keeps up to eight sources independently of observations,
+  // so a fifth page can be absent from observations but still present here.
+  const sources = projection['sources'];
+  if (!Array.isArray(sources)) return [...urls];
+  const snapshots = new Map(
+    context.observations.map((observation) => [
+      `observation:${observation.snapshotId}`,
+      observation,
+    ]),
+  );
+  for (const source of sources) {
+    if (!source || typeof source !== 'object') continue;
+    const row = source as Record<string, unknown>;
+    if (typeof row['ref'] !== 'string' || typeof row['text'] !== 'string')
+      continue;
+    const observation = snapshots.get(row['ref']);
+    if (
+      observation &&
+      row['text'].includes(JSON.stringify(observation.displayUrl))
+    )
+      urls.add(observation.displayUrl);
+  }
+  return [...urls];
 }
 
 export interface SessionContext {

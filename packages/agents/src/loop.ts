@@ -2,7 +2,7 @@ import type { JsonValue, ModelMessage } from '@localqa/contracts';
 import type { CallRecord, Gateway } from '@localqa/model-gateway';
 import documents from '../../contracts/src/generated/schemas.json' with { type: 'json' };
 import { createPolicyDispatcher, type Dispatcher } from './dispatcher.js';
-import { renderPrompt, type AgentRole } from './prompts.js';
+import { renderPrompt, type AgentRole, type ToolProfile } from './prompts.js';
 import { parametersForTool } from './tool-parameters.js';
 
 const toolDefs = documents['tools.schema.json'].$defs;
@@ -29,6 +29,30 @@ export const DECISION_SCHEMA: Record<string, unknown> = {
   },
   $defs: toolDefs,
 };
+
+/** The output contract must enforce the same tool profile advertised to the model. */
+export function decisionSchemaForProfile(
+  profile: ToolProfile = 'default',
+): Record<string, unknown> {
+  if (profile === 'default') return DECISION_SCHEMA;
+  const schema = structuredClone(DECISION_SCHEMA);
+  const definitions = schema.$defs as Record<string, unknown>;
+  const toolCall = definitions['ToolCall'] as { oneOf?: unknown[] } | undefined;
+  if (!toolCall || !Array.isArray(toolCall.oneOf))
+    throw new Error('ToolCall output schema must be a union');
+  toolCall.oneOf = toolCall.oneOf.filter((branch) => {
+    if (!branch || typeof branch !== 'object') return true;
+    const properties = (branch as { properties?: Record<string, unknown> })
+      .properties;
+    const name = properties?.['name'];
+    return !(
+      name &&
+      typeof name === 'object' &&
+      (name as { const?: unknown }).const === 'hover'
+    );
+  });
+  return schema;
+}
 
 export interface LoopResult {
   records: CallRecord[];
