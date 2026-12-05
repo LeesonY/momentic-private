@@ -22,6 +22,8 @@ function fixtureFor(role, stage) {
       if (sql.includes('l.token_hash=$3')) return rows();
       if (sql.includes('l.token_hash=$5')) return rows([{ ...job }]);
     }
+    if (sql.includes('l.lease_until>clock_timestamp() AS active'))
+      return rows([{ active: true, now: new Date() }]);
     if (sql.includes('SELECT 1 FROM action_intents')) return rows();
     if (sql.startsWith("UPDATE jobs SET status='succeeded'"))
       return rows([{ started_at: new Date(), finished_at: new Date() }]);

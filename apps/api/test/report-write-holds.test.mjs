@@ -10,6 +10,8 @@ import {
   renderMarkdownReport,
   unpackZip,
 } from '@localqa/report';
+import { mergeSessionFindings } from '../../../packages/orchestrator/dist/session-findings.js';
+import { sessionFixture } from '../../../packages/orchestrator/test/fixtures/session.mjs';
 import { Router } from '../dist/router.js';
 import { registerExecutionRoutes } from '../dist/routes/execution.js';
 
@@ -807,4 +809,466 @@ test('a persisted alias case gets only its exact source warning, not a second un
   assert.equal(writeWarnings(report).length, 1);
   assert.doesNotMatch(report.warnings.join('\n'), /尚无关联用例/);
   assert.deepEqual(source.sourceReads, []);
+});
+
+function frozenRetestFixture(outcome = 'passed') {
+  const actual = structuredClone(sample.cases[outcome === 'passed' ? 0 : 2]);
+  const sibling = structuredClone(sample.cases[1]);
+  const findingId = uid(890);
+  const oldClaim =
+    outcome === 'passed' ? '已确认 890 修复' : '已确认 890 再次出现';
+  actual.definition.retestOf = findingId;
+  actual.verdict.summary = oldClaim;
+  actual.verdict.verified = [oldClaim];
+  actual.verdict.criterionResults[0].reason = oldClaim;
+  actual.verdict.gaps = [`旧尝试：${oldClaim}`];
+  const frozen = {
+    findingId,
+    title: '点名问题 890',
+    caseId: actual.definition.id,
+    verdictId: actual.verdict.id,
+    outcome: 'inconclusive',
+    recurrenceFindingId: null,
+  };
+  const session = {
+    objective: '核对原问题',
+    round: 2,
+    status: 'complete',
+    plan: '',
+    caseIds: [actual.definition.id, sibling.definition.id],
+    exploredUrls: [],
+    coverageGaps: ['独立覆盖缺口保留'],
+    summary: oldClaim,
+    history: [],
+    retests: [frozen],
+  };
+  return { actual, sibling, findingId, oldClaim, frozen, session };
+}
+
+test('v6-C #11: settled ledger does not republish a frozen fix in case reads, reports, or new exports', async (t) => {
+  const { actual, sibling, oldClaim, frozen, session } = frozenRetestFixture();
+  const stored = structuredClone({ actual, sibling, session });
+  const holds = [hold(actual, { outcome: 'pending' })];
+  const inputs = {
+    cases: [actual, sibling],
+    findings: [],
+    session,
+    actionPolicy: 'non_submitting',
+  };
+  const source = fixture({ ...inputs, holds });
+  assert.equal((await source.apiReport()).summary.passed, 1);
+  const pendingCase = await source.apiCase(actual.definition.id);
+  assert.equal(pendingCase.verdict.reasonCode, 'ACTION_WRITE_PENDING');
+  assert.match(pendingCase.verdict.summary, /尚在结算/);
+  const unknown = fixture({ ...inputs, holds: [hold(actual)] });
+  const unknownCase = (await unknown.apiCases()).items[0];
+  assert.equal(unknownCase.verdict.reasonCode, 'ACTION_OUTCOME_UNKNOWN');
+  assert.match(unknownCase.verdict.summary, /需人工核对/);
+  holds.length = 0; // Only the pending fixture settles normally.
+
+  const report = await source.apiReport();
+  assert.equal(report.summary.passed, 1);
+  assert.doesNotMatch(unknownCase.verdict.summary, new RegExp(oldClaim));
+  const built = await source.exportReport();
+  const json = JSON.parse(await source.exportViaApi(t, 'json'));
+  const markdown = (await source.exportViaApi(t, 'markdown')).toString('utf8');
+  const zip = unpackZip(await source.exportViaApi(t, 'zip'));
+  const zipped = JSON.parse(zip.get('report.json').data.toString('utf8'));
+  for (const current of [
+    report,
+    built,
+    json,
+    zipped,
+    ...source.exportSnapshots,
+  ]) {
+    assert.equal(current.summary.passed, 1);
+    assert.equal(current.summary.inconclusive, 1);
+    assert.equal(current.summary.evaluated, 1);
+    assert.equal(current.summary.attempted, 2);
+    assert.equal(current.run.stats.passed, 1);
+    assert.equal(current.session.retests[0].outcome, 'inconclusive');
+    assert.equal(current.session.retests[0].verdictId, frozen.verdictId);
+    assert.deepEqual(current.session.coverageGaps, stored.session.coverageGaps);
+    assert.doesNotMatch(current.session.summary, new RegExp(oldClaim));
+    assert.doesNotMatch(current.session.summary, /尚在结算|尚未结算/);
+    assert.match(current.session.summary, /复测.*无结论/);
+    assert.deepEqual(
+      current.cases[1],
+      stored.sibling,
+      'independent pass and evidence are untouched',
+    );
+    const projected = current.cases[0];
+    assert.equal(projected.outcome, 'inconclusive');
+    assert.equal(projected.verdict.status, 'inconclusive');
+    assert.equal(projected.verdict.reasonCode, 'RETEST_INCONCLUSIVE');
+    assert.equal(projected.verdict.id, frozen.verdictId);
+    assert.equal(projected.verdict.attemptId, actual.verdict.attemptId);
+    assert.deepEqual(projected.verdict.verified, []);
+    assert.equal(projected.verdict.criterionResults[0].result, 'unknown');
+    assert.deepEqual(
+      projected.verdict.criterionResults[0].evidenceRefs,
+      stored.actual.verdict.criterionResults[0].evidenceRefs,
+    );
+    assert.doesNotMatch(
+      JSON.stringify(projected.verdict),
+      new RegExp(oldClaim),
+    );
+  }
+  assert.deepEqual((await source.apiCases()).items, report.cases);
+  assert.deepEqual(await source.apiCase(actual.definition.id), report.cases[0]);
+  assert.deepEqual(await source.apiCase(sibling.definition.id), stored.sibling);
+  assert.deepEqual(
+    (await source.apiAttempts(actual.definition.id)).items[0].verdict,
+    stored.actual.verdict,
+  );
+  for (const md of [markdown, zip.get('report.md').data.toString('utf8')]) {
+    assert.doesNotMatch(md, new RegExp(oldClaim));
+    assert.match(md, /\*\*通过\*\* \| 1 \|/);
+    assert.match(md, /【无结论】虚构用例 1/);
+    assert.match(md, /【通过】虚构用例 2/);
+    assert.match(md, /复测没有结论：1/);
+    assert.match(md, /历史执行证据/);
+    assert.ok(md.includes(actual.verdict.criterionResults[0].evidenceRefs[0]));
+  }
+  assert.deepEqual({ actual, sibling, session }, stored);
+});
+
+test('v6-C #11: no freeze by case or finding alone, or from a different verdict', async () => {
+  for (const change of [
+    { verdictId: uid(891) },
+    { verdictId: undefined },
+    { caseId: uid(892) },
+    { caseId: null },
+    { findingId: uid(893) },
+    { outcome: 'fixed' },
+  ]) {
+    const { actual, sibling, frozen, session } = frozenRetestFixture();
+    session.retests = [{ ...frozen, ...change }];
+    const cases = [actual, sibling];
+    const source = fixture({ cases, session, findings: [] });
+    assert.deepEqual((await source.apiCases()).items, cases);
+    assert.deepEqual(await source.apiCase(actual.definition.id), actual);
+    assert.equal((await source.apiReport()).summary.passed, 2);
+  }
+});
+
+test('v6-C #11: a frozen recurrence is not a current case issue, but its historical Finding remains intact', async (t) => {
+  const { actual, sibling, oldClaim, findingId, session } =
+    frozenRetestFixture('issue_found');
+  const finding = { ...sample.findings[0], recurrenceOf: uid(894) };
+  const independent = {
+    ...finding,
+    id: uid(895),
+    caseIds: [sibling.definition.id],
+    recurrenceOf: uid(896),
+  };
+  const note = `缺陷再次出现：${finding.id} 与之前已关闭的 ${finding.recurrenceOf} 相同，按新问题待审核；历史问题。`;
+  const other = `缺陷再次出现：${independent.id} 与之前禅道已解决的 ${independent.recurrenceOf} 相同，按新问题待审核；另一个问题。`;
+  const wrongPrior = `缺陷再次出现：${finding.id} 与之前已关闭的 ${uid(897)} 相同，按新问题待审核；不属于这次复测。`;
+  session.coverageGaps.push(note, other, wrongPrior);
+  session.plannerGaps = [note, '仅当前规划的独立缺口'];
+  const storedSession = structuredClone(session);
+  const historical = `历史记录（关联复测未确认）：${note}`;
+  const source = fixture({
+    cases: [actual, sibling],
+    session,
+    findings: [finding, independent],
+  });
+  const report = await source.apiReport();
+  const json = JSON.parse(await source.exportViaApi(t, 'json'));
+  const markdown = (await source.exportViaApi(t, 'markdown')).toString('utf8');
+  const zip = unpackZip(await source.exportViaApi(t, 'zip'));
+  for (const current of [
+    report,
+    json,
+    JSON.parse(zip.get('report.json').data.toString('utf8')),
+  ]) {
+    assert.equal(current.summary.passed, 1);
+    assert.equal(current.summary.issueFound, 0);
+    assert.equal(current.run.stats.issues, 0);
+    assert.deepEqual(current.findings, [finding, independent]);
+    assert.ok(current.coverageGaps.includes(historical));
+    assert.ok(current.coverageGaps.includes(other));
+    assert.ok(current.coverageGaps.includes(wrongPrior));
+    assert.ok(!current.coverageGaps.includes(note));
+    assert.ok(current.session.coverageGaps.includes(historical));
+    assert.deepEqual(current.session.plannerGaps, [
+      historical,
+      '仅当前规划的独立缺口',
+    ]);
+  }
+  assert.deepEqual(
+    (await source.apiAttempts(actual.definition.id)).items[0].verdict,
+    actual.verdict,
+  );
+  for (const md of [markdown, zip.get('report.md').data.toString('utf8')]) {
+    assert.doesNotMatch(md, new RegExp(oldClaim));
+    assert.match(md, /已修复又出现：1/); // Only the other stored recurrence.
+    assert.match(md, /历史再次出现关联.*关联复测未确认/);
+    assert.ok(md.includes(`- ${historical}`));
+    assert.ok(!md.includes(`- ${note}`));
+    assert.ok(md.includes(`- ${other}`));
+  }
+  assert.equal(actual.definition.retestOf, findingId);
+  assert.deepEqual(session, storedSession);
+});
+
+test('v6-C #11: a frozen occurrence does not hide a recurrence with independent current case evidence', async () => {
+  const { actual, findingId, session } = frozenRetestFixture('issue_found');
+  const clear = structuredClone(actual);
+  clear.definition.id = uid(898);
+  delete clear.definition.retestOf;
+  clear.verdict.id = uid(899);
+  clear.verdict.caseId = clear.definition.id;
+  clear.verdict.attemptId = uid(900);
+  const finding = {
+    ...sample.findings[0],
+    recurrenceOf: findingId,
+    caseIds: [actual.definition.id, clear.definition.id],
+  };
+  const note = `缺陷再次出现：${finding.id} 与之前已关闭的 ${findingId} 相同，按新问题待审核；独立问题证据。`;
+  session.coverageGaps = [note];
+  const source = fixture({
+    cases: [actual, clear],
+    session,
+    findings: [finding],
+  });
+  const report = await source.apiReport();
+  assert.equal(report.cases[0].outcome, 'inconclusive');
+  assert.deepEqual(report.cases[1], clear);
+  assert.equal(report.summary.issueFound, 1);
+  assert.deepEqual(report.session.coverageGaps, [note]);
+  const md = renderMarkdownReport(report);
+  assert.match(md, /已修复又出现：1/);
+  assert.ok(!md.includes('历史记录（关联复测未确认）'));
+});
+
+function independentIssueCase() {
+  const clear = structuredClone(sample.cases[2]);
+  clear.definition.id = uid(901);
+  clear.verdict.id = uid(902);
+  clear.verdict.caseId = clear.definition.id;
+  clear.verdict.attemptId = uid(903);
+  return clear;
+}
+
+async function reportAndExports(source, t) {
+  const report = await source.apiReport();
+  const json = JSON.parse(await source.exportViaApi(t, 'json'));
+  const markdown = (await source.exportViaApi(t, 'markdown')).toString('utf8');
+  const zip = unpackZip(await source.exportViaApi(t, 'zip'));
+  return {
+    reports: [report, json, JSON.parse(zip.get('report.json').data)],
+    markdowns: [markdown, zip.get('report.md').data.toString('utf8')],
+  };
+}
+
+test('v6-E #7: an unlinked frozen occurrence stays historical in standalone and ZIP Markdown', async (t) => {
+  const { actual, sibling, oldClaim, session } =
+    frozenRetestFixture('issue_found');
+  const finding = { ...sample.findings[0], actual: oldClaim };
+  const stored = structuredClone({ actual, finding, session });
+  const inputs = { cases: [actual, sibling], findings: [finding], session };
+  const source = fixture(inputs);
+  const { reports, markdowns } = await reportAndExports(source, t);
+  for (const report of reports) {
+    assert.equal(report.summary.issueFound, 0);
+    assert.equal(report.run.stats.issues, 0);
+    assert.equal(report.cases[0].verdict.reasonCode, 'RETEST_INCONCLUSIVE');
+    assert.deepEqual(report.findings, [stored.finding]);
+  }
+  assert.deepEqual(
+    markdowns.map((md) => ({
+      independent: /^## 4\..*（(\d+) 个独立问题）$/mu.exec(md)?.[1],
+      newProblems: /^- 新问题：(\d+)$/mu.exec(md)?.[1],
+      oldConfirmation: md.includes(oldClaim),
+    })),
+    Array.from({ length: 2 }, () => ({
+      independent: '0',
+      newProblems: '0',
+      oldConfirmation: false,
+    })),
+  );
+  for (const md of markdowns) {
+    assert.match(md, /仅供历史查阅的问题（不计数）/);
+    assert.ok(md.includes(`\`${finding.id}\``));
+    assert.ok(!md.includes(`问题：${finding.title}`));
+  }
+  for (const outcome of ['pending', 'unknown']) {
+    const live = await fixture({
+      ...inputs,
+      holds: [hold(actual, { outcome })],
+    }).apiReport();
+    assert.equal(
+      live.cases[0].verdict.reasonCode,
+      outcome === 'pending' ? 'ACTION_WRITE_PENDING' : 'ACTION_OUTCOME_UNKNOWN',
+    );
+    const md = renderMarkdownReport(live);
+    assert.match(md, /新问题：0\n/);
+    assert.ok(!md.includes(oldClaim));
+  }
+  assert.deepEqual(
+    (await source.apiAttempts(actual.definition.id)).items[0].verdict,
+    stored.actual.verdict,
+  );
+  assert.deepEqual({ actual, finding, session }, stored);
+});
+
+test('v6-E #7: an unrelated freeze, an ordinary live hold, and independent evidence do not hide an unlinked Finding', async () => {
+  const { actual, frozen, session } = frozenRetestFixture('issue_found');
+  const clear = independentIssueCase();
+  const finding = sample.findings[0];
+  // A live projection can mask a formerly recurred row, but it isn't a freeze.
+  const published = {
+    ...frozen,
+    outcome: 'recurred',
+    recurrenceFindingId: finding.id,
+  };
+  for (const [expectedIssues, source] of [
+    [
+      1,
+      fixture({
+        cases: [actual],
+        findings: [finding],
+        session: { ...session, retests: [{ ...frozen, verdictId: uid(904) }] },
+      }),
+    ],
+    [
+      0,
+      fixture({
+        cases: [actual],
+        findings: [finding],
+        session: { ...session, retests: [published] },
+        holds: [hold(actual)],
+      }),
+    ],
+    [
+      1,
+      fixture({
+        cases: [actual, clear],
+        findings: [
+          { ...finding, caseIds: [...finding.caseIds, clear.definition.id] },
+        ],
+        session,
+      }),
+    ],
+  ]) {
+    const report = await source.apiReport();
+    assert.equal(report.summary.issueFound, expectedIssues);
+    const md = renderMarkdownReport(report);
+    assert.match(md, /新问题：1\n/);
+    assert.ok(md.includes(`**实际结果**：${finding.actual}`));
+  }
+});
+
+async function knownOccurrenceFixture() {
+  const data = frozenRetestFixture('issue_found');
+  const { actual, sibling, findingId, session } = data;
+  const merge = sessionFixture({ id: sample.run.id });
+  const occurrence = merge.addFinding(actual, sample.findings[0]);
+  const earlier = merge.addFinding(sibling, { id: uid(905), runId: uid(906) });
+  const named = merge.addFinding(sibling, {
+    id: findingId,
+    runId: earlier.runId,
+    knownFindingId: earlier.id,
+  });
+  const [note] = await mergeSessionFindings(merge.client, merge.run, [
+    {
+      findingId: occurrence.id,
+      sameAs: named.id,
+      reason: '之前运行也有相同现象。',
+    },
+  ]);
+  const finding = merge.state.findings.get(occurrence.id).document;
+  assert.equal(finding.knownFindingId, earlier.id);
+  assert.notEqual(finding.knownFindingId, actual.definition.retestOf);
+  assert.ok(
+    note.startsWith(
+      `已知问题：${finding.id} 与之前运行中的 ${earlier.id} 是同一个问题；`,
+    ),
+  );
+  const unrelated = [
+    note.replace(earlier.id, named.id),
+    note.replace(finding.id, uid(907)),
+    '独立缺口：审计检查未执行。',
+  ];
+  session.coverageGaps = [note, ...unrelated];
+  session.plannerGaps = [...unrelated, note];
+  return { ...data, finding, note, unrelated };
+}
+
+test('v6-E #8: mark only the server-generated known link, not the frozen retest source, in report and exports', async (t) => {
+  const { actual, sibling, finding, session, note, unrelated } =
+    await knownOccurrenceFixture();
+  const stored = structuredClone({ finding, session });
+  const source = fixture({
+    cases: [actual, sibling],
+    findings: [finding],
+    session,
+  });
+  const { reports, markdowns } = await reportAndExports(source, t);
+  const historical = `历史记录（关联复测未确认）：${note}`;
+  assert.deepEqual(
+    [
+      ...reports.map((report) =>
+        report.coverageGaps.find((gap) => gap.endsWith(note)),
+      ),
+      ...markdowns.map((md) =>
+        md
+          .split('\n')
+          .find((line) => line.endsWith(note))
+          ?.slice(2),
+      ),
+    ],
+    Array(5).fill(historical),
+  );
+  for (const report of reports) {
+    assert.equal(report.summary.issueFound, 0);
+    assert.deepEqual(report.findings, [stored.finding]);
+    assert.deepEqual(report.session.coverageGaps, [historical, ...unrelated]);
+    assert.deepEqual(report.session.plannerGaps, [...unrelated, historical]);
+    for (const gap of unrelated) assert.ok(report.coverageGaps.includes(gap));
+    assert.ok(!report.coverageGaps.includes(note));
+  }
+  for (const md of markdowns) {
+    assert.match(md, /再次出现的已知问题：0\n/);
+    assert.ok(!md.includes(`- ${note}`));
+    for (const gap of unrelated) assert.ok(md.includes(`- ${gap}\n`));
+  }
+  assert.deepEqual({ finding, session }, stored);
+});
+
+test('v6-E #8: an independent issue or exact confirmed recurrence leaves the known gap current', async () => {
+  const { actual, frozen, finding, session, note } =
+    await knownOccurrenceFixture();
+  const clear = independentIssueCase();
+  const currentOnly = {
+    ...finding,
+    caseIds: [...finding.caseIds, clear.definition.id],
+  };
+  const recurred = {
+    ...frozen,
+    caseId: clear.definition.id,
+    verdictId: clear.verdict.id,
+    outcome: 'recurred',
+    recurrenceFindingId: finding.id,
+  };
+  for (const source of [
+    fixture({ cases: [actual, clear], findings: [currentOnly], session }),
+    fixture({
+      cases: [actual, clear],
+      findings: [finding],
+      session: { ...session, retests: [frozen, recurred] },
+    }),
+  ]) {
+    const report = await source.apiReport();
+    assert.equal(report.cases[0].outcome, 'inconclusive');
+    assert.deepEqual(report.cases[1], clear);
+    assert.equal(report.summary.issueFound, 1);
+    assert.deepEqual(report.session.coverageGaps, session.coverageGaps);
+    assert.deepEqual(report.session.plannerGaps, session.plannerGaps);
+    const md = renderMarkdownReport(report);
+    assert.match(md, /再次出现的已知问题：1\n/);
+    assert.ok(md.includes(`- ${note}\n`));
+  }
 });

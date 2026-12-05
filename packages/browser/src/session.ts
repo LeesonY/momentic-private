@@ -25,7 +25,10 @@ import { SessionRecorder, isValidUuid } from './recorder.js';
 import { ReplayAssetCollector } from './replay-assets.js';
 import { WaitAndRecoveryManager } from './waiter.js';
 import { ToolExecutor } from './executor.js';
-import { captureBrowserSnapshot } from './snapshot.js';
+import {
+  captureBrowserSnapshot,
+  scrubSnapshotNodeCaptions,
+} from './snapshot.js';
 import { sanitizeText, sanitizeUrl } from './redaction.js';
 import {
   resolveRegressionLocator,
@@ -507,10 +510,8 @@ export class BrowserSessionImpl implements BrowserSession {
       displayUrl: text(snapshot.displayUrl),
       title: text(snapshot.title),
       nodes: snapshot.nodes.map((node) => ({
-        ...node,
+        ...scrubSnapshotNodeCaptions(node, text),
         role: text(node.role),
-        name: text(node.name),
-        text: text(node.text),
         // A control's current content is redacted like any other visible text:
         // after an in-place sign-in the account box already holds the saved
         // account, and the model must never read it back. Its placeholder hint

@@ -41,31 +41,46 @@ export type { BusinessWriteKind } from '@localqa/storage';
 // action label. A navigation word in the object of a write (删除菜单, Delete
 // history) does not make that write a navigation action.
 const WRITE_ACTION_LABELS = [
-  ['submit', /^(?:提交|submit\b)/i],
+  ['submit', /^(?:(?:批量)?提交|submit\b)/i],
   ['save', /^(?:保存|save\b)/i],
   ['create', /^(?:新增|新建|创建|create\b)/i],
-  ['delete', /^(?:删除|移除|(?:delete|remove)\b)/i],
+  [
+    'delete',
+    /^(?:(?:批量)?(?:删除|移除)|(?:(?:bulk|batch) )?(?:delete|remove)\b)/i,
+  ],
   ['send', /^(?:发送|send\b)/i],
   [
     'update',
-    /^(?:更新|购买|支付|付款|启用|停用|禁用|授权|重置|发布|撤销|(?:update|purchase|pay|enable|disable|authorize|reset|publish|revoke)\b)/i,
+    /^(?:更新|作废|(?:审批|审核)(?:通过|驳回)|下达|购买|支付|付款|启用|停用|禁用|授权|重置|发布|撤销|(?:update|purchase|pay|enable|disable|authorize|reset|publish|revoke)\b)/i,
   ],
 ] as const;
 const CONFIRM_LABEL = /^(?:确认|确定|confirm\b)[\s:,&–—-]*/i;
 // These are complete local verb/object pairs, not prefixes such as 提交查询
 // (which must not exempt 提交查询结果 or Submit search results).
 const LOCAL_CONTROL_LABEL =
-  /^(?:(?:重置|确认|确定|提交)\s*:?\s*(?:筛选|查询|搜索|选择)(?:条件)?|重置表单|(?:reset|confirm|submit)(?: |\s*:\s*)(?:(?:the|all) )?(?:filters?|query|search|selection)|reset (?:the )?form)$/i;
+  /^(?:(?:重置|确认|确定|提交)\s*:?\s*(?:筛选|查询|搜索|选择)(?:条件)?|(?:应用|清空)筛选(?:条件)?|刷新列表|重置(?:表单|列宽|列顺序|表格布局)|(?:reset|confirm|submit)(?: |\s*:\s*)(?:(?:the|all) )?(?:filters?|query|search|selection)|reset (?:the )?form|apply (?:(?:the|all) )?filters?)$/i;
 // A few established nominal titles contain an otherwise mutating verb. Match
 // the whole title, optionally with a numeric badge, never just its last word.
 const NAVIGATION_TITLE =
-  /^(?:(?:保存|发布)(?:记录(?:列表|详情)|历史(?:记录)?)|授权管理|列表|详情|历史(?:记录)?|管理|菜单|标签页|选项卡|(?:save|publish) history|history|management|menu|tabs?|records? (?:list|details))(?:\s*\d+\+?|\s*\(\d+\+?\))?$/i;
+  /^(?:(?:保存|发布)(?:记录(?:列表|详情)|历史(?:记录)?)|(?:授权|发布)管理|保存的查询|列表|详情|(?:展开|收起)详情|历史(?:记录)?|管理|菜单|标签页|选项卡|(?:save|publish) history|history|details|management|menu|tabs?|records? (?:list|details))(?:\s*\d+\+?(?:\s*条)?|\s*\(\d+\+?(?:\s*条)?\))?$/i;
 const PAGINATION_LABEL =
-  /^(?:上一页|下一页|首页|末页|第一页|最后一页|第\d+页|(?:next|prev(?:ious)?|first|last) page|page \d+)$/i;
+  /^(?:[‹«<←]\s*)?(?:上一页|下一页|前一页|后一页|首页|末页|第一页|最后一页|第\s*\d+\s*页|(?:next|prev(?:ious)?|first|last) page|page \d+)(?:\s*[›»>→])?$/i;
+const HISTORY_NAVIGATION =
+  /^(?:授权|发布|审批|审核|支付|付款)(记录|日志)(?:\s*\(\d+\+?\s*条\))?$/u;
+// Common whole detail titles, not any arbitrary command ending in 明细
+// (e.g. 上传工单明细 and 导入明细 are not read-only evidence for a POST).
+const DETAIL_TITLE =
+  /^(?:(?:采购|销售|退货)?订单|工单|商品|物料|库存|出库|入库|退货|退款|发票|费用|账单|审批)?明细(?:\s*\(\d+\+?\s*条\))?$/u;
+const CHINESE_COMPOUND_VERB =
+  /^(?:(?:执行|高级)?(?:查询|搜索|筛选|检索)|查看|浏览|修改)/u;
 const READ_ACTION_LABELS = [
-  /^(?:(?:执行)?(?:查询|搜索)|查看|浏览)[\p{L}\p{N}\s()&/+-]*$/u,
-  /^(?:(?:(?:run|execute) )?(?:query|search)|view|browse|show)(?: [\p{L}\p{N}][\p{L}\p{N}\s()&/+-]*)?$/iu,
+  /^(?:(?:执行|高级)?(?:查询|搜索|筛选|检索)|查看|浏览)[\p{L}\p{N}\s()&/+-]*$/u,
+  /^(?:(?:(?:run|execute|advanced) )?(?:query|search|filter)|view|browse|show)(?: [\p{L}\p{N}][\p{L}\p{N}\s()&/+-]*)?$/iu,
 ];
+// Recognize two commands joined explicitly, not arbitrary write words inside
+// a read action's object. 修改 by itself can just open an editor.
+const COMPOUND_ACTION_PREFIX =
+  /^(?:(?:(?:执行|高级)?(?:查询|搜索|筛选|检索)|查看|浏览|校验|验证|修改)(?:并且?|然后|后)\s*|(?:query|search|filter|view|browse|validate|verify)(?:\s*&\s*| (?:and|then) ))/i;
 
 function writeActionKind(label: string): BusinessWriteKind | null {
   const action = label.replace(CONFIRM_LABEL, '');
@@ -75,16 +90,94 @@ function writeActionKind(label: string): BusinessWriteKind | null {
   );
 }
 
-function isReadActionLabel(label: string): boolean {
-  // The leading verb is a query/view, with an optional object that can name a
-  // write (查看删除历史记录). Don't use this POST exception for a compound
-  // command that explicitly joins a write, e.g. 查询并删除 or Search and delete.
+// With native submission proof, a reset and a nominal history label are
+// not local-only merely because of their caption.
+const RESET_LABEL = /^(?:重置|reset\b)/iu;
+
+function isLocalControlLabel(
+  label: string,
+  node: SnapshotNode,
+  submission: boolean,
+): boolean {
+  if (LOCAL_CONTROL_LABEL.test(label))
+    return !submission || !RESET_LABEL.test(label);
+  if (
+    !submission &&
+    node.inputType === 'reset' &&
+    /^(?:重置|reset)$/i.test(label)
+  )
+    return true;
+  if (HISTORY_NAVIGATION.test(label))
+    return !submission && isHistoryNavigation(label, node);
+  if (!NAVIGATION_TITLE.test(label)) return false;
+  const apparentWriteHistory =
+    /记录|历史|history/i.test(label) && writeActionKind(label) !== null;
+  if (
+    apparentWriteHistory &&
+    (submission || (node.role === 'link' && !node.hasNavigationHref))
+  )
+    return false;
+  return true;
+}
+
+function secondWriteCommand(label: string): string | undefined {
+  const bare = COMPOUND_ACTION_PREFIX.exec(label)?.[0];
+  if (bare) return label.slice(bare.length);
+  // Past a read verb's object, require an explicit sequence. In particular,
+  // "View audit and delete history" can be viewing two things, not deleting.
+  const [read, next] = label.split(/,? then /i, 2);
+  if (read && next && READ_ACTION_LABELS.some((pattern) => pattern.test(read)))
+    return next;
+  const verb = CHINESE_COMPOUND_VERB.exec(label)?.[0];
+  if (!verb) return undefined;
+  const clauses = /^([\p{L}\p{N}\s()&/+-]{1,60}),?\s*(?:并且?|然后)(.+)$/u.exec(
+    label.slice(verb.length),
+  );
+  const command = clauses?.[2]?.trimStart();
+  if (!command) return undefined;
+  // In 查看已审核并提交至财务的工单 the coordinated past actions
+  // describe the orders. Do not discard a true command such as 提交至财务,
+  // or an object that is itself qualified, as in 删除选中的工单.
+  const describesResult =
+    verb !== '修改' &&
+    /^(?:(?:已(?:经)?|曾)(?:审核|审批|批准|确认|复核|通过)(?:成功|完成)?|(?:审批|审核)(?:通过|驳回))$/u.test(
+      clauses?.[1]?.trim() ?? '',
+    );
+  if (
+    WRITE_ACTION_LABELS.some(([, action]) => {
+      const prefix = action.exec(command)?.[0];
+      if (!prefix) return false;
+      const tail = command.slice(prefix.length);
+      return (
+        /^(?:成功|完成|失败|过|后)?的/u.test(tail) ||
+        (describesResult &&
+          /^(?:至|到|给)[\p{L}\p{N}]{1,16}的[\p{L}\p{N}]{0,20}(?:工单|订单|记录|任务|单据|申请|表单)$/u.test(
+            tail,
+          ))
+      );
+    })
+  )
+    return undefined;
+  return command;
+}
+
+function isHistoryNavigation(label: string, node: SnapshotNode): boolean {
+  const noun = HISTORY_NAVIGATION.exec(label)?.[1];
   return (
-    READ_ACTION_LABELS.some((pattern) => pattern.test(label)) &&
-    !label
-      .split(/并且?|然后|[&/+]|\b(?:and|then)\b/i)
-      .slice(1)
-      .some((clause) => writeActionKind(clause.trim()) !== null)
+    (noun === '记录' &&
+      node.role === 'link' &&
+      !node.inputType &&
+      node.hasNavigationHref === true) ||
+    (noun === '日志' && node.role === 'menuitem')
+  );
+}
+
+function isPaginationLabel(label: string, node: SnapshotNode): boolean {
+  // A direct ARIA label can disambiguate exactly the number shown, but the
+  // snapshot's generic name (test ID, form name, etc.) is not that evidence.
+  return (
+    PAGINATION_LABEL.test(label) ||
+    (/^\d+$/.test(label) && node.ariaPageNumber === label)
   );
 }
 
@@ -92,29 +185,36 @@ function normalizeActionLabel(label: string): string {
   return label
     .normalize('NFKC')
     .trim()
+    .replace(/^(?:[✓✔☑💾][\uFE0E\uFE0F]?\s*){1,3}/u, '')
     .replace(/\s+/g, ' ')
     .replace(/(?<=\p{Script=Han})\s+(?=\p{Script=Han})/gu, '')
     .replace(/\s*[.!?:。！？…]+$/, '');
 }
 
-function actionLabel(node: SnapshotNode): string {
-  const text = normalizeActionLabel(node.text);
-  if (/[\p{L}\p{N}]/u.test(text)) return text;
-  // The snapshot records displayed input-button captions separately so that
-  // they do not change policy labels. Never use the value of an editable or
-  // sensitive control.
-  const caption =
-    !isSensitiveInput(node) &&
-    ['button', 'submit', 'reset'].includes(node.inputType ?? '')
+function actionLabels(node: SnapshotNode) {
+  // Read inference keeps the v6-A preferred caption. The other usable
+  // captions are independent write evidence, never extra POST exemptions.
+  let visible = normalizeActionLabel(node.text);
+  if (!/[\p{L}\p{N}]/u.test(visible)) {
+    // Value is a display caption only on a proven button-like input, not
+    // a second caption when text exists or the value of an editable field.
+    const caption = ['button', 'submit', 'reset'].includes(node.inputType ?? '')
       ? normalizeActionLabel(node.value ?? '')
       : '';
-  if (/[\p{L}\p{N}]/u.test(caption)) return caption;
-  // Only absent/decorative text permits a name fallback. Snapshot names prefer
-  // data-testid/data-test to accessibility metadata, so those IDs are not
-  // evidence of the displayed action (even on an icon-only button).
-  return node.nodeId.startsWith('testid_')
-    ? ''
-    : normalizeActionLabel(node.name);
+    visible = /[\p{L}\p{N}]/u.test(caption) ? caption : '';
+  }
+  const name = node.nodeId.startsWith('testid_') ? undefined : node.name;
+  const preferred =
+    visible || normalizeActionLabel(node.activationLabel ?? name ?? '');
+  const otherLabels = [
+    node.activationLabel,
+    name,
+    ...(node.activationLabels ?? []),
+  ].map((label) => normalizeActionLabel(label ?? ''));
+  return {
+    labels: [...new Set([preferred, ...otherLabels].filter(Boolean))],
+    preferred,
+  };
 }
 
 function hasNativeButtonType(node: SnapshotNode): boolean {
@@ -131,7 +231,7 @@ const SINGLE_LINE_INPUT_TYPES = new Set([
   'password',
 ]);
 
-function ownedOperableNode(
+function uniqueOwnedNode(
   owned: BrowserSnapshot,
   frameId: string,
   nodeId: string,
@@ -139,20 +239,25 @@ function ownedOperableNode(
   const [node, duplicate] = owned.nodes.filter(
     (candidate) => candidate.nodeId === nodeId && candidate.frameId === frameId,
   );
-  return node &&
-    !duplicate &&
-    node.visible &&
-    node.enabled &&
-    !isHiddenInput(node)
+  return node && !duplicate ? node : null;
+}
+
+function ownedOperableNode(
+  owned: BrowserSnapshot,
+  frameId: string,
+  nodeId: string,
+): SnapshotNode | null {
+  const node = uniqueOwnedNode(owned, frameId, nodeId);
+  return node && node.visible && node.enabled && !isHiddenInput(node)
     ? node
     : null;
 }
 
-/** Classify a potential business write using only the task's owned observation. */
-export function classifyBusinessWrite(
+/** The potential write and its actual activation control in the owned observation. */
+export function classifyBusinessWriteTarget(
   call: ToolCall,
   owned: BrowserSnapshot | null | undefined,
-): BusinessWriteKind | null {
+): { kind: BusinessWriteKind; node: SnapshotNode } | null {
   if (
     call.name !== 'click' &&
     (call.name !== 'press' || call.args.key !== 'Enter')
@@ -168,23 +273,38 @@ export function classifyBusinessWrite(
 
   let node = ownedOperableNode(owned, target.frameId ?? 'main', target.nodeId);
   if (!node) return null;
+  let implicitPost = false;
   if (call.name === 'press') {
     // The policy also records an equivalent for native textareas, even with an
     // ARIA role override. Only single-line inputs with that hint have an
     // inputType. Enter in a textarea inserts a newline instead.
     if (!node.inputType && (node.role === 'textarea' || node.enterButtonNodeId))
       return null;
-    if (SINGLE_LINE_INPUT_TYPES.has(node.inputType ?? '')) {
-      // Native single-line inputs use the recorded equivalent even when an
-      // ARIA role makes the input itself look button-like.
-      node = node.enterButtonNodeId
-        ? ownedOperableNode(owned, node.frameId, node.enterButtonNodeId)
-        : null;
+    const nativeFormAction = node.nativeFormAction;
+    const inputType = node.inputType ?? '';
+    if (
+      SINGLE_LINE_INPUT_TYPES.has(inputType) ||
+      ((nativeFormAction === 'implicit_post_form' ||
+        nativeFormAction === 'implicit_post_button') &&
+        /^(?:date|month|week|time|datetime-local)$/.test(inputType))
+    ) {
+      if (
+        nativeFormAction === 'implicit_post_form' &&
+        !node.nativeImplicitSubmitNodeId
+      )
+        // No submitter: Enter on this field submits the form itself. This
+        // proof contains no field label, value or form URL.
+        return { kind: 'submit', node };
+      // The keyboard policy may record a nearby guess, or choose a different
+      // control than the native default. Use only the latter for the ledger.
+      if (!node.nativeImplicitSubmitNodeId) return null;
+      implicitPost = nativeFormAction === 'implicit_post_button';
+      const resolve = implicitPost ? uniqueOwnedNode : ownedOperableNode;
+      node = resolve(owned, node.frameId, node.nativeImplicitSubmitNodeId);
       if (
         !node ||
-        (node.isDangerousMutation !== true &&
-          !hasNativeButtonType(node) &&
-          !(node.role === 'button' && !node.inputType))
+        isHiddenInput(node) ||
+        (node.inputType !== 'submit' && node.inputType !== 'image')
       )
         return null;
     } else if (
@@ -195,17 +315,34 @@ export function classifyBusinessWrite(
       return null;
   }
 
+  const kind = businessWriteKind(
+    node,
+    implicitPost || node.isDangerousMutation === true,
+  );
+  return kind ? { kind, node } : null;
+}
+
+export function classifyBusinessWrite(
+  call: ToolCall,
+  owned: BrowserSnapshot | null | undefined,
+): BusinessWriteKind | null {
+  return classifyBusinessWriteTarget(call, owned)?.kind ?? null;
+}
+
+function businessWriteKind(
+  node: SnapshotNode,
+  nativePost: boolean,
+): BusinessWriteKind | null {
   // The field receiving Enter may be sensitive. Only the resolved activation
   // control supplies classification evidence; never classify a private control
   // by its own label or value. The caller still applies the original policy.
   if (isSensitiveInput(node)) return null;
 
-  // A true POST hint is native submitter evidence, independent of the ARIA
-  // role. A native button with role=link can be an equivalent; an actual link
-  // with no native button evidence cannot. For label-only inference keep the
-  // semantic whitelist (an ordinary tab implemented as a button is not a write).
+  const submission = nativePost || node.formActionEvidence !== undefined;
+  // A native action hint is submitter evidence, independent of the ARIA
+  // role. For label-only inference keep the semantic whitelist.
   if (
-    node.isDangerousMutation !== true &&
+    !submission &&
     node.role !== 'button' &&
     node.role !== 'link' &&
     node.role !== 'menuitem' &&
@@ -213,22 +350,32 @@ export function classifyBusinessWrite(
   )
     return null;
 
-  const label = actionLabel(node);
-  if (node.inputType === 'reset' && /^(?:重置|reset)$/i.test(label))
-    return null;
+  const { labels, preferred } = actionLabels(node);
+  const isLocal = (label: string) =>
+    isLocalControlLabel(label, node, submission) ||
+    isPaginationLabel(label, node);
+  for (const label of labels) {
+    if (isLocal(label)) continue;
+    const kind = writeActionKind(label);
+    if (kind) return kind;
+    const second = secondWriteCommand(label);
+    if (second && !isLocal(second)) {
+      const compoundKind = writeActionKind(second);
+      if (compoundKind) return compoundKind;
+    }
+  }
+  if (node.formActionEvidence === 'write') return 'submit';
+  // A known query can still use POST. Only its primary caption (or verified
+  // pager evidence) can exempt it once all independent write cues are checked.
   if (
-    LOCAL_CONTROL_LABEL.test(label) ||
-    NAVIGATION_TITLE.test(label) ||
-    PAGINATION_LABEL.test(label)
+    isLocal(preferred) ||
+    DETAIL_TITLE.test(preferred) ||
+    READ_ACTION_LABELS.some((pattern) => pattern.test(preferred))
   )
     return null;
-  const kind = writeActionKind(label);
-  if (kind) return kind;
-  // A POST can be a read-only query. The read action must lead the phrase,
-  // rather than occur inside the object of the already-recognized write.
-  if (isReadActionLabel(label)) return null;
-  // HTML buttons default to type=submit even when they have no form at all.
-  return node.isDangerousMutation === true ? 'submit' : null;
+  // A dialog method only describes native submission; it does not prevent an
+  // application handler from writing. An explicit 确定 was handled above.
+  return nativePost ? 'submit' : null;
 }
 
 export interface TargetGrantInput {

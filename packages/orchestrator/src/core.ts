@@ -10,7 +10,11 @@ import {
   graceEligibleRun,
   REPRODUCTION_BUDGET_GRACE_SECONDS,
 } from './reproduction-grace.js';
-import { cleanDecisionNote } from './decision-note.js';
+import { cleanDecisionNote, safeWriteText } from './decision-note.js';
+import {
+  makeExplorerWriteRefusal,
+  readExplorerWriteRefusals,
+} from './session-schemas.js';
 import { reproductionRecordingIn } from './reproduction-recording-store.js';
 import { settledStep } from './step-settlement.js';
 import {
@@ -26,7 +30,7 @@ import {
 } from './write-safety.js';
 import {
   actionDenied,
-  classifyBusinessWrite,
+  classifyBusinessWriteTarget,
   evaluateTargetGrant,
   type BusinessWriteKind,
 } from './action-grant.js';
@@ -75,6 +79,7 @@ import {
   type AuthProfile,
   type ActionResult,
   type CredentialMaterial,
+  type SessionConclusion,
   type TaskRecording,
 } from '@localqa/contracts';
 import {
@@ -165,6 +170,28 @@ export interface JobRow {
   result: Record<string, unknown> | null;
   result_hash: string | null;
 }
+type FinalizerWriteWait = {
+  contextVersion: number;
+  fencingToken: number;
+  deadlineMs: number;
+  conclusion: SessionConclusion;
+};
+
+/** A deferred report stores only its validated, redacted conclusion. */
+function redactedConclusion(input: unknown, parked = false): SessionConclusion {
+  const conclusion = parseContract('SessionConclusion', input);
+  const redact = (text: string, max: number) =>
+    safeWriteText(text, max, parked);
+  return parseContract('SessionConclusion', {
+    overview: redact(conclusion.overview, 4000),
+    caseComments: conclusion.caseComments.map(({ caseId, comment }) => ({
+      caseId,
+      comment: redact(comment, 1000),
+    })),
+    coverageGaps: conclusion.coverageGaps.map((gap) => redact(gap, 1000)),
+  });
+}
+
 type StoppedRecordingJobRow = JobRow & {
   finished_at: Date | null;
   run_status: Run['status'];
@@ -812,7 +839,7 @@ export class Coordinator {
     scope: WorkerScope,
     proof: LeaseProof,
     allowStopping = false,
-    allowBudgetLimitedFinish = false,
+    finishing = false,
   ): Promise<{ job: JobRow; run: Run }> {
     const job = (
       await client.query<JobRow>(
@@ -831,6 +858,7 @@ export class Coordinator {
       'SELECT id FROM runs WHERE project_id=$1 AND id=$2 FOR UPDATE',
       [scope.projectId, job.run_id],
     );
+    if (finishing) await this.assertFinishLeaseLive(client, scope, proof);
     let run = await runDTO(client, scope.projectId, job.run_id);
     if (run.contextVersion !== proof.contextVersion)
       throw new StorageError('LEASE_EXPIRED');
@@ -840,7 +868,7 @@ export class Coordinator {
       run = await this.checkTimeBudget(client, run);
     if (isRunStopping(run.terminationReason)) {
       const budgetLimitedFinish =
-        allowBudgetLimitedFinish &&
+        finishing &&
         run.terminationReason === 'budget_limit' &&
         ((job.role === 'executor' && job.document.summary === 'recover') ||
           (job.role === 'finalizer' && job.document.summary === 'finalize'));
@@ -861,6 +889,25 @@ export class Coordinator {
       throw new StorageError('BUDGET_EXCEEDED');
     }
     return { job, run };
+  }
+  private async assertFinishLeaseLive(
+    client: PoolClient,
+    scope: WorkerScope,
+    proof: LeaseProof,
+  ): Promise<Date> {
+    // Job and lease are already locked. Waiting for the run lock can outlast
+    // either expiry, even though the initial fencing check succeeded.
+    const lease = (
+      await client.query<{ active: boolean; now: Date }>(
+        `SELECT j.lease_until>clock_timestamp() AND l.lease_until>clock_timestamp() AS active,
+                clock_timestamp() AS now
+         FROM jobs j JOIN task_leases l ON l.task_id=j.id AND l.fencing_token=j.fencing_token
+         WHERE j.project_id=$1 AND j.id=$2 AND j.fencing_token=$3 AND l.released_at IS NULL`,
+        [scope.projectId, proof.taskId, proof.fencingToken],
+      )
+    ).rows[0];
+    if (!lease?.active) throw new StorageError('LEASE_EXPIRED');
+    return lease.now;
   }
   async claim(scope: WorkerScope, seconds = 45): Promise<Lease | null> {
     try {
@@ -2024,7 +2071,8 @@ export class Coordinator {
               this.protectedOrigins,
               sessionInteractions,
             );
-      let businessWriteKind: BusinessWriteKind | null = null;
+      let writeTarget: ReturnType<typeof classifyBusinessWriteTarget> = null;
+      let writeSnapshot: BrowserSnapshot | undefined;
       if (sessionInteractions && 'target' in call.args && call.args.target) {
         const target = call.args.target;
         const owned = (
@@ -2054,8 +2102,10 @@ export class Coordinator {
             decision.node,
             decision.enterButton,
           );
-        if (run.effectiveConfig.actionPolicy === 'approved_workflows')
-          businessWriteKind = classifyBusinessWrite(call, owned);
+        if (run.effectiveConfig.actionPolicy === 'approved_workflows') {
+          writeTarget = classifyBusinessWriteTarget(call, owned);
+          writeSnapshot = owned;
+        }
         if (decision.releasedSensitive) {
           const value = inputValueOf(call);
           if (value !== null && value.length > 0) {
@@ -2157,7 +2207,7 @@ export class Coordinator {
           )
             throw new StorageError('VERSION_CONFLICT');
           if (run.effectiveConfig.actionPolicy === 'approved_workflows')
-            businessWriteKind = classifyBusinessWrite(call, owned);
+            writeTarget = classifyBusinessWriteTarget(call, owned);
         }
       } else if (regressionSource) throw new StorageError('VALIDATION_ERROR');
       if (job.case_id) {
@@ -2184,14 +2234,26 @@ export class Coordinator {
       // The lease validation holds the run lock; the check and intent insert
       // serialize competing grants for this case. Siblings and ordinary
       // observations/interactions do not wait on another case's writes.
-      if (businessWriteKind) {
-        // Every classified business write needs a concrete case owner. The
-        // explorer can still navigate, inspect, filter and prepare a plan.
-        if (!job.case_id)
-          throw new StorageError(
-            'BUSINESS_WRITE_REQUIRES_CASE',
-            '探索任务没有关联具体用例，不能执行已分类的业务写操作；请先规划用例。',
-          );
+      const businessWriteKind = writeTarget?.kind ?? null;
+      if (writeTarget) {
+        // Every classified write needs a concrete case owner. Hand off only
+        // the owned activation control's role/name, never the field value,
+        // arguments, form action, or contents of the snapshot.
+        if (!job.case_id) {
+          const denial = actionDenied('BUSINESS_WRITE_REQUIRES_CASE');
+          const ref = writeSnapshot
+            ? makeExplorerWriteRefusal(
+                writeSnapshot,
+                writeTarget.node,
+                writeTarget.kind,
+              )
+            : null;
+          denial.message =
+            '探索任务没有关联具体用例，不能执行已分类的业务写操作；请先规划用例。';
+          // The trusted in-process grant path already checked snapshot/task
+          // ownership. Never copy a raw DOM name, ID or URL into the trace.
+          throw ref ? Object.assign(denial, { writeRefusal: ref }) : denial;
+        }
         const hold = await this.readJobWriteHold(client, run, job, 'admission');
         if (hold?.unknown)
           throw new StorageError(
@@ -2781,9 +2843,9 @@ export class Coordinator {
     });
     const deadline = performance.now() + WRITE_HOLD_WAIT_MS;
     for (;;) {
-      // A related task may still settle its write. Every poll revalidates the
-      // lease and commits/releases the run lock before the bounded delay.
-      // No browser command or model report is re-issued during this wait.
+      // A case may still be awaiting a related write. Every poll revalidates
+      // its lease and releases the run lock before the delay. Case-less
+      // finalizers use a durable wait and return the lease immediately.
       const waiting = await this.finishIn(
         scope,
         proof,
@@ -2825,7 +2887,18 @@ export class Coordinator {
       ).rows[0];
       if (existing?.document.summary === 'auth')
         throw new StorageError('POLICY_DENIED');
-      if (existing && ['succeeded', 'failed'].includes(existing.status)) {
+      const deferred = existing?.result?.['finalizerWriteWait'] as
+        FinalizerWriteWait | undefined;
+      if (
+        existing &&
+        (['succeeded', 'failed'].includes(existing.status) ||
+          (existing.status === 'waiting' && deferred))
+      ) {
+        if (
+          existing.status === 'waiting' &&
+          deferred?.contextVersion !== proof.contextVersion
+        )
+          throw new StorageError('LEASE_EXPIRED');
         if (existing.result_hash !== resultHash)
           throw new StorageError('IDEMPOTENCY_CONFLICT');
         return;
@@ -2877,6 +2950,19 @@ export class Coordinator {
       const supplied = result['failure'] as { detail?: unknown } | undefined;
       result = { ...result };
       delete result['failure'];
+      // This is an internal advisory record, not authority for a future
+      // action. Validate the bounded shape before storing any Worker result.
+      const refusedWrites = readExplorerWriteRefusals(
+        result['exploreWriteRefusals'],
+      );
+      delete result['exploreWriteRefusals'];
+      if (
+        job.role === 'explorer' &&
+        !job.case_id &&
+        result['stage'] === 'explore' &&
+        refusedWrites.length
+      )
+        result['exploreWriteRefusals'] = refusedWrites;
       if (
         reason &&
         parseAgentReport(result['agentReport'])?.status === 'blocked'
@@ -2900,6 +2986,7 @@ export class Coordinator {
             : {}),
         };
       }
+      let waitingConclusion: SessionConclusion | undefined;
       if (await this.sessions.read(client, run)) {
         if (result['stage'] === 'plan') {
           const failureCode = result['plannerFailureCode'];
@@ -2916,15 +3003,21 @@ export class Coordinator {
           );
         }
         if (result['stage'] === 'finalize') {
+          const conclusion = redactedConclusion(result['conclusion']);
+          result['conclusion'] = conclusion;
           const waiting = await this.sessions.conclude(
             client,
             run,
-            result['conclusion'],
+            conclusion,
             isRunStopping(run.terminationReason)
               ? undefined
               : writeWaitDeadline,
           );
-          if (waiting === 'write_pending') return waiting;
+          if (waiting === 'write_pending') {
+            if (job.role !== 'finalizer' || job.case_id)
+              throw new StorageError('VALIDATION_ERROR');
+            waitingConclusion = conclusion;
+          }
         }
       }
       if (job.case_id && definition) {
@@ -3446,35 +3539,44 @@ export class Coordinator {
         job.id,
         'task_finished',
       );
-      const finishTime = (
-        await client.query<{
-          started_at: Date | null;
-          finished_at: Date | null;
-        }>(
-          "UPDATE jobs SET status='succeeded',result=$2,result_hash=$3,finished_at=clock_timestamp() WHERE id=$1 RETURNING started_at,finished_at",
-          [job.id, { ...job.result, ...result }, resultHash],
-        )
-      ).rows[0];
+      if (waitingConclusion) {
+        // Accept the result under the current fence, then release the worker.
+        // Tick may resume this exact publication, but cannot accept a new
+        // conclusion or issue new work under the released lease.
+        const now = await this.assertFinishLeaseLive(client, scope, proof);
+        const finalizerWriteWait: FinalizerWriteWait = {
+          contextVersion: proof.contextVersion,
+          fencingToken: proof.fencingToken,
+          deadlineMs:
+            now.getTime() + Math.max(0, writeWaitDeadline - performance.now()),
+          conclusion: waitingConclusion,
+        };
+        await client.query(
+          "UPDATE jobs SET status='waiting',lease_until=NULL,result=$2,result_hash=$3 WHERE id=$1",
+          [job.id, { ...job.result, finalizerWriteWait }, resultHash],
+        );
+        await appendEvent(client, scope.projectId, run.id, 'task.updated', {
+          ...job.document,
+          status: 'waiting',
+        });
+      } else {
+        // A finalizer has no verdict trigger to catch expiry during the
+        // conclusion reads. Recheck before committing that publication too.
+        if (job.role === 'finalizer')
+          await this.assertFinishLeaseLive(client, scope, proof);
+        await this.recordTaskSuccess(
+          client,
+          run,
+          job,
+          { ...job.result, ...result },
+          resultHash,
+        );
+      }
       await client.query(
         'UPDATE task_leases SET released_at=clock_timestamp() WHERE task_id=$1 AND fencing_token=$2',
         [job.id, proof.fencingToken],
       );
       await this.pulse(client, scope.projectId, run.id);
-      await appendEvent(client, scope.projectId, run.id, 'task.updated', {
-        ...job.document,
-        status: 'succeeded',
-        elapsedSeconds:
-          finishTime?.started_at && finishTime?.finished_at
-            ? Math.max(
-                1,
-                Math.ceil(
-                  (new Date(finishTime.finished_at).getTime() -
-                    new Date(finishTime.started_at).getTime()) /
-                    1000,
-                ),
-              )
-            : 0,
-      });
       if (importDeadline) {
         const now = (
           await client.query<{ now: Date }>('SELECT clock_timestamp() AS now')
@@ -3505,6 +3607,82 @@ export class Coordinator {
         }
       }
     });
+  }
+  private async recordTaskSuccess(
+    client: PoolClient,
+    run: Run,
+    job: JobRow,
+    result: Record<string, unknown>,
+    resultHash: string,
+  ): Promise<void> {
+    const finishTime = (
+      await client.query<{ started_at: Date | null; finished_at: Date | null }>(
+        "UPDATE jobs SET status='succeeded',result=$2,result_hash=$3,finished_at=clock_timestamp() WHERE id=$1 RETURNING started_at,finished_at",
+        [job.id, result, resultHash],
+      )
+    ).rows[0];
+    await appendEvent(client, run.projectId, run.id, 'task.updated', {
+      ...job.document,
+      status: 'succeeded',
+      elapsedSeconds:
+        finishTime?.started_at && finishTime?.finished_at
+          ? Math.max(
+              1,
+              Math.ceil(
+                (new Date(finishTime.finished_at).getTime() -
+                  new Date(finishTime.started_at).getTime()) /
+                  1000,
+              ),
+            )
+          : 0,
+    });
+  }
+  private async resumeFinalizer(
+    client: PoolClient,
+    run: Run,
+    job: JobRow,
+  ): Promise<void> {
+    const wait = job.result?.['finalizerWriteWait'] as
+      FinalizerWriteWait | undefined;
+    if (job.status !== 'waiting' || job.role !== 'finalizer' || !wait) return;
+    // Tick holds the job and run rows. Only an already accepted, released
+    // fence may resume on its original context. Its lease is no longer live.
+    if (
+      run.status !== 'running' ||
+      run.phase !== 'finalize' ||
+      wait.contextVersion !== run.contextVersion ||
+      wait.fencingToken !== Number(job.fencing_token) ||
+      job.lease_until !== null ||
+      !job.result_hash ||
+      !Number.isFinite(wait.deadlineMs)
+    ) {
+      await this.interrupt(client, run, job, 'interrupted');
+      job.status = 'interrupted';
+      return;
+    }
+    const now = (
+      await client.query<{ now: Date }>('SELECT clock_timestamp() AS now')
+    ).rows[0]!.now;
+    // A v5 parked conclusion may predate the full quote redactor. Use the
+    // same normalized text as a fresh finish, without changing its hash.
+    // v5 rows may have been cut at the original field limit while still
+    // carrying an incomplete credential tail. Keep the submitted hash.
+    const conclusion = redactedConclusion(wait.conclusion, true);
+    const waiting = await this.sessions.conclude(
+      client,
+      run,
+      conclusion,
+      performance.now() + Math.max(0, wait.deadlineMs - now.getTime()),
+    );
+    if (waiting === 'write_pending') return;
+    const { finalizerWriteWait: _wait, ...result } = job.result!;
+    await this.recordTaskSuccess(
+      client,
+      run,
+      job,
+      { ...result, conclusion },
+      job.result_hash,
+    );
   }
   /** Caller holds the run lock. Persist the one cutoff window in immutable
    * audit_log, not a new migration or a worker-supplied result field. */
@@ -4103,6 +4281,9 @@ export class Coordinator {
               );
           }
         }
+        if (!stopping) {
+          for (const job of jobs) await this.resumeFinalizer(client, run, job);
+        }
         const refreshed = (
           await client.query<JobRow>(
             'SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2',
@@ -4298,18 +4479,19 @@ export class Coordinator {
                 j.role === 'reproducer' && j.result?.['findingId'] === f.id,
             )),
     );
+    // This is a new reproduction decision, even when the run cannot write.
+    // Only the owning case and exact Finding relations can defer admission.
     const holds = await readCaseWriteHolds(
       client,
       run,
-      run.effectiveConfig.actionPolicy === 'approved_workflows'
-        ? candidates.map((f) => f.case_id)
-        : [],
+      candidates.map((f) => f.case_id),
       'decision',
     );
     const findingHolds = await readFindingWriteHolds(
       client,
       run,
       candidates.map((f) => f.id),
+      'decision',
     );
     let created = 0;
     for (const f of candidates) {

@@ -160,6 +160,107 @@ export async function resolveFindingGroups(
 // by dedup. The case join enforces exact ownership even for JSON references.
 const findingReferencesCase = `(c.id=f.case_id OR f.document->'caseIds' ? c.id::text)`;
 
+// The particular occurrence must own the case: either its origin or a
+// persisted same-run merged source. Merged sources can corroborate a verified
+// recurrence, but are not evidence of the occurrence's original attempt.
+const ownedRecurrenceCase = (occurrence: string) =>
+  `c.project_id=${occurrence}.project_id AND c.run_id=${occurrence}.run_id
+           AND (c.id=${occurrence}.case_id OR (jsonb_typeof(${occurrence}.document->'caseIds')='array' AND ${occurrence}.document->'caseIds' ? c.id::text))`;
+
+// A later result may clear the current recurrence without undoing a verified
+// association. Keep the original session.updated publication as live evidence
+// and the current session as a fallback for older runs without event history.
+// All three IDs must still match on one row; triage links are not aliases.
+const publishedRecurrence = (occurrence: string, prior: string) => `EXISTS (
+           SELECT 1 FROM (
+             SELECT s.document->'retests' AS retests FROM run_sessions s
+             WHERE s.project_id=${occurrence}.project_id AND s.run_id=${occurrence}.run_id
+             UNION ALL
+             SELECT e.payload->'retests' FROM run_events e
+             WHERE e.project_id=${occurrence}.project_id AND e.run_id=${occurrence}.run_id AND e.type='session.updated'
+           ) published
+           CROSS JOIN jsonb_array_elements(
+             CASE WHEN jsonb_typeof(published.retests)='array'
+               THEN published.retests ELSE '[]'::jsonb END
+           ) ret
+           JOIN recurrence_members prior ON prior.run_id=${prior}.run_id
+             AND prior.finding_id::text=lower(ret.value->>'findingId')
+           JOIN recurrence_members occurrence ON occurrence.run_id=${occurrence}.run_id
+             AND occurrence.finding_id::text=lower(ret.value->>'recurrenceFindingId')
+           WHERE ret.value->>'outcome'='recurred' AND lower(ret.value->>'caseId')=c.id::text
+         )`;
+
+// The case's exact retestOf identifies the prior member. Both endpoints must
+// have valid same-run duplicate roots. Keep document IDs as text so malformed
+// links cannot abort a ledger read.
+function recurrenceProof(
+  occurrence: string,
+  prior: string,
+  direction: 'backward' | 'forward',
+): string {
+  // The Finding binds the exact originating attempt; neither a later task's
+  // role/status nor the current Finding version can undo that provenance.
+  const origin =
+    direction === 'backward'
+      ? `(c.id=${occurrence}.case_id AND c.frozen AND EXISTS (
+             SELECT 1 FROM case_attempts a
+             WHERE a.id=${occurrence}.original_attempt_id AND a.project_id=c.project_id
+               AND a.run_id=c.run_id AND a.case_id=c.id AND a.status='completed'
+               AND a.started_at IS NOT NULL AND a.finished_at IS NOT NULL
+           )) OR `
+      : '';
+  // Reverse a document link only against a frozen case. The exact published
+  // triple remains verified independently of this check for legacy rows.
+  const frozenForReverse = direction === 'forward' ? 'c.frozen AND ' : '';
+  return `EXISTS (
+         WITH RECURSIVE recurrence_ancestors(run_id,finding_id,duplicate_of) AS (
+           SELECT ${occurrence}.run_id,${occurrence}.id,lower(${occurrence}.document->>'duplicateOf')
+           UNION
+           SELECT ${prior}.run_id,${prior}.id,lower(${prior}.document->>'duplicateOf')
+           UNION
+           SELECT a.run_id,a.id,lower(a.document->>'duplicateOf')
+           FROM recurrence_ancestors r JOIN findings a
+             ON a.project_id=${occurrence}.project_id AND a.run_id=r.run_id AND a.id::text=r.duplicate_of
+         ), recurrence_members AS (
+           SELECT run_id,finding_id FROM recurrence_ancestors WHERE duplicate_of IS NULL
+           UNION
+           SELECT a.run_id,a.id FROM recurrence_members m JOIN findings a
+             ON a.project_id=${occurrence}.project_id AND a.run_id=m.run_id AND lower(a.document->>'duplicateOf')=m.finding_id::text
+         )
+         SELECT 1
+         WHERE EXISTS (SELECT 1 FROM recurrence_ancestors WHERE run_id=${occurrence}.run_id AND duplicate_of IS NULL)
+           AND EXISTS (SELECT 1 FROM recurrence_ancestors WHERE run_id=${prior}.run_id AND duplicate_of IS NULL)
+           AND (${origin}(${frozenForReverse}EXISTS (
+             SELECT 1 FROM recurrence_members cited WHERE cited.run_id=${prior}.run_id
+               AND cited.finding_id::text=lower(${occurrence}.document->>'recurrenceOf')
+           )) OR ${publishedRecurrence(occurrence, prior)})
+       )`;
+}
+
+// Start each lookup at the visited Finding: same-run duplicates, then exact
+// retestOf targets of its source cases, or source Findings of its retest cases.
+// An unpublished original attempt can only go backward. Verified recurrence
+// is bidirectional. UNION visits each member once per subject, even in cycles.
+const liveFindingGroups = `finding_members AS (
+       SELECT subject_id,run_id,finding_id AS member_id FROM requested_findings
+       UNION
+       SELECT m.subject_id,n.run_id,n.id FROM finding_members m
+       JOIN findings f ON f.project_id=$1 AND f.run_id=m.run_id AND f.id=m.member_id
+       JOIN findings n ON n.project_id=f.project_id AND n.id=ANY(ARRAY(
+         SELECT d.id FROM findings d WHERE d.project_id=f.project_id AND d.run_id=f.run_id
+           AND (d.id::text=lower(f.document->>'duplicateOf') OR f.id::text=lower(d.document->>'duplicateOf'))
+         UNION ALL
+         SELECT p.id FROM run_cases c JOIN findings p
+           ON p.project_id=c.project_id AND p.id::text=lower(c.document->>'retestOf')
+         WHERE ${ownedRecurrenceCase('f')} AND p.run_id<>f.run_id
+           AND ${recurrenceProof('f', 'p', 'backward')}
+         UNION ALL
+         SELECT child.id FROM run_cases c JOIN findings child ON ${ownedRecurrenceCase('child')}
+         WHERE c.project_id=f.project_id AND c.run_id<>f.run_id AND lower(c.document->>'retestOf')=f.id::text
+           AND ${recurrenceProof('child', 'f', 'forward')}
+       ))
+     )`;
+
 function findingSources(includePeers: boolean): string {
   return `SELECT m.subject_id,c.run_id,c.id AS case_id FROM finding_members m
        JOIN findings f ON f.project_id=$1 AND f.run_id=m.run_id AND f.id=m.member_id
@@ -174,8 +275,9 @@ function findingSources(includePeers: boolean): string {
 }
 
 /** Report only the case's own writes and its persisted retest source group.
- * Live decisions also consider exact retest peers. Admission alone adds a
- * dedicated reproduce run's requested Findings when a case lacks retestOf. */
+ * Live decisions also consider exact retest peers, originating retests, and
+ * both directions of verified recurrence. Admission alone adds a dedicated
+ * reproduce run's requested Findings when a case lacks retestOf. */
 export async function readCaseWriteHolds(
   client: PoolClient,
   run: Run,
@@ -200,7 +302,7 @@ export async function readCaseWriteHolds(
        SELECT r.id,f.run_id,f.id,lower(f.document->>'duplicateOf')
        FROM requested r JOIN findings f ON f.project_id=$1 AND f.id=ANY($4::uuid[])
        WHERE r.retest_of IS NULL
-     ), ${findingGroups}, sources AS (
+     ), ${scope === 'report' ? findingGroups : liveFindingGroups}, sources AS (
        SELECT id AS subject_id,run_id,id AS case_id FROM requested
        UNION
        ${findingSources(scope !== 'report')}
@@ -226,16 +328,17 @@ async function readFindingHolds(
   if (!findingIds.length) return new Map();
   return readHolds(
     client,
-    `${requestedFindings}, ${findingGroups}, sources AS (
+    `${requestedFindings}, ${includePeers ? liveFindingGroups : findingGroups}, sources AS (
        ${findingSources(includePeers)}
      )`,
     [projectId, normalizedIds(findingIds)],
   );
 }
 
-/** Write admission and live related judgments both check the exact group.
- * A read-only retest may inspect, but cannot decide while its linked write
- * remains unsettled. Only the write-admission check is policy-gated. */
+/** Write admission and live related judgments check exact groups, originating
+ * retests, and verified recurrence. A read-only retest may inspect, but cannot
+ * decide while its linked write remains unsettled. Only the write-admission
+ * check is policy-gated. */
 export async function readFindingWriteHolds(
   client: PoolClient,
   run: Pick<Run, 'projectId' | 'effectiveConfig'>,

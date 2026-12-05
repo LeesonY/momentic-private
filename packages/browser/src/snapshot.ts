@@ -5,6 +5,92 @@ import { validateContract } from '@localqa/contracts';
 import { sanitizeUrl, sanitizeText } from './redaction.js';
 import type { SessionRecorder } from './recorder.js';
 
+const CAPTION_CREDENTIAL =
+  /(?:访问凭证|登录凭证|认证凭证|凭证|凭据|密码|口令|密钥|验证码|令牌|(?<![\w.-])(?:(?:x|proxy)[-_.])?(?:pass(?:word|wd|phrase|code)?|pwd|credentials?|secret|api[-_. ]?key|authorization|auth|cookie|set[-_]cookie|token|otp|csrf|xsrf|(?:one[-_. ]?time|verification)[-_. ]?(?:code|token|password)|(?:access|refresh|client|session|bearer|api|auth|csrf|xsrf|private|id)[-_. ]?(?:token|secret|key|id)))["'”’]?[^\S\r\n]*[:：=＝][^\S\r\n]*/giu;
+const CAPTION_QUOTES: Readonly<Record<string, string>> = {
+  '"': '"',
+  "'": "'",
+  '`': '`',
+  '“': '”',
+  '‘': '’',
+  '「': '」',
+  '『': '』',
+  '＂': '＂',
+  '＇': '＇',
+};
+
+function scrubCaptionAssignments(value: string): string {
+  const labels = new RegExp(CAPTION_CREDENTIAL);
+  const marker = '[redacted]';
+  let from = 0;
+  let clean = '';
+  for (let label = labels.exec(value); label; label = labels.exec(value)) {
+    const labelEnd = labels.lastIndex;
+    const next =
+      labelEnd + (/^\s*/u.exec(value.slice(labelEnd))?.[0].length ?? 0);
+    const open = value[next] ?? '';
+    const close = CAPTION_QUOTES[open];
+    const hasMarker = value.startsWith(marker, next);
+    const start = close || hasMarker ? next : labelEnd;
+    // Never let the older key=value scrub consume just the first word of a
+    // smart-quoted credential, or the ordinary prose after the full span.
+    clean += sanitizeText(value.slice(from, label.index));
+    clean += value.slice(label.index, start);
+    if (close) {
+      let end = start + 1;
+      for (; end < value.length; end++) {
+        if (value[end] === '\\') end++;
+        else if (value[end] === close) break;
+      }
+      from = Math.min(value.length, end + 1);
+      clean += end < value.length ? `${open}${marker}${close}` : marker;
+    } else {
+      const line = value.indexOf('\n', start);
+      from = hasMarker ? start + marker.length : line < 0 ? value.length : line;
+      clean += marker;
+    }
+    labels.lastIndex = from;
+  }
+  return clean + sanitizeText(value.slice(from));
+}
+
+/** Apply the same policy at capture, in-place sign-in, and private auth.
+ * No caption can bypass remembered-value redaction by using a new field. */
+export function scrubSnapshotNodeCaptions(
+  node: SnapshotNode,
+  redact: (value: string) => string = (value) => value,
+  hide = false,
+): SnapshotNode {
+  const { activationLabel, activationLabels, ...rest } = node;
+  if (hide) return { ...rest, name: '•', text: '•' };
+  const clean = (value: string, max: number) =>
+    Array.from(
+      scrubCaptionAssignments(redact(value))
+        .replaceAll('\0', '\uFFFD')
+        .replace(/[\uD800-\uDFFF]/gu, '\uFFFD'),
+    )
+      .slice(0, max)
+      .join('');
+  const primary =
+    activationLabel === undefined ? '' : clean(activationLabel, 200).trim();
+  const labels = activationLabels
+    ? [
+        ...new Set(
+          activationLabels
+            .map((label) => clean(label, 200).trim())
+            .filter(Boolean),
+        ),
+      ].slice(0, 3)
+    : [];
+  return {
+    ...rest,
+    name: clean(node.name, 1000),
+    text: clean(node.text, 2000),
+    ...(primary ? { activationLabel: primary } : {}),
+    ...(labels.length ? { activationLabels: labels } : {}),
+  };
+}
+
 // Ant's searchable input can have opacity:0; this is the visible click surface.
 // The resolver uses it only to locate the exact element pinned by a snapshot.
 export const ANT_SELECT_TRIGGER =
@@ -534,6 +620,7 @@ export async function captureBrowserSnapshot(
           frame,
           frameId,
           prepare?.assertActive,
+          options.recorder?.redactAuthenticationText?.bind(options.recorder),
         );
       } catch (error) {
         const witnesses = new Map([[frameId, witness]]);
@@ -596,15 +683,30 @@ export async function captureBrowserSnapshot(
   }
 
   // A field may only point at a button that survived into this snapshot.
-  const presentNodeIds = new Set(
-    allNodes.map((node) => `${node.frameId}\u0000${node.nodeId}`),
-  );
+  const presentNodeIds = new Set<string>();
+  const ambiguousNodeIds = new Set<string>();
+  for (const { frameId, nodeId } of allNodes) {
+    const key = `${frameId}\u0000${nodeId}`;
+    if (presentNodeIds.has(key)) ambiguousNodeIds.add(key);
+    presentNodeIds.add(key);
+  }
   for (const node of allNodes) {
     if (
       node.enterButtonNodeId &&
       !presentNodeIds.has(`${node.frameId}\u0000${node.enterButtonNodeId}`)
     )
       delete node.enterButtonNodeId;
+    if (node.nativeImplicitSubmitNodeId) {
+      const submitterKey = `${node.frameId}\u0000${node.nativeImplicitSubmitNodeId}`;
+      if (
+        !presentNodeIds.has(submitterKey) ||
+        ambiguousNodeIds.has(submitterKey)
+      ) {
+        delete node.nativeImplicitSubmitNodeId;
+        if (node.nativeFormAction === 'implicit_post_button')
+          delete node.nativeFormAction;
+      }
+    }
   }
 
   assertActive?.();
@@ -731,6 +833,8 @@ export async function captureBrowserSnapshot(
   return snapshot;
 }
 
+type ExtractedNode = Omit<SnapshotNode, 'sensitive'> & { isSensitive: boolean };
+
 /**
  * Extracts interactive and content nodes from a Playwright Frame.
  * Strictly redacts passwords, hidden inputs, storage, and sensitive queries.
@@ -745,6 +849,7 @@ async function extractNodesFromFrame(
   frame: Frame,
   frameId: string,
   assertActive?: () => void,
+  redact?: (value: string) => string,
 ): Promise<{
   nodes: SnapshotNode[];
   truncated: boolean;
@@ -839,6 +944,37 @@ async function extractNodesFromFrame(
       'image',
     ]);
 
+    const INPUT_BUTTON_CAPTION_TYPES = new Set(['button', 'submit', 'reset']);
+    const IMPLICIT_SUBMIT_INPUT_TYPES = new Set([
+      'text',
+      'email',
+      'tel',
+      'url',
+      'search',
+      'number',
+      'password',
+    ]);
+    const BLOCKS_IMPLICIT_SUBMISSION = new Set([
+      ...IMPLICIT_SUBMIT_INPUT_TYPES,
+      'date',
+      'month',
+      'week',
+      'time',
+      'datetime-local',
+    ]);
+    const isNativeSubmitter = (
+      el: Element,
+    ): el is HTMLButtonElement | HTMLInputElement =>
+      (el instanceof HTMLButtonElement && el.type === 'submit') ||
+      (el instanceof HTMLInputElement &&
+        (el.type === 'submit' || el.type === 'image'));
+    const formMethod = (form: HTMLFormElement) =>
+      Element.prototype.getAttribute.call(form, 'method')?.toLowerCase();
+    const submitterMethod = (
+      el: HTMLButtonElement | HTMLInputElement,
+      form: HTMLFormElement,
+    ) => el.getAttribute('formmethod')?.toLowerCase() ?? formMethod(form);
+
     // The legacy snapshot only traversed light DOM. Open Shadow Roots are
     // accessible browser DOM but excluded by document.querySelectorAll,
     // causing the AI to invent targets even though Playwright can locate them.
@@ -887,7 +1023,7 @@ async function extractNodesFromFrame(
         (parent?.tagName.toLowerCase() === 'li' && hasSelectedClass(parent))
       );
     };
-    const checkVisibility = (
+    const checkRenderedVisibility = (
       el: Element & {
         checkVisibility?: (options?: {
           checkOpacity?: boolean;
@@ -895,7 +1031,6 @@ async function extractNodesFromFrame(
         }) => boolean;
       },
     ): boolean => {
-      if (el.closest('[aria-hidden="true"]')) return false;
       if (typeof el.checkVisibility === 'function') {
         try {
           return el.checkVisibility({
@@ -909,6 +1044,8 @@ async function extractNodesFromFrame(
       const style = window.getComputedStyle(el);
       return style.display !== 'none' && style.visibility === 'visible';
     };
+    const checkVisibility = (el: Element): boolean =>
+      !el.closest('[aria-hidden="true"]') && checkRenderedVisibility(el);
     let scanned = 0;
     // Keyboard focus. `document.activeElement` names the shadow host, so an
     // input inside an open shadow root needs one more hop; a same-origin child
@@ -926,12 +1063,37 @@ async function extractNodesFromFrame(
       focusedElement === document.body ||
       focusedElement === document.documentElement ||
       ['body', 'html'].includes(focusedElement.tagName.toLowerCase());
+    // Default submitters use same-tree DOM order, not form.elements (which
+    // omits image inputs). A scanned prefix can prove the first submitter,
+    // but only a complete scan can prove absence or a lone blocking field.
+    const formControls = new Map<
+      HTMLFormElement,
+      {
+        blockers: number;
+        first?: { element: Element; nodeId?: string; implicitPostOnly?: true };
+      }
+    >();
     const scan = (root: Document | ShadowRoot): void => {
       if (scanned >= MAX_SCAN || elements.length >= MAX_CONTROLS) return;
       for (const el of root.querySelectorAll('*')) {
         if (scanned++ >= MAX_SCAN || elements.length >= MAX_CONTROLS) return;
-        if (el.matches(selector)) elements.push(el);
-        else if (
+        if (el.matches(selector)) {
+          elements.push(el);
+          const submitter = isNativeSubmitter(el);
+          const blocker =
+            el instanceof HTMLInputElement &&
+            BLOCKS_IMPLICIT_SUBMISSION.has(el.type);
+          if (submitter || blocker) {
+            const form = el.form;
+            if (form && Element.prototype.getRootNode.call(form) === root) {
+              const controls = formControls.get(form) ?? { blockers: 0 };
+              if (submitter && !controls.first)
+                controls.first = { element: el };
+              if (blocker) controls.blockers++;
+              formControls.set(form, controls);
+            }
+          }
+        } else if (
           !el.matches('script,style,noscript,template') &&
           directText(el).length > 0 &&
           checkVisibility(el)
@@ -959,46 +1121,9 @@ async function extractNodesFromFrame(
       elements.length < MAX_CONTROLS
     )
       elements.push(focusedElement);
-    const results: Array<{
-      nodeId: string;
-      frameId: string;
-      role: string;
-      name: string;
-      text: string;
-      visible: boolean;
-      enabled: boolean;
-      bounds: { left: number; top: number; width: number; height: number };
-      isSensitive: boolean;
-      inputType?: string;
-      isDangerousMutation?: boolean;
-      value?: string;
-      relatedNodeId?: string;
-      placeholder?: string;
-      invalid?: boolean;
-      focused?: boolean;
-      selected?: boolean;
-    }> = [];
+    const results: ExtractedNode[] = [];
     const byNodeId = new Map<string, Element>();
     const nodeIdByElement = new Map<Element, string>();
-    // A default button type alone says nothing about submission. Use the DOM
-    // form owner (including form= association), and honor the submitter's
-    // override. POST is the only mutating native HTML form method; missing,
-    // invalid and GET methods, and method=dialog, are not POST submissions.
-    const isPostSubmit = (el: Element): boolean => {
-      if (!(el instanceof HTMLButtonElement || el instanceof HTMLInputElement))
-        return false;
-      if (
-        el.type !== 'submit' &&
-        !(el instanceof HTMLInputElement && el.type === 'image')
-      )
-        return false;
-      const form = el.form;
-      if (!form || el.matches(':disabled')) return false;
-      const method =
-        el.getAttribute('formmethod') ??
-        Element.prototype.getAttribute.call(form, 'method');
-      return method?.toLowerCase() === 'post';
-    };
     // id referenced by a control through ARIA -> that control.
     const referenceOwner = new Map<string, Element>();
 
@@ -1061,8 +1186,9 @@ async function extractNodesFromFrame(
 
       const testId =
         el.getAttribute('data-testid') || el.getAttribute('data-test') || '';
+      const explicitAriaLabel = el.getAttribute('aria-label');
       const ariaLabel =
-        el.getAttribute('aria-label') ||
+        explicitAriaLabel ||
         (!isSensitive && antField?.getAttribute('aria-label')) ||
         '';
       const fieldLabels =
@@ -1125,7 +1251,7 @@ async function extractNodesFromFrame(
         isVisible &&
         !isSensitive &&
         el instanceof HTMLInputElement &&
-        ['button', 'submit', 'reset'].includes(inputType) &&
+        INPUT_BUTTON_CAPTION_TYPES.has(inputType) &&
         checkVisibility(el) &&
         !el.closest(PRIVATE_CONTROL)
       ) {
@@ -1149,6 +1275,64 @@ async function extractNodesFromFrame(
           : raw.replace(/\s+/g, ' ').trim().slice(0, VALUE_LIMIT);
       }
 
+      // A form/test name is not an accessible caption. Keep only explicit
+      // pager digits, without changing the legacy name used by policy.
+      const caption =
+        text || (INPUT_BUTTON_CAPTION_TYPES.has(inputType) ? value : '');
+      const hasAriaLabelledBy = !!el.getAttribute('aria-labelledby')?.trim();
+      const ariaPage =
+        isVisible &&
+        !isSensitive &&
+        explicitAriaLabel &&
+        explicitAriaLabel.length <= 64 &&
+        caption &&
+        caption.length <= 24 &&
+        /^[0-9]{1,12}$/.test(caption.normalize('NFKC').trim()) &&
+        !hasAriaLabelledBy
+          ? /^(?:page\s+([0-9]{1,12})|(?:跳转到\s*)?第\s*([0-9]{1,12})\s*页)$/i.exec(
+              explicitAriaLabel.normalize('NFKC').trim(),
+            )
+          : null;
+      const ariaPageNumber = ariaPage?.[1] ?? ariaPage?.[2];
+
+      const canHaveActivationLabel =
+        el instanceof HTMLButtonElement ||
+        (el instanceof HTMLInputElement
+          ? INPUT_BUTTON_CAPTION_TYPES.has(inputType) || inputType === 'image'
+          : !(
+              el instanceof HTMLTextAreaElement ||
+              el instanceof HTMLSelectElement
+            ) && ['button', 'link', 'menuitem'].includes(role));
+      const safeActivationSurface =
+        !isSensitive && canHaveActivationLabel && !el.closest(PRIVATE_CONTROL);
+      const usableLabel = (
+        label: string | null | undefined,
+        max: number,
+      ): label is string =>
+        !!label && label.length <= max && /[\p{L}\p{N}]/u.test(label);
+      const alt =
+        inputType === 'image' ? el.getAttribute('alt')?.trim() : undefined;
+      const titleLabel = titleAttr.trim();
+      const directAria = explicitAriaLabel?.trim();
+      // Keep the old preferred caption for display/read inference, and keep
+      // independent label sources so a readable caption cannot hide a write.
+      const activationLabel =
+        safeActivationSurface && !/[\p{L}\p{N}]/u.test(caption ?? '')
+          ? [hasAriaLabelledBy ? undefined : directAria, alt, titleLabel].find(
+              (label): label is string => usableLabel(label, 200),
+            )
+          : undefined;
+      const activationLabels = safeActivationSurface
+        ? [directAria, alt, titleLabel]
+            // Bound the DOM transfer but leave room for the full value
+            // before the Node-side sanitizer clips at 200 code points.
+            .filter((label): label is string => usableLabel(label, 1000))
+            .filter((label) => label !== activationLabel)
+        : [];
+      const href = tag === 'a' ? el.getAttribute('href')?.trim() : undefined;
+      const hasNavigationHref =
+        !!href && href !== '#' && !/^(?!https?:)[a-z][a-z0-9+.-]*:/i.test(href);
+
       let name =
         testId ||
         ariaLabel ||
@@ -1170,6 +1354,53 @@ async function extractNodesFromFrame(
       ).slice(0, 120);
       byNodeId.set(nodeId, el);
       nodeIdByElement.set(el, nodeId);
+      let nativeMethod: string | undefined;
+      let formActionEvidence: SnapshotNode['formActionEvidence'];
+      if (isNativeSubmitter(el) && el.form && !el.matches(':disabled')) {
+        nativeMethod = submitterMethod(el, el.form);
+        const override = el.getAttribute('formaction');
+        if (
+          !isSensitive &&
+          nativeMethod !== 'dialog' &&
+          (nativeMethod === 'post' || override !== null)
+        ) {
+          // Emit only an allowlisted hint about the effective action path;
+          // never retain href, form URLs, query parameters or fragments.
+          const action =
+            override ??
+            Element.prototype.getAttribute.call(el.form, 'action') ??
+            '';
+          const path = action.trim().split(/[?#]/, 1)[0] ?? '';
+          const segment =
+            path
+              .replace(/^(?:[a-z][\w+.-]*:)?\/\/[^/]+/i, '')
+              .replace(/\/+$/, '')
+              .split('/')
+              .at(-1) ?? '';
+          if (
+            /^(?:save|submit|create|delete|remove|update|reset|confirm|send|publish|revoke|approve|reject|void)(?:[-_]\w+)*$/i.test(
+              segment,
+            )
+          )
+            formActionEvidence = 'write';
+          else if (override !== null) formActionEvidence = 'override';
+        }
+        const first = formControls.get(el.form)?.first;
+        if (first?.element === el && !isSensitive) {
+          if (isVisible && isEnabled && checkRenderedVisibility(el)) {
+            first.nodeId = nodeId;
+          } else if (
+            nativeMethod === 'post' &&
+            formMethod(el.form) === 'post'
+          ) {
+            // A CSS-hidden or merely ARIA-disabled default is still activated
+            // by native Enter. This is evidence on the field, never permission
+            // to target that submitter directly.
+            first.nodeId = nodeId;
+            first.implicitPostOnly = true;
+          }
+        }
+      }
       for (const attribute of [
         'aria-describedby',
         'aria-errormessage',
@@ -1189,11 +1420,19 @@ async function extractNodesFromFrame(
           : el instanceof HTMLButtonElement
             ? { inputType: el.type }
             : {}),
-        ...(isVisible && isEnabled && isPostSubmit(el)
+        ...(isVisible && isEnabled && nativeMethod === 'post'
           ? { isDangerousMutation: true }
+          : {}),
+        ...(nativeMethod === 'dialog'
+          ? { nativeFormAction: 'dialog_submit' }
           : {}),
         name: name.slice(0, 1000),
         text: text.slice(0, TEXT_LIMIT),
+        ...(ariaPageNumber ? { ariaPageNumber } : {}),
+        ...(activationLabel ? { activationLabel } : {}),
+        ...(activationLabels.length ? { activationLabels } : {}),
+        ...(hasNavigationHref ? { hasNavigationHref: true } : {}),
+        ...(formActionEvidence ? { formActionEvidence } : {}),
         ...(value !== undefined ? { value } : {}),
         // The control's own hint stays a separate field: a rendered validation
         // message often repeats the placeholder text word for word.
@@ -1218,6 +1457,50 @@ async function extractNodesFromFrame(
       });
 
       counter++;
+    }
+
+    // Provenance only for a usable field and its native same-owner default;
+    // never fall through a native-disabled first submitter. A form with no
+    // submitter invokes its own method when there is exactly one blocker.
+    const completeScan = scanned < MAX_SCAN && elements.length < MAX_CONTROLS;
+    for (const node of results) {
+      if (
+        !node.visible ||
+        !node.enabled ||
+        !BLOCKS_IMPLICIT_SUBMISSION.has(node.inputType ?? '')
+      )
+        continue;
+      const el = byNodeId.get(node.nodeId);
+      if (
+        !(el instanceof HTMLInputElement) ||
+        el.type !== node.inputType ||
+        el.matches(':disabled')
+      )
+        continue;
+      const form = el.form;
+      if (
+        !form ||
+        Element.prototype.getRootNode.call(form) !== el.getRootNode()
+      )
+        continue;
+      const controls = formControls.get(form);
+      const first = controls?.first;
+      if (
+        first?.nodeId &&
+        byNodeId.get(first.nodeId) === first.element &&
+        (first.implicitPostOnly || IMPLICIT_SUBMIT_INPUT_TYPES.has(el.type))
+      ) {
+        node.nativeImplicitSubmitNodeId = first.nodeId;
+        if (first.implicitPostOnly)
+          node.nativeFormAction = 'implicit_post_button';
+      } else if (
+        !first &&
+        controls?.blockers === 1 &&
+        completeScan &&
+        formMethod(form) === 'post'
+      ) {
+        node.nativeFormAction = 'implicit_post_form';
+      }
     }
 
     // ---- visible text that is not itself a control ---------------------
@@ -1360,28 +1643,7 @@ async function extractNodesFromFrame(
     };
   }, args);
 
-  let rawNodes: {
-    results: Array<{
-      nodeId: string;
-      frameId: string;
-      role: string;
-      name: string;
-      text: string;
-      visible: boolean;
-      enabled: boolean;
-      bounds: { left: number; top: number; width: number; height: number };
-      isSensitive: boolean;
-      inputType?: string;
-      isDangerousMutation?: boolean;
-      value?: string;
-      relatedNodeId?: string;
-      placeholder?: string;
-      invalid?: boolean;
-      focused?: boolean;
-      selected?: boolean;
-    }>;
-    truncated: boolean;
-  };
+  let rawNodes: { results: ExtractedNode[]; truncated: boolean };
   try {
     assertActive?.();
     rawNodes = await handle.evaluate((value) => ({
@@ -1397,29 +1659,19 @@ async function extractNodesFromFrame(
 
   // Apply Node.js-side regex sanitization
   return {
-    nodes: rawNodes.results.map((rn) => ({
-      nodeId: rn.nodeId,
-      frameId: rn.frameId,
-      role: rn.role,
-      ...(rn.inputType ? { inputType: rn.inputType } : {}),
-      ...(rn.isDangerousMutation ? { isDangerousMutation: true } : {}),
-      ...(rn.isSensitive ? { sensitive: true } : {}),
-      name: sanitizeText(rn.name),
-      text: sanitizeText(rn.text),
-      ...(rn.value !== undefined
-        ? { value: sanitizeText(rn.value).slice(0, 200) }
-        : {}),
-      ...(rn.relatedNodeId ? { relatedNodeId: rn.relatedNodeId } : {}),
-      ...(rn.placeholder
-        ? { placeholder: sanitizeText(rn.placeholder).slice(0, 200) }
-        : {}),
-      ...(rn.invalid ? { invalid: true } : {}),
-      ...(rn.focused ? { focused: true } : {}),
-      ...(rn.selected ? { selected: true } : {}),
-      visible: rn.visible,
-      enabled: rn.enabled,
-      bounds: rn.bounds,
-    })),
+    nodes: rawNodes.results.map(({ isSensitive, ...node }) => {
+      const clean = scrubSnapshotNodeCaptions(node, redact);
+      return {
+        ...clean,
+        ...(isSensitive ? { sensitive: true } : {}),
+        ...(node.value !== undefined
+          ? { value: sanitizeText(node.value).slice(0, 200) }
+          : {}),
+        ...(node.placeholder
+          ? { placeholder: sanitizeText(node.placeholder).slice(0, 200) }
+          : {}),
+      };
+    }),
     truncated: rawNodes.truncated,
     registry: handle,
   };

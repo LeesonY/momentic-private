@@ -1,9 +1,14 @@
+import { createHash } from 'node:crypto';
 import {
   getValidator,
+  type BrowserSnapshot,
   type ContractName,
   type Finding,
+  type SnapshotNode,
 } from '@localqa/contracts';
+import type { BusinessWriteKind } from '@localqa/storage';
 import { redactText } from '@localqa/model-gateway';
+import { safeWriteText } from './decision-note.js';
 import {
   INVALID_PLAN_STREAK_LIMIT,
   WRITE_HELD_SESSION_SUMMARY,
@@ -12,7 +17,7 @@ import {
 } from './session-agent.js';
 import { CASE_RETRY_LIMIT } from './session-retries.js';
 import { sessionEntryUrl } from './session-planning.js';
-import { projectRetests } from './session-retests.js';
+import { projectRetests, retestAssertions } from './session-retests.js';
 import { writeReconciliationNote, type CaseWriteHold } from './write-safety.js';
 
 /** Only reachable contract definitions, so planning does not send the entire API schema. */
@@ -127,6 +132,147 @@ const DISPATCH_REFUSAL_PREFIXES = [
   '之前未登录探索过',
 ];
 
+// v5 stored free-text refusal labels in gaps. Do not forward those legacy
+// strings to another model (or add them to a new public event).
+export const EXPLORE_WRITE_NOTE_PREFIX = 'BUSINESS_WRITE_REQUIRES_CASE：';
+export const EXPLORE_WRITE_REFUSAL_LIMIT = 3;
+export const EXPLORE_WRITE_STOP_NOTE =
+  '因页面没有业务进展且反复请求写操作，已结束本次探索。';
+const WRITE_KINDS: readonly BusinessWriteKind[] = [
+  'submit',
+  'save',
+  'create',
+  'delete',
+  'confirm',
+  'send',
+  'update',
+];
+const WRITE_CONTROL_TYPES = [
+  'button',
+  'link',
+  'menuitem',
+  'submit',
+  'image',
+  'other',
+] as const;
+const SNAPSHOT_UUID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
+
+type WriteControlType = (typeof WRITE_CONTROL_TYPES)[number];
+
+// The original snapshot ordinal is stable within that snapshot. The key
+// is for Planner display only, paired with observationRef, never a DOM ID.
+export const explorerWriteControlRef = (controlIndex: number): string =>
+  `control:${controlIndex}`;
+
+export interface ExplorerWriteRefusal {
+  kind: BusinessWriteKind;
+  controlType: WriteControlType;
+  snapshotId: string;
+  pageRef: string;
+  frameIndex: number;
+  controlIndex: number;
+}
+
+/** Same browser tab may have visited two different pages. Salt the opaque
+ * location reference with the browser page ID; do not include href, frame
+ * names, test IDs or field/label text in the handoff. */
+export function explorerWritePageRef(
+  snapshot: Pick<BrowserSnapshot, 'pageId' | 'displayUrl'>,
+): string {
+  return `page:${createHash('sha256')
+    .update(JSON.stringify([snapshot.pageId, snapshot.displayUrl]))
+    .digest('hex')
+    .slice(0, 24)}`;
+}
+
+export function isLegacyExploreWriteNote(value: string): boolean {
+  return value.startsWith(EXPLORE_WRITE_NOTE_PREFIX);
+}
+
+/** Rebuild, rather than copying, the fixed wire/storage shape. */
+export function readExplorerWriteRefusal(
+  value: unknown,
+): ExplorerWriteRefusal | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const { kind, controlType, snapshotId, pageRef, frameIndex, controlIndex } =
+    value as Partial<ExplorerWriteRefusal>;
+  if (
+    !kind ||
+    !WRITE_KINDS.includes(kind) ||
+    !controlType ||
+    !WRITE_CONTROL_TYPES.includes(controlType) ||
+    typeof snapshotId !== 'string' ||
+    !SNAPSHOT_UUID.test(snapshotId) ||
+    typeof pageRef !== 'string' ||
+    !/^page:[\da-f]{24}$/.test(pageRef) ||
+    typeof frameIndex !== 'number' ||
+    !Number.isSafeInteger(frameIndex) ||
+    frameIndex < 0 ||
+    frameIndex >= 100 ||
+    typeof controlIndex !== 'number' ||
+    !Number.isSafeInteger(controlIndex) ||
+    controlIndex < 1 ||
+    controlIndex > 1000
+  )
+    return null;
+  return { kind, controlType, snapshotId, pageRef, frameIndex, controlIndex };
+}
+
+export function explorerWriteRefusalKey(ref: ExplorerWriteRefusal): string {
+  return JSON.stringify([
+    ref.snapshotId,
+    ref.pageRef,
+    ref.frameIndex,
+    ref.controlIndex,
+    ref.kind,
+    ref.controlType,
+  ]);
+}
+
+export function makeExplorerWriteRefusal(
+  snapshot: BrowserSnapshot,
+  node: SnapshotNode,
+  kind: BusinessWriteKind,
+): ExplorerWriteRefusal | null {
+  if (
+    snapshot.redacted !== true ||
+    !Array.isArray(snapshot.frameIds) ||
+    !Array.isArray(snapshot.nodes)
+  )
+    return null;
+  if (
+    snapshot.nodes.filter(
+      (candidate) =>
+        candidate.frameId === node.frameId && candidate.nodeId === node.nodeId,
+    ).length !== 1
+  )
+    return null;
+  const controlType =
+    [node.inputType, node.role].find((value) =>
+      WRITE_CONTROL_TYPES.includes(value as WriteControlType),
+    ) ?? 'other';
+  return readExplorerWriteRefusal({
+    kind,
+    controlType,
+    snapshotId: snapshot.snapshotId,
+    pageRef: explorerWritePageRef(snapshot),
+    frameIndex: snapshot.frameIds.indexOf(node.frameId),
+    controlIndex: snapshot.nodes.indexOf(node) + 1,
+  });
+}
+
+export function readExplorerWriteRefusals(
+  value: unknown,
+): ExplorerWriteRefusal[] {
+  if (!Array.isArray(value)) return [];
+  const distinct = new Map<string, ExplorerWriteRefusal>();
+  for (const item of value.slice(-EXPLORE_WRITE_REFUSAL_LIMIT)) {
+    const ref = readExplorerWriteRefusal(item);
+    if (ref) distinct.set(explorerWriteRefusalKey(ref), ref);
+  }
+  return [...distinct.values()];
+}
+
 /** Keep the recent persisted refusal notes even if ordinary gaps crowd the tail. */
 function recentDispatchNotes(gaps: readonly string[]): string[] {
   return gaps
@@ -197,15 +343,25 @@ export function sessionModelContext(
   context: SessionContext,
   purpose: 'plan' | 'summarize' = 'plan',
 ): Record<string, unknown> {
-  const brief = context.session.objective;
+  // The brief is both a user source and a sessionState field. Scrub both
+  // representations, before clipping, so one cannot undo the other.
+  const brief = safeWriteText(context.session.objective, 1800);
   const findings = context.findings.filter(
     (finding) =>
       purpose !== 'summarize' || finding.triageDisposition !== 'duplicate',
   );
-  // Keep historical verdicts in storage. A held case cannot project its
-  // prior pass, issue, criteria or verified text as current evidence.
+  // Keep actual verdicts in storage. Unsettled writes or a timed-out first
+  // retest cannot present their pass/issue evidence as a current assertion.
+  const assertions = retestAssertions(
+    context.session.retests ?? [],
+    context.cases,
+    context,
+  );
+  const effectiveHold = (caseId: string) =>
+    assertions.get(caseId)?.hold ?? context.caseWriteHolds?.[caseId];
   const cases = context.cases.map((c): SessionContext['cases'][number] => {
-    if (!context.caseWriteHolds?.[c.definition.id]) return c;
+    const caseId = c.definition.id;
+    if (!effectiveHold(caseId) && !assertions.get(caseId)?.frozen) return c;
     if (c.outcome === 'passed' || c.outcome === 'issue_found')
       return { ...c, outcome: 'inconclusive', verdict: null };
     return c.verdict && !writeUncertainVerdict(c)
@@ -224,7 +380,9 @@ export function sessionModelContext(
     context.cases
       .filter(
         (c) =>
-          context.caseWriteHolds?.[c.definition.id] || writeUncertainVerdict(c),
+          effectiveHold(c.definition.id) ||
+          assertions.get(c.definition.id)?.frozen ||
+          writeUncertainVerdict(c),
       )
       .map((c) => c.definition.id),
   );
@@ -235,11 +393,11 @@ export function sessionModelContext(
   );
   const currentRetests = context.session.retests
     ? projectRetests(
-        context.session.retests,
+        context.session,
         context.cases,
         context.findings,
-        context.caseWriteHolds,
-      )
+        context,
+      ).map(({ verdictId: _verdictId, ...retest }) => retest)
     : undefined;
   const linked = new Set(
     context.cases.flatMap(({ definition }) =>
@@ -266,7 +424,7 @@ export function sessionModelContext(
       : c.definition.outline;
     const criteria = c.definition.criteria.slice(0, compact ? 3 : 20);
     const retry = context.caseRetries?.[c.definition.id];
-    const hold = context.caseWriteHolds?.[c.definition.id];
+    const hold = effectiveHold(c.definition.id);
     const decisionHold = context.caseDecisionWriteHolds?.[c.definition.id];
     const retryHold =
       purpose === 'plan' &&
@@ -420,14 +578,42 @@ export function sessionModelContext(
       ...(compact ? {} : { actual: t.finding.actual.slice(0, 160) }),
     };
   };
+  // SessionAgent has already scrubbed the text before it became part of a
+  // source. Compact both surfaces without splitting a Unicode code point.
+  const clip = (text: string, max: number) =>
+    text.slice(0, max).replace(/[\uD800-\uDBFF]$/u, '');
+  const sourcesFor = (count: number, max?: number) =>
+    context.sources.slice(0, count).map((source) => ({
+      ...source,
+      text: clip(
+        source.text,
+        max ?? (source.kind === 'user_spec' ? 2400 : 1000),
+      ),
+    }));
   const observationsFor = (nodes: number, pages: number) =>
     context.observations.slice(0, pages).map((observation) => ({
       ...observation,
       nodes: planningNodes(observation.nodes, nodes).map((node) => ({
         ...node,
-        text: node.text.slice(0, 100),
+        text: clip(node.text, 100),
       })),
     }));
+  const coverageGaps = context.session.coverageGaps
+    .filter((gap) => !isLegacyExploreWriteNote(gap))
+    .slice(-10);
+  // A separate small lane, deliberately left intact by all compaction
+  // branches. Never use caller/model free text as a substitute for this ref.
+  const writeRefusals =
+    purpose === 'plan'
+      ? readExplorerWriteRefusals(context.explorerWriteRefusals).map(
+          ({ snapshotId, ...ref }) => ({
+            ...ref,
+            observationRef: `observation:${snapshotId}`,
+            controlRef: explorerWriteControlRef(ref.controlIndex),
+            controlAvailable: false,
+          }),
+        )
+      : [];
   const result: Record<string, unknown> = {
     // Named sessionState, not session: the model gateway redacts any member
     // called "session" (a session cookie), which blanked the whole state.
@@ -437,15 +623,13 @@ export function sessionModelContext(
       // The exact wait ledger is scheduler-owned, not a model decision.
       writeWait: undefined,
       ...(currentRetests ? { retests: currentRetests } : {}),
-      objective: brief.slice(0, 1800),
+      objective: brief,
       plan: context.session.plan.slice(0, 500),
       history: context.session.history.slice(-12).map((round) => ({
         ...round,
         reason: round.reason.slice(0, 200),
       })),
-      coverageGaps: context.session.coverageGaps
-        .slice(-10)
-        .map((gap) => gap.slice(0, 200)),
+      coverageGaps: coverageGaps.map((gap) => safeWriteText(gap, 200)),
       plannerGaps: context.session.plannerGaps?.map((gap) => gap.slice(0, 200)),
       summary: overview.slice(0, 1000),
     },
@@ -465,11 +649,15 @@ export function sessionModelContext(
       .length,
     ...(rejectedPlan ? { previousPlanRejected: rejectedPlan } : {}),
     activeTasks: context.activeTasks,
-    sources: context.sources.slice(0, 8).map((source) => ({
-      ...source,
-      text: source.text.slice(0, source.kind === 'user_spec' ? 2400 : 1000),
-    })),
+    sources: sourcesFor(8),
     observations: observationsFor(40, 4),
+    ...(writeRefusals.length
+      ? {
+          explorerWriteRefusals: writeRefusals,
+          explorerWriteRefusalGuidance:
+            '探索任务报告了这些业务写操作被拒绝；引用不是操作权限或执行结果。如需测试先规划具体用例。pageRef 只标识页面；仅在 controlAvailable=true 时，可用 observationRef 找到同一快照下 nodeId 等于 controlRef 的节点。帧/控件序号是原快照序号，不是当前列表下标。否则本轮未附该控件，不从其他快照、文本片段或引用猜测控件或地址。',
+        }
+      : {}),
     cases: cases.map((c) => caseContext(c)),
     findings: findings.map((f) => findingContext(f)),
     ...(known.length
@@ -509,10 +697,7 @@ export function sessionModelContext(
         (t, index) => index < 10 || context.retestWriteHolds?.[t.finding.id],
       )
       .map((t) => retestFinding(t, true));
-  if (size() > 24000)
-    result['sources'] = context.sources
-      .slice(0, 4)
-      .map((source) => ({ ...source, text: source.text.slice(0, 500) }));
+  if (size() > 24000) result['sources'] = sourcesFor(4, 500);
   if (size() > 24000) result['cases'] = cases.map((c) => caseContext(c, 1));
   if (size() > 24000)
     result['findings'] = findings.map((f) => findingContext(f, 1));
@@ -520,16 +705,21 @@ export function sessionModelContext(
     result['sessionState'] = {
       round: context.session.round,
       status: context.session.status,
-      objective: brief.slice(0, 500),
+      objective: clip(brief, 500),
       summary: overview.slice(0, 500),
+      ...(currentRetests
+        ? {
+            retests: currentRetests.map(
+              ({ title: _title, ...retest }) => retest,
+            ),
+          }
+        : {}),
       history: context.session.history.slice(-6).map((round) => ({
         round: round.round,
         reason: round.reason.slice(0, 80),
       })),
     };
-    result['sources'] = context.sources
-      .slice(0, 3)
-      .map((source) => ({ ...source, text: source.text.slice(0, 200) }));
+    result['sources'] = sourcesFor(3, 200);
     result['activeTasks'] = context.activeTasks.map((task) => ({
       ...task,
       summary: task.summary.slice(0, 40),
@@ -538,5 +728,16 @@ export function sessionModelContext(
   if (size() > 24000) result['cases'] = cases.map((c) => caseContext(c, 2));
   if (size() > 24000)
     result['findings'] = findings.map((f) => findingContext(f, 2));
+  // Resolve only against the displayed nodes left after compaction. A page
+  // match alone (or a clipped source text) cannot identify the activation.
+  const displayed = result['observations'] as SessionContext['observations'];
+  for (const ref of writeRefusals) {
+    ref.controlAvailable = displayed.some(
+      (observation) =>
+        observation.pageRef === ref.pageRef &&
+        `observation:${observation.snapshotId}` === ref.observationRef &&
+        observation.nodes.some((node) => node.nodeId === ref.controlRef),
+    );
+  }
   return result;
 }

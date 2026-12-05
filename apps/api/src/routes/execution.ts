@@ -1043,6 +1043,7 @@ export function registerExecutionRoutes(router: Router): void {
         client,
         run,
         projected,
+        findings,
       );
       const cleanupRows = (
         await client.query<{ status: string | null }>(

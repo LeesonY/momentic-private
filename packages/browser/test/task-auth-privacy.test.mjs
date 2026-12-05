@@ -15,7 +15,32 @@ const ids = () => ({
   taskId: randomUUID(),
 });
 const account = 'fixture-private-account';
-const password = 'fixture-private-password';
+const password = 'fixture-private-password+/';
+const encodedPassword = encodeURIComponent(password);
+
+function accountEchoButton() {
+  return {
+    nodeId: 'account-echo',
+    role: 'button',
+    name: `Welcome ${account}`,
+    text: `Account details ${encodedPassword}`,
+    activationLabel: account,
+    activationLabels: [encodedPassword, 'Open profile'],
+  };
+}
+
+function assertAccountEchoRedacted(node) {
+  assert.equal(node.name, 'Welcome •');
+  assert.equal(node.text, 'Account details %E2%80%A2');
+  assert.deepEqual(
+    [node.activationLabel, ...(node.activationLabels ?? [])].filter(
+      (label) => label?.includes(account) || label?.includes(encodedPassword),
+    ),
+    [],
+    'activation captions must not expose raw or URL-encoded credentials',
+  );
+  assert.ok(node.activationLabels?.includes('Open profile'));
+}
 
 test('private sign-in never records console, error or network content', () => {
   const recorder = new SessionRecorder(ids());
@@ -122,6 +147,7 @@ test('later task snapshots redact credentials without exporting browser storage'
         placeholder: account,
         nodeId: 'observed',
       },
+      accountEchoButton(),
     ],
     consoleSummary: [password],
     networkSummary: [{ url: account, summary: password }],
@@ -130,6 +156,7 @@ test('later task snapshots redact credentials without exporting browser storage'
   session.rememberAuthenticationValue(account);
   session.rememberAuthenticationValue(password);
   const snapshot = await session.getSnapshot();
+  assertAccountEchoRedacted(snapshot.nodes[1]);
   const text = JSON.stringify(snapshot);
   assert.ok(!text.includes(account));
   assert.ok(!text.includes(password));
@@ -139,6 +166,7 @@ test('later task snapshots redact credentials without exporting browser storage'
   assert.equal(snapshot.snapshotId, original.snapshotId);
   assert.equal(snapshot.nodes[0].nodeId, 'observed');
   assert.equal(original.title, account);
+  assert.deepEqual(original.nodes[1], accountEchoButton());
   await session.close();
 });
 
@@ -232,20 +260,28 @@ test('post-login tool results redact snapshots but preserve network arrays and f
         value: account,
         placeholder: account,
       },
+      accountEchoButton(),
     ],
     consoleSummary: [],
     networkSummary: [],
   };
   try {
-    for (const name of ['observe', 'navigate', 'capture']) {
+    for (const name of ['observe', 'navigate', 'capture', 'select_option']) {
+      const data =
+        name === 'select_option'
+          ? { reason: 'Fixture failure', snapshot }
+          : snapshot;
       session.executor.execute = async () => ({
-        result: { status: 'failed', data: snapshot },
+        result: { status: 'failed', data },
         snapshot,
       });
       const result = await session.executeTool({ name, args: {} });
+      const returned =
+        name === 'select_option' ? result.data.snapshot : result.data;
+      assertAccountEchoRedacted(returned.nodes[1]);
       assert.ok(!JSON.stringify(result).includes(account));
       assert.ok(!JSON.stringify(result).includes(password));
-      assert.equal(result.data.snapshotId, snapshot.snapshotId);
+      assert.equal(returned.snapshotId, snapshot.snapshotId);
     }
     for (const data of [
       [{ url: 'https://app.example.test', summary: 'safe' }],

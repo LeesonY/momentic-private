@@ -22,7 +22,9 @@ function withEarlier(patch = { triageDisposition: 'closed' }) {
 const record = (id, outcome) => ({
   definition: { id },
   outcome,
-  verdict: null,
+  verdict: ['passed', 'issue_found'].includes(outcome)
+    ? { id: randomUUID(), status: outcome }
+    : null,
 });
 const found = (caseId, patch = {}) => ({
   id: randomUUID(),
@@ -56,6 +58,24 @@ test('a retest outcome follows its case: passed is fixed, an issue is a recurren
     ['fixed', 'recurred', 'inconclusive', 'pending'],
   );
   assert.equal(out[1].recurrenceFindingId, issue.id);
+});
+
+test('an inconclusive retest bound to a withheld pass can change only with a new case verdict', () => {
+  const caseId = randomUUID();
+  const prior = record(caseId, 'passed');
+  const newer = record(caseId, 'passed');
+  const withheld = {
+    findingId: randomUUID(),
+    title: '已复测',
+    caseId,
+    outcome: 'inconclusive',
+    verdictId: prior.verdict.id,
+    recurrenceFindingId: null,
+  };
+  assert.deepEqual(refreshRetests([withheld], [prior], []), [withheld]);
+  assert.deepEqual(refreshRetests([withheld], [newer], []), [
+    { ...withheld, outcome: 'fixed', verdictId: newer.verdict.id },
+  ]);
 });
 
 test('closing lists every offered problem: re-checked, without a result, or not retested', () => {
@@ -211,15 +231,16 @@ test('an offered retest keeps its link; known duplicates are skipped, not dispat
     base,
   );
   assert.deepEqual(
-    accepted.cases.map((c) => c.retestOf ?? null),
-    [offered.id, null],
+    accepted.cases.map((c) => c.retestOf),
+    [offered.id],
   );
   assert.equal(
     accepted.coverageGaps.filter((g) => g.startsWith('重复复测已跳过')).length,
     2,
   );
   assert.equal(
-    accepted.coverageGaps.filter((g) => g.startsWith('复测关联已忽略')).length,
+    accepted.coverageGaps.filter((g) => /用例未派发.*不在待复测列表/.test(g))
+      .length,
     1,
   );
 });

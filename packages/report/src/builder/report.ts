@@ -82,6 +82,75 @@ export function resolveCleanupStatus(
 // Report.warnings has a wire limit; keep reconciliation notices first.
 export const REPORT_WARNING_LIMIT = 1000;
 
+// A persisted, verdict-bound retest decision can outlive an unsettled ledger
+// row. Do not call that decision a new pending or unknown write.
+export const FROZEN_RETEST_REASON = 'RETEST_INCONCLUSIVE';
+const FROZEN_RETEST_NOTE =
+  '本次复测已记为无结论；原执行报告和验收仅供历史查阅，不能作为当前确认。';
+
+async function readStoredSession(
+  client: PoolClient,
+  run: Report['run'],
+): Promise<SessionReport | null> {
+  const row = (
+    await client.query<{ document: unknown }>(
+      'SELECT document FROM run_sessions WHERE project_id=$1 AND run_id=$2',
+      [run.projectId, run.id],
+    )
+  ).rows[0];
+  return row ? parseContract('SessionReport', row.document) : null;
+}
+
+const retestVerdictKey = (
+  caseId: string,
+  findingId: string,
+  verdictId: string,
+) => `${caseId}:${findingId}:${verdictId}`.toLowerCase();
+
+function frozenRetestVerdicts(retests: readonly SessionRetest[]) {
+  return new Set(
+    retests.flatMap(({ caseId, findingId, verdictId, outcome }) =>
+      caseId && verdictId && outcome === 'inconclusive'
+        ? [retestVerdictKey(caseId, findingId, verdictId)]
+        : [],
+    ),
+  );
+}
+
+function matchesFrozenRetest(
+  definition: CaseDefinition,
+  verdict: Verdict,
+  frozenRetests: ReadonlySet<string>,
+): boolean {
+  return (
+    !!definition.retestOf &&
+    verdict.caseId.toLowerCase() === definition.id.toLowerCase() &&
+    frozenRetests.has(
+      retestVerdictKey(definition.id, definition.retestOf, verdict.id),
+    )
+  );
+}
+
+/** Recover the exact freeze from the report projection even when a live
+ * hold supplies the reason code. A hold alone does not add the freeze gap. */
+export function projectedFrozenRetestCaseIds(
+  cases: readonly CaseRecord[],
+  retests: readonly SessionRetest[],
+): ReadonlySet<string> {
+  const frozenRetests = frozenRetestVerdicts(retests);
+  return new Set(
+    cases.flatMap(({ definition, outcome, verdict }) =>
+      outcome === 'inconclusive' &&
+      verdict?.status === 'inconclusive' &&
+      verdict.gaps.length === 1 &&
+      verdict.gaps[0] === FROZEN_RETEST_NOTE &&
+      matchesFrozenRetest(definition, verdict, frozenRetests)
+        ? [definition.id.toLowerCase()]
+        : [],
+    ),
+  );
+}
+
 function sourceWriteNote(
   action: ReconciliationAction,
   caseId?: string,
@@ -120,25 +189,68 @@ export async function projectReportCases(
       .map(({ definition }) => definition.id),
     'report',
   );
+  // Reuse this session read for the overview; case-only requests need it
+  // only if a linked conclusive verdict could match a persisted freeze.
+  const storedSession = storedCases.some(
+    ({ definition, verdict }) =>
+      definition.retestOf &&
+      (verdict?.status === 'passed' || verdict?.status === 'issue_found'),
+  )
+    ? await readStoredSession(client, run)
+    : undefined;
+  const frozenRetests = frozenRetestVerdicts(storedSession?.retests ?? []);
   const unknownWarnings: string[] = [];
   const pendingWarnings: string[] = [];
+  const frozenCaseIds = new Set<string>();
   const cases = storedCases.map((record): CaseRecord => {
     const { definition, verdict } = record;
     const hold = holds.get(definition.id.toLowerCase());
-    if (!hold) return record;
-    const note = reportHoldNote(hold, definition.id);
-    const title = definition.title
-      .replace(/https?:\/\/\S+/gi, '[地址已省略]')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 200);
-    const action = hold.unknown ?? hold.pending;
-    const step = action?.stepId ? ` 步骤 ID：${action.stepId}。` : '';
-    (hold.unknown ? unknownWarnings : pendingWarnings).push(
-      `用例「${title}」（${definition.id}）：${note}${step}`,
-    );
+    const note = hold ? reportHoldNote(hold, definition.id) : '';
+    if (hold) {
+      const title = definition.title
+        .replace(/https?:\/\/\S+/gi, '[地址已省略]')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 200);
+      const action = hold.unknown ?? hold.pending;
+      const step = action?.stepId ? ` 步骤 ID：${action.stepId}。` : '';
+      (hold.unknown ? unknownWarnings : pendingWarnings).push(
+        `用例「${title}」（${definition.id}）：${note}${step}`,
+      );
+    }
     if (record.outcome !== 'passed' && record.outcome !== 'issue_found')
       return record;
+    if (
+      verdict?.status === record.outcome &&
+      matchesFrozenRetest(definition, verdict, frozenRetests)
+    ) {
+      frozenCaseIds.add(definition.id.toLowerCase());
+      return {
+        ...record,
+        outcome: 'inconclusive',
+        verdict: {
+          ...verdict,
+          status: 'inconclusive',
+          reasonCode: hold?.unknown
+            ? 'ACTION_OUTCOME_UNKNOWN'
+            : hold?.pending
+              ? 'ACTION_WRITE_PENDING'
+              : FROZEN_RETEST_REASON,
+          summary: note ? `${note} ${FROZEN_RETEST_NOTE}` : FROZEN_RETEST_NOTE,
+          criterionResults: verdict.criterionResults.map((criterion) => ({
+            ...criterion,
+            result:
+              criterion.result === 'passed' || criterion.result === 'failed'
+                ? 'unknown'
+                : criterion.result,
+            reason: '此执行证据仅供历史查阅，不确认当前复测结果。',
+          })),
+          gaps: [FROZEN_RETEST_NOTE],
+          ...(verdict.verified !== undefined ? { verified: [] } : {}),
+        },
+      };
+    }
+    if (!hold) return record;
     // Preserve the actual historical evidence. Do not present either a
     // pass or a confirmed issue/recurrence from a held case as current.
     return {
@@ -191,6 +303,8 @@ export async function projectReportCases(
     summary,
     warnings: [...unknownWarnings, ...pendingWarnings],
     holds,
+    frozenCaseIds,
+    storedSession,
   };
 }
 
@@ -256,26 +370,83 @@ async function readUnlinkedRequestedFindingHolds(
   return { warnings, byMember };
 }
 
+/** Mark server-generated triage notes, not arbitrary coverage prose.
+ * The exact affected case must support this occurrence. A separate current
+ * issue or verified retest of the occurrence still stands. */
+function historicalFindingNotes(
+  findings: readonly Finding[],
+  retests: readonly SessionRetest[],
+  cases: readonly CaseRecord[],
+  frozenCaseIds: ReadonlySet<string>,
+): (gap: string) => string {
+  const byCase = new Map(cases.map((c) => [c.definition.id.toLowerCase(), c]));
+  const confirmed = new Set(
+    retests.flatMap((r) =>
+      r.outcome === 'recurred' && r.recurrenceFindingId
+        ? [r.recurrenceFindingId.toLowerCase()]
+        : [],
+    ),
+  );
+  const recurrencePairs = new Set<string>();
+  const knownPairs = new Set<string>();
+  for (const finding of findings) {
+    const id = finding.id.toLowerCase();
+    if (confirmed.has(id)) continue;
+    const members = finding.caseIds.map((caseId) =>
+      byCase.get(caseId.toLowerCase()),
+    );
+    if (members.some((c) => c?.outcome === 'issue_found')) continue;
+    for (const c of members) {
+      if (!c || !frozenCaseIds.has(c.definition.id.toLowerCase())) continue;
+      // A known note names the persisted triage link, not the retest source.
+      if (finding.knownFindingId)
+        knownPairs.add(`${id}:${finding.knownFindingId.toLowerCase()}`);
+      // The triage link can point at an earlier canonical issue than the
+      // exact retest source (e.g. when the latter was a known occurrence).
+      for (const prior of [c.definition.retestOf, finding.recurrenceOf])
+        if (prior) recurrencePairs.add(`${id}:${prior.toLowerCase()}`);
+    }
+  }
+  return (gap) => {
+    const recurrence =
+      /^缺陷再次出现：([\da-f-]{36}) 与之前(?:已关闭|禅道已解决|无法复现)的 ([\da-f-]{36}) 相同，按新问题待审核；/iu.exec(
+        gap,
+      );
+    const known =
+      /^已知问题：([\da-f-]{36}) 与之前运行中的 ([\da-f-]{36}) 是同一个问题；/iu.exec(
+        gap,
+      );
+    const [match, pairs] = recurrence
+      ? [recurrence, recurrencePairs]
+      : [known, knownPairs];
+    if (!match || !pairs.has(`${match[1]}:${match[2]}`.toLowerCase()))
+      return gap;
+    return [...`历史记录（关联复测未确认）：${gap}`].slice(0, 2000).join('');
+  };
+}
+
 export async function readReportSession(
   client: PoolClient,
   run: Report['run'],
   projected: Awaited<ReturnType<typeof projectReportCases>>,
+  findings: readonly Finding[],
 ): Promise<{ session: SessionReport | null; sourceWarnings: string[] }> {
   const requested = await readUnlinkedRequestedFindingHolds(
     client,
     run,
     projected.cases,
   );
-  const row = (
-    await client.query<{ document: unknown }>(
-      'SELECT document FROM run_sessions WHERE project_id=$1 AND run_id=$2',
-      [run.projectId, run.id],
-    )
-  ).rows[0];
+  const session =
+    projected.storedSession === undefined
+      ? await readStoredSession(client, run)
+      : projected.storedSession;
   const sourceWarnings = requested.warnings;
-  if (!row) return { session: null, sourceWarnings };
-  const session = parseContract('SessionReport', row.document);
-  if (!projected.holds.size && !requested.byMember.size)
+  if (!session) return { session: null, sourceWarnings };
+  if (
+    !projected.holds.size &&
+    !requested.byMember.size &&
+    !projected.frozenCaseIds.size
+  )
     return { session, sourceWarnings };
 
   const retests = session.retests?.map((retest) => ({
@@ -293,13 +464,22 @@ export async function readReportSession(
     ...(holds.some((hold) => hold.pending) ? ['尚未结算'] : []),
     ...(holds.some((hold) => hold.unknown) ? ['结果未知、需人工核对'] : []),
   ].join('或');
-  // The stored model overview may predate the hold and assert a successful
-  // save or fix. Use a deterministic current overview while a hold exists;
-  // keep the original in the session document for history. No pending note
-  // is persisted and the original conclusion is available after settlement.
+  // The stored model overview may assert a successful save or fix. Use a
+  // deterministic current overview for holds or frozen decisions. An older
+  // published pass under a transient hold can still return when it clears;
+  // a verdict-bound freeze cannot be reversed by that same settlement.
   const summary = [
     `当前计划 ${counts.planned} 条用例，通过 ${counts.passed} 条，发现问题 ${counts.issueFound} 条，受阻 ${counts.blocked} 条，无结论 ${counts.inconclusive} 条，未执行 ${counts.notRun} 条。`,
-    `存在${writeStates}的关联写操作；涉及这些写操作的先前通过或复测结论不能作为当前确认，问题及复现证据仍保留为历史记录。`,
+    ...(writeStates
+      ? [
+          `存在${writeStates}的关联写操作；涉及这些写操作的先前通过或复测结论不能作为当前确认，问题及复现证据仍保留为历史记录。`,
+        ]
+      : []),
+    ...(projected.frozenCaseIds.size
+      ? [
+          `${projected.frozenCaseIds.size} 条用例的关联复测已记为无结论；原执行报告、验收与证据仅供历史查阅。`,
+        ]
+      : []),
     ...(sourceWarnings.length
       ? [
           '点名复测的来源问题有未完成的写操作核对，见单独的问题告警；无关联的技术检查按其自身结果统计。',
@@ -311,9 +491,29 @@ export async function readReportSession(
         ]
       : []),
   ].join('\n');
+  const markHistorical = projected.frozenCaseIds.size
+    ? historicalFindingNotes(
+        findings,
+        retests ?? [],
+        projected.cases,
+        projected.frozenCaseIds,
+      )
+    : undefined;
   return {
     sourceWarnings,
-    session: { ...session, summary, ...(retests ? { retests } : {}) },
+    session: {
+      ...session,
+      summary,
+      ...(retests ? { retests } : {}),
+      ...(markHistorical
+        ? {
+            coverageGaps: session.coverageGaps.map(markHistorical),
+            ...(session.plannerGaps
+              ? { plannerGaps: session.plannerGaps.map(markHistorical) }
+              : {}),
+          }
+        : {}),
+    },
   };
 }
 
@@ -524,6 +724,7 @@ export class ReportBuilder {
       client,
       run,
       projected,
+      findings,
     );
 
     // 12. Validate evidence references and check missing files

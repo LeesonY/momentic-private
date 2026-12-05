@@ -1,5 +1,6 @@
 import type { BrowserSnapshot, NodeTarget } from '@localqa/contracts';
 import { AuthStateError, validateApprovedAuthState } from './auth-state.js';
+import { scrubSnapshotNodeCaptions } from './snapshot.js';
 import type { ApprovedAuthState } from './types.js';
 
 export type AuthSessionStatus = 'allocated' | 'active' | 'ended' | 'revoked';
@@ -419,10 +420,11 @@ function redactSnapshot(
   secrets: readonly string[],
   targets: readonly NodeTarget[],
 ): BrowserSnapshot {
+  const text = (value: string) => scrub(value, secrets);
   return {
     ...snapshot,
-    displayUrl: scrub(snapshot.displayUrl, secrets),
-    title: scrub(snapshot.title, secrets),
+    displayUrl: text(snapshot.displayUrl),
+    title: text(snapshot.title),
     screenshotRef: null,
     networkSummary: [],
     consoleSummary: [],
@@ -435,17 +437,15 @@ function redactSnapshot(
           (target.frameId ?? 'main') === frameId,
       );
       return {
-        ...node,
-        role: scrub(node.role, secrets),
-        name: targeted ? '•' : scrub(node.name, secrets),
-        text: targeted ? '•' : scrub(node.text, secrets),
+        ...scrubSnapshotNodeCaptions(node, text, targeted),
+        role: text(node.role),
         // A filled control's current content is that very secret, and its
         // placeholder hint may carry it too.
         ...(node.value !== undefined
-          ? { value: targeted ? '•' : scrub(node.value, secrets) }
+          ? { value: targeted ? '•' : text(node.value) }
           : {}),
         ...(node.placeholder !== undefined
-          ? { placeholder: targeted ? '•' : scrub(node.placeholder, secrets) }
+          ? { placeholder: targeted ? '•' : text(node.placeholder) }
           : {}),
       };
     }),

@@ -2,9 +2,11 @@
 // and real Coordinator admission/settlement over file-local fixtures.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { BrowserSessionImpl } from '@localqa/browser';
 import {
   hashPayload,
   readCaseWriteHolds,
@@ -28,8 +30,11 @@ function writeLedger(t, fixture = sessionFixture({ phase: 'execute' })) {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
   db.exec(`
-    CREATE TABLE run_cases(id PRIMARY KEY,project_id,run_id,document);
-    CREATE TABLE findings(id,project_id,run_id,case_id,document);
+    CREATE TABLE run_cases(id PRIMARY KEY,project_id,run_id,document,frozen INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE case_attempts(id PRIMARY KEY,project_id,run_id,case_id,status,started_at,finished_at);
+    CREATE TABLE findings(id PRIMARY KEY,project_id,run_id,case_id,original_attempt_id,document);
+    CREATE TABLE run_sessions(project_id,run_id,document,PRIMARY KEY(project_id,run_id));
+    CREATE TABLE run_events(project_id,run_id,seq,type,payload,PRIMARY KEY(run_id,seq));
     CREATE TABLE jobs(id PRIMARY KEY,project_id,run_id,case_id);
     CREATE TABLE steps(id,project_id,run_id,task_id,action_id,seq,document);
     CREATE TABLE action_intents(id PRIMARY KEY,project_id,run_id,task_id,auth_session_id,tool_call,outcome);
@@ -37,7 +42,9 @@ function writeLedger(t, fixture = sessionFixture({ phase: 'execute' })) {
   db.exec(migration);
   const addCaseRow = (definition) =>
     db
-      .prepare('INSERT OR REPLACE INTO run_cases VALUES(?,?,?,?)')
+      .prepare(
+        'INSERT OR REPLACE INTO run_cases(id,project_id,run_id,document) VALUES(?,?,?,?)',
+      )
       .run(
         definition.id,
         definition.projectId,
@@ -78,7 +85,9 @@ function writeLedger(t, fixture = sessionFixture({ phase: 'execute' })) {
     metadata = {},
   ) =>
     db
-      .prepare('INSERT INTO findings VALUES(?,?,?,?,?)')
+      .prepare(
+        'INSERT INTO findings(id,project_id,run_id,case_id,document) VALUES(?,?,?,?,?)',
+      )
       .run(
         finding,
         source.projectId,
@@ -99,11 +108,22 @@ function writeLedger(t, fixture = sessionFixture({ phase: 'execute' })) {
         /=ANY\((\$[234])::uuid\[\]\)/g,
         ' IN (SELECT value FROM json_each($1))',
       )
+      .replace(
+        /=ANY\(ARRAY\(([\s\S]*?\n[ \t]*)\)\)(?=\n[ \t]*\), sources AS)/g,
+        ' IN ($1)',
+      )
       .replaceAll('::uuid[]', '')
       .replaceAll('::text', '')
-      .replace(
-        "f.document->'caseIds' ? c.id",
-        "EXISTS (SELECT 1 FROM json_each(f.document,'$.caseIds') WHERE value=c.id)",
+      .replaceAll('jsonb_typeof(', 'json_type(')
+      .replaceAll('::jsonb', '')
+      .replaceAll('jsonb_array_elements(', 'json_each(')
+      .replaceAll(
+        'ret.value->>',
+        "(CASE WHEN ret.type='object' THEN ret.value ELSE '{}' END)->>",
+      )
+      .replaceAll(
+        /(f|child)\.document->'caseIds' \? c\.id/g,
+        "EXISTS (SELECT 1 FROM json_each($1.document,'$.caseIds') WHERE CASE WHEN json_type($1.document,'$.caseIds')='object' THEN key=c.id ELSE type='text' AND value=c.id END)",
       );
     const keys = Object.fromEntries(
       params.map((value, index) => [
@@ -183,6 +203,9 @@ function grantFixture(t, extraNodes = []) {
     snapshotId: randomUUID(),
     pageId: randomUUID(),
     displayUrl: run.targetUrl,
+    frameIds: [
+      ...new Set(['main', ...extraNodes.map(({ frameId }) => frameId)]),
+    ],
     redacted: true,
     nodes: [
       ...['保存', '查询'].map((name, index) => ({
@@ -359,13 +382,13 @@ function grantFixture(t, extraNodes = []) {
       activate,
       save: () => activate(0),
       query: () => activate(1),
-      record: (grant, outcome, code, noDispatch) =>
+      record: (grant, outcome, code, noDispatch, observation = null) =>
         coordinator.recordAction(
           scope,
           proof,
           grant,
           outcome,
-          null,
+          observation,
           [],
           code,
           noDispatch,
@@ -458,7 +481,37 @@ test('only trusted pre-dispatch evidence makes a classified cancellation safe; H
 });
 
 test('the persisted grant and settlement follow the corrected caption and native POST classification', async (t) => {
+  const post = { inputType: 'submit', isDangerousMutation: true };
   const samples = [
+    ['✓ 保存', 'save'],
+    ['💾 Save', 'save'],
+    ['Validate & Submit', 'submit'],
+    ['批量删除', 'delete'],
+    ['查看后保存', 'save', post],
+    ['查询并批量删除', 'delete', post],
+    ['Search orders then delete selected', 'delete', post],
+    ['查询订单然后删除选中项', 'delete', post],
+    ['View audit and delete history', null, post],
+    ['筛选', null, post],
+    ['Apply filters', null, post],
+    ['检索订单', null, post],
+    ['高级查询', null, post],
+    ['Advanced Search', null, post],
+    ['Details', null, post],
+    ['展开详情', null, post],
+    ['下一页 ›', null, post],
+    ['第 2 页', null, post],
+    ['2', null, { ...post, name: 'Page 2', ariaPageNumber: '2' }],
+    ['2', null, { ...post, name: '第 2 页', ariaPageNumber: '2' }],
+    ['2', 'submit', { ...post, name: 'Page 2', text: '', value: '2' }],
+    ['2', 'submit', { ...post, name: 'Page 8', ariaPageNumber: '8' }],
+    ['发布管理', null, { role: 'link', href: 'https://fixture.test/releases' }],
+    [
+      '保存的查询',
+      null,
+      { role: 'link', href: 'https://fixture.test/queries' },
+    ],
+    ['发布历史（3条）', 'update', post],
     ['删除菜单', 'delete'],
     ['删除历史记录', 'delete'],
     [
@@ -477,7 +530,7 @@ test('the persisted grant and settlement follow the corrected caption and native
     ['下一页', null, { inputType: 'submit', isDangerousMutation: true }],
     [
       '查看详情',
-      null,
+      'delete',
       {
         name: 'Delete details',
         inputType: 'submit',
@@ -520,6 +573,7 @@ test('the persisted grant and settlement follow the corrected caption and native
       enabled: true,
       inputType: 'text',
       enterButtonNodeId: nodes[index].nodeId,
+      nativeImplicitSubmitNodeId: nodes[index].nodeId,
     });
   const f = grantFixture(t, nodes);
   const classified = [];
@@ -558,6 +612,171 @@ test('the persisted grant and settlement follow the corrected caption and native
       code: 'ACTION_OUTCOME_UNKNOWN',
     });
   }
+});
+
+test('v6-E: post-auth captions and credential tails do not reach the page_snapshots INSERT', async (t) => {
+  const f = grantFixture(t);
+  const lane = f.forCase();
+  const grant = await lane.query();
+  const page = new EventEmitter();
+  const browserContext = new EventEmitter();
+  browserContext.close = async () => {};
+  const session = new BrowserSessionImpl(
+    randomUUID(),
+    { projectId: f.run.projectId, runId: f.run.id, taskId: lane.job.id },
+    browserContext,
+    page,
+    randomUUID(),
+  );
+  t.after(() => session.close());
+  const saved = 'fictional saved caption value +';
+  session.rememberAuthenticationValue(saved);
+  const raw = {
+    snapshotId: randomUUID(),
+    pageId: session.activePageId,
+    frameIds: ['main'],
+    displayUrl: f.run.targetUrl,
+    title: 'Orders',
+    responseStatus: 200,
+    capturedAt: '2026-10-01T00:00:00.000Z',
+    stateVersion: 1,
+    viewport: { width: 800, height: 600 },
+    nodes: [
+      {
+        nodeId: 'opaque-control',
+        frameId: 'main',
+        role: 'button',
+        name: `凭证提示 ${saved}`,
+        text: `✓ ${saved}`,
+        visible: true,
+        enabled: true,
+        bounds: { left: 0, top: 0, width: 50, height: 20 },
+        activationLabel: `保存 ${saved}`,
+        activationLabels: [
+          `保存 ${encodeURIComponent(saved)}`,
+          '保存 access_token: “fictional alpha beta”，已核对订单',
+          '查询\0\ud83d 订单🚀',
+        ],
+      },
+    ],
+    screenshotRef: null,
+    networkSummary: [],
+    consoleSummary: [],
+    truncated: false,
+    redacted: true,
+  };
+  session.currentSnapshot = raw;
+  const inserts = [];
+  const original = f.client.query.bind(f.client);
+  f.client.query = async (sql, params = []) => {
+    if (
+      sql ===
+      'INSERT INTO page_snapshots(id,project_id,run_id,task_id,document) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO NOTHING'
+    ) {
+      assert.deepEqual(params.slice(0, 4), [
+        raw.snapshotId,
+        f.run.projectId,
+        f.run.id,
+        lane.job.id,
+      ]);
+      inserts.push(structuredClone(params[4]));
+      return rows();
+    }
+    return original(sql, params);
+  };
+  await lane.record(
+    grant,
+    'succeeded',
+    null,
+    undefined,
+    await session.getSnapshot(),
+  );
+  assert.equal(inserts.length, 1);
+  const serialized = JSON.stringify(inserts[0]);
+  assert.ok(!serialized.includes(saved));
+  assert.ok(!serialized.includes(encodeURIComponent(saved)));
+  assert.doesNotMatch(serialized, /fictional alpha beta|\\u0000|\\ud83d/u);
+  assert.match(serialized, /查询�� 订单🚀/u);
+  assert.match(serialized, /已核对订单/);
+  assert.equal(f.intents.get(grant.id).outcome, 'succeeded');
+});
+
+test('a no-case refusal references the owned activation without copying its label or values', async (t) => {
+  const button = {
+    nodeId: 'original_submit',
+    frameId: 'main',
+    visible: true,
+    enabled: true,
+    role: 'button',
+    name: 'Save 访问凭证：“fixture words”',
+    text: '✓ Save',
+    inputType: 'submit',
+    isDangerousMutation: true,
+    href: 'https://fixture.test/private?token=raw-href',
+  };
+  const field = {
+    nodeId: 'search',
+    frameId: 'main',
+    visible: true,
+    enabled: true,
+    role: 'searchbox',
+    name: 'Search',
+    text: '',
+    inputType: 'search',
+    value: 'private-field-value',
+    enterButtonNodeId: button.nodeId,
+  };
+  const f = grantFixture(t, [
+    button,
+    field,
+    {
+      ...field,
+      nodeId: 'native_field',
+      enterButtonNodeId: 'button_1', // policy equivalent can differ from the actual native default
+      nativeImplicitSubmitNodeId: button.nodeId,
+    },
+  ]);
+  const explorer = f.forCase(null, { role: 'explorer', stage: 'explore' });
+  let refused;
+  for (const activate of [
+    () => explorer.activate(2),
+    () => explorer.activate(4, 'Enter'),
+  ]) {
+    await assert.rejects(activate, (error) => {
+      assert.equal(error.code, 'BUSINESS_WRITE_REQUIRES_CASE');
+      assert.equal(error.denial, undefined);
+      const { snapshotId, pageRef } = error.writeRefusal;
+      assert.match(snapshotId, /^[a-f0-9-]{36}$/);
+      assert.match(pageRef, /^page:[a-f0-9]{24}$/);
+      assert.deepEqual(error.writeRefusal, {
+        snapshotId,
+        pageRef,
+        frameIndex: 0,
+        controlIndex: 3,
+        kind: 'save',
+        controlType: 'submit',
+      });
+      refused ??= error.writeRefusal;
+      assert.deepEqual(
+        error.writeRefusal,
+        refused,
+        'direct click and native Enter refer to the same owned control',
+      );
+      assert.doesNotMatch(
+        JSON.stringify(error),
+        /访问凭证|fixture words|raw-href|private-field-value|original_submit/,
+      );
+      return true;
+    });
+  }
+  assert.equal(f.reservations(), 0);
+  assert.equal(f.intents.size, 0);
+  assert.equal(f.steps.size, 0);
+  assert.equal(
+    (await explorer.activate(3, 'Enter')).businessWriteKind,
+    undefined,
+  );
+  assert.equal((await explorer.query()).businessWriteKind, undefined);
 });
 
 test('a derived retest cannot receive a write grant when its source case is held; another finding still can', async (t) => {
@@ -668,6 +887,52 @@ test('a prior retest of a merged alias holds future grants of the same canonical
   );
   await assert.rejects(technical.save, { code: 'ACTION_OUTCOME_UNKNOWN' });
   assert.ok(await technical.query());
+});
+
+test('a recurrence retest cannot bypass the held peer of its corroborated source Finding', async (t) => {
+  const f = grantFixture(t);
+  const makeCase = (retestOf) => ({
+    id: randomUUID(),
+    projectId: f.run.projectId,
+    runId: randomUUID(),
+    ...(retestOf ? { retestOf } : {}),
+  });
+  const original = randomUUID();
+  const recurrence = randomUUID();
+  const unrelated = randomUUID();
+  const origin = makeCase();
+  const pastRetest = makeCase(original);
+  const heldPeer = makeCase(original);
+  const unrelatedCase = makeCase();
+  for (const row of [origin, pastRetest, heldPeer, unrelatedCase])
+    f.addCaseRow(row);
+  f.addFindingRow(original, origin);
+  f.addFindingRow(recurrence, pastRetest, [pastRetest.id], {
+    recurrenceOf: original,
+  });
+  f.addFindingRow(unrelated, unrelatedCase, [unrelatedCase.id], {
+    recurrenceOf: original,
+  });
+  const held = f.insertIntent({
+    caseId: heldPeer.id,
+    runId: heldPeer.runId,
+    outcome: 'pending',
+  });
+  const linked = f.forCase();
+  linked.definition.retestOf = recurrence;
+  const ordinaryHistoricalLink = f.forCase();
+  ordinaryHistoricalLink.definition.retestOf = unrelated;
+
+  await assert.rejects(linked.save, { code: 'ACTION_WRITE_PENDING' });
+  f.db
+    .prepare("UPDATE action_intents SET outcome='unknown' WHERE id=?")
+    .run(held);
+  await assert.rejects(linked.save, { code: 'ACTION_OUTCOME_UNKNOWN' });
+  assert.equal(
+    (await readCaseWriteHolds(f.client, f.run, [linked.definition.id])).size,
+    0,
+  );
+  assert.equal((await ordinaryHistoricalLink.save()).businessWriteKind, 'save');
 });
 
 test('a dedicated retest must bind a classified write to the frozen canonical group before its first Save', async (t) => {
@@ -806,6 +1071,65 @@ test('pending reproduction admission reports only the deferred Finding and spend
   assert.deepEqual(
     f.state.enqueued.map((job) => job.result.findingId),
     [clear.id, held.id],
+  );
+});
+
+test('a read-only linked case waits before reproduction without reserving budget or delaying an unrelated candidate', async (t) => {
+  const f = writeLedger(t);
+  f.run.effectiveConfig.actionPolicy = 'non_submitting';
+  const original = randomUUID();
+  const sourceRun = randomUUID();
+  const source = {
+    id: randomUUID(),
+    projectId: f.run.projectId,
+    runId: sourceRun,
+  };
+  const peer = {
+    ...source,
+    id: randomUUID(),
+    runId: randomUUID(),
+    retestOf: original,
+  };
+  f.addCaseRow(source);
+  f.addCaseRow(peer);
+  f.addFindingRow(original, source);
+  const linked = f.addCase('issue_found', { retestOf: original });
+  const independent = f.addCase('issue_found');
+  const recurrence = f.addFinding(linked);
+  const clear = f.addFinding(independent);
+  f.addFindingRow(recurrence.id, linked.definition);
+  f.addFindingRow(clear.id, independent.definition);
+  const pending = f.insertIntent({
+    caseId: peer.id,
+    runId: peer.runId,
+    outcome: 'pending',
+  });
+  const waiting = new Set();
+  const enqueue = () =>
+    f.coordinator.enqueueReproductions(
+      f.client,
+      f.run,
+      [...f.state.jobs.values()],
+      undefined,
+      undefined,
+      waiting,
+    );
+  assert.equal(await enqueue(), 1);
+  assert.deepEqual([...waiting], [recurrence.id]);
+  assert.equal(f.state.budget.reserved.reproductions, 1);
+  assert.deepEqual(
+    f.state.enqueued.map((job) => job.result.findingId),
+    [clear.id],
+  );
+  f.db
+    .prepare("UPDATE action_intents SET outcome='succeeded' WHERE id=?")
+    .run(pending);
+  waiting.clear();
+  assert.equal(await enqueue(), 1);
+  assert.equal(waiting.size, 0);
+  assert.deepEqual(
+    f.state.enqueued.map((job) => job.result.findingId),
+    [clear.id, recurrence.id],
   );
 });
 

@@ -3762,6 +3762,10 @@
                 "type": "null"
               }
             ]
+          },
+          "verdictId": {
+            "type": "string",
+            "format": "uuid"
           }
         },
         "required": [
@@ -6544,6 +6548,50 @@
             "type": "string",
             "maxLength": 120,
             "minLength": 1
+          },
+          "nativeImplicitSubmitNodeId": {
+            "type": "string",
+            "maxLength": 120,
+            "minLength": 1
+          },
+          "ariaPageNumber": {
+            "type": "string",
+            "maxLength": 12,
+            "minLength": 1,
+            "pattern": "^[0-9]+$"
+          },
+          "activationLabel": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1
+          },
+          "activationLabels": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1
+            },
+            "maxItems": 3,
+            "minItems": 0
+          },
+          "formActionEvidence": {
+            "type": "string",
+            "enum": [
+              "override",
+              "write"
+            ]
+          },
+          "hasNavigationHref": {
+            "type": "boolean"
+          },
+          "nativeFormAction": {
+            "type": "string",
+            "enum": [
+              "dialog_submit",
+              "implicit_post_button",
+              "implicit_post_form"
+            ]
           },
           "focused": {
             "type": "boolean"
@@ -11296,6 +11344,10 @@
                 "type": "null"
               }
             ]
+          },
+          "verdictId": {
+            "type": "string",
+            "format": "uuid"
           }
         },
         "required": [
@@ -23618,6 +23670,10 @@
                   "type": "null"
                 }
               ]
+            },
+            "verdictId": {
+              "type": "string",
+              "format": "uuid"
             }
           },
           "required": [
@@ -26400,6 +26456,50 @@
               "type": "string",
               "maxLength": 120,
               "minLength": 1
+            },
+            "nativeImplicitSubmitNodeId": {
+              "type": "string",
+              "maxLength": 120,
+              "minLength": 1
+            },
+            "ariaPageNumber": {
+              "type": "string",
+              "maxLength": 12,
+              "minLength": 1,
+              "pattern": "^[0-9]+$"
+            },
+            "activationLabel": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1
+            },
+            "activationLabels": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 200,
+                "minLength": 1
+              },
+              "maxItems": 3,
+              "minItems": 0
+            },
+            "formActionEvidence": {
+              "type": "string",
+              "enum": [
+                "override",
+                "write"
+              ]
+            },
+            "hasNavigationHref": {
+              "type": "boolean"
+            },
+            "nativeFormAction": {
+              "type": "string",
+              "enum": [
+                "dialog_submit",
+                "implicit_post_button",
+                "implicit_post_form"
+              ]
             },
             "focused": {
               "type": "boolean"
@@ -33057,6 +33157,10 @@
                 "type": "null"
               }
             ]
+          },
+          "verdictId": {
+            "type": "string",
+            "format": "uuid"
           }
         },
         "required": [
@@ -34042,6 +34146,50 @@
             "type": "string",
             "maxLength": 120,
             "minLength": 1
+          },
+          "nativeImplicitSubmitNodeId": {
+            "type": "string",
+            "maxLength": 120,
+            "minLength": 1
+          },
+          "ariaPageNumber": {
+            "type": "string",
+            "maxLength": 12,
+            "minLength": 1,
+            "pattern": "^[0-9]+$"
+          },
+          "activationLabel": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1
+          },
+          "activationLabels": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1
+            },
+            "maxItems": 3,
+            "minItems": 0
+          },
+          "formActionEvidence": {
+            "type": "string",
+            "enum": [
+              "override",
+              "write"
+            ]
+          },
+          "hasNavigationHref": {
+            "type": "boolean"
+          },
+          "nativeFormAction": {
+            "type": "string",
+            "enum": [
+              "dialog_submit",
+              "implicit_post_button",
+              "implicit_post_form"
+            ]
           },
           "focused": {
             "type": "boolean"

@@ -480,6 +480,7 @@ test('finding retest history includes persisted aliases, not recurrence peers, a
     ['completed', 'recurred', 'read-only'],
     ['cancelled', 'pending', 'no-case'],
     ['running', undefined, 'asked-only'],
+    ['completed', 'inconclusive', 'timed-out-first-verdict'],
     ['completed', 'fixed', 'deleted'],
     ['completed', 'fixed', 'historical-link-only'],
   ].map(([status, outcome, scenario], i) => ({
@@ -515,10 +516,13 @@ test('finding retest history includes persisted aliases, not recurrence peers, a
                 : uid(800 + i),
           outcome,
           recurrenceFindingId: outcome === 'recurred' ? uid(900) : null,
+          ...(scenario === 'timed-out-first-verdict'
+            ? { verdictId: sample.cases[0].verdict.id }
+            : {}),
         }
       : null,
   }));
-  const visible = entries.slice(0, 7);
+  const visible = entries.slice(0, 8);
   const stored = structuredClone(entries);
   const holdReads = [];
   let pending = true;
@@ -657,6 +661,7 @@ test('finding retest history includes persisted aliases, not recurrence peers, a
       'inconclusive',
       'not_run',
       'pending',
+      'inconclusive',
     ].map((outcome, i) => [
       visible[i].run.id,
       visible[i].run.status,
@@ -677,6 +682,12 @@ test('finding retest history includes persisted aliases, not recurrence peers, a
     'inconclusive',
     'a separate unknown is not cleared by settlement',
   );
+  assert.equal(
+    settled[7].outcome,
+    'inconclusive',
+    'an actual pass withheld at the deadline is not a previously published fix',
+  );
+  assert.equal(settled[7].recurrenceFindingId, null);
   assert.equal(holdReads.length, 15);
   assert.deepEqual(entries, stored, 'history is never rewritten');
 });

@@ -177,6 +177,8 @@ D["SessionCase"]["properties"]["retestOf"] = UUID
 D["CaseDefinition"]["properties"]["retestOf"] = nullable(UUID)
 RETEST_OUTCOMES = ("pending", "fixed", "recurred", "inconclusive", "not_run")
 D["SessionRetest"] = obj({"findingId": UUID, "title": text(200), "caseId": nullable(UUID), "outcome": enum(*RETEST_OUTCOMES), "recurrenceFindingId": nullable(UUID)}, ["findingId", "title", "caseId", "outcome"])
+# The verdict that was published or withheld for this exact retest attempt.
+D["SessionRetest"]["properties"]["verdictId"] = UUID
 D["SessionReport"]["properties"]["retests"] = arr(ref("SessionRetest"), 50)
 # A small session started to re-check named findings (any state), e.g. after a
 # developer says a bug is fixed. Frozen on the run so the planner sees them.
@@ -314,10 +316,26 @@ D["SnapshotNode"]["properties"]["relatedNodeId"] = text(120, minLength=1)
 # (which often repeats the placeholder text) apart from the hint itself.
 D["SnapshotNode"]["properties"]["placeholder"] = text(200)
 D["SnapshotNode"]["properties"]["invalid"] = BOOL
-# For a text-like control, the nodeId of the button a plain Enter would
-# activate (same snapshot, unambiguous, visible/enabled). Optional: absent when
-# there is no single equivalent button. It carries no value or credential.
+# Keyboard-policy equivalent for a text-like control, in the same snapshot.
+# It may be a nearby guess, not a native activation. No value or credential.
 D["SnapshotNode"]["properties"]["enterButtonNodeId"] = text(120, minLength=1)
+# For a single-line input, the same-frame nodeId of its own form's native
+# default submitter. Independent of the keyboard-policy equivalent/method.
+D["SnapshotNode"]["properties"]["nativeImplicitSubmitNodeId"] = text(120, minLength=1)
+# Only the digits from an explicit ARIA pager label on a numeric caption.
+D["SnapshotNode"]["properties"]["ariaPageNumber"] = text(12, minLength=1, pattern="^[0-9]+$")
+# Trusted ARIA/title/image-alt fallback for icon-only controls. The legacy
+# policy name/text, and editable values, are independent of this evidence.
+D["SnapshotNode"]["properties"]["activationLabel"] = text(200, minLength=1)
+# Separately sanitized ARIA/title/image-alt captions provide conservative
+# evidence when a read caption conflicts with an explicit write command.
+D["SnapshotNode"]["properties"]["activationLabels"] = arr(text(200, minLength=1), 3)
+# Only bounded native form/path and real anchor evidence, never a URL or parameter.
+D["SnapshotNode"]["properties"]["formActionEvidence"] = enum("override", "write")
+D["SnapshotNode"]["properties"]["hasNavigationHref"] = BOOL
+# Native DOM evidence, not authority: a dialog submitter, or a POST form's
+# Enter through its first submitter (even if not clickable) / the form itself.
+D["SnapshotNode"]["properties"]["nativeFormAction"] = enum("dialog_submit", "implicit_post_button", "implicit_post_form")
 # The element that currently has keyboard focus in this frame. Keyboard cases
 # (Tab order, Enter submits) are otherwise unverifiable from a snapshot.
 D["SnapshotNode"]["properties"]["focused"] = BOOL

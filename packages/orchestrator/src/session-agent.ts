@@ -4,6 +4,7 @@ import {
   parseContract,
   type Run,
   type SessionReport,
+  type SessionRetest,
   type BrowserSnapshot,
   type CaseRecord,
   type Finding,
@@ -19,12 +20,30 @@ import {
   type SessionSource,
 } from './session-planning.js';
 import { mergeSessionFindings } from './session-findings.js';
-import { planningNodes, sessionModelContext } from './session-schemas.js';
+import {
+  EXPLORE_WRITE_REFUSAL_LIMIT,
+  EXPLORE_WRITE_STOP_NOTE,
+  explorerWriteControlRef,
+  explorerWritePageRef,
+  explorerWriteRefusalKey,
+  isLegacyExploreWriteNote,
+  makeExplorerWriteRefusal,
+  planningNodes,
+  readExplorerWriteRefusals,
+  sessionModelContext,
+  type ExplorerWriteRefusal,
+} from './session-schemas.js';
+import { safeWriteText } from './decision-note.js';
 import {
   RETEST_LIMIT,
   closeRetests,
+  conclusiveCaseRetest,
+  freezeRetest,
+  isPendingRetest,
   maskHeldRetest,
   refreshRetests,
+  retestAssertions,
+  retestRecurrenceLinks,
   type RetestTarget,
 } from './session-retests.js';
 import {
@@ -93,12 +112,20 @@ const clean = (value: string) =>
     /((?:密码|口令|password|secret|api[_ -]?key)\s*[:：=]\s*)\S+/gi,
     '$1[redacted]',
   );
+const limitPublicText = (value: string, max: number) =>
+  Array.from(value.replace(/[\uD800-\uDFFF]/gu, '\uFFFD'))
+    .slice(0, max)
+    .join('');
+
 /** Gaps restated with other spacing or punctuation are one gap; the first
  * wording is kept, in order. Each is bounded by the contract (2000). */
-export function distinctGaps(gaps: readonly string[]): string[] {
+export function distinctGaps(
+  gaps: readonly string[],
+  sanitize: (gap: string) => string = clean,
+): string[] {
   const seen = new Map<string, string>();
   for (const gap of gaps) {
-    const text = clean(gap).trim().slice(0, 2000);
+    const text = limitPublicText(sanitize(gap).trim(), 2000);
     const key = text.replace(/[\s\p{P}\p{S}]/gu, '').toLowerCase();
     if (key && !seen.has(key)) seen.set(key, text);
   }
@@ -357,6 +384,160 @@ async function readSessionCases(
   );
 }
 
+/** v4 did not store a verdict ID. A copied-forward session.updated cannot
+ * publish a later execution's verdict: its first matching publication must
+ * postdate that verdict. Compare immutable event sequence numbers. */
+async function bindLegacyRetestVerdicts(
+  client: PoolClient,
+  run: Run,
+  session: SessionReport,
+  cases: readonly CaseRecord[],
+): Promise<SessionReport> {
+  const byId = new Map(cases.map((c) => [c.definition.id, c]));
+  const legacy = (session.retests ?? []).flatMap((retest) => {
+    if (retest.verdictId || !retest.caseId) return [];
+    const result = conclusiveCaseRetest(byId.get(retest.caseId));
+    return result && result.outcome === retest.outcome
+      ? [
+          {
+            case_id: retest.caseId,
+            finding_id: retest.findingId,
+            outcome: result.outcome,
+            verdict_id: result.verdictId,
+          },
+        ]
+      : [];
+  });
+  if (!legacy.length) return session;
+  const { rows } = await client.query<{ verdict_id: string }>(
+    `SELECT legacy.verdict_id
+     FROM jsonb_to_recordset($3::jsonb) AS legacy(case_id text,finding_id text,outcome text,verdict_id text)
+     WHERE EXISTS (
+       SELECT 1 FROM run_events latest
+       WHERE latest.project_id=$1 AND latest.run_id=$2 AND latest.type='case.result'
+         AND latest.payload->'verdict'->>'id'=legacy.verdict_id
+         AND EXISTS (SELECT 1 FROM run_events prior WHERE prior.project_id=$1 AND prior.run_id=$2
+           AND prior.seq<latest.seq AND prior.type='case.result'
+           AND prior.payload->'definition'->>'id'=legacy.case_id
+           AND prior.payload->>'outcome' IN ('passed','issue_found'))
+         AND COALESCE((SELECT min(published.seq) FROM run_events published
+           WHERE published.project_id=$1 AND published.run_id=$2 AND published.type='session.updated'
+             AND published.payload->'retests' @> jsonb_build_array(jsonb_build_object(
+               'findingId',legacy.finding_id,'caseId',legacy.case_id,'outcome',legacy.outcome))), 0) < latest.seq
+     )`,
+    [run.projectId, run.id, JSON.stringify(legacy)],
+  );
+  const newer = new Set(rows.map(({ verdict_id }) => verdict_id));
+  const published = new Map(
+    legacy
+      .filter(({ verdict_id }) => !newer.has(verdict_id))
+      .map(({ case_id, verdict_id }) => [case_id, verdict_id]),
+  );
+  return {
+    ...session,
+    retests: session.retests!.map((retest) => {
+      const verdictId = retest.caseId
+        ? published.get(retest.caseId)
+        : undefined;
+      return verdictId ? { ...retest, verdictId } : retest;
+    }),
+  };
+}
+
+/** Only the latest valid execution can be waiting for a retest assertion.
+ * A new assertion checks its exact decision relationships; a published one
+ * remains historical and only checks its own/source writes for reporting. */
+async function readReportWaitAssertions(
+  client: PoolClient,
+  run: Run,
+  session: SessionReport,
+  caseIds: readonly string[],
+) {
+  const cases = await readSessionCases(client, run, caseIds);
+  session = await bindLegacyRetestVerdicts(client, run, session, cases);
+  const retests = session.retests ?? [];
+  const candidates = [...retestAssertions(retests, cases, {})];
+  const decisionHolds = await readCaseWriteHolds(
+    client,
+    run,
+    candidates.flatMap(([id, a]) => (!a.published && !a.frozen ? [id] : [])),
+    'decision',
+  );
+  const reportHolds = await readCaseWriteHolds(
+    client,
+    run,
+    candidates.flatMap(([id, a]) => (a.published ? [id] : [])),
+    'report',
+  );
+  return {
+    session,
+    assertions: retestAssertions(retests, cases, {
+      caseWriteHolds: Object.fromEntries(reportHolds),
+      caseDecisionWriteHolds: Object.fromEntries(decisionHolds),
+    }),
+  };
+}
+
+function updateWaitingRetests(
+  session: SessionReport,
+  assertions: ReturnType<typeof retestAssertions>,
+  expired: boolean,
+) {
+  const gaps: string[] = [];
+  const retests = session.retests?.map((retest) => {
+    const assertion = retest.caseId ? assertions.get(retest.caseId) : undefined;
+    if (!assertion || assertion.published || !isPendingRetest(assertion))
+      return retest;
+    if (expired) {
+      gaps.push(
+        `复测缺陷（${retest.findingId}）：在等待时限内未取得关联写入结果，没有结论。`,
+      );
+      return freezeRetest(retest, assertion.verdictId);
+    }
+    if (retest.outcome === 'pending') return retest;
+    const { verdictId: _verdictId, ...undecided } = retest;
+    return {
+      ...undecided,
+      outcome: 'pending' as const,
+      recurrenceFindingId: null,
+    };
+  });
+  return { retests, gaps };
+}
+
+/** Record an observed expiry even if an active manager prevents dispatch.
+ * Never extend the wait or freeze another case merely because a peer is held. */
+async function recheckExpiredReportWait(
+  client: PoolClient,
+  run: Run,
+  session: SessionReport,
+): Promise<SessionReport> {
+  const wait = session.writeWait;
+  if (
+    !wait?.reportCaseIds.length ||
+    session.status === 'complete' ||
+    Date.now() < Date.parse(wait.deadlineAt)
+  )
+    return session;
+  const checked = await readReportWaitAssertions(
+    client,
+    run,
+    session,
+    wait.reportCaseIds,
+  );
+  const { retests, gaps } = updateWaitingRetests(
+    checked.session,
+    checked.assertions,
+    true,
+  );
+  return {
+    ...checked.session,
+    ...(retests ? { retests } : {}),
+    writeWait: { ...wait, reportCaseIds: [] },
+    coverageGaps: distinctGaps([...session.coverageGaps, ...gaps]).slice(-100),
+  };
+}
+
 async function readSessionFindings(
   client: PoolClient,
   run: Run,
@@ -367,6 +548,34 @@ async function readSessionFindings(
       [run.projectId, run.id],
     )
   ).rows.map((row) => parseContract('Finding', row.document));
+}
+
+/** If the write cleared after planning, the first verified recurrence may
+ * be published at closure. Persist the same exact link a clear plan would. */
+function linkNewRetestRecurrences(
+  client: PoolClient,
+  run: Run,
+  retests: readonly SessionRetest[],
+  findings: readonly Finding[],
+  assertions: ReturnType<typeof retestAssertions>,
+  aliases: Readonly<Record<string, string>>,
+): Promise<string[]> {
+  const caseSources = new Map(
+    retests.flatMap((r) => {
+      const assertion = r.caseId ? assertions.get(r.caseId) : undefined;
+      return r.caseId &&
+        r.outcome === 'recurred' &&
+        assertion &&
+        !assertion.published
+        ? [[r.caseId, canonicalFindingId(r.findingId, aliases)] as const]
+        : [];
+    }),
+  );
+  return mergeSessionFindings(
+    client,
+    run,
+    retestRecurrenceLinks(findings, caseSources),
+  );
 }
 
 interface ObservedExplorations {
@@ -444,7 +653,7 @@ async function observedExplorationUrls(
   for (const [taskId, urls] of seen) {
     const job = byId.get(taskId)!;
     const entry = job.result?.['entryUrl'];
-    let target: string | null = null;
+    let target: string | null;
     try {
       target = typeof entry === 'string' ? displayUrl(entry) : null;
     } catch {
@@ -460,6 +669,66 @@ async function observedExplorationUrls(
     signedOutExploredUrls: [...signedOut],
     byTask,
   };
+}
+
+/** Resolve only a few completed explorer handoffs and prove each referenced
+ * snapshot belongs to its producing task. Use the refused observation, not
+ * the latest unrelated page or a private sign-in observation. */
+async function readOwnedExploreWriteRefusals(
+  client: PoolClient,
+  run: Run,
+  jobs: readonly JobRow[],
+): Promise<ExplorerWriteRefusal[]> {
+  const candidates = jobs
+    .filter(
+      (job) =>
+        job.status === 'succeeded' &&
+        !job.case_id &&
+        job.result?.['stage'] === 'explore',
+    )
+    .flatMap((job) =>
+      readExplorerWriteRefusals(job.result?.['exploreWriteRefusals'])
+        .reverse()
+        .map((ref) => ({ taskId: job.id, ref })),
+    )
+    .slice(0, EXPLORE_WRITE_REFUSAL_LIMIT * 4);
+  if (!candidates.length) return [];
+  const { rows } = await client.query<{
+    id: string;
+    task_id: string;
+    document: BrowserSnapshot;
+  }>(
+    `SELECT id,task_id,document FROM page_snapshots
+     WHERE project_id=$1 AND run_id=$2 AND auth_session_id IS NULL
+       AND id=ANY($3::uuid[]) AND task_id=ANY($4::uuid[])`,
+    [
+      run.projectId,
+      run.id,
+      [...new Set(candidates.map(({ ref }) => ref.snapshotId))],
+      [...new Set(candidates.map(({ taskId }) => taskId))],
+    ],
+  );
+  const owned = new Map(
+    rows.map(({ id, task_id, document }) => [`${task_id}:${id}`, document]),
+  );
+  const distinct = new Map<string, ExplorerWriteRefusal>();
+  for (const { taskId, ref } of candidates) {
+    const snapshot = owned.get(`${taskId}:${ref.snapshotId}`);
+    if (
+      snapshot?.snapshotId !== ref.snapshotId ||
+      !Array.isArray(snapshot.nodes)
+    )
+      continue;
+    const node = snapshot.nodes[ref.controlIndex - 1];
+    if (!node) continue;
+    const actual = makeExplorerWriteRefusal(snapshot, node, ref.kind);
+    const key = explorerWriteRefusalKey(ref);
+    if (!actual || explorerWriteRefusalKey(actual) !== key || distinct.has(key))
+      continue;
+    distinct.set(key, actual);
+    if (distinct.size === EXPLORE_WRITE_REFUSAL_LIMIT) break;
+  }
+  return [...distinct.values()];
 }
 
 function retainVerifiedOrder(
@@ -556,6 +825,8 @@ export interface SessionContext {
       BrowserSnapshot,
       'snapshotId' | 'displayUrl' | 'title' | 'responseStatus' | 'truncated'
     > & {
+      /** Opaque link to a refusal's page, present only for associated pages. */
+      pageRef?: string;
       nodes: Array<
         Pick<
           BrowserSnapshot['nodes'][number],
@@ -573,6 +844,8 @@ export interface SessionContext {
       >;
     }
   >;
+  /** Small, owner-checked advisory lane, never an authorization or a write result. */
+  explorerWriteRefusals?: readonly ExplorerWriteRefusal[];
   cases: CaseRecord[];
   caseRetries?: CaseRetryState;
   /** Report holds follow own/actual source only. Decision and admission holds
@@ -624,6 +897,72 @@ export interface SessionContext {
   };
 }
 
+function plannerDisplayUrl(value: string): string {
+  try {
+    const url = new URL(value);
+    url.username = '';
+    url.password = '';
+    // Planner entries are path-scoped; never copy query/fragment values
+    // into either form of page evidence.
+    return displayUrl(url.toString());
+  } catch {
+    return '';
+  }
+}
+
+/** One scrubbed projection feeds both the observation and its source text.
+ * Use snapshot-local ordinals, not raw DOM IDs or the filtered list index. */
+function plannerObservation(
+  snapshot: BrowserSnapshot,
+  pageRef: string | undefined,
+): SessionContext['observations'][number] {
+  const keyFor = (frame: string, id: string) => JSON.stringify([frame, id]);
+  const relations = new Map<string, string | null>();
+  const ranked = snapshot.nodes.map((node, index) => {
+    const nodeRef = explorerWriteControlRef(index + 1);
+    const key = keyFor(node.frameId, node.nodeId);
+    relations.set(key, node.visible && !relations.has(key) ? nodeRef : null);
+    return { ...node, nodeRef };
+  });
+  return {
+    snapshotId: snapshot.snapshotId,
+    displayUrl: plannerDisplayUrl(snapshot.displayUrl),
+    ...(pageRef ? { pageRef } : {}),
+    title: safeWriteText(snapshot.title, 500),
+    responseStatus: snapshot.responseStatus,
+    truncated: snapshot.truncated,
+    nodes: planningNodes(
+      ranked.filter((n) => n.visible),
+      60,
+    ).map((n) => {
+      const relatedNodeId = n.relatedNodeId
+        ? relations.get(keyFor(n.frameId, n.relatedNodeId))
+        : undefined;
+      return {
+        nodeId: n.nodeRef,
+        role: safeWriteText(n.role, 120),
+        name: safeWriteText(n.name, 160),
+        text: safeWriteText(n.text, 240),
+        ...(n.value !== undefined
+          ? {
+              value:
+                n.sensitive && n.value
+                  ? '[redacted]'
+                  : safeWriteText(n.value, 120),
+            }
+          : {}),
+        ...(relatedNodeId ? { relatedNodeId } : {}),
+        ...(n.placeholder
+          ? { placeholder: safeWriteText(n.placeholder, 120) }
+          : {}),
+        ...(n.invalid ? { invalid: true } : {}),
+        ...(n.focused ? { focused: true } : {}),
+        ...(n.selected ? { selected: true } : {}),
+      };
+    }),
+  };
+}
+
 /** A task's sign-in report in words, without exposing credentials. */
 export function loginReportText(report: {
   reasonCode: string | null;
@@ -651,7 +990,7 @@ export class SessionAgent {
   constructor(private coordinator: Coordinator) {}
   async initialize(client: PoolClient, run: Run, brief: string): Promise<void> {
     const document = parseContract('SessionReport', {
-      objective: clean(brief),
+      objective: safeWriteText(brief, 4000),
       round: 0,
       status: 'planning',
       plan: '',
@@ -687,7 +1026,14 @@ export class SessionAgent {
     run: Run,
     document: SessionReport,
   ): Promise<void> {
-    const checked = parseContract('SessionReport', document);
+    // Old task results stored raw labels disguised as gaps. Do not publish
+    // them again after upgrade; only the typed, bounded planner lane remains.
+    const checked = parseContract('SessionReport', {
+      ...document,
+      coverageGaps: document.coverageGaps.filter(
+        (gap) => !isLegacyExploreWriteNote(gap),
+      ),
+    });
     await client.query(
       'UPDATE run_sessions SET document=$3 WHERE project_id=$1 AND run_id=$2',
       [run.projectId, run.id, checked],
@@ -732,10 +1078,18 @@ export class SessionAgent {
     if (!session) return null;
     const explorerJobs = (
       await client.query<JobRow>(
-        "SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2 AND role='explorer'",
+        "SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2 AND role='explorer' ORDER BY finished_at DESC NULLS LAST,id",
         [run.projectId, run.id],
       )
     ).rows;
+    const explorerWriteRefusals = await readOwnedExploreWriteRefusals(
+      client,
+      run,
+      explorerJobs,
+    );
+    const refusalPages = new Set(
+      explorerWriteRefusals.map(({ pageRef }) => pageRef),
+    );
     const observed = await observedExplorationUrls(client, run, explorerJobs);
     session = reconcileExploredUrls(session, observed);
     const sources: SessionSource[] = session.objective.trim()
@@ -743,7 +1097,7 @@ export class SessionAgent {
           {
             kind: 'user_spec',
             ref: `brief:${hashPayload(session.objective)}`,
-            text: session.objective,
+            text: safeWriteText(session.objective, 4000),
           },
         ]
       : [];
@@ -757,7 +1111,7 @@ export class SessionAgent {
       sources.push({
         kind: 'user_spec',
         ref: `message:${message.id}`,
-        text: clean(message.redacted_text),
+        text: safeWriteText(message.redacted_text, 4000),
       });
     const knowledge = (
       await client.query<{
@@ -773,7 +1127,7 @@ export class SessionAgent {
         sources.push({
           kind: 'project_knowledge',
           ref: `knowledge:${row.id}`,
-          text: clean(row.document.text).slice(0, 4000),
+          text: safeWriteText(row.document.text, 4000),
         });
     const snapshots = (
       await client.query<{ document: BrowserSnapshot }>(
@@ -784,35 +1138,20 @@ export class SessionAgent {
     const observations: SessionContext['observations'] = [];
     const urls = new Set<string>();
     for (const { document: snapshot } of snapshots) {
-      if (urls.has(snapshot.displayUrl)) continue;
-      urls.add(snapshot.displayUrl);
-      const observed = {
-        snapshotId: snapshot.snapshotId,
-        displayUrl: snapshot.displayUrl,
-        title: snapshot.title,
-        responseStatus: snapshot.responseStatus,
-        truncated: snapshot.truncated,
-        nodes: planningNodes(
-          snapshot.nodes.filter((n) => n.visible),
-          60,
-        ).map((n) => ({
-          // nodeId keeps the relatedNodeId references resolvable.
-          nodeId: n.nodeId,
-          role: n.role,
-          name: clean(n.name).slice(0, 160),
-          text: clean(n.text).slice(0, 240),
-          ...(n.value !== undefined
-            ? { value: clean(n.value).slice(0, 120) }
-            : {}),
-          ...(n.relatedNodeId ? { relatedNodeId: n.relatedNodeId } : {}),
-          ...(n.placeholder
-            ? { placeholder: clean(n.placeholder).slice(0, 120) }
-            : {}),
-          ...(n.invalid ? { invalid: true } : {}),
-          ...(n.focused ? { focused: true } : {}),
-          ...(n.selected ? { selected: true } : {}),
-        })),
-      };
+      const candidatePage = refusalPages.size
+        ? explorerWritePageRef(snapshot)
+        : undefined;
+      const pageRef =
+        candidatePage && refusalPages.has(candidatePage)
+          ? candidatePage
+          : undefined;
+      // URL-only dedup must not substitute a different tab for a refused
+      // activation. Keep the newest observation for its actual page when
+      // that observation is already among the bounded recent snapshots.
+      const identity = pageRef ?? snapshot.displayUrl;
+      if (urls.has(identity)) continue;
+      urls.add(identity);
+      const observed = plannerObservation(snapshot, pageRef);
       observations.push(observed);
       sources.push({
         kind: 'inferred',
@@ -821,6 +1160,7 @@ export class SessionAgent {
       });
     }
     const cases = await readSessionCases(client, run);
+    session = await bindLegacyRetestVerdicts(client, run, session, cases);
     const findings = await readSessionFindings(client, run);
     // Earlier runs' unique problems, so a finding seen again is linked instead
     // of being reviewed again every release. Nothing to compare while every
@@ -1036,6 +1376,7 @@ export class SessionAgent {
       targetUrl: run.targetUrl,
       sources,
       observations,
+      ...(explorerWriteRefusals.length ? { explorerWriteRefusals } : {}),
       cases,
       caseRetries: await readCaseRetries(client, run),
       ...(caseWriteHolds.size
@@ -1206,17 +1547,11 @@ export class SessionAgent {
         };
         const canonical = (id: string) => canonicalFindingId(id, aliases);
         const claimed = retestClaims(context.session, aliases);
-        const offered = new Set(
-          context.retestFindings?.map((t) => canonical(t.finding.id)),
-        );
         const dedicatedRetestFindingIds =
           mayWrite && run.effectiveConfig.taskIntent === 'reproduce'
             ? (context.requestedRetestFindingIds ?? []).map(canonical)
             : [];
-        const needsFallback = decision.cases.some(({ retestOf }) => {
-          const id = retestOf ? canonical(retestOf) : undefined;
-          return !id || (!offered.has(id) && !claimed.has(id));
-        });
+        const needsFallback = decision.cases.some(({ retestOf }) => !retestOf);
         // Exact explicit relationships can suppress a read-only verdict too;
         // absence of a link only falls back to named sources for write admission.
         const holds = !planningOnly
@@ -1279,27 +1614,40 @@ export class SessionAgent {
         };
       }
     }
+    context.session = await recheckExpiredReportWait(
+      client,
+      run,
+      context.session,
+    );
     // Only a current, actual issue verdict can establish a recurrence.
     // Earlier findings/attempts stay stored, but a held or timed-out attempt
     // cannot use them to link a new recurrence (even via a model suggestion).
+    const assertions = retestAssertions(
+      context.session.retests ?? [],
+      context.cases,
+      context,
+    );
+    const heldCaseIds = new Set(
+      context.cases.flatMap((c) => {
+        const { id } = c.definition;
+        const assertion = assertions.get(id);
+        return context.caseWriteHolds?.[id] ||
+          context.caseDecisionWriteHolds?.[id] ||
+          assertion?.frozen ||
+          writeUncertainVerdict(c)
+          ? [id]
+          : [];
+      }),
+    );
     const retestOfCase = new Map(
       context.cases.flatMap((c) => {
         const { id, retestOf } = c.definition;
         return retestOf &&
-          c.outcome === 'issue_found' &&
-          !context.caseWriteHolds?.[id]
+          c.verdict?.status === 'issue_found' &&
+          !heldCaseIds.has(id)
           ? [[id, canonicalFindingId(retestOf, aliases)] as const]
           : [];
       }),
-    );
-    const heldCaseIds = new Set(
-      context.cases
-        .filter(
-          (c) =>
-            context.caseWriteHolds?.[c.definition.id] ||
-            writeUncertainVerdict(c),
-        )
-        .map((c) => c.definition.id),
     );
     const localFindings = new Set(context.findings.map((f) => f.id));
     const heldFindings = new Set(
@@ -1311,28 +1659,9 @@ export class SessionAgent {
       (d) => localFindings.has(d.sameAs) || !heldFindings.has(d.findingId),
     );
     const named = new Set(proposedLinks.map((d) => d.findingId));
-    const recurrences = context.findings.flatMap((finding) => {
-      const earlier = finding.caseIds
-        .map((id) => retestOfCase.get(id))
-        .find(Boolean);
-      return earlier &&
-        !named.has(finding.id) &&
-        finding.triageDisposition !== 'duplicate' &&
-        !finding.duplicateOf &&
-        !finding.knownFindingId &&
-        !finding.recurrenceOf
-        ? [
-            {
-              findingId: finding.id,
-              sameAs: earlier,
-              reason: '复测已修复问题时再次出现。',
-            },
-          ]
-        : [];
-    });
     const reviewNotes = await mergeSessionFindings(client, run, [
       ...proposedLinks,
-      ...recurrences,
+      ...retestRecurrenceLinks(context.findings, retestOfCase, named),
     ]);
     const retries = await retrySessionCases(
       client,
@@ -1575,7 +1904,7 @@ export class SessionAgent {
               [...(context.session.retests ?? []), ...retestsAdded],
               context.cases,
               context.findings,
-              context.caseWriteHolds,
+              context,
             ).slice(-50),
           }
         : {}),
@@ -1608,19 +1937,19 @@ export class SessionAgent {
         ...(writeWait?.findingIds ?? []),
       ]),
     ].filter((id) => !linked.has(canonical(id)));
+    const assertions = retestAssertions(
+      session.retests ?? [],
+      context.cases,
+      context,
+    );
     const pendingOnly = (hold: CaseWriteHold | undefined) =>
-      Boolean(hold?.pending && !hold?.unknown);
+      Boolean(hold?.pending && !hold.unknown);
     if (
       writeWaitDeadline !== undefined &&
       performance.now() < writeWaitDeadline &&
       (!writeWait || Date.now() < Date.parse(writeWait.deadlineAt)) &&
       (relevant.some((id) => pendingOnly(context.retestWriteHolds?.[id])) ||
-        context.cases.some(
-          (record) =>
-            record.definition.retestOf &&
-            !writeUncertainVerdict(record) &&
-            pendingOnly(context.caseWriteHolds?.[record.definition.id]),
-        ))
+        [...assertions.values()].some(isPendingRetest))
     )
       // A source may start a write after the scheduling tick queued this
       // finalizer. Reuse the fenced finish wait without holding the run lock.
@@ -1649,42 +1978,64 @@ export class SessionAgent {
       [...unlisted, ...offered],
       context.cases,
       context.findings,
-      context.caseWriteHolds,
+      context,
       blocked,
       aliases,
+    );
+    const reviewNotes = await linkNewRetestRecurrences(
+      client,
+      run,
+      retests.retests,
+      context.findings,
+      assertions,
+      aliases,
+    );
+    const heldResult = [...assertions.values()].some(
+      (assertion) =>
+        !assertion.published && (assertion.hold || assertion.frozen),
     );
     await this.write(client, run, {
       ...session,
       status: 'complete',
       summary:
         context.caseWriteHolds ||
+        heldResult ||
         blocked.size ||
         context.cases.some(writeUncertainVerdict) ||
         retests.retests.some((r) => !r.caseId && r.outcome === 'inconclusive')
           ? WRITE_HELD_SESSION_SUMMARY
-          : clean(conclusion.overview),
+          : safeWriteText(conclusion.overview, 4000),
       ...(retests.retests.length ? { retests: retests.retests } : {}),
       // The conclusion is the planner's final view; without one, its last
       // round's gaps stand.
       plannerGaps: [],
-      coverageGaps: distinctGaps([
-        ...unknownCaseWriteGaps(Object.entries(context.caseWriteHolds ?? {})),
-        ...unknownRetestWriteGaps(relevant, context.retestWriteHolds),
-        ...context.session.coverageGaps,
-        ...(conclusion.coverageGaps.length
-          ? conclusion.coverageGaps
-          : (context.session.plannerGaps ?? [])),
-        ...retests.gaps,
-        ...context.cases
-          .filter((c) => !['passed', 'issue_found'].includes(c.outcome))
-          .map((c) => `尚未验证：${c.definition.title}（${c.outcome}）`),
-        ...context.findings
-          .filter(
-            (f) =>
-              f.triageDisposition !== 'duplicate' && f.status !== 'confirmed',
-          )
-          .map((f) => `缺陷尚未复现确认：${f.title}（${f.status}）`),
-      ]).slice(0, 100),
+      coverageGaps: distinctGaps(
+        [
+          ...unknownCaseWriteGaps(Object.entries(context.caseWriteHolds ?? {})),
+          ...unknownCaseWriteGaps(
+            [...assertions]
+              .filter(([, a]) => !a.published && a.hold?.unknown)
+              .map(([id, a]) => [id, a.hold!]),
+          ),
+          ...unknownRetestWriteGaps(relevant, context.retestWriteHolds),
+          ...context.session.coverageGaps,
+          ...reviewNotes,
+          ...(conclusion.coverageGaps.length
+            ? conclusion.coverageGaps.map((gap) => safeWriteText(gap, 1000))
+            : (context.session.plannerGaps ?? [])),
+          ...retests.gaps,
+          ...context.cases
+            .filter((c) => !['passed', 'issue_found'].includes(c.outcome))
+            .map((c) => `尚未验证：${c.definition.title}（${c.outcome}）`),
+          ...context.findings
+            .filter(
+              (f) =>
+                f.triageDisposition !== 'duplicate' && f.status !== 'confirmed',
+            )
+            .map((f) => `缺陷尚未复现确认：${f.title}（${f.status}）`),
+        ],
+        (gap) => safeWriteText(gap, 2000),
+      ).slice(0, 100),
     });
   }
   async advance(
@@ -1696,10 +2047,6 @@ export class SessionAgent {
     if (!session) return false;
     const observed = await observedExplorationUrls(client, run, jobs);
     const verifiedSession = reconcileExploredUrls(session, observed);
-    if (verifiedSession !== session) {
-      session = verifiedSession;
-      await this.write(client, run, session);
-    }
     const latestMessage =
       (
         await client.query<{ id: string }>(
@@ -1707,6 +2054,15 @@ export class SessionAgent {
           [run.projectId, run.id],
         )
       ).rows[0]?.id ?? null;
+    const checked = await recheckExpiredReportWait(
+      client,
+      run,
+      verifiedSession,
+    );
+    if (checked !== session) {
+      session = checked;
+      await this.write(client, run, session);
+    }
     const pending = (job: JobRow) =>
       ['queued', 'running', 'waiting'].includes(job.status);
     // Completion watermarks are consumed only when a manager is enqueued.
@@ -1759,17 +2115,25 @@ export class SessionAgent {
               typeof (failure as { detail?: unknown }).detail === 'string'
                 ? [(failure as { detail: string }).detail]
                 : [];
-            const reasons = warnings.length ? warnings : failureDetail;
-            if (hasObservation)
-              return reasons.map(
-                (warning) =>
-                  `探索 ${url} 已取得有效观察，但后续探索受阻：${clean(warning).slice(0, 300)}`,
-              );
+            const reasons = (warnings.length ? warnings : failureDetail).filter(
+              (warning) => !isLegacyExploreWriteNote(warning),
+            );
             if (reasons.length)
-              return reasons.map(
-                (warning) =>
-                  `探索 ${url} 受阻，未取得有效观察：${clean(warning).slice(0, 300)}`,
-              );
+              return reasons.map((warning) => {
+                const text = safeWriteText(warning, 300);
+                if (text === EXPLORE_WRITE_STOP_NOTE) return text;
+                if (
+                  text.startsWith(
+                    '探索任务没有关联具体用例，不能执行已分类的业务写操作。',
+                  )
+                )
+                  return '探索的业务写操作未执行；如需验证，请先规划具体用例。';
+                const status = hasObservation
+                  ? '已取得有效观察，但后续探索受阻'
+                  : '受阻，未取得有效观察';
+                return `探索 ${url} ${status}：${text}`;
+              });
+            if (hasObservation) return [];
             return [
               `探索 ${url} 未取得有效观察（任务结果未包含有效页面快照）。`,
             ];
@@ -1935,29 +2299,19 @@ export class SessionAgent {
       const deferred = [...findingHolds]
         .filter(([, hold]) => hold.pending && !hold.unknown)
         .map(([id]) => id);
-      // A current attempt that already exhausted core's fenced write wait
-      // has its own inconclusive verdict. Do not start a second window for it.
-      const latestExecutors = new Map<string, JobRow>();
-      for (const job of children) {
-        if (job.role !== 'executor' || !job.case_id) continue;
-        const latest = latestExecutors.get(job.case_id);
-        if (!latest || job.document.attempt > latest.document.attempt)
-          latestExecutors.set(job.case_id, job);
-      }
-      const linkedCases = (session.retests ?? []).flatMap(({ caseId }) => {
-        if (!caseId) return [];
-        const failure = latestExecutors.get(caseId)?.result?.['failure'] as
-          { code?: string } | undefined;
-        return failure?.code === 'ACTION_WRITE_PENDING' ? [] : [caseId];
-      });
-      const reportHolds = await readCaseWriteHolds(
+      const linkedCases = (session.retests ?? []).flatMap(({ caseId }) =>
+        caseId ? [caseId] : [],
+      );
+      const checked = await readReportWaitAssertions(
         client,
         run,
+        session,
         linkedCases,
-        'report',
       );
-      const reportPending = [...reportHolds]
-        .filter(([, hold]) => hold.pending && !hold.unknown)
+      session = checked.session;
+      const { assertions } = checked;
+      const reportPending = [...assertions]
+        .filter(([, assertion]) => isPendingRetest(assertion))
         .map(([id]) => id);
       if (
         beforeWait ||
@@ -1972,18 +2326,25 @@ export class SessionAgent {
           reportCaseIds: expired ? [] : reportPending,
           reproductionFindingIds: expired ? [] : [...pendingReproductions],
         };
-        const gaps = expired
-          ? [...pendingReproductions].map(
-              (id) =>
-                `缺陷复现（${id}）未执行：在等待时限内未取得关联写入结果，没有结论。`,
-            )
-          : [];
+        const { retests, gaps } = updateWaitingRetests(
+          session,
+          assertions,
+          expired,
+        );
+        if (expired)
+          for (const id of pendingReproductions)
+            gaps.push(
+              `缺陷复现（${id}）未执行：在等待时限内未取得关联写入结果，没有结论。`,
+            );
+        const beforeRetests = session.retests;
         if (
           JSON.stringify(beforeWait) !== JSON.stringify(changed) ||
-          gaps.length
+          gaps.length ||
+          retests?.some((r, i) => r !== beforeRetests![i])
         ) {
           session = {
             ...session,
+            ...(retests ? { retests } : {}),
             writeWait: changed,
             coverageGaps: distinctGaps([
               ...session.coverageGaps,
@@ -2030,10 +2391,15 @@ export class SessionAgent {
   async finishRun(client: PoolClient, run: Run, reason: string): Promise<void> {
     const document = await this.read(client, run);
     if (!document) return;
-    const { writeWait, ...session } = document;
-    const linkedCaseIds = (session.retests ?? []).flatMap(({ caseId }) =>
+    const { writeWait, ...stored } = document;
+    const linkedCaseIds = (stored.retests ?? []).flatMap(({ caseId }) =>
       caseId ? [caseId] : [],
     );
+    const cases = await readSessionCases(client, run, linkedCaseIds);
+    const session =
+      stored.status === 'complete'
+        ? stored
+        : await bindLegacyRetestVerdicts(client, run, stored, cases);
     const holds = await readCaseWriteHolds(
       client,
       run,
@@ -2075,22 +2441,55 @@ export class SessionAgent {
       run,
       [...blocked].filter((id) => !claimed.has(id)),
     );
-    const cases = await readSessionCases(client, run, linkedCaseIds);
+    const decisionHolds = await readCaseWriteHolds(
+      client,
+      run,
+      session.status === 'complete' ? [] : linkedCaseIds,
+      'decision',
+    );
+    const retestHolds = {
+      caseWriteHolds: Object.fromEntries(holds),
+      caseDecisionWriteHolds: Object.fromEntries(decisionHolds),
+    };
+    const assertions = retestAssertions(
+      session.retests ?? [],
+      cases,
+      retestHolds,
+    );
+    const heldResult = [...assertions.values()].some(
+      (assertion) =>
+        !assertion.published && (assertion.hold || assertion.frozen),
+    );
+    const findings =
+      cases.length && session.status !== 'complete'
+        ? await readSessionFindings(client, run)
+        : [];
     const retests = closeRetests(
       session,
       targets,
       // Once a finalizer has recorded a bounded no-conclusion, a later
       // settlement is not a new attempt and must not rewrite that outcome.
       session.status === 'complete' ? [] : cases,
-      cases.length && session.status !== 'complete'
-        ? await readSessionFindings(client, run)
-        : [],
-      Object.fromEntries(holds),
+      findings,
+      retestHolds,
       blocked,
+      aliases,
+    );
+    const reviewNotes = await linkNewRetestRecurrences(
+      client,
+      run,
+      retests.retests,
+      findings,
+      assertions,
       aliases,
     );
     const writeGaps = [
       ...unknownCaseWriteGaps(holds),
+      ...unknownCaseWriteGaps(
+        [...assertions]
+          .filter(([, a]) => !a.published && a.hold?.unknown)
+          .map(([id, a]) => [id, a.hold!]),
+      ),
       ...unknownRetestWriteGaps(relevant, Object.fromEntries(findingHolds)),
     ];
     await this.write(client, run, {
@@ -2098,6 +2497,7 @@ export class SessionAgent {
       status: 'complete',
       summary:
         (holds.size ||
+          heldResult ||
           blocked.size ||
           cases.some(writeUncertainVerdict) ||
           retests.retests.some(
@@ -2108,16 +2508,23 @@ export class SessionAgent {
           : session.summary,
       ...(retests.retests.length ? { retests: retests.retests } : {}),
       coverageGaps:
-        reason === 'normal' && !writeGaps.length && !retests.gaps.length
+        reason === 'normal' &&
+        !writeGaps.length &&
+        !reviewNotes.length &&
+        !retests.gaps.length
           ? session.coverageGaps
-          : distinctGaps([
-              ...writeGaps,
-              ...session.coverageGaps,
-              ...retests.gaps,
-              ...(reason === 'normal'
-                ? []
-                : [`运行提前结束：${reason}，覆盖范围以实际执行记录为准。`]),
-            ]).slice(0, 100),
+          : distinctGaps(
+              [
+                ...writeGaps,
+                ...session.coverageGaps,
+                ...reviewNotes,
+                ...retests.gaps,
+                ...(reason === 'normal'
+                  ? []
+                  : [`运行提前结束：${reason}，覆盖范围以实际执行记录为准。`]),
+              ],
+              (gap) => safeWriteText(gap, 2000),
+            ).slice(0, 100),
     });
   }
 }

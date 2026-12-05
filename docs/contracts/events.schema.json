@@ -791,6 +791,10 @@
               "type": "null"
             }
           ]
+        },
+        "verdictId": {
+          "type": "string",
+          "format": "uuid"
         }
       },
       "required": [

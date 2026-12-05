@@ -38,6 +38,12 @@ import {
   sessionOutputSchema,
   sessionModelContext,
   parseSessionDecision,
+  EXPLORE_WRITE_REFUSAL_LIMIT,
+  EXPLORE_WRITE_STOP_NOTE,
+  explorerWriteRefusalKey,
+  readExplorerWriteRefusal,
+  redactWriteControlLabel,
+  type ExplorerWriteRefusal,
   type ActionGrant,
   type AgentReport,
   type Work,
@@ -67,7 +73,10 @@ import { startLiveFrameCapture, type LiveFrameCapture } from './live-frame.js';
 import { startLiveDiagnostics } from './live-diagnostics.js';
 import { createRegressionAiAction } from './regression-ai.js';
 import { initializeBrowserAuthentication } from './auth-initialize-task.js';
-import { createActionDenialCounter } from './action-denial-count.js';
+import {
+  createActionDenialCounter,
+  createExploreWriteDenialGuard,
+} from './action-denial-count.js';
 import { withApprovedBrowserAuth } from './auth-import-task.js';
 import { finishPermissionLockedQuestion } from './session-permission.js';
 import { hasReadableMainContent } from './technical-smoke.js';
@@ -126,6 +135,21 @@ const SIGNED_IN_TASK_INSTRUCTION =
 const SIGNED_OUT_TASK_INSTRUCTION =
   '这条用例按未登录状态执行（requiresLogin=false）：可以往密码框或敏感输入框输入明显虚构的测试值（如 WrongPwd_123）来验证错误提示、掩码等；不要使用真实账号或密码，平台会拒绝任何已保存的凭据值。';
 
+const UNASSIGNED_EXPLORER_INSTRUCTION =
+  '当前探索任务没有关联具体用例。即使是 approved_workflows 且页面在 writeScope 内，也只能观察、浏览、查询或筛选，不能保存、提交或执行任何业务写操作，也不能用回车或其他工具触发写入。需要验证写入时，不执行；说明哪个可见控件及操作受阻（不要写数据值或秘密），由主规划器先创建具体用例。还可以继续独立的只读路径；无法继续就 done=true。不确认 Bug。';
+
+const EXPLORE_WRITE_DENIAL = 'BUSINESS_WRITE_REQUIRES_CASE';
+// Give the model a chance to take an independent read route, but do not spend
+// the rest of the task's decision budget on refusals at an unchanged state.
+const EXPLORE_WRITE_NO_PROGRESS_LIMIT = 3;
+
+type DeniedControl = { role: string | null; name: string | null };
+type GrantDenial = DeniedControl & {
+  tool: string;
+  reasonCode: string;
+  enterButton?: DeniedControl;
+};
+
 /**
  * Why a model action was not executed, in words the model can act on. A bare
  * reasonCode made the executor repeat the same denied action (VERSION_CONFLICT
@@ -168,8 +192,8 @@ function denialGuidance(reasonCode: string, rejectedCall?: unknown): string {
     return '探索的页面数或深度已达上限，平台不会再导航。用已经探索到的页面结束探索（done=true），在报告里说明没覆盖的区域；不要重复导航。';
   if (reasonCode === 'ACTION_WRITE_PENDING')
     return '关联用例或缺陷的业务写操作尚未结算，本次动作没有执行。不要重复写入；只读核对已有状态，或结束本次观察等待前序结果。';
-  if (reasonCode === 'BUSINESS_WRITE_REQUIRES_CASE')
-    return '探索任务没有关联具体用例，不能执行保存、提交等已分类业务写。这个动作没有执行；请只读探索，在规划中提出具体用例后再测试，不要换工具重复写。';
+  if (reasonCode === EXPLORE_WRITE_DENIAL)
+    return '探索任务没有关联具体用例，不能执行保存、提交等业务写。这个动作没有执行；请说明被阻止的控件以便主规划器创建具体用例。可以走独立的只读路线（例如查询），没有其他路线就 done=true，不要换工具重复写。';
   if (reasonCode === 'BUSINESS_WRITE_REQUIRES_RETEST_LINK')
     return '该专项复测用例没有关联到点名的缺陷，保存或提交未执行。不要换工具规避；只读核对，并说明需先安排带正确缺陷关联的复测用例。';
   if (reasonCode === 'POLICY_DENIED')
@@ -1460,16 +1484,16 @@ export class Worker {
         // result keeps a bounded, value-free trace of what was refused and
         // why (role/name come from the recorded snapshot node, never input).
         const countActionDenial = createActionDenialCounter();
+        const exploreWriteDenials =
+          work.stage === 'explore' &&
+          work.task.role === 'explorer' &&
+          !work.definition
+            ? createExploreWriteDenialGuard()
+            : null;
         let pendingDecisionNote: unknown;
         let lastActionSeq: number | undefined;
-        const grantDenials: Array<{
-          tool: string;
-          reasonCode: string;
-          role: string | null;
-          name: string | null;
-          /** Set when a plain Enter was judged against this button. */
-          enterButton?: { role: string | null; name: string | null };
-        }> = [];
+        const grantDenials: GrantDenial[] = [];
+        const exploreWriteRefusals = new Map<string, ExplorerWriteRefusal>();
         const execute = async (
           call: ToolCall,
           regressionSource?: import('@localqa/orchestrator').CompiledRegressionStep['source'],
@@ -1511,6 +1535,8 @@ export class Worker {
           let grant;
           const decisionNote = pendingDecisionNote;
           pendingDecisionNote = undefined;
+          if (exploreWriteDenials?.alreadyDenied(actual, snapshot))
+            throw new StorageError(EXPLORE_WRITE_DENIAL);
           try {
             grant = await this.runtime.grant(
               proof,
@@ -1526,30 +1552,66 @@ export class Worker {
             if (isActionDenialCode(code)) {
               const denial = (
                 error as {
-                  denial?: {
-                    role?: string | null;
-                    name?: string | null;
-                    enterButton?: {
-                      role?: string | null;
-                      name?: string | null;
-                    };
+                  denial?: Partial<DeniedControl> & {
+                    enterButton?: Partial<DeniedControl>;
                   };
                 } | null
               )?.denial;
-              grantDenials.push({
-                tool: actual.name,
-                reasonCode: code,
-                role: denial?.role ?? null,
-                name: denial?.name ?? null,
-                ...(denial?.enterButton
-                  ? {
-                      enterButton: {
-                        role: denial.enterButton.role ?? null,
-                        name: denial.enterButton.name ?? null,
-                      },
+              let trace: GrantDenial;
+              if (code === EXPLORE_WRITE_DENIAL) {
+                // Only use the Coordinator's bounded reference to the actual
+                // activation. Never fall back to the label or caller's args.
+                const ref = readExplorerWriteRefusal(
+                  (error as { writeRefusal?: unknown }).writeRefusal,
+                );
+                trace = {
+                  tool: actual.name,
+                  reasonCode: code,
+                  role: ref?.controlType ?? null,
+                  name: null,
+                };
+                if (exploreWriteDenials) {
+                  exploreWriteDenials.remember(actual, snapshot);
+                  if (ref && ref.snapshotId === snapshot?.snapshotId) {
+                    const key = explorerWriteRefusalKey(ref);
+                    exploreWriteRefusals.delete(key);
+                    exploreWriteRefusals.set(key, ref);
+                    if (
+                      exploreWriteRefusals.size > EXPLORE_WRITE_REFUSAL_LIMIT
+                    ) {
+                      const oldest = exploreWriteRefusals.keys().next().value;
+                      if (oldest !== undefined)
+                        exploreWriteRefusals.delete(oldest);
                     }
-                  : {}),
-              });
+                  }
+                }
+              } else {
+                // An ordinary denial can follow the typed write refusal in
+                // this same exploration. The old error may have clipped an
+                // ARIA label by UTF-16 unit; normalize before its JSONB sink.
+                const traceText = (
+                  value: string | null | undefined,
+                  limit: number,
+                ) =>
+                  exploreWriteDenials
+                    ? redactWriteControlLabel(value ?? null, limit)
+                    : (value ?? null);
+                trace = {
+                  tool: actual.name,
+                  reasonCode: code,
+                  role: traceText(denial?.role, 120),
+                  name: traceText(denial?.name, 200),
+                  ...(denial?.enterButton
+                    ? {
+                        enterButton: {
+                          role: traceText(denial.enterButton.role, 120),
+                          name: traceText(denial.enterButton.name, 200),
+                        },
+                      }
+                    : {}),
+                };
+              }
+              grantDenials.push(trace);
               if (grantDenials.length > 20) grantDenials.shift();
             }
             throw error;
@@ -1674,6 +1736,7 @@ export class Worker {
               knownEvidenceIds.add(artifact.id);
               return artifact;
             }
+            const previousObservation = snapshot;
             snapshot = parseContract('BrowserSnapshot', result.data);
             if (write && snapshot.settled === false)
               throw new DomainError('ACTION_OUTCOME_UNKNOWN');
@@ -1738,6 +1801,7 @@ export class Worker {
               }
             }
             await this.runtime.record(proof, grant, 'succeeded', snapshot);
+            exploreWriteDenials?.observedSuccess(previousObservation, snapshot);
             return snapshot;
           } catch (error) {
             // A completed browser call with unusable evidence has an uncertain
@@ -2308,9 +2372,10 @@ export class Worker {
                           : '按这条用例的前提和步骤在页面上操作并观察结果。通过页面上的链接、菜单和按钮进入目标页面，不要自己拼接或猜测网址。做完、确认了问题或无法继续时 done=true，之后会单独让你提交报告。',
                       }
                     : {
-                        instruction:
-                          work.run.effectiveConfig.actionPolicy ===
-                          'approved_workflows'
+                        instruction: exploreWriteDenials
+                          ? UNASSIGNED_EXPLORER_INSTRUCTION
+                          : work.run.effectiveConfig.actionPolicy ===
+                              'approved_workflows'
                             ? '探索该区域的业务流程；只在 writeScope 内操作指定测试数据，不重复提交，清理未验证时说明，不确认 Bug。'
                             : '探索该区域的入口、控件和可观察流程；不执行提交操作，不确认 Bug。',
                       }),
@@ -2332,6 +2397,7 @@ export class Worker {
           },
         ];
         let modelActionDenialCount = 0;
+        let exploreWriteNoProgress = false;
         /** Denied (never granted) model actions, grouped by reason code. */
         const modelActionDenialReasons: Record<string, number> = {};
         for (let round = 0; round < maxCaseActions; round++) {
@@ -2412,6 +2478,12 @@ export class Worker {
               modelActionDenialCount++;
               modelActionDenialReasons[reasonCode] =
                 (modelActionDenialReasons[reasonCode] ?? 0) + 1;
+              const writeRefusals =
+                reasonCode === EXPLORE_WRITE_DENIAL && exploreWriteDenials
+                  ? exploreWriteDenials.recordRefusal()
+                  : 0;
+              exploreWriteNoProgress =
+                writeRefusals >= EXPLORE_WRITE_NO_PROGRESS_LIMIT;
               const content: ModelMessage['content'] = [
                 {
                   type: 'text',
@@ -2421,7 +2493,11 @@ export class Worker {
                   type: 'text',
                   text: [
                     denialGuidance(reasonCode, call),
-                    countActionDenial(call, before, reasonCode),
+                    writeRefusals > 1
+                      ? '页面状态未变；已拒绝的同一业务写控件不会再次申请授权。请改走只读路径或结束探索。'
+                      : writeRefusals === 0
+                        ? countActionDenial(call, before, reasonCode)
+                        : '',
                   ]
                     .filter(Boolean)
                     .join('\n'),
@@ -2504,7 +2580,7 @@ export class Worker {
               },
             ];
           }
-          if (caseLimitReached) break;
+          if (caseLimitReached || exploreWriteNoProgress) break;
         }
         if (!snapshot) throw new DomainError('NO_OBSERVATION');
         if (work.stage === 'explore') {
@@ -2519,12 +2595,23 @@ export class Worker {
               ? {
                   modelActionDenialReasons,
                   warnings: [
-                    ...(modelActionDenialReasons['BUSINESS_WRITE_REQUIRES_CASE']
-                      ? [taskFailure('BUSINESS_WRITE_REQUIRES_CASE').detail]
+                    ...(modelActionDenialCount >
+                    (modelActionDenialReasons[EXPLORE_WRITE_DENIAL] ?? 0)
+                      ? [
+                          'Proposed model actions were denied by active run policy',
+                        ]
                       : []),
-                    'Proposed model actions were denied by active run policy',
+                    ...(exploreWriteNoProgress
+                      ? [EXPLORE_WRITE_STOP_NOTE]
+                      : []),
+                    ...(modelActionDenialReasons[EXPLORE_WRITE_DENIAL]
+                      ? [taskFailure(EXPLORE_WRITE_DENIAL).detail]
+                      : []),
                   ],
                 }
+              : {}),
+            ...(exploreWriteRefusals.size
+              ? { exploreWriteRefusals: [...exploreWriteRefusals.values()] }
               : {}),
             ...(grantDenials.length ? { grantDenials } : {}),
             ...(exploreLimitReached

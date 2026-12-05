@@ -5,6 +5,10 @@ import type {
   SessionRetest,
 } from '@localqa/contracts';
 import type { ManifestMap } from '../artifacts/types.js';
+import {
+  FROZEN_RETEST_REASON,
+  projectedFrozenRetestCaseIds,
+} from '../builder/report.js';
 
 // Chinese labels for the codes a reader meets in the export. The code stays
 // next to the label so a report can still be matched with logs and the API.
@@ -118,9 +122,11 @@ function unconfirmedLinkedFinding(
     cases.some(
       (record) =>
         record?.outcome === 'inconclusive' &&
-        ['ACTION_WRITE_PENDING', 'ACTION_OUTCOME_UNKNOWN'].includes(
-          record.verdict?.reasonCode ?? '',
-        ),
+        [
+          'ACTION_WRITE_PENDING',
+          'ACTION_OUTCOME_UNKNOWN',
+          FROZEN_RETEST_REASON,
+        ].includes(record.verdict?.reasonCode ?? ''),
     )
   );
 }
@@ -224,6 +230,7 @@ export function renderMarkdownReport(
     }
 
     if (c.verdict) {
+      const frozen = c.verdict.reasonCode === FROZEN_RETEST_REASON;
       lines.push(`- **判定 ID**：\`${c.verdict.id}\``);
       if (c.verdict.summary) {
         const held = [
@@ -231,7 +238,7 @@ export function renderMarkdownReport(
           'ACTION_WRITE_PENDING',
         ].includes(c.verdict.reasonCode);
         lines.push(
-          `- **${held ? '当前判定' : '最近一次执行报告'}**：${c.verdict.summary}`,
+          `- **${frozen || held ? '当前判定' : '最近一次执行报告'}**：${c.verdict.summary}`,
         );
       }
       lines.push(`- **验收标准**：`);
@@ -240,7 +247,7 @@ export function renderMarkdownReport(
           `  - \`${cr.criterionId}\`：**${textOf('criterion', cr.result) ?? cr.result}**（${cr.reason}）`,
         );
         if (cr.evidenceRefs.length > 0) {
-          lines.push(`    - 证据：`);
+          lines.push(frozen ? '    - 历史执行证据：' : '    - 证据：');
           for (const ref of cr.evidenceRefs) {
             const m = manifest?.get(ref);
             if (m && m.status === 'available' && m.relativePath) {
@@ -267,8 +274,8 @@ export function renderMarkdownReport(
     lines.push('');
   }
 
-  // Section 4: keep aliases for traceability, never as independent findings.
-  const findings = report.findings.filter(
+  // Section 4: keep aliases and frozen-only records for traceability.
+  const independent = report.findings.filter(
     (f) => f.triageDisposition !== 'duplicate',
   );
   const duplicates = report.findings.filter(
@@ -277,6 +284,30 @@ export function renderMarkdownReport(
   const casesById = new Map(
     report.cases.map((c) => [c.definition.id.toLowerCase(), c]),
   );
+  const frozenCaseIds = projectedFrozenRetestCaseIds(report.cases, retests);
+  const confirmedOccurrences = new Set(
+    retests.flatMap((r) =>
+      r.outcome === 'recurred' && r.recurrenceFindingId
+        ? [r.recurrenceFindingId.toLowerCase()]
+        : [],
+    ),
+  );
+  const historicalOnly = independent.filter((f) => {
+    if (
+      f.duplicateOf ||
+      f.knownFindingId ||
+      f.recurrenceOf ||
+      confirmedOccurrences.has(f.id.toLowerCase())
+    )
+      return false;
+    const caseIds = f.caseIds.map((id) => id.toLowerCase());
+    return (
+      caseIds.some((id) => frozenCaseIds.has(id)) &&
+      !caseIds.some((id) => casesById.get(id)?.outcome === 'issue_found')
+    );
+  });
+  const historicalIds = new Set(historicalOnly.map((f) => f.id));
+  const findings = independent.filter((f) => !historicalIds.has(f.id));
   const unconfirmedLinks = new Set(
     findings
       .filter((f) => unconfirmedLinkedFinding(f, retests, casesById))
@@ -350,6 +381,14 @@ export function renderMarkdownReport(
       lines.push('');
     }
   }
+  if (historicalOnly.length) {
+    lines.push(`### 仅供历史查阅的问题（不计数）`, '');
+    for (const finding of historicalOnly)
+      lines.push(
+        `- 问题 \`${finding.id}\`：关联复测未确认，原记录与证据见 JSON 报告。`,
+      );
+    lines.push('');
+  }
   if (duplicates.length) {
     lines.push(`### 已合并的重复问题（不计数）`);
     lines.push('');
@@ -395,10 +434,10 @@ export function renderMarkdownReport(
     lines.push('');
   }
   // Compared with earlier runs: what is new, what came back, what is fixed.
-  const unique = report.findings.filter(
-    (f) => f.triageDisposition !== 'duplicate' && !f.duplicateOf,
+  const unique = independent.filter((f) => !f.duplicateOf);
+  const current = findings.filter(
+    (f) => !f.duplicateOf && !unconfirmedLinks.has(f.id),
   );
-  const current = unique.filter((f) => !unconfirmedLinks.has(f.id));
   if (
     retests.length ||
     unique.some((f) => f.knownFindingId || f.recurrenceOf)
@@ -408,7 +447,7 @@ export function renderMarkdownReport(
     lines.push(`### 与之前版本对比`);
     lines.push('');
     lines.push(
-      `- 新问题：${unique.filter((f) => !f.knownFindingId && !f.recurrenceOf).length}`,
+      `- 新问题：${current.filter((f) => !f.knownFindingId && !f.recurrenceOf).length}`,
     );
     lines.push(
       `- 再次出现的已知问题：${current.filter((f) => f.knownFindingId && !f.recurrenceOf).length}`,
@@ -416,10 +455,11 @@ export function renderMarkdownReport(
     lines.push(
       `- 已修复又出现：${current.filter((f) => f.recurrenceOf).length}`,
     );
-    if (current.length !== unique.length)
-      lines.push(
-        `- 仅有历史问题关联、复测未确认：${unique.length - current.length}`,
-      );
+    const historicalLinks = unique.filter((f) =>
+      unconfirmedLinks.has(f.id),
+    ).length;
+    if (historicalLinks)
+      lines.push(`- 仅有历史问题关联、复测未确认：${historicalLinks}`);
     lines.push(`- 复测确认已修复：${outcome('fixed')}`);
     if (outcome('inconclusive') + outcome('pending'))
       lines.push(

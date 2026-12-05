@@ -770,6 +770,17 @@ export interface SnapshotNode {
   placeholder?: string;
   invalid?: boolean;
   enterButtonNodeId?: string;
+  nativeImplicitSubmitNodeId?: string;
+  ariaPageNumber?: string;
+  activationLabel?: string;
+  /**
+   * @minItems 0
+   * @maxItems 3
+   */
+  activationLabels?: string[];
+  formActionEvidence?: "override" | "write";
+  hasNavigationHref?: boolean;
+  nativeFormAction?: "dialog_submit" | "implicit_post_button" | "implicit_post_form";
   focused?: boolean;
   selected?: boolean;
 }
@@ -1878,6 +1889,7 @@ export interface SessionRetest {
   caseId: string | null;
   outcome: "pending" | "fixed" | "recurred" | "inconclusive" | "not_run";
   recurrenceFindingId?: string | null;
+  verdictId?: string;
 }
 export interface ReviewCommit {
   expectedVersion: number;

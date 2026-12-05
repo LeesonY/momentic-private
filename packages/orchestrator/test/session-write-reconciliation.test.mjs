@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
+import { appendEvent } from '@localqa/storage';
+import { SessionAgent } from '../dist/session-agent.js';
 import { retrySessionCases } from '../dist/session-retries.js';
 import { sessionModelContext } from '../dist/session-schemas.js';
 import {
@@ -32,6 +34,8 @@ function fixture() {
   const reads = [];
   const query = f.client.query.bind(f.client);
   f.client.query = async (sql, params = []) => {
+    if (sql.startsWith('SELECT id FROM run_messages') && ledger.latestMessage)
+      return { rows: [{ id: ledger.latestMessage }], rowCount: 1 };
     if (!isLedgerQuery(sql)) return query(sql, params);
     f.state.queries.push({ sql, params });
     const scope = typeof params[1] === 'string' ? 'cases' : 'findings';
@@ -219,7 +223,6 @@ test('validated held retests are rechecked by finding before insertion, without 
   const held = f.priorFinding({}, sourceRunId);
   const waiting = f.priorFinding({}, sourceRunId);
   const clear = f.priorFinding({}, sourceRunId);
-  const notOffered = f.priorFinding({ triageDisposition: 'open' }, sourceRunId);
   const unknown = action();
   const pending = action();
   let findingReads = 0;
@@ -241,10 +244,7 @@ test('validated held retests are rechecked by finding before insertion, without 
           ...candidate('同来源运行的清晰复测', `${entry}/clear`),
           retestOf: clear.id,
         },
-        {
-          ...candidate('无有效复测关联的普通用例', `${entry}/ordinary`),
-          retestOf: notOffered.id,
-        },
+        candidate('没有复测关联的独立用例', `${entry}/ordinary`),
       ],
     }),
   );
@@ -256,12 +256,7 @@ test('validated held retests are rechecked by finding before insertion, without 
   const rechecks = f.state.queries.filter(
     ({ sql, params }) => isLedgerQuery(sql) && Array.isArray(params[1]),
   );
-  assert.deepEqual(rechecks[1].params[1], [
-    held.id,
-    waiting.id,
-    clear.id,
-    notOffered.id,
-  ]);
+  assert.deepEqual(rechecks[1].params[1], [held.id, waiting.id, clear.id]);
   assert.ok(
     f.state.queries.indexOf(rechecks[1]) <
       f.state.queries.indexOf(insertedRetest),
@@ -280,6 +275,52 @@ test('validated held retests are rechecked by finding before insertion, without 
     ),
   );
   assertNoPendingGap(f, pending);
+});
+
+test('a planner offer removed by another run fixing it cannot dispatch a Save with the explicit link stripped', async () => {
+  const f = fixture();
+  f.run.effectiveConfig.budget.maxCases = 2;
+  const source = f.priorFinding();
+  const ordinary = candidate('保存另一笔测试订单', entry, '点击保存');
+  const decision = proposal({
+    cases: [
+      { ...ordinary, summary: '模型对旧订单的显式复测', retestOf: source.id },
+      ordinary,
+      candidate('独立查询', entry, '点击查看报表'),
+    ],
+  });
+  const advertised = sessionModelContext(
+    await f.agent.context(f.client, f.run),
+  );
+  assert.equal(advertised.retestFindings[0].id, source.id);
+  assert.equal(advertised.retestFindings[0].writeReconciliation, undefined);
+
+  // Another run commits its fix after the model was offered the Finding but
+  // before applyPlan rereads eligible targets. There is still no ledger hold.
+  f.state.otherRetests = [{ findingId: source.id, outcome: 'fixed' }];
+  assert.equal(
+    (await f.agent.context(f.client, f.run)).retestFindings,
+    undefined,
+  );
+  await f.apply(decision);
+
+  assert.deepEqual(stages(f), ['execute', 'execute']);
+  assert.deepEqual(
+    inserts(f).map(({ params }) => [params[3].title, params[3].retestOf]),
+    [
+      [ordinary.title, undefined],
+      ['独立查询', undefined],
+    ],
+  );
+  assert.equal(inserts(f)[0].params[3].summary, ordinary.summary);
+  assert.ok(
+    f.state.session.coverageGaps.some(
+      (gap) =>
+        gap.includes(source.id) && /用例未派发.*不在待复测列表/.test(gap),
+    ),
+  );
+  assert.equal(f.state.session.retests, undefined);
+  assert.equal(f.state.session.writeWait, undefined);
 });
 
 test('a dedicated retest of an explicit suspected finding holds an unlinked replacement, not a clear linked retest or exploration', async () => {
@@ -720,12 +761,29 @@ const retest = (source, ...args) => ({
 });
 const advance = (f) =>
   f.agent.advance(f.client, f.run, [...f.state.jobs.values()]);
-const finish = (f, overview = '全部用例通过，保存成功') =>
-  f.agent.conclude(f.client, f.run, {
-    overview,
-    caseComments: [],
-    coverageGaps: [],
-  });
+const finish = (f, overview = '全部用例通过，保存成功', deadline) =>
+  f.agent.conclude(
+    f.client,
+    f.run,
+    {
+      overview,
+      caseComments: [],
+      coverageGaps: [],
+    },
+    deadline,
+  );
+const retestRow = (source, record, outcome = 'pending') => ({
+  findingId: source.id,
+  title: source.title,
+  caseId: record.definition.id,
+  outcome,
+  recurrenceFindingId: null,
+});
+const publishedRetest = (f) =>
+  f.state.events.filter(({ type }) => type === 'session.updated').at(-1).payload
+    .retests[0];
+const recordCaseResult = (f, record) =>
+  appendEvent(f.client, f.run.projectId, f.run.id, 'case.result', record);
 const clock = (t) => {
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
@@ -1093,6 +1151,336 @@ test('finalization gives an actual linked retest a bounded later-source wait wit
   assert.equal(f.state.findings.get(found.id).document.status, 'confirmed');
   assert.deepEqual(f.currentCase(record.definition).verdict, record.verdict);
 });
+
+test('a peer starting after a passed case prevents the first fix in planner, session.updated and conclude', async () => {
+  const f = fixture();
+  const source = f.priorFinding();
+  const passed = f.addCase('passed', { retestOf: source.id });
+  const sibling = f.addCase('passed');
+  f.state.session.retests = [retestRow(source, passed)];
+  const pending = action();
+  f.ledger.peers.set(source.id, { pending });
+
+  const context = await f.agent.context(f.client, f.run);
+  assert.equal(context.caseWriteHolds, undefined);
+  assert.deepEqual(context.caseDecisionWriteHolds, {
+    [passed.definition.id]: { pending },
+  });
+  const view = sessionModelContext(context);
+  assert.equal(view.sessionState.retests[0].outcome, 'pending');
+  assert.equal(
+    view.cases.find((c) => c.caseId === passed.definition.id).report,
+    null,
+  );
+  assert.equal(
+    view.cases.find((c) => c.caseId === sibling.definition.id).outcome,
+    'passed',
+  );
+  await f.apply(proposal({ action: 'finish' }));
+  assert.equal(f.state.session.retests[0].outcome, 'pending');
+  assert.equal(publishedRetest(f).outcome, 'pending');
+  const before = structuredClone(f.state.session);
+  assert.equal(
+    await finish(f, undefined, Number.MAX_SAFE_INTEGER),
+    'write_pending',
+  );
+  assert.deepEqual(f.state.session, before);
+
+  f.ledger.peers.clear();
+  await finish(f, '当前复测已核实', Number.MAX_SAFE_INTEGER);
+  assert.equal(publishedRetest(f).outcome, 'fixed');
+  assert.equal(publishedRetest(f).verdictId, passed.verdict.id);
+  assert.deepEqual(f.currentCase(passed.definition), passed);
+});
+
+for (const settled of [false, true])
+  test(`a first recurrence is not linked under its pending peer (${settled ? 'settlement' : 'timeout'})`, async () => {
+    const f = fixture();
+    const source = f.priorFinding();
+    const issue = f.addCase('issue_found', { retestOf: source.id });
+    const observed = f.addFinding(issue);
+    f.state.session.retests = [retestRow(source, issue)];
+    f.ledger.peers.set(source.id, { pending: action() });
+    await f.apply(
+      proposal({
+        action: 'finish',
+        duplicateFindings: [
+          { findingId: observed.id, sameAs: source.id, reason: '再次出现' },
+        ],
+      }),
+    );
+    assert.equal(publishedRetest(f).outcome, 'pending');
+    assert.equal(
+      f.state.findings.get(observed.id).document.recurrenceOf,
+      undefined,
+    );
+    assert.equal(
+      await finish(f, undefined, Number.MAX_SAFE_INTEGER),
+      'write_pending',
+    );
+    if (settled) f.ledger.peers.clear();
+    await finish(f, '复测结果', -1);
+    assert.equal(
+      publishedRetest(f).outcome,
+      settled ? 'recurred' : 'inconclusive',
+    );
+    assert.equal(
+      publishedRetest(f).recurrenceFindingId,
+      settled ? observed.id : null,
+    );
+    assert.equal(
+      f.state.findings.get(observed.id).document.recurrenceOf,
+      settled ? source.id : undefined,
+    );
+    assert.deepEqual(f.currentCase(issue.definition), issue);
+  });
+
+test('tick freezes the first retest verdict at 15 s before settlement, even across restart and model compaction', async (t) => {
+  const tick = clock(t);
+  const f = fixture();
+  const source = f.priorFinding();
+  const passed = f.addCase('passed', { retestOf: source.id });
+  f.state.session.retests = [retestRow(source, passed)];
+  f.state.session.reviewedTaskIds = [f.state.attempts.at(-1).jobId];
+  f.manager.status = 'succeeded';
+  f.ledger.findings.set(source.id, { pending: action() });
+  await advance(f);
+  assert.deepEqual(f.state.session.writeWait.reportCaseIds, [
+    passed.definition.id,
+  ]);
+  const deadlineAt = f.state.session.writeWait.deadlineAt;
+  assert.equal(Date.parse(deadlineAt) - Date.now(), 15_000);
+  tick(14_999);
+  await advance(f);
+  assert.deepEqual(stages(f), []);
+  assert.equal(publishedRetest(f).outcome, 'pending');
+  tick(1);
+  await advance(f);
+  assert.deepEqual(stages(f), ['finalize']);
+  assert.equal(publishedRetest(f).outcome, 'inconclusive');
+  assert.equal(publishedRetest(f).verdictId, passed.verdict.id);
+  assert.deepEqual(f.state.session.writeWait.reportCaseIds, []);
+  assert.ok(
+    f.state.session.coverageGaps.some(
+      (gap) => gap.includes('等待时限') && gap.includes(source.id),
+    ),
+  );
+
+  // Pending clears only after the timeout tick committed; the finalizer
+  // gets freshly read state (no process-local record of the timeout).
+  tick(250);
+  f.ledger.findings.clear();
+  const restarted = { ...f, agent: new SessionAgent(f.coordinator) };
+  const context = await restarted.agent.context(f.client, f.run);
+  assert.equal(context.caseWriteHolds, undefined);
+  assert.equal(context.caseDecisionWriteHolds, undefined);
+  assert.deepEqual(
+    context.cases.find((c) => c.definition.id === passed.definition.id),
+    passed,
+  );
+  const wire = JSON.parse(JSON.stringify(context));
+  for (const purpose of ['plan', 'summarize']) {
+    const model = sessionModelContext(
+      { ...wire, cases: Array(150).fill(wire.cases[0]) },
+      purpose,
+    );
+    assert.equal(
+      model.sessionState.coverageGaps,
+      undefined,
+      'reaches full compaction',
+    );
+    assert.equal(model.sessionState.retests[0].outcome, 'inconclusive');
+    assert.equal(model.sessionState.retests[0].verdictId, undefined);
+    assert.equal(model.cases[0].outcome, 'inconclusive');
+    assert.equal(model.cases[0].report, null);
+  }
+  await finish(restarted, undefined, Number.MAX_SAFE_INTEGER);
+  await restarted.agent.finishRun(f.client, f.run, 'normal');
+  assert.equal(f.state.session.writeWait, undefined);
+  assert.equal(f.state.session.retests[0].outcome, 'inconclusive');
+  assert.equal(publishedRetest(f).outcome, 'inconclusive');
+  assert.doesNotMatch(f.state.session.summary, /全部用例通过|保存成功/);
+  assert.deepEqual(f.currentCase(passed.definition), passed);
+  assert.equal(f.state.attempts.length, 1);
+});
+
+for (const [observer, terminal, cleared] of [
+  ['planner commit', 'normal', false],
+  ['planner commit', 'budget_limit', false],
+  ['tick with an active planner', 'normal', false],
+  ['tick with an active planner', 'normal', true],
+])
+  test(`an overdue tracked retest is ${cleared ? 'not frozen after clearing' : 'frozen'} by ${observer} before ${terminal}`, async (t) => {
+    const start = Date.parse('2026-10-02T04:00:00.000Z');
+    t.mock.timers.enable({ apis: ['Date'], now: start });
+    const f = fixture();
+    f.run.effectiveConfig.actionPolicy = 'non_submitting';
+    f.run.effectiveConfig.writeScope = [];
+    const source = f.priorFinding();
+    const siblingSource = f.priorFinding({}, source.runId);
+    const legacySource = f.priorFinding({}, source.runId);
+    const linked = f.addCase('passed', { retestOf: source.id });
+    const sibling = f.addCase('passed', { retestOf: siblingSource.id });
+    const legacy = f.addCase('passed', { retestOf: legacySource.id });
+    const caseId = linked.definition.id;
+    const legacyId = legacy.definition.id;
+    const attempts = structuredClone(f.state.attempts);
+    const storedRetest = (record) =>
+      f.state.session.retests.find((r) => r.caseId === record.definition.id);
+    await recordCaseResult(f, legacy);
+    f.state.session.retests = [
+      retestRow(source, linked),
+      retestRow(siblingSource, sibling),
+      retestRow(legacySource, legacy, 'fixed'),
+    ];
+    await f.agent.write(f.client, f.run, f.state.session);
+    const legacyPublication = f.state.events.at(-1).payload.retests[2];
+    assert.equal(legacyPublication.verdictId, undefined);
+    f.state.session.reviewedTaskIds = attempts.map(({ jobId }) => jobId);
+    f.manager.status = 'succeeded';
+    f.ledger.peers.set(source.id, { pending: action() });
+    f.ledger.findings.set(legacySource.id, { pending: action() });
+    await advance(f);
+    assert.deepEqual(f.state.session.writeWait.reportCaseIds, [
+      caseId,
+      legacyId,
+    ]);
+    assert.equal(
+      Date.parse(f.state.session.writeWait.deadlineAt),
+      start + 15_000,
+    );
+    assert.deepEqual(stages(f), []);
+
+    t.mock.timers.tick(14_990);
+    f.ledger.latestMessage = randomUUID();
+    await advance(f);
+    const review = f.state.enqueued[0];
+    assert.deepEqual(stages(f), ['plan']);
+    assert.equal(f.state.session.messageCursor, f.ledger.latestMessage);
+    assert.equal(storedRetest(linked).outcome, 'pending');
+    review.status = 'running';
+
+    // A new pending peer for an unrelated case is not part of this expiry.
+    f.ledger.peers.set(siblingSource.id, { pending: action() });
+    t.mock.timers.tick(5);
+    if (cleared) f.ledger.peers.delete(source.id);
+    t.mock.timers.tick(15);
+    const applyReview = () =>
+      f.agent.applyPlan(
+        f.client,
+        f.run,
+        review,
+        proposal({ action: 'finish' }),
+      );
+    const plannerCommit = observer === 'planner commit';
+    if (plannerCommit) await applyReview();
+    else {
+      f.reads.length = 0;
+      await advance(f);
+      assert.deepEqual(
+        f.reads.filter(({ scope, peers }) => scope === 'cases' && peers),
+        [{ scope: 'cases', ids: [caseId], peers: true }],
+      );
+      assert.equal(review.status, 'running');
+    }
+    assert.deepEqual(stages(f), ['plan']);
+    assert.deepEqual(f.state.session.writeWait.reportCaseIds, []);
+    assert.equal(
+      storedRetest(linked).outcome,
+      cleared ? 'pending' : 'inconclusive',
+    );
+    assert.equal(
+      publishedRetest(f).outcome,
+      cleared ? 'pending' : 'inconclusive',
+    );
+    assert.equal(
+      storedRetest(linked).verdictId,
+      cleared ? undefined : linked.verdict.id,
+    );
+    assert.equal(storedRetest(sibling).outcome, 'pending');
+    assert.equal(storedRetest(legacy).outcome, 'fixed');
+    assert.equal(storedRetest(legacy).verdictId, legacy.verdict.id);
+    assert.equal(
+      f.state.session.coverageGaps.some(
+        (gap) => gap.includes('等待时限') && gap.includes(source.id),
+      ),
+      !cleared,
+    );
+
+    t.mock.timers.tick(250);
+    f.ledger.peers.clear();
+    f.ledger.findings.clear();
+    if (!plannerCommit) await applyReview();
+    review.status = 'succeeded';
+    if (terminal === 'normal') {
+      await advance(f);
+      assert.deepEqual(stages(f), ['plan', 'finalize']);
+      await finish(f);
+    }
+    await f.agent.finishRun(f.client, f.run, terminal);
+    assert.equal(f.state.session.writeWait, undefined);
+    assert.equal(
+      storedRetest(linked).outcome,
+      cleared ? 'fixed' : 'inconclusive',
+    );
+    assert.equal(storedRetest(sibling).outcome, 'fixed');
+    assert.equal(storedRetest(legacy).outcome, 'fixed');
+    assert.equal(legacyPublication.outcome, 'fixed');
+    assert.deepEqual(f.state.attempts, attempts);
+    for (const record of [linked, sibling, legacy])
+      assert.deepEqual(f.currentCase(record.definition), record);
+  });
+
+for (const legacy of [true, false])
+  test(`a ${legacy ? 'legacy' : 'verdict-bound'} fix ignores later peers only for the same published verdict`, async () => {
+    const f = fixture();
+    const source = f.priorFinding();
+    const passed = f.addCase('passed', { retestOf: source.id });
+    await recordCaseResult(f, passed);
+    f.state.session.retests = [
+      {
+        ...retestRow(source, passed, 'fixed'),
+        ...(legacy ? {} : { verdictId: passed.verdict.id }),
+      },
+    ];
+    await f.agent.write(f.client, f.run, f.state.session);
+    const earlierPublication = publishedRetest(f);
+    f.ledger.peers.set(source.id, { pending: action() });
+    const view = sessionModelContext(await f.agent.context(f.client, f.run));
+    assert.equal(view.sessionState.retests[0].outcome, 'fixed');
+    assert.equal(view.cases[0].outcome, 'passed');
+
+    // Another execution has the same outcome string, but a different verdict.
+    // A later peer must be checked before publishing this latest result.
+    const retry = f.addJob(passed.definition.id, { attempt: 2 });
+    f.addAttempt(passed.definition, { job: retry, outcome: 'passed' });
+    const latest = f.currentCase(passed.definition);
+    await recordCaseResult(f, latest);
+    if (legacy)
+      // v4 could emit an unchanged SessionReport when scheduling its review.
+      // That is not proof the new verdict published the same conclusion.
+      await appendEvent(
+        f.client,
+        f.run.projectId,
+        f.run.id,
+        'session.updated',
+        f.state.session,
+      );
+    const result = sessionModelContext(await f.agent.context(f.client, f.run));
+    assert.equal(result.sessionState.retests[0].outcome, 'pending');
+    await f.apply(proposal({ action: 'finish' }));
+    assert.equal(publishedRetest(f).outcome, 'pending');
+    assert.equal(
+      await finish(f, undefined, Number.MAX_SAFE_INTEGER),
+      'write_pending',
+    );
+    await finish(f, undefined, -1);
+    assert.equal(publishedRetest(f).outcome, 'inconclusive');
+    assert.equal(publishedRetest(f).verdictId, latest.verdict.id);
+    assert.equal(earlierPublication.outcome, 'fixed');
+    assert.deepEqual(f.state.attempts[0].verdict, passed.verdict);
+    assert.deepEqual(f.state.attempts[1].verdict, latest.verdict);
+  });
 
 test('a new retest with a core timeout does not wait twice, inherit an old recurrence, or produce one from a stale finding', async () => {
   const f = fixture();

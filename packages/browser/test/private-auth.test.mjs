@@ -78,7 +78,16 @@ function primitivesStub(calls) {
     },
     async fill(node, value) {
       calls.push(['fill', node.nodeId]);
-      return snapshot(value, value);
+      const filled = snapshot(value, 'Credential field');
+      Object.assign(filled.nodes[0], {
+        nodeId: node.nodeId,
+        frameId: node.frameId,
+        activationLabel: 'Field caption',
+        activationLabels: [value, 'Alternate field caption'],
+        value,
+        placeholder: 'Field hint',
+      });
+      return filled;
     },
     async submit(node) {
       calls.push(['submit', node.nodeId]);
@@ -212,8 +221,18 @@ await check(
         signal(),
       );
       assert.deepEqual(box.calls, [['fill', nodeId]]);
-      assert.equal(result.snapshot.nodes[0].text, '•');
-      assert.equal(result.snapshot.nodes[0].name, '•');
+      const [filled] = result.snapshot.nodes;
+      assert.equal(filled.nodeId, nodeId);
+      assert.equal(filled.role, 'textbox');
+      assert.equal(filled.text, '•');
+      assert.equal(filled.name, '•');
+      assert.equal(filled.value, '•');
+      assert.equal(filled.placeholder, '•');
+      assert.deepEqual(
+        [filled.activationLabel, filled.activationLabels],
+        [undefined, undefined],
+        'private fill targets must hide both activation caption fields',
+      );
       assert.equal(result.snapshot.screenshotRef, null);
       assert.deepEqual(result.snapshot.networkSummary, []);
       assert.deepEqual(result.snapshot.consoleSummary, []);
@@ -1061,10 +1080,11 @@ await check(
 );
 
 await check(
-  'the first navigation cannot expose material the port was not told about',
+  'priming protects legacy and activation captions in the first private navigation',
   async () => {
     const material = 'SyntheticAuthMaterialOnly';
-    const other = 'SyntheticPasswordOnly';
+    const other = 'SyntheticPassword+/?';
+    const encodedOther = encodeURIComponent(other);
     const build = () => {
       const navigations = [];
       const port = createPrivateAuthPort({
@@ -1080,9 +1100,14 @@ await check(
           async navigate(url) {
             navigations.push(url);
             // An auto-filled login page echoes both credentials back.
-            const echoed = snapshot(material, material);
+            const echoed = snapshot(encodedOther, material);
             echoed.title = `Welcome ${material}`;
-            echoed.displayUrl = `${origins[0]}/login?u=${encodeURIComponent(other)}`;
+            echoed.displayUrl = `${origins[0]}/login?u=${encodedOther}`;
+            Object.assign(echoed.nodes[0], {
+              role: 'button',
+              activationLabel: material,
+              activationLabels: [encodedOther, 'Open profile'],
+            });
             return echoed;
           },
         },
@@ -1109,11 +1134,21 @@ await check(
       { kind: 'navigate' },
       signal(),
     );
+    const [button] = clean.snapshot.nodes;
+    assert.equal(button.name, '•');
+    assert.equal(button.text, '%E2%80%A2');
+    assert.deepEqual(
+      [button.activationLabel, ...(button.activationLabels ?? [])].filter(
+        (label) => label?.includes(material) || label?.includes(encodedOther),
+      ),
+      [],
+      'activation captions must not expose raw or URL-encoded credentials',
+    );
+    assert.ok(button.activationLabels?.includes('Open profile'));
     const exposed = JSON.stringify(clean.snapshot);
     assert.equal(exposed.includes(material), false);
     assert.equal(exposed.includes(other), false);
-    assert.equal(exposed.includes(encodeURIComponent(other)), false);
-    assert.equal(exposed.includes('•'), true);
+    assert.equal(exposed.includes(encodedOther), false);
     await primed.port.close();
   },
 );

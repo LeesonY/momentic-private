@@ -189,10 +189,17 @@ function stopFixture() {
           termination_reason: run.terminationReason,
         },
       ]);
-    if (sql.includes('AS active') && sql.includes('JOIN task_leases'))
+    if (sql.includes('AS active') && sql.includes('JOIN task_leases')) {
+      const job = state.jobs.get(
+        params[sql.includes('j.project_id=$1') ? 1 : 0],
+      );
       return rows([
-        { active: state.jobs.get(params[0]).lease_until > new Date(clock.now) },
+        {
+          active: job.lease_until > new Date(clock.now),
+          now: new Date(clock.now),
+        },
       ]);
+    }
     if (sql.startsWith('UPDATE jobs SET lease_until=')) {
       const job = state.jobs.get(params[0]);
       job.lease_until = new Date(clock.now + 1000 * params[1]);

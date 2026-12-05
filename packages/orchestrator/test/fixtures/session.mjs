@@ -348,6 +348,40 @@ export function sessionFixture(extra = {}, options = {}) {
               first_case: state.cases.get(f.document.caseIds[0]) ?? null,
             })),
         );
+      if (sql.includes('AS legacy(case_id')) {
+        assert.deepEqual(params.slice(0, 2), [run.projectId, run.id]);
+        return rows(
+          JSON.parse(params[2]).filter((legacy) => {
+            const latest = state.events.findIndex(
+              (e) =>
+                e.type === 'case.result' &&
+                e.payload.verdict.id === legacy.verdict_id,
+            );
+            const firstPublication = state.events.findIndex(
+              (e) =>
+                e.type === 'session.updated' &&
+                e.payload.retests?.some(
+                  (r) =>
+                    r.findingId === legacy.finding_id &&
+                    r.caseId === legacy.case_id &&
+                    r.outcome === legacy.outcome,
+                ),
+            );
+            return (
+              latest > 0 &&
+              (firstPublication === -1 || firstPublication < latest) &&
+              state.events
+                .slice(0, latest)
+                .some(
+                  (e) =>
+                    e.type === 'case.result' &&
+                    e.payload.definition.id === legacy.case_id &&
+                    ['passed', 'issue_found'].includes(e.payload.outcome),
+                )
+            );
+          }),
+        );
+      }
       // Earlier problems marked fixed (closed, or resolved/closed in ZenTao),
       // not recurred and not verified by another session (state.otherRetests).
       if (sql.includes("document->'retests'")) {

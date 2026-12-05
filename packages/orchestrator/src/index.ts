@@ -17,3 +17,4 @@ export { parseSessionDecision } from './session-planning.js';
 export * from './agent-report.js';
 export * from './step-settlement.js';
 export * from './action-grant.js';
+export { redactWriteControlLabel } from './decision-note.js';

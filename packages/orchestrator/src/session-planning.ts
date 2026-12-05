@@ -513,19 +513,19 @@ export function reviewSessionProposal(
         )
       : undefined;
     const alreadyClaimed = !!retestOf && claimed.has(retestOf);
+    const unavailable = retestOf && !target && !alreadyClaimed;
+    if (unavailable)
+      coverageGaps.push(
+        `用例未派发「${candidate.title}」：显式复测关联（${retestOf}）不在待复测列表。`,
+      );
     const holdIds = [
-      ...new Set([
-        ...(retestOf ? [retestOf] : []),
-        ...(!target && !alreadyClaimed
-          ? (context.dedicatedRetestFindingIds ?? []).map(canonical)
-          : []),
-      ]),
+      ...new Set(
+        retestOf
+          ? [retestOf]
+          : (context.dedicatedRetestFindingIds ?? []).map(canonical),
+      ),
     ].filter((id) => context.retestWriteHolds?.[id]);
     if (holdIds.length) {
-      if (retestOf && !target && !alreadyClaimed)
-        coverageGaps.push(
-          `用例未派发「${candidate.title}」：显式复测关联（${retestOf}）不在待复测列表。`,
-        );
       const unknowns = holdIds.flatMap((id) => {
         const unknown = context.retestWriteHolds?.[id]?.unknown;
         return unknown ? [{ id, unknown }] : [];
@@ -534,7 +534,7 @@ export function reviewSessionProposal(
         coverageGaps.push(
           `用例未派发「${candidate.title}」：${target ? '复测缺陷' : '显式或点名复测来源'}（${id}），${writeReconciliationNote(unknown)}`,
         );
-      if (!unknowns.length && !alreadyClaimed)
+      if (!unknowns.length && !alreadyClaimed && !unavailable)
         for (const id of holdIds) pendingRetestIds.add(id);
       continue;
     }
@@ -542,10 +542,7 @@ export function reviewSessionProposal(
       coverageGaps.push(`重复复测已跳过（${retestOf}）：已经有复测用例。`);
       continue;
     }
-    if (retestOf && !target)
-      coverageGaps.push(
-        `复测关联已忽略（${retestOf}）：不是待复测的已修复问题。`,
-      );
+    if (unavailable) continue;
     const fingerprint = sessionCaseFingerprint(c, context.targetUrl);
     const titleKey = entryTitleKey(c, context.targetUrl);
     if (seen.has(fingerprint) || seenTitles.has(titleKey)) {

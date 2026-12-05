@@ -1,6 +1,7 @@
 import type {
   CaseRecord,
   Finding,
+  SessionDuplicateFinding,
   SessionReport,
   SessionRetest,
 } from '@localqa/contracts';
@@ -40,56 +41,125 @@ export const reopensOnReturn = (finding: Finding): boolean =>
   finding.triageDisposition === 'cannot_reproduce' ||
   zentaoNotReproduced(finding);
 
-/** Each retest's outcome from its case's latest result. Recomputed every
- * round: a retried case can move from inconclusive to passed. */
+export interface RetestWriteHolds {
+  caseWriteHolds?: Readonly<Record<string, CaseWriteHold>>;
+  caseDecisionWriteHolds?: Readonly<Record<string, CaseWriteHold>>;
+}
+
+interface RetestAssertion {
+  outcome: 'fixed' | 'recurred';
+  verdictId: string;
+  published: boolean;
+  frozen: boolean;
+  hold: CaseWriteHold | undefined;
+}
+
+export function conclusiveCaseRetest(record: CaseRecord | undefined) {
+  const verdict = record?.verdict;
+  if (verdict?.status === 'passed')
+    return { outcome: 'fixed' as const, verdictId: verdict.id };
+  if (verdict?.status === 'issue_found')
+    return { outcome: 'recurred' as const, verdictId: verdict.id };
+  return undefined;
+}
+
+/** Resolve the eligibility of the actual latest verdict, not just its result
+ * string: a second pass is new evidence, not the already published fix. */
+export function retestAssertions(
+  retests: readonly SessionRetest[],
+  cases: readonly CaseRecord[],
+  holds: RetestWriteHolds,
+): Map<string, RetestAssertion> {
+  const byId = new Map(cases.map((c) => [c.definition.id, c]));
+  return new Map(
+    retests.flatMap((retest) => {
+      const caseId = retest.caseId;
+      if (!caseId) return [];
+      const result = conclusiveCaseRetest(byId.get(caseId));
+      if (!result) return [];
+      const sameVerdict = retest.verdictId === result.verdictId;
+      const published = sameVerdict && retest.outcome === result.outcome;
+      const frozen = sameVerdict && retest.outcome === 'inconclusive';
+      const hold = published
+        ? holds.caseWriteHolds?.[caseId]
+        : (holds.caseDecisionWriteHolds?.[caseId] ??
+          holds.caseWriteHolds?.[caseId]);
+      return [[caseId, { ...result, published, frozen, hold }] as const];
+    }),
+  );
+}
+
+export function isPendingRetest(assertion: RetestAssertion): boolean {
+  return (
+    !assertion.frozen && !!assertion.hold?.pending && !assertion.hold.unknown
+  );
+}
+
+export function freezeRetest(
+  retest: SessionRetest,
+  verdictId: string,
+): SessionRetest {
+  return {
+    ...retest,
+    verdictId,
+    outcome: 'inconclusive',
+    recurrenceFindingId: null,
+  };
+}
+
+/** Use only the actual latest verdict. A first conclusion needs the complete
+ * decision relationship check, while a verified result of that same verdict
+ * remains historical even if another retest later begins a write. */
 export function refreshRetests(
   retests: readonly SessionRetest[],
   cases: readonly CaseRecord[],
   findings: readonly Finding[],
-  caseWriteHolds?: Readonly<Record<string, CaseWriteHold>>,
+  holds: RetestWriteHolds = {},
+  terminal = false,
 ): SessionRetest[] {
+  const assertions = retestAssertions(retests, cases, holds);
   return retests.map((retest) => {
     if (!retest.caseId) return retest;
-    const hold = caseWriteHolds?.[retest.caseId];
-    if (hold?.unknown)
-      return { ...retest, outcome: 'inconclusive', recurrenceFindingId: null };
     const record = cases.find((c) => c.definition.id === retest.caseId);
     if (!record) return retest;
-    // Never infer a new fix/recurrence from a held observation. Keep a prior
-    // stored decision for history, unless there is a newer actual verdict
-    // of no-conclusion (e.g. the bounded wait expired in Coordinator.finish).
-    if (
-      hold?.pending &&
-      (!record.verdict ||
-        record.outcome === 'passed' ||
-        record.outcome === 'issue_found')
-    )
-      return retest;
-    const reported = findings.filter((f) => f.caseIds.includes(retest.caseId!));
+    const assertion = assertions.get(retest.caseId);
+    if (assertion?.frozen) return retest;
+    if (assertion?.hold?.unknown)
+      return freezeRetest(retest, assertion.verdictId);
+    if (assertion?.published) return retest;
+    if (assertion?.hold?.pending && terminal)
+      return freezeRetest(retest, assertion.verdictId);
+
+    const { findingId, title, caseId } = retest;
+    // A newer attempt without a current decision cannot inherit an earlier
+    // fix or recurrence. Its evidence (like the original verdict) is retained.
+    if (!assertion || assertion.hold?.pending)
+      return {
+        findingId,
+        title,
+        caseId,
+        outcome:
+          assertion ||
+          (record.outcome === 'not_run' && retest.outcome !== 'inconclusive')
+            ? 'pending'
+            : 'inconclusive',
+        recurrenceFindingId: null,
+      };
+    const reported =
+      assertion.outcome === 'recurred'
+        ? findings.filter((f) => f.caseIds.includes(caseId))
+        : [];
     const recurrence =
       reported.find(
         (f) => f.triageDisposition !== 'duplicate' && !f.duplicateOf,
       ) ?? reported[0];
-    // A stale Finding is historical evidence, not a current failed verdict.
-    // In particular, a blocked/inconclusive later attempt must not become a
-    // recurrence just because an earlier attempt once reported a problem.
-    const outcome: SessionRetest['outcome'] =
-      record.outcome === 'passed'
-        ? 'fixed'
-        : record.outcome === 'issue_found'
-          ? 'recurred'
-          : record.outcome === 'not_run' && retest.outcome !== 'inconclusive'
-            ? 'pending'
-            : 'inconclusive';
     return {
-      findingId: retest.findingId,
-      title: retest.title,
-      caseId: retest.caseId,
-      outcome,
-      recurrenceFindingId:
-        outcome === 'recurred'
-          ? (recurrence?.duplicateOf ?? recurrence?.id ?? null)
-          : null,
+      findingId,
+      title,
+      caseId,
+      outcome: assertion.outcome,
+      verdictId: assertion.verdictId,
+      recurrenceFindingId: recurrence?.duplicateOf ?? recurrence?.id ?? null,
     };
   });
 }
@@ -107,18 +177,48 @@ export function maskHeldRetest(
  * prior verdict again. Never persist a temporary pending downgrade to a
  * completed attempt; unknown writes require permanent reconciliation. */
 export function projectRetests(
-  retests: readonly SessionRetest[],
+  session: Pick<SessionReport, 'retests' | 'status'>,
   cases: readonly CaseRecord[],
   findings: readonly Finding[],
-  caseWriteHolds?: Readonly<Record<string, CaseWriteHold>>,
+  holds: RetestWriteHolds,
 ): SessionRetest[] {
-  return refreshRetests(retests, cases, findings, caseWriteHolds).map(
-    (retest) =>
-      maskHeldRetest(
-        retest,
-        retest.caseId ? caseWriteHolds?.[retest.caseId] : undefined,
-      ),
+  const stored = session.retests ?? [];
+  const retests =
+    session.status === 'complete'
+      ? stored
+      : refreshRetests(stored, cases, findings, holds);
+  return retests.map((retest) =>
+    maskHeldRetest(
+      retest,
+      retest.caseId ? holds.caseWriteHolds?.[retest.caseId] : undefined,
+    ),
   );
+}
+
+export function retestRecurrenceLinks(
+  findings: readonly Finding[],
+  caseSources: ReadonlyMap<string, string>,
+  named?: ReadonlySet<string>,
+): SessionDuplicateFinding[] {
+  return findings.flatMap((finding) => {
+    const earlier = finding.caseIds
+      .map((id) => caseSources.get(id))
+      .find(Boolean);
+    return earlier &&
+      !named?.has(finding.id) &&
+      finding.triageDisposition !== 'duplicate' &&
+      !finding.duplicateOf &&
+      !finding.knownFindingId &&
+      !finding.recurrenceOf
+      ? [
+          {
+            findingId: finding.id,
+            sameAs: earlier,
+            reason: '复测已修复问题时再次出现。',
+          },
+        ]
+      : [];
+  });
 }
 
 /** At the end, every offered problem has a line: re-checked or not. */
@@ -127,18 +227,16 @@ export function closeRetests(
   targets: readonly RetestTarget[],
   cases: readonly CaseRecord[],
   findings: readonly Finding[],
-  caseWriteHolds?: Readonly<Record<string, CaseWriteHold>>,
+  holds: RetestWriteHolds = {},
   blockedFindingIds?: ReadonlySet<string>,
   aliases?: Readonly<Record<string, string>>,
 ): { retests: SessionRetest[]; gaps: string[] } {
-  // Recompute from actual latest verdicts. Unknown requires reconciliation;
-  // a later pending hold only affects the current projection, not history.
-  // A terminal run must not leave an unfinished actual recheck as pending.
   const retests = refreshRetests(
     session.retests ?? [],
     cases,
     findings,
-    caseWriteHolds,
+    holds,
+    true,
   ).map((retest): SessionRetest =>
     retest.outcome === 'pending'
       ? { ...retest, outcome: 'inconclusive', recurrenceFindingId: null }

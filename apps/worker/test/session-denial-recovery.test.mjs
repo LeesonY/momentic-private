@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseContract } from '@localqa/contracts';
+import {
+  classifyBusinessWriteTarget,
+  makeExplorerWriteRefusal,
+} from '@localqa/orchestrator';
+import { StorageError } from '@localqa/storage';
 import { Worker } from '../dist/index.js';
 
 const snapshot = (stateVersion, nodeId) =>
@@ -41,20 +46,27 @@ const snapshot = (stateVersion, nodeId) =>
  * One explorer job with a fake runtime and browser. `decisions` is consumed
  * per model round; `executeTool` decides the browser receipt per call.
  */
-async function runExplorer({ decisions, executeTool, grant }) {
+async function runExplorer({
+  decisions,
+  executeTool,
+  grant,
+  first = snapshot(1, 'main_node_0'),
+  refreshed = snapshot(2, 'main_node_0'),
+  actionPolicy = 'non_submitting',
+  maxActionsPerCase = 4,
+}) {
   const ids = {
     project: randomUUID(),
     run: randomUUID(),
     task: randomUUID(),
     context: randomUUID(),
   };
-  const first = snapshot(1, 'main_node_0');
-  const refreshed = snapshot(2, 'main_node_0');
   const scratch = mkdtempSync(join(tmpdir(), 'localqa-denial-recovery-'));
   const records = [];
   const finishes = [];
   const modelPayloads = [];
   const grants = [];
+  const browserCalls = [];
   let latestSnapshotId = null;
   let round = 0;
   const runtime = {
@@ -70,7 +82,7 @@ async function runExplorer({ decisions, executeTool, grant }) {
       return {
         stage: 'explore',
         task: { id: ids.task, role: 'explorer' },
-        targetUrl: 'http://fixture.local/login',
+        targetUrl: first.displayUrl,
         contextId: ids.context,
         run: {
           projectId: ids.project,
@@ -78,9 +90,12 @@ async function runExplorer({ decisions, executeTool, grant }) {
           executionMode: 'smoke',
           effectiveConfig: {
             authProfileVersion: null,
-            actionPolicy: 'non_submitting',
+            actionPolicy,
+            ...(actionPolicy === 'approved_workflows'
+              ? { writeScope: ['http://fixture.local/'] }
+              : {}),
             allowedOrigins: ['http://fixture.local'],
-            budget: { maxActionsPerCase: 4, maxPages: 2, maxDepth: 1 },
+            budget: { maxActionsPerCase, maxPages: 2, maxDepth: 1 },
           },
         },
       };
@@ -128,7 +143,10 @@ async function runExplorer({ decisions, executeTool, grant }) {
         getPageById() {
           return undefined;
         },
-        executeTool: (call) => executeTool(call, { first, refreshed }),
+        executeTool(call) {
+          browserCalls.push(call);
+          return executeTool(call, { first, refreshed });
+        },
         async close() {},
       };
     },
@@ -141,7 +159,15 @@ async function runExplorer({ decisions, executeTool, grant }) {
       heartbeatMs: 10000,
     });
     assert.equal(await worker.once(), true);
-    return { records, finishes, modelPayloads, grants, first, refreshed };
+    return {
+      records,
+      finishes,
+      modelPayloads,
+      grants,
+      browserCalls,
+      first,
+      refreshed,
+    };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -549,4 +575,1056 @@ test('an out-of-scope click refusal omits the Enter-only search fallback', async
   const guidance = text(modelPayloads[1]);
   assert.match(guidance, /OUT_OF_SCOPE_MUTATION/);
   assert.doesNotMatch(guidance, /在筛选\/搜索框里按回车被拒时/);
+});
+
+const requiresCase = 'BUSINESS_WRITE_REQUIRES_CASE';
+const explorerWriteScope = {
+  actionPolicy: 'approved_workflows',
+  maxActionsPerCase: 30,
+};
+const businessNode = (nodeId, name, fields = {}) => ({
+  nodeId,
+  frameId: 'main',
+  role: 'button',
+  name,
+  text: name,
+  visible: true,
+  enabled: true,
+  bounds: { left: 0, top: 0, width: 200, height: 40 },
+  ...fields,
+});
+const businessSnapshot = (version, nodes) =>
+  parseContract('BrowserSnapshot', {
+    ...snapshot(version, 'unused'),
+    frameIds: [...new Set(['main', ...nodes.map(({ frameId }) => frameId)])],
+    displayUrl: 'http://fixture.local/orders',
+    title: 'Orders',
+    nodes,
+  });
+const toolDecision = (name, args) => ({
+  done: false,
+  toolCalls: [{ name, args }],
+});
+const targetOf = (snap, node) => ({
+  snapshotId: snap.snapshotId,
+  pageId: snap.pageId,
+  frameId: node.frameId,
+  nodeId: node.nodeId,
+});
+const click = (snap, node) =>
+  toolDecision('click', { target: targetOf(snap, node) });
+const enter = (snap, node) =>
+  toolDecision('press', { target: targetOf(snap, node), key: 'Enter' });
+const success = (data) => ({ status: 'succeeded', reasonCode: null, data });
+const writeDenied = (denial, writeRefusal) =>
+  Object.assign(new StorageError(requiresCase), { denial, writeRefusal });
+const writeRef = (snap, node, controlType = 'button') => ({
+  kind: 'save',
+  controlType,
+  snapshotId: snap.snapshotId,
+  pageRef: `page:${createHash('sha256')
+    .update(JSON.stringify([snap.pageId, snap.displayUrl]))
+    .digest('hex')
+    .slice(0, 24)}`,
+  frameIndex: snap.frameIds.indexOf(node.frameId),
+  controlIndex: snap.nodes.indexOf(node) + 1,
+});
+
+async function runRefusalSequence(observations, decisions) {
+  const byId = new Map(observations.map((snap) => [snap.snapshotId, snap]));
+  const classify = (call) =>
+    classifyBusinessWriteTarget(call, byId.get(call.args.target?.snapshotId));
+  let shown = 0;
+  const { modelPayloads, browserCalls, grants, finishes } = await runExplorer({
+    ...explorerWriteScope,
+    first: observations[0],
+    decisions: () => decisions,
+    grant(call, { latestSnapshotId }) {
+      if (call.args.target)
+        assert.equal(call.args.target.snapshotId, latestSnapshotId);
+      const activation = classify(call);
+      if (activation)
+        throw writeDenied(
+          { role: activation.node.role, name: activation.node.name },
+          makeExplorerWriteRefusal(
+            byId.get(latestSnapshotId),
+            activation.node,
+            activation.kind,
+          ),
+        );
+      return { step: { id: randomUUID() } };
+    },
+    executeTool: () => success(observations[shown++]),
+  });
+  assert.deepEqual(
+    finishes.map(({ stage }) => stage),
+    ['explore'],
+  );
+  const [result] = finishes;
+  const writeDispatches = browserCalls.filter(classify).length;
+  return {
+    counts: {
+      decisions: modelPayloads.length,
+      modelWriteDenials: result.modelActionDenialReasons?.[requiresCase] ?? 0,
+      writeGrantRequests: grants.filter(({ call }) => classify(call)).length,
+      refusalRefs: result.exploreWriteRefusals?.length ?? 0,
+      readCalls: browserCalls.length - writeDispatches,
+      writeDispatches,
+    },
+    browserCalls: browserCalls.map(
+      (call) => call.args.target?.nodeId ?? call.name,
+    ),
+    result,
+  };
+}
+
+const observeDecision = toolDecision('observe', {});
+
+test('30 identical approved-workflows Save decisions spend one grant and stop after three rounds', async () => {
+  const save = businessNode('save', '保存订单');
+  const first = businessSnapshot(1, [save]);
+  const decision = toolDecision('click', {
+    target: targetOf(first, save),
+    onDialog: 'accept',
+    promptText: 'refused-dialog-value',
+  });
+  const { browserCalls, records, grants, finishes, modelPayloads } =
+    await runExplorer({
+      ...explorerWriteScope,
+      first,
+      decisions: () => Array(30).fill(decision),
+      grant(call) {
+        if (call.name === 'click')
+          throw writeDenied(
+            { role: save.role, name: save.name },
+            writeRef(first, save),
+          );
+        return { step: { id: randomUUID() } };
+      },
+      executeTool: () => success(first),
+    });
+
+  const instruction = JSON.parse(modelPayloads[0].messages[1].content[0].text);
+  assert.equal(instruction.actionPolicy, 'approved_workflows');
+  assert.match(
+    instruction.instruction,
+    /即使是 approved_workflows 且页面在 writeScope 内，也只能观察、浏览、查询或筛选，不能保存、提交或执行任何业务写操作/,
+  );
+  assert.match(
+    instruction.instruction,
+    /说明哪个可见控件及操作受阻.*主规划器先创建具体用例/,
+  );
+  assert.equal(modelPayloads.length, 3);
+  assert.match(text(modelPayloads[1]), /只读路线（例如查询）/);
+  assert.match(text(modelPayloads[2]), /不会再次申请授权/);
+  assert.deepEqual(
+    grants.map(({ call }) => call.name),
+    ['navigate', 'click'],
+  );
+  assert.deepEqual(
+    browserCalls.map(({ name }) => name),
+    ['navigate'],
+  );
+  assert.deepEqual(
+    records.map(({ status }) => status),
+    ['succeeded'],
+  );
+  assert.equal(finishes.length, 1);
+  const [result] = finishes;
+  assert.equal(result.stage, 'explore');
+  assert.equal(result.pages.length, 1);
+  assert.equal(result.modelActionDenials, 3);
+  assert.deepEqual(result.modelActionDenialReasons, { [requiresCase]: 3 });
+  assert.deepEqual(result.grantDenials, [
+    {
+      tool: 'click',
+      reasonCode: requiresCase,
+      role: 'button',
+      name: null,
+    },
+  ]);
+  assert.match(result.warnings.join('\n'), /没有业务进展.*已结束本次探索/);
+  assert.match(result.warnings.join('\n'), /没有关联具体用例.*请先规划用例/);
+  assert.deepEqual(result.exploreWriteRefusals, [writeRef(first, save)]);
+  assert.doesNotMatch(JSON.stringify(result), /refused-dialog-value|保存订单/);
+});
+
+test('a clock and unread counter cannot reopen the same write or reset no-progress accounting', async () => {
+  const save = businessNode('save', '保存订单');
+  const observations = Array.from({ length: 16 }, (_, i) =>
+    businessSnapshot(i + 1, [
+      save,
+      businessNode('clock', `服务器时间：09:00:${String(i).padStart(2, '0')}`, {
+        role: 'paragraph',
+      }),
+      businessNode('badge', `未读消息计数：${i}`, { role: 'status' }),
+      businessNode('inbox', `消息中心（${i}）`, {
+        role: 'link',
+        text: '',
+        activationLabel: `消息中心（${i}）`,
+      }),
+      businessNode('order', '工单 WO-8001 待处理', { role: 'gridcell' }),
+    ]),
+  );
+  const first = observations[0];
+  let shown = 0;
+  const { browserCalls, grants, finishes, modelPayloads } = await runExplorer({
+    ...explorerWriteScope,
+    first,
+    decisions: () =>
+      observations
+        .slice(0, 15)
+        .flatMap((snap) => [click(snap, save), toolDecision('observe', {})]),
+    grant(call) {
+      if (call.name === 'click')
+        throw writeDenied({ role: 'button', name: '保存订单' });
+      return { step: { id: randomUUID() } };
+    },
+    executeTool: (call) =>
+      success(observations[call.name === 'navigate' ? 0 : ++shown]),
+  });
+  assert.equal(grants.filter(({ call }) => call.name === 'click').length, 1);
+  assert.equal(modelPayloads.length, 5);
+  assert.deepEqual(
+    browserCalls.map(({ name }) => name),
+    ['navigate', 'observe', 'observe'],
+  );
+  assert.equal(finishes[0].modelActionDenials, 3);
+  assert.match(finishes[0].warnings.join('\n'), /没有业务进展.*已结束本次探索/);
+});
+
+test('v6-D #4: a visible cell cannot reopen Save through a CSS-hidden related field', async (t) => {
+  for (const [label, relatedNodeId] of [
+    ['hidden related field', 'css-hidden-field'],
+    ['unlinked hidden field', undefined],
+  ])
+    await t.test(label, async () => {
+      const save = businessNode('save', '保存订单');
+      const cell = businessNode('main_text_0', '待处理', {
+        role: 'cell',
+        ...(relatedNodeId ? { relatedNodeId } : {}),
+      });
+      const observations = Array.from({ length: 16 }, (_, i) =>
+        businessSnapshot(i + 1, [
+          save,
+          cell,
+          businessNode('css-hidden-field', `hidden-field-${i}`, {
+            role: 'text',
+            text: '',
+            inputType: 'text',
+            visible: false,
+          }),
+        ]),
+      );
+      const { counts, browserCalls, result } = await runRefusalSequence(
+        observations,
+        observations
+          .slice(0, 15)
+          .flatMap((snap) => [click(snap, save), observeDecision]),
+      );
+      assert.deepEqual(counts, {
+        decisions: 5,
+        modelWriteDenials: 3,
+        writeGrantRequests: 1,
+        refusalRefs: 1,
+        readCalls: 3,
+        writeDispatches: 0,
+      });
+      assert.deepEqual(browserCalls, ['navigate', 'observe', 'observe']);
+      assert.deepEqual(result.exploreWriteRefusals, [
+        writeRef(observations[0], save),
+      ]);
+      assert.match(result.warnings.join('\n'), /没有业务进展.*已结束本次探索/);
+    });
+});
+
+test('v6-D #4: changing a cell relation between visible fields still changes its context', async () => {
+  const save = businessNode('save', '保存订单');
+  const fields = ['order', 'reference'].map((id) =>
+    businessNode(id, '订单编号', { role: 'text', inputType: 'text' }),
+  );
+  const [first, refreshed] = fields.map((field, i) =>
+    businessSnapshot(i + 1, [
+      save,
+      ...fields,
+      businessNode('main_text_0', '待处理', {
+        role: 'cell',
+        relatedNodeId: field.nodeId,
+      }),
+    ]),
+  );
+  const { counts, browserCalls, result } = await runRefusalSequence(
+    [first, refreshed],
+    [click(first, save), observeDecision, click(refreshed, save)],
+  );
+  assert.deepEqual(counts, {
+    decisions: 4,
+    modelWriteDenials: 2,
+    writeGrantRequests: 2,
+    refusalRefs: 2,
+    readCalls: 2,
+    writeDispatches: 0,
+  });
+  assert.deepEqual(browserCalls, ['navigate', 'observe']);
+  assert.deepEqual(result.exploreWriteRefusals, [
+    writeRef(first, save),
+    writeRef(refreshed, save),
+  ]);
+});
+
+test('v6-D #4: a CSS-hidden native POST default still binds Enter and carries progress', async () => {
+  const observations = ['保存订单', '保存订单', '保存模板'].map((name, i) => {
+    const submitter = businessNode(`main_node_${i}`, name, {
+      inputType: 'submit',
+      visible: false,
+    });
+    const field = businessNode(`main_node_${i + 1}`, '订单编号', {
+      role: 'text',
+      inputType: 'text',
+      nativeFormAction: 'implicit_post_button',
+      nativeImplicitSubmitNodeId: submitter.nodeId,
+    });
+    return businessSnapshot(i + 1, [submitter, field]);
+  });
+  const [first, refreshed, changed] = observations;
+  const { counts, browserCalls, result } = await runRefusalSequence(
+    observations,
+    [
+      enter(first, first.nodes[1]),
+      observeDecision,
+      enter(refreshed, refreshed.nodes[1]),
+      observeDecision,
+      enter(changed, changed.nodes[1]),
+    ],
+  );
+  assert.deepEqual(counts, {
+    decisions: 6,
+    modelWriteDenials: 3,
+    writeGrantRequests: 2,
+    refusalRefs: 2,
+    readCalls: 3,
+    writeDispatches: 0,
+  });
+  assert.deepEqual(browserCalls, ['navigate', 'observe', 'observe']);
+  assert.deepEqual(result.exploreWriteRefusals, [
+    writeRef(first, first.nodes[0], 'submit'),
+    writeRef(changed, changed.nodes[0], 'submit'),
+  ]);
+});
+
+test('30 alternating Save and read proposals cannot reopen a grant by renumbering hidden nodes', async () => {
+  const observations = Array.from({ length: 16 }, (_, version) => {
+    const hidden = Array.from({ length: version }, (_, slot) =>
+      businessNode(`main_node_${slot}`, `hidden_${slot}`, {
+        inputType: 'hidden',
+        visible: false,
+        value: `hidden-${version}`,
+      }),
+    );
+    const save = businessNode(`main_node_${version}`, `button_${version}`, {
+      text: '',
+      inputType: 'submit',
+      isDangerousMutation: true,
+      bounds: { left: 0, top: version * 8, width: 200, height: 40 },
+      focused: version % 2 === 1,
+    });
+    const field = businessNode(
+      `main_node_${version + 1}`,
+      `text_${version + 1}`,
+      {
+        role: 'text',
+        text: '',
+        inputType: 'text',
+        value: 'unchanged',
+        enterButtonNodeId: save.nodeId,
+        nativeImplicitSubmitNodeId: save.nodeId,
+      },
+    );
+    const note = businessNode('main_text_0', '选一条订单', {
+      role: 'statictext',
+      relatedNodeId: field.nodeId,
+    });
+    return {
+      snap: businessSnapshot(version + 1, [...hidden, save, field, note]),
+      save,
+      field,
+    };
+  });
+  const first = observations[0].snap;
+  let shown = 0;
+  const { browserCalls, grants, finishes, modelPayloads } = await runExplorer({
+    ...explorerWriteScope,
+    first,
+    decisions: () =>
+      observations.slice(0, 15).flatMap(({ snap, save, field }, index) => [
+        index === 1
+          ? enter(snap, field)
+          : index === 2
+            ? enter(snap, save)
+            : click(snap, save),
+        index === 0
+          ? toolDecision('observe', {})
+          : toolDecision('scroll', {
+              pageId: snap.pageId,
+              direction: 'down',
+              pixels: 100,
+            }),
+      ]),
+    grant(call) {
+      if (call.name === 'click' || call.name === 'press')
+        throw writeDenied({ role: 'button', name: '保存订单' });
+      return { step: { id: randomUUID() } };
+    },
+    executeTool: (call) =>
+      success(observations[call.name === 'navigate' ? 0 : ++shown].snap),
+  });
+  // Unchanged visible business state despite new IDs, a regenerated label,
+  // a renumbered text→control/native-submit link, focus and coordinates.
+  assert.equal(modelPayloads.length, 5);
+  assert.deepEqual(
+    grants.map(({ call }) => call.name),
+    ['navigate', 'click', 'observe', 'scroll'],
+  );
+  assert.deepEqual(
+    browserCalls.map(({ name }) => name),
+    ['navigate', 'observe', 'scroll'],
+  );
+  assert.equal(finishes[0].grantDenials.length, 1);
+  assert.deepEqual(finishes[0].modelActionDenialReasons, { [requiresCase]: 3 });
+  assert.match(finishes[0].warnings.join('\n'), /已结束本次探索/);
+});
+
+test('click and two proven native Enter proxies share the submitter grant, not the nearby guess', async () => {
+  const save = businessNode('save', '保存订单', { inputType: 'submit' });
+  const search = businessNode('search', '本地搜索', {
+    role: 'search',
+    inputType: 'search',
+    enterButtonNodeId: save.nodeId,
+  });
+  const fields = ['order', 'reference'].map((nodeId) =>
+    businessNode(nodeId, nodeId, {
+      role: 'text',
+      inputType: 'text',
+      enterButtonNodeId: search.nodeId,
+      nativeImplicitSubmitNodeId: save.nodeId,
+    }),
+  );
+  const first = businessSnapshot(1, [save, search, ...fields]);
+  const act = (call) => call.args.target?.nodeId ?? call.name;
+  for (const enterFirst of [false, true]) {
+    const { browserCalls, grants, finishes, modelPayloads } = await runExplorer(
+      {
+        ...explorerWriteScope,
+        first,
+        decisions: () => [
+          enterFirst ? enter(first, fields[0]) : click(first, save),
+          enter(first, search),
+          enter(first, fields[1]),
+          enterFirst ? click(first, save) : enter(first, fields[0]),
+        ],
+        grant(call) {
+          if (call.args.target && call.args.target.nodeId !== search.nodeId)
+            throw writeDenied({ role: save.role, name: save.name });
+          return { step: { id: randomUUID() } };
+        },
+        executeTool: () => success(first),
+      },
+    );
+    assert.deepEqual(
+      grants.map(({ call }) => act(call)),
+      ['navigate', enterFirst ? 'order' : 'save', 'search'],
+    );
+    assert.deepEqual(browserCalls.map(act), ['navigate', 'search']);
+    assert.equal(modelPayloads.length, 4);
+    assert.deepEqual(finishes[0].modelActionDenialReasons, {
+      [requiresCase]: 3,
+    });
+    assert.equal(finishes[0].grantDenials.length, 1);
+  }
+});
+
+test('an Enter refusal stores only the activation reference, never the mutable name or invalid Unicode', async (t) => {
+  const save = businessNode('save', '保存订单', { inputType: 'submit' });
+  const field = businessNode('order', '订单编号', {
+    role: 'text',
+    inputType: 'text',
+    enterButtonNodeId: save.nodeId,
+    nativeImplicitSubmitNodeId: save.nodeId,
+    value: 'private-editable-value',
+  });
+  const query = businessNode('query', '查询订单');
+  const first = businessSnapshot(1, [field, save, query]);
+  const refreshed = businessSnapshot(2, [
+    field,
+    save,
+    query,
+    businessNode('row', '查询结果', { role: 'statictext' }),
+  ]);
+  const validRef = writeRef(first, save, 'submit');
+  for (const [label, name] of [
+    ['Chinese quoted credential', '保存配置 访问凭证：“v5-demo 甲乙”'],
+    ['Unicode cut boundary', `${'长'.repeat(39)}🚀`],
+  ])
+    await t.test(label, async () => {
+      const { browserCalls, grants, records, finishes, modelPayloads } =
+        await runExplorer({
+          ...explorerWriteScope,
+          first,
+          refreshed,
+          decisions: () => [
+            enter(first, field),
+            click(first, field),
+            click(first, query),
+          ],
+          grant(call) {
+            if (call.name === 'press')
+              throw writeDenied(
+                {
+                  role: 'button',
+                  name,
+                  enterButton: {
+                    role: 'button',
+                    name,
+                    value: 'private-submit-value',
+                  },
+                },
+                {
+                  ...validRef,
+                  href: 'http://fixture.local/private-path?ref=private-query',
+                  name,
+                  raw: 'private-extras',
+                },
+              );
+            return { step: { id: randomUUID() } };
+          },
+          executeTool: (call) =>
+            success(
+              call.args.target?.nodeId === query.nodeId ? refreshed : first,
+            ),
+        });
+      assert.deepEqual(
+        grants.map(({ call }) => call.name),
+        ['navigate', 'press', 'click', 'click'],
+      );
+      assert.deepEqual(
+        browserCalls.map((call) => call.args.target?.nodeId ?? call.name),
+        ['navigate', 'order', 'query'],
+      );
+      assert.ok(
+        records.some(
+          ({ snapshot: current }) =>
+            current?.snapshotId === refreshed.snapshotId,
+        ),
+      );
+      assert.match(text(modelPayloads[3]), /查询结果/);
+      assert.equal(finishes.length, 1);
+      const [result] = finishes;
+      assert.equal(result.stage, 'explore');
+      // A clipped surrogate in a warning used to make PostgreSQL reject the
+      // whole exploration result. Check the actual strings before JSON.stringify.
+      assert.ok(result.warnings.every((line) => line.isWellFormed()));
+      assert.doesNotMatch(
+        JSON.stringify(result),
+        /v5-demo|甲乙|访问凭证|\p{Cs}|\\ud83d|private-/u,
+      );
+      assert.ok(!JSON.stringify(result).includes(name));
+      assert.deepEqual(result.exploreWriteRefusals, [validRef]);
+      assert.deepEqual(result.grantDenials, [
+        { tool: 'press', reasonCode: requiresCase, role: 'submit', name: null },
+      ]);
+    });
+});
+
+test('a mixed write refusal and ordinary clipped-label denial still produce a JSONB-safe result', async () => {
+  const save = businessNode('save', '保存订单');
+  const query = businessNode('query', '查询订单', { enabled: false });
+  const first = businessSnapshot(1, [save, query]);
+  const { browserCalls, finishes } = await runExplorer({
+    ...explorerWriteScope,
+    first,
+    decisions: () => [click(first, save), click(first, query)],
+    executeTool: () => success(first),
+    grant(call) {
+      if (call.args.target?.nodeId === save.nodeId)
+        throw writeDenied(
+          { role: 'button', name: save.name },
+          writeRef(first, save),
+        );
+      if (call.args.target?.nodeId === query.nodeId)
+        throw Object.assign(new StorageError('TARGET_DISABLED'), {
+          denial: {
+            role: 'button',
+            name: `${'x'.repeat(199)}🚀`.slice(0, 200),
+          },
+        });
+      return { step: { id: randomUUID() } };
+    },
+  });
+  assert.deepEqual(
+    browserCalls.map(({ name }) => name),
+    ['navigate'],
+  );
+  assert.equal(finishes.length, 1);
+  const [result] = finishes;
+  assert.ok(
+    result.grantDenials
+      .find((trace) => trace.reasonCode === 'TARGET_DISABLED')
+      .name.isWellFormed(),
+  );
+  assert.doesNotMatch(JSON.stringify(result), /\\ud83d/i);
+  assert.deepEqual(result.exploreWriteRefusals, [writeRef(first, save)]);
+});
+
+test('same-label controls on distinct nodes, frames and relevant observations use their own grant', async () => {
+  const save = businessNode('overlapping-id', '保存');
+  const query = businessNode('other-node', save.name, { text: '查询订单' });
+  const details = businessNode(save.nodeId, save.name, {
+    frameId: 'frame-details',
+    text: '查看详情',
+  });
+  const resultNode = businessNode('result', '查询结果', { role: 'statictext' });
+  const first = businessSnapshot(1, [save, query, details, resultNode]);
+  const refreshed = businessSnapshot(2, [
+    save,
+    query,
+    details,
+    { ...resultNode, text: '找到一条记录' },
+  ]);
+  const separatePage = {
+    ...refreshed,
+    pageId: randomUUID(),
+    snapshotId: randomUUID(),
+  };
+  const id = (call) =>
+    call.args.target
+      ? [call.args.target.frameId, call.args.target.nodeId]
+      : ['', call.name];
+  const { browserCalls, grants, finishes, modelPayloads } = await runExplorer({
+    ...explorerWriteScope,
+    first,
+    refreshed,
+    decisions: () => [
+      click(first, save),
+      click(first, query),
+      click(first, details),
+      click(refreshed, save),
+      click(refreshed, details),
+      click(separatePage, save),
+    ],
+    grant(call, { latestSnapshotId }) {
+      if (call.args.target)
+        assert.equal(call.args.target.snapshotId, latestSnapshotId);
+      if (
+        call.name === 'click' &&
+        call.args.target.nodeId === save.nodeId &&
+        call.args.target.frameId === 'main'
+      )
+        throw writeDenied({ role: save.role, name: save.name });
+      return { step: { id: randomUUID() } };
+    },
+    executeTool(call) {
+      return success(
+        call.args.target?.frameId === 'frame-details'
+          ? call.args.target.snapshotId === first.snapshotId
+            ? refreshed
+            : separatePage
+          : first,
+      );
+    },
+  });
+  assert.deepEqual(
+    grants.map(({ call }) => id(call)),
+    [
+      ['', 'navigate'],
+      ['main', 'overlapping-id'],
+      ['main', 'other-node'],
+      ['frame-details', 'overlapping-id'],
+      ['main', 'overlapping-id'],
+      ['frame-details', 'overlapping-id'],
+      ['main', 'overlapping-id'],
+    ],
+  );
+  assert.deepEqual(browserCalls.map(id), [
+    ['', 'navigate'],
+    ['main', 'other-node'],
+    ['frame-details', 'overlapping-id'],
+    ['frame-details', 'overlapping-id'],
+  ]);
+  assert.equal(modelPayloads.length, 7);
+  assert.equal(finishes[0].stage, 'explore');
+  assert.equal(finishes[0].grantDenials.length, 3);
+  assert.doesNotMatch(finishes[0].warnings.join('\n'), /已结束本次探索/);
+});
+
+test('identical visible labels in two slots are separate, and duplicate IDs still reach normal validation', async () => {
+  const save = businessNode('main_node_0', '保存订单');
+  const otherSave = { ...save, nodeId: 'main_node_1' };
+  const first = businessSnapshot(1, [save, otherSave]);
+  // The normalized visible list still has two identical labels/slots. Here
+  // the current IDs are ambiguous, so neither can stand in for a cached slot.
+  const refreshed = businessSnapshot(2, [
+    save,
+    { ...otherSave, nodeId: save.nodeId },
+  ]);
+  const { browserCalls, grants, finishes } = await runExplorer({
+    ...explorerWriteScope,
+    first,
+    refreshed,
+    decisions: () => [
+      click(first, save),
+      click(first, otherSave),
+      toolDecision('observe', {}),
+      click(refreshed, save),
+    ],
+    grant(call) {
+      const target = call.args.target;
+      if (target?.snapshotId === refreshed.snapshotId)
+        throw new StorageError('POLICY_DENIED');
+      if (target) throw writeDenied({ role: save.role, name: save.name });
+      return { step: { id: randomUUID() } };
+    },
+    executeTool: (call) => success(call.name === 'observe' ? refreshed : first),
+  });
+  assert.deepEqual(
+    grants.map(({ call }) => call.args.target?.nodeId ?? call.name),
+    ['navigate', save.nodeId, otherSave.nodeId, 'observe', save.nodeId],
+  );
+  assert.deepEqual(
+    browserCalls.map(({ name }) => name),
+    ['navigate', 'observe'],
+  );
+  assert.deepEqual(finishes[0].modelActionDenialReasons, {
+    [requiresCase]: 2,
+    POLICY_DENIED: 1,
+  });
+});
+
+test('v6-D #5: a read that switches order cards leaves distinct Save refusals', async (t) => {
+  for (const [label, ids, keepPeer] of [
+    ['generated slots swap visibility', ['main_node_0', 'main_node_1'], true],
+    ['stable IDs swap visibility', ['save-one', 'save-two'], true],
+    ['a generated peer disappears', ['main_node_0', 'main_node_1'], false],
+  ])
+    await t.test(label, async () => {
+      const save = businessNode(ids[0], '保存');
+      const otherSave = businessNode(ids[1], '保存');
+      const next = businessNode('next', '查看下一工单', { role: 'link' });
+      const card = (id) => businessNode('heading', id, { role: 'heading' });
+      const first = businessSnapshot(1, [
+        save,
+        { ...otherSave, visible: false },
+        next,
+        card('WO-8001'),
+      ]);
+      const refreshed = businessSnapshot(2, [
+        ...(keepPeer ? [{ ...save, visible: false }] : []),
+        otherSave,
+        next,
+        card('WO-8002'),
+      ]);
+      const { counts, browserCalls, result } = await runRefusalSequence(
+        [first, refreshed],
+        [click(first, save), click(first, next), click(refreshed, otherSave)],
+      );
+      assert.deepEqual(counts, {
+        decisions: 4,
+        modelWriteDenials: 2,
+        writeGrantRequests: 2,
+        refusalRefs: 2,
+        readCalls: 2,
+        writeDispatches: 0,
+      });
+      assert.deepEqual(browserCalls, ['navigate', 'next']);
+      assert.deepEqual(result.exploreWriteRefusals, [
+        writeRef(first, save),
+        writeRef(refreshed, otherSave),
+      ]);
+    });
+});
+
+test('a local filter value change distinguishes two otherwise identical Save observations', async () => {
+  const save = businessNode('save', '保存订单');
+  const filter = businessNode('filter', '筛选', {
+    role: 'search',
+    inputType: 'search',
+    value: 'pending',
+  });
+  const first = businessSnapshot(1, [save, filter]);
+  const refreshed = businessSnapshot(2, [
+    save,
+    { ...filter, value: 'complete' },
+  ]);
+  const { browserCalls, grants, finishes } = await runExplorer({
+    ...explorerWriteScope,
+    first,
+    refreshed,
+    decisions: () => [
+      click(first, save),
+      toolDecision('type_text', {
+        target: targetOf(first, filter),
+        text: 'complete',
+      }),
+      click(refreshed, save),
+      click(refreshed, save),
+    ],
+    grant(call) {
+      if (call.name === 'click')
+        throw writeDenied({ role: save.role, name: save.name });
+      return { step: { id: randomUUID() } };
+    },
+    executeTool: (call) =>
+      success(call.name === 'type_text' ? refreshed : first),
+  });
+  assert.deepEqual(
+    grants
+      .filter(({ call }) => call.name === 'click')
+      .map(({ call }) => call.args.target.snapshotId),
+    [first.snapshotId, refreshed.snapshotId],
+  );
+  assert.deepEqual(
+    browserCalls.map(({ name }) => name),
+    ['navigate', 'type_text'],
+  );
+  assert.equal(finishes[0].grantDenials.length, 2);
+  assert.deepEqual(finishes[0].modelActionDenialReasons, { [requiresCase]: 3 });
+  assert.doesNotMatch(finishes[0].warnings.join('\n'), /已结束本次探索/);
+});
+
+test('v6-D #6: a changed query result reopens Save only in the result frame', async (t) => {
+  for (const [role, frameId, expected] of [
+    ['listitem', 'main', 2],
+    ['cell', 'main', 2],
+    ['listitem', 'other-frame', 1],
+  ])
+    await t.test(`${role} in ${frameId}`, async () => {
+      const save = businessNode('save', '保存订单');
+      const query = businessNode('query', '查询订单');
+      const [first, refreshed] = ['WO-8001', 'WO-8002'].map((id, i) =>
+        businessSnapshot(i + 1, [
+          save,
+          query,
+          businessNode(`${frameId}_text_0`, id, { role, frameId }),
+        ]),
+      );
+      const { counts, browserCalls, result } = await runRefusalSequence(
+        [first, refreshed],
+        [click(first, save), click(first, query), click(refreshed, save)],
+      );
+      assert.deepEqual(counts, {
+        decisions: 4,
+        modelWriteDenials: 2,
+        writeGrantRequests: expected,
+        refusalRefs: expected,
+        readCalls: 2,
+        writeDispatches: 0,
+      });
+      assert.deepEqual(browserCalls, ['navigate', 'query']);
+      assert.deepEqual(
+        result.exploreWriteRefusals,
+        [first, refreshed]
+          .slice(0, expected)
+          .map((snap) => writeRef(snap, save)),
+      );
+    });
+});
+
+test('v6-D #6: badges and counters in navigation lists do not reopen Save', async (t) => {
+  for (const role of ['status', 'listitem'])
+    await t.test(`unread counter as ${role}`, async () => {
+      const save = businessNode('save', '保存订单');
+      const observations = Array.from({ length: 16 }, (_, i) =>
+        businessSnapshot(i + 1, [
+          save,
+          businessNode('main_text_0', `消息中心（${i}）`, { role: 'listitem' }),
+          businessNode('main_text_1', `未读消息计数：${i}`, { role }),
+        ]),
+      );
+      const { counts, browserCalls, result } = await runRefusalSequence(
+        observations,
+        observations
+          .slice(0, 15)
+          .flatMap((snap) => [click(snap, save), observeDecision]),
+      );
+      assert.deepEqual(counts, {
+        decisions: 5,
+        modelWriteDenials: 3,
+        writeGrantRequests: 1,
+        refusalRefs: 1,
+        readCalls: 3,
+        writeDispatches: 0,
+      });
+      assert.deepEqual(browserCalls, ['navigate', 'observe', 'observe']);
+      assert.match(result.warnings.join('\n'), /没有业务进展.*已结束本次探索/);
+    });
+});
+
+test('opening a real dialog advances exploration and does not reuse the list Save refusal', async () => {
+  const save = businessNode('save', '保存订单');
+  const open = businessNode('details', '查看订单详情', { role: 'link' });
+  const first = businessSnapshot(1, [save, open]);
+  const dialog = businessSnapshot(2, [
+    save,
+    businessNode('dialog', '订单详情', { role: 'dialog' }),
+    businessNode('close', '关闭详情'),
+  ]);
+  const close = dialog.nodes[2];
+  const { grants, browserCalls, finishes } = await runExplorer({
+    ...explorerWriteScope,
+    first,
+    decisions: () => [
+      click(first, save),
+      click(first, save),
+      click(first, open),
+      click(dialog, save),
+      click(dialog, close),
+    ],
+    grant(call) {
+      if (call.args.target?.nodeId === save.nodeId) {
+        const targetSnap =
+          call.args.target.snapshotId === first.snapshotId ? first : dialog;
+        throw writeDenied(
+          { role: 'button', name: '保存订单' },
+          writeRef(targetSnap, save),
+        );
+      }
+      return { step: { id: randomUUID() } };
+    },
+    executeTool: (call) =>
+      success(call.args.target?.nodeId === open.nodeId ? dialog : first),
+  });
+  assert.deepEqual(
+    grants
+      .filter(({ call }) => call.args.target?.nodeId === save.nodeId)
+      .map(({ call }) => call.args.target.snapshotId),
+    [first.snapshotId, dialog.snapshotId],
+  );
+  assert.deepEqual(
+    browserCalls.map((call) => call.args.target?.nodeId ?? call.name),
+    ['navigate', 'details', 'close'],
+  );
+  assert.deepEqual(finishes[0].exploreWriteRefusals, [
+    writeRef(first, save),
+    writeRef(dialog, save),
+  ]);
+  assert.equal(finishes[0].modelActionDenials, 3);
+  assert.doesNotMatch(finishes[0].warnings.join('\n'), /已结束本次探索/);
+});
+
+test('a changed ARIA activation label or native button caption is a different write', async (t) => {
+  for (const property of ['activationLabel', 'value'])
+    await t.test(property, async () => {
+      const save = businessNode('testid_action', 'action', {
+        text: '',
+        [property]: 'Save',
+        ...(property === 'value' ? { inputType: 'button' } : {}),
+      });
+      const remove = { ...save, [property]: 'Delete' };
+      const first = businessSnapshot(1, [save]);
+      const refreshed = businessSnapshot(2, [remove]);
+      const saveRef = writeRef(first, save);
+      const deleteRef = { ...writeRef(refreshed, remove), kind: 'delete' };
+      const { grants, browserCalls, finishes } = await runExplorer({
+        ...explorerWriteScope,
+        first,
+        decisions: () => [
+          click(first, save),
+          click(first, save),
+          toolDecision('observe', {}),
+          click(refreshed, remove),
+          toolDecision('observe', {}),
+        ],
+        grant(call) {
+          if (call.name === 'click')
+            throw writeDenied(
+              { role: 'button', name: 'action' },
+              call.args.target.snapshotId === first.snapshotId
+                ? saveRef
+                : deleteRef,
+            );
+          return { step: { id: randomUUID() } };
+        },
+        executeTool: (call) =>
+          success(call.name === 'observe' ? refreshed : first),
+      });
+      assert.deepEqual(
+        grants
+          .filter(({ call }) => call.name === 'click')
+          .map(({ call }) => call.args.target.snapshotId),
+        [first.snapshotId, refreshed.snapshotId],
+      );
+      assert.deepEqual(
+        browserCalls.map(({ name }) => name),
+        ['navigate', 'observe', 'observe'],
+      );
+      assert.deepEqual(finishes[0].exploreWriteRefusals, [saveRef, deleteRef]);
+    });
+});
+
+test('read visits A→B→A→C→A reset the stop streak but remember the refused Save on A', async () => {
+  const save = businessNode('save', '保存订单');
+  const openB = businessNode('details', '查看详情', { role: 'link' });
+  const openC = businessNode('history', '查看历史', { role: 'link' });
+  const query = businessNode('query', '查询订单');
+  const backB = businessNode('back-b', '返回订单', { role: 'link' });
+  const backC = businessNode('back-c', '返回订单', { role: 'link' });
+  const home = [save, openB, openC, query];
+  const first = businessSnapshot(1, home);
+  const b = {
+    ...businessSnapshot(2, [backB]),
+    displayUrl: `${first.displayUrl}/details`,
+  };
+  const a2 = businessSnapshot(3, home);
+  const c = {
+    ...businessSnapshot(4, [backC]),
+    displayUrl: `${first.displayUrl}/history`,
+  };
+  const a3 = businessSnapshot(5, home);
+  const readResults = new Map([
+    [openB.nodeId, b],
+    [backB.nodeId, a2],
+    [openC.nodeId, c],
+    [backC.nodeId, a3],
+    [query.nodeId, a3],
+  ]);
+  const nodeId = (call) => call.args.target?.nodeId ?? call.name;
+  const { browserCalls, grants, finishes, modelPayloads } = await runExplorer({
+    ...explorerWriteScope,
+    first,
+    decisions: () => [
+      click(first, save),
+      click(first, openB),
+      click(b, backB),
+      click(a2, save),
+      click(a2, openC),
+      click(c, backC),
+      click(a3, save),
+      click(a3, query),
+    ],
+    grant(call, { latestSnapshotId }) {
+      if (call.args.target)
+        assert.equal(call.args.target.snapshotId, latestSnapshotId);
+      if (nodeId(call) === save.nodeId)
+        throw writeDenied({ role: save.role, name: save.name });
+      return { step: { id: randomUUID() } };
+    },
+    executeTool: (call) =>
+      success(call.name === 'navigate' ? first : readResults.get(nodeId(call))),
+  });
+  const executed = [
+    'navigate',
+    'details',
+    'back-b',
+    'history',
+    'back-c',
+    'query',
+  ];
+  assert.deepEqual(
+    grants.map(({ call }) => nodeId(call)),
+    ['navigate', 'save', ...executed.slice(1)],
+  );
+  assert.deepEqual(browserCalls.map(nodeId), executed);
+  assert.equal(modelPayloads.length, 9);
+  assert.equal(finishes[0].grantDenials.length, 1);
+  assert.deepEqual(finishes[0].modelActionDenialReasons, { [requiresCase]: 3 });
+  assert.doesNotMatch(finishes[0].warnings.join('\n'), /已结束本次探索/);
 });
