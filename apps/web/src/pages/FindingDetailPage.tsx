@@ -650,6 +650,8 @@ export const FindingDetailPage: React.FC = () => {
         loading={loadingRetests}
         error={retestsError}
         onRefresh={() => void refreshRetests()}
+        onRetest={triggerRetest}
+        retesting={retesting}
       />
 
       <FindingEvidencePanel finding={finding} />

@@ -1,10 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import type { FindingRetestRecord, Run } from '@localqa/contracts';
+import type {
+  FindingRetestRecord,
+  ModelProfile,
+  Run,
+} from '@localqa/contracts';
 import { defaultApiClient } from '../../api/index.ts';
 import { useApp } from '../../state/AppContext.tsx';
 import { Section } from '../ui/Section.tsx';
 import { Alert } from '../ui/Alert.tsx';
 import { AppIcon } from '../ui/AppIcon.tsx';
+import { ProjectModelPicker } from '../models/ProjectModelPicker.tsx';
 
 export const FINDING_RETEST_OUTCOME_LABELS: Record<
   FindingRetestRecord['outcome'],
@@ -102,7 +107,7 @@ export interface UseFindingRetestResult {
   retests: FindingRetestRecord[];
   loadingRetests: boolean;
   retestsError: string | null;
-  triggerRetest: () => Promise<Run | null>;
+  triggerRetest: (modelProfileId?: string) => Promise<Run | null>;
   refreshRetests: () => Promise<void>;
   clearRetestFeedback: () => void;
 }
@@ -642,47 +647,53 @@ export function useFindingRetest(
     await loadRetests(activeFindingIdRef.current, { silent: false });
   }, [loadRetests]);
 
-  const triggerRetest = useCallback(async (): Promise<Run | null> => {
-    const targetId = activeFindingIdRef.current;
-    if (!targetId || retestingRef.current) return null;
+  const triggerRetest = useCallback(
+    async (modelProfileId?: string): Promise<Run | null> => {
+      const targetId = activeFindingIdRef.current;
+      if (!targetId || retestingRef.current) return null;
 
-    retestingRef.current = true;
-    retestNoticeRunRef.current = null;
-    setRetesting(true);
-    setRetestError(null);
-    setRetestNoticeRun(null);
+      retestingRef.current = true;
+      retestNoticeRunRef.current = null;
+      setRetesting(true);
+      setRetestError(null);
+      setRetestNoticeRun(null);
 
-    try {
-      const newRun = await defaultApiClient.retestFinding(targetId);
-      if (mountedRef.current && activeFindingIdRef.current === targetId) {
-        retestNoticeRunRef.current = newRun;
-        getRunFailuresByRunIdRef.current.delete(newRun.id);
-        getRunExhaustedRunIdsRef.current.delete(newRun.id);
-        finalizedRunIdsRef.current.delete(newRun.id);
-        if (!isTerminalRunStatus(newRun.status)) {
-          activeRunIdsRef.current.add(newRun.id);
-          pollableRunIdsRef.current.add(newRun.id);
-        }
-        setRetestNoticeRun(newRun);
-        await loadRetests(targetId, { silent: true });
-      }
-      return newRun;
-    } catch (err) {
-      if (mountedRef.current && activeFindingIdRef.current === targetId) {
-        setRetestError(
-          err instanceof Error && err.message
-            ? err.message
-            : '发起复测失败，请稍后重试',
+      try {
+        const newRun = await defaultApiClient.retestFinding(
+          targetId,
+          modelProfileId,
         );
+        if (mountedRef.current && activeFindingIdRef.current === targetId) {
+          retestNoticeRunRef.current = newRun;
+          getRunFailuresByRunIdRef.current.delete(newRun.id);
+          getRunExhaustedRunIdsRef.current.delete(newRun.id);
+          finalizedRunIdsRef.current.delete(newRun.id);
+          if (!isTerminalRunStatus(newRun.status)) {
+            activeRunIdsRef.current.add(newRun.id);
+            pollableRunIdsRef.current.add(newRun.id);
+          }
+          setRetestNoticeRun(newRun);
+          await loadRetests(targetId, { silent: true });
+        }
+        return newRun;
+      } catch (err) {
+        if (mountedRef.current && activeFindingIdRef.current === targetId) {
+          setRetestError(
+            err instanceof Error && err.message
+              ? err.message
+              : '发起复测失败，请稍后重试',
+          );
+        }
+        return null;
+      } finally {
+        retestingRef.current = false;
+        if (mountedRef.current && activeFindingIdRef.current === targetId) {
+          setRetesting(false);
+        }
       }
-      return null;
-    } finally {
-      retestingRef.current = false;
-      if (mountedRef.current && activeFindingIdRef.current === targetId) {
-        setRetesting(false);
-      }
-    }
-  }, [loadRetests]);
+    },
+    [loadRetests],
+  );
 
   const clearRetestFeedback = useCallback(() => {
     const prevNoticeId = retestNoticeRunRef.current?.id;
@@ -851,6 +862,8 @@ export interface FindingRetestsSectionProps {
   loading?: boolean;
   error?: string | null;
   onRefresh?: () => void;
+  onRetest?: (modelProfileId?: string) => Promise<Run | null>;
+  retesting?: boolean;
   compact?: boolean;
 }
 
@@ -860,9 +873,11 @@ export const FindingRetestsSection: React.FC<FindingRetestsSectionProps> = ({
   loading: externalLoading,
   error: externalError,
   onRefresh,
+  onRetest,
+  retesting = false,
   compact = false,
 }) => {
-  const { setRoute } = useApp();
+  const { currentProject, setRoute } = useApp();
   const internal = useFindingRetest(
     externalItems === undefined ? findingId : null,
   );
@@ -876,6 +891,46 @@ export const FindingRetestsSection: React.FC<FindingRetestsSectionProps> = ({
   const error =
     externalError !== undefined ? externalError : internal.retestsError;
   const handleRefresh = onRefresh ?? (() => void internal.refreshRetests());
+  const [projectModels, setProjectModels] = useState<ModelProfile[]>([]);
+  const [selectedModelProfileId, setSelectedModelProfileId] = useState('');
+  const [modelOptionsLoading, setModelOptionsLoading] = useState(false);
+  const [modelOptionsError, setModelOptionsError] = useState<string | null>(
+    null,
+  );
+
+  useEffect(() => {
+    setSelectedModelProfileId('');
+    setProjectModels([]);
+    setModelOptionsError(null);
+    if (!onRetest || !currentProject) return;
+    let cancelled = false;
+    setModelOptionsLoading(true);
+    void defaultApiClient
+      .listProjectModels(currentProject.id, { limit: 100 })
+      .then((page) => {
+        if (!cancelled)
+          setProjectModels(
+            page.items.filter((model) => model.status !== 'disabled'),
+          );
+      })
+      .catch((error) => {
+        if (!cancelled)
+          setModelOptionsError(
+            error instanceof Error ? error.message : '读取项目授权模型失败',
+          );
+      })
+      .finally(() => {
+        if (!cancelled) setModelOptionsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentProject?.id, findingId, onRetest]);
+
+  const handleRetestWithSelectedModel = () => {
+    if (!onRetest || !selectedModelProfileId || retesting) return;
+    void onRetest(selectedModelProfileId);
+  };
 
   return (
     <Section
@@ -905,6 +960,45 @@ export const FindingRetestsSection: React.FC<FindingRetestsSectionProps> = ({
       }
       testId="finding-retests-section"
     >
+      {onRetest && (
+        <div
+          className="stack stack-xs"
+          data-testid="finding-retest-model-controls"
+        >
+          <div className="row row-wrap">
+            <ProjectModelPicker
+              models={projectModels}
+              value={selectedModelProfileId}
+              onChange={setSelectedModelProfileId}
+              defaultOptionLabel="沿用原会话模型"
+              label="复测模型"
+              ariaLabel="复测模型"
+              testId="select-retest-model-profile"
+              disabled={modelOptionsLoading || retesting}
+            />
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={
+                retesting ||
+                modelOptionsLoading ||
+                !selectedModelProfileId ||
+                projectModels.length === 0
+              }
+              onClick={handleRetestWithSelectedModel}
+              data-testid="btn-retest-with-model"
+            >
+              {retesting ? '重测中…' : '换个模型复测'}
+            </button>
+          </div>
+          {modelOptionsError && (
+            <Alert tone="warning" testId="retest-model-options-error">
+              无法读取项目授权模型：{modelOptionsError}
+              。仍可使用上方「重测」沿用原会话模型。
+            </Alert>
+          )}
+        </div>
+      )}
       {error && (
         <Alert tone="danger" role="alert" testId="finding-retests-list-error">
           {error}

@@ -3490,6 +3490,16 @@
               }
             }
           }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FindingRetestInput"
+              }
+            }
+          }
         }
       }
     },
@@ -10398,6 +10408,17 @@
           "caseId",
           "recurrenceFindingId"
         ],
+        "additionalProperties": false
+      },
+      "FindingRetestInput": {
+        "type": "object",
+        "properties": {
+          "modelProfileId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [],
         "additionalProperties": false
       },
       "FindingRetestPage": {

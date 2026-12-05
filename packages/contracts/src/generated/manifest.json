@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
   "sourceHashes": {
-    "domain.schema.json": "af6e92f323465532852ea659cc9aa01aa1da5cac90e19a4c44204922e39aa65f",
+    "domain.schema.json": "0cb1308a3aef3b325a9b4d17cbf3be72b8cee154792c70580f15c2f5dd19caee",
     "events.schema.json": "454604427c7b866c3e22eb58dbf7f4ce76a2fc60f1b372048ac2aa86829024be",
-    "openapi.json": "e5a79395ac85a703ff0003135195deb58e27d95101e4f7c9049501f350d3700a",
+    "openapi.json": "101d1b02a97cd55b74ca433ea4182be79170cf69035cad0387afde39cbd11fb8",
     "regression.schema.json": "3311ab392986b0253fc833e5eb97eecefd6f612b767ed308fd8edd75a086b39f",
     "report.schema.json": "5afb15b62080e96bfc2ac8d8749ecb5c0b1efc09798f1f7e116d40091d12c89b",
     "tools.schema.json": "dc91b9fbfcfa1d075e9b833bc42f91b0ceeaf964c990106c1382f2cbd86f17e0"
@@ -53,6 +53,7 @@
     "ExternalIssue",
     "Finding",
     "FindingPage",
+    "FindingRetestInput",
     "FindingRetestPage",
     "FindingRetestRecord",
     "FollowUpInput",

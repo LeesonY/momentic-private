@@ -45,6 +45,7 @@ export type Contract =
   | ExternalIssue
   | Finding
   | FindingPage
+  | FindingRetestInput
   | FindingRetestPage
   | FindingRetestRecord
   | FollowUpInput
@@ -1082,6 +1083,9 @@ export interface FindingPage {
    */
   items: Finding[];
   nextCursor: string | null;
+}
+export interface FindingRetestInput {
+  modelProfileId?: string;
 }
 export interface FindingRetestPage {
   /**
@@ -2415,6 +2419,7 @@ export interface ContractTypes {
   ExternalIssue: ExternalIssue;
   Finding: Finding;
   FindingPage: FindingPage;
+  FindingRetestInput: FindingRetestInput;
   FindingRetestPage: FindingRetestPage;
   FindingRetestRecord: FindingRetestRecord;
   FollowUpInput: FollowUpInput;

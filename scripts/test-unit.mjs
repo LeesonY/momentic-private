@@ -31,6 +31,7 @@ const files = [
   'apps/api/test/notify.test.mjs',
   'apps/web/scripts/findingQueueNotificationWatcherFixes.test.mjs',
   'apps/web/scripts/lqa14-workbench-fixes.test.mjs',
+  'apps/web/scripts/retest-model-selection.test.mjs',
   'apps/web/scripts/test-lqa01-lqa11-findings.mjs',
   'apps/web/scripts/test-lqa09-watcher.mjs',
   'apps/web/scripts/test-lqa14-retest.mjs',

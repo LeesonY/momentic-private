@@ -3788,6 +3788,17 @@
       ],
       "additionalProperties": false
     },
+    "FindingRetestInput": {
+      "type": "object",
+      "properties": {
+        "modelProfileId": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
     "FindingRetestPage": {
       "type": "object",
       "properties": {

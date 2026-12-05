@@ -180,6 +180,7 @@ D["SessionReport"]["properties"]["retests"] = arr(ref("SessionRetest"), 50)
 D["RunCreate"]["properties"]["retestFindingIds"] = arr(UUID, 10)
 D["RunConfig"]["properties"]["retestFindingIds"] = arr(UUID, 10)
 D["FindingRetestRecord"] = obj({"runId": UUID, "runTitle": nullable(text(200)), "runStatus": text(40), "createdAt": DATE, "outcome": enum(*RETEST_OUTCOMES), "caseId": nullable(UUID), "recurrenceFindingId": nullable(UUID)})
+D["FindingRetestInput"] = obj({"modelProfileId": UUID}, [])
 D["FindingRetestPage"] = obj({"items": arr(ref("FindingRetestRecord"), 50)})
 D["Report"]["properties"]["session"] = ref("SessionReport")
 D["InputRequest"] = obj({"id": UUID, "runId": UUID, "kind": enum("auth_profile", "one_time_code", "clarification", "scope_extension", "write_action"), "status": enum("pending", "resolved", "rejected", "expired"), "prompt": text(2000), "expiresAt": DATE, "version": VER})
@@ -522,7 +523,7 @@ def convert_refs(value):
     return value
 
 paths = {}
-def operation(path, method, label, result=None, body=None, status=200, public=False, internal=False, queries=(), idem=False, media="application/json", path_schemas=None):
+def operation(path, method, label, result=None, body=None, status=200, public=False, internal=False, queries=(), idem=False, media="application/json", path_schemas=None, body_required=True):
     parameters = [{"name": token[1:-1], "in": "path", "required": True, "schema": (path_schemas or {}).get(token[1:-1], UUID)} for token in path.split("/") if token.startswith("{")]
     for name, required, schema in queries: parameters.append({"name": name, "in": "query", "required": required, "schema": schema})
     if idem: parameters.append({"name": "Idempotency-Key", "in": "header", "required": True, "schema": text(128, minLength=1)})
@@ -530,7 +531,7 @@ def operation(path, method, label, result=None, body=None, status=200, public=Fa
     response = {"description": label}
     if result: response["content"] = {media: {"schema": convert_refs(ref(result)) if result != "Binary" else {"type": "string", "format": "binary"}}}
     data = {"operationId": label, "tags": ["Internal" if internal else "P0"], "summary": label, "security": [] if public else [{"workerIdentity": []}] if internal else [{"cookieAuth": []}], "parameters": parameters, "responses": {str(status): response, "default": {"description": "Stable, redacted error", "content": {"application/json": {"schema": convert_refs(ref("Error"))}}}}}
-    if body: data["requestBody"] = {"required": True, "content": {"application/json": {"schema": convert_refs(ref(body))}}}
+    if body: data["requestBody"] = {"required": body_required, "content": {"application/json": {"schema": convert_refs(ref(body))}}}
     paths.setdefault(path, {})[method] = data
 
 P = "/api/v1"
@@ -597,7 +598,7 @@ operation(P+"/projects/{projectId}/integrations/zentao/check", "post", "checkZen
 operation(P+"/projects/{projectId}/integrations/zentao/sync", "post", "syncZentaoIssues", "ZentaoSyncResult")
 operation(P+"/findings/{findingId}/zentao-draft", "post", "draftZentaoBug", "ZentaoBugPreview")
 operation(P+"/findings/{findingId}/zentao-bug", "post", "submitZentaoBug", "Finding", "ZentaoBugSubmit")
-operation(P+"/findings/{findingId}/retest", "post", "retestFinding", "Run", status=202)
+operation(P+"/findings/{findingId}/retest", "post", "retestFinding", "Run", "FindingRetestInput", status=202, body_required=False)
 operation(P+"/findings/{findingId}/retests", "get", "listFindingRetests", "FindingRetestPage")
 operation(P+"/projects/{projectId}/integrations/notifications", "get", "getNotificationSettings", "NotificationSettings")
 operation(P+"/projects/{projectId}/integrations/notifications", "put", "updateNotificationSettings", "NotificationSettings", "NotificationSettingsUpdate")

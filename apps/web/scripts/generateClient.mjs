@@ -478,7 +478,7 @@ export interface ApiClient {
   syncZentaoIssues(projectId: string): Promise<ZentaoSyncResult>;
   draftZentaoBug(findingId: string): Promise<ZentaoBugPreview>;
   submitZentaoBug(findingId: string, input: ZentaoBugSubmit): Promise<Finding>;
-  retestFinding(findingId: string): Promise<Run>;
+  retestFinding(findingId: string, modelProfileId?: string): Promise<Run>;
   listFindingRetests(findingId: string): Promise<FindingRetestPage>;
 
   // Integrations: group-bot reminders
@@ -1453,10 +1453,15 @@ export class HttpApiClient implements ApiClient {
   }
 
   // 45c. Single-finding retest
-  public async retestFinding(findingId: string): Promise<Run> {
+  public async retestFinding(
+    findingId: string,
+    modelProfileId?: string,
+  ): Promise<Run> {
     return this.request<Run>(
       \`/findings/\${encodeURIComponent(findingId)}/retest\`,
-      { method: 'POST' },
+      modelProfileId
+        ? { method: 'POST', body: JSON.stringify({ modelProfileId }) }
+        : { method: 'POST' },
       'Run',
     );
   }

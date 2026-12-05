@@ -6,6 +6,7 @@ import { CreateProjectDialog } from '../components/layout/CreateProjectDialog.ts
 import { Page } from '../components/layout/Page.tsx';
 import { Popover } from '../components/ui/Popover.tsx';
 import { Alert } from '../components/ui/Alert.tsx';
+import { ProjectModelPicker } from '../components/models/ProjectModelPicker.tsx';
 import type {
   Environment,
   AuthProfile,
@@ -190,9 +191,6 @@ export const ProjectHomePage: React.FC = () => {
     };
   }, [currentProject]);
 
-  const projectDefaultModel = models.find(
-    (m) => m.id === currentProject?.defaultModelProfileId,
-  );
   const missingModel = !isMock && !models.some((m) => m.status !== 'disabled');
 
   const handleStart = async (e: React.FormEvent) => {
@@ -437,31 +435,15 @@ export const ProjectHomePage: React.FC = () => {
                   </button>
                 )}
               >
-                <label className="mo-setting-row">
-                  <span>
-                    <AppIcon name="cpu" size={15} /> 模型
-                  </span>
-                  <select
-                    aria-label="本次运行模型"
-                    value={selectedModelId}
-                    onChange={(e) => setSelectedModelId(e.target.value)}
-                    data-testid="select-model-profile"
-                  >
-                    <option value="">
-                      {projectDefaultModel
-                        ? `默认：${projectDefaultModel.name}`
-                        : '项目默认或授权模型'}
-                    </option>
-                    {models
-                      .filter((m) => m.status !== 'disabled')
-                      .map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.name}（
-                          {m.dataBoundary === 'external' ? '外部' : '内部'}）
-                        </option>
-                      ))}
-                  </select>
-                </label>
+                <ProjectModelPicker
+                  models={models}
+                  value={selectedModelId}
+                  onChange={setSelectedModelId}
+                  defaultModelProfileId={currentProject?.defaultModelProfileId}
+                  label="模型"
+                  ariaLabel="本次运行模型"
+                  testId="select-model-profile"
+                />
                 <label className="mo-setting-row">
                   <span>
                     <AppIcon name="key" size={15} /> 登录凭据
