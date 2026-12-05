@@ -16,7 +16,7 @@ import { settledStep } from './step-settlement.js';
 import { actionDenied, evaluateTargetGrant } from './action-grant.js';
 import { createRegressionPlan } from './regression-plan.js';
 import { AuthStateService, type AuthStateRef } from './auth-state-service.js';
-import { AuthOtpService } from './auth-otp.js';
+import { AuthOtpService, expirePrivateOtpInput } from './auth-otp.js';
 import { readRunAuthProfile, readSavedAuthValues } from './auth-profile.js';
 import { inputValueOf, matchesSavedCredential } from './signed-out-input.js';
 import {
@@ -3698,6 +3698,12 @@ export class Coordinator {
           )
         ).rows;
         for (const { document } of pending.filter((row) => row.expired)) {
+          if (document.kind === 'one_time_code') {
+            // OTP expiry belongs to the signing-in task. Close the private
+            // challenge and its public request, but do not stop unrelated work.
+            await expirePrivateOtpInput(client, projectId, id, document);
+            continue;
+          }
           const input = {
             ...document,
             status: 'expired',

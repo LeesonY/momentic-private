@@ -52,6 +52,7 @@ const files = [
   'packages/orchestrator/test/session-claim-serial.test.mjs',
   'packages/orchestrator/test/explore-signed-out.test.mjs',
   'packages/orchestrator/test/session-login-context.test.mjs',
+  'packages/orchestrator/test/private-otp-expiry.test.mjs',
   'apps/worker/test/session-dedup-retry.test.mjs',
   'packages/report/test/dedup-retry.test.mjs',
   'packages/report/test/markdown-zh.test.mjs',

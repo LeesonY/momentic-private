@@ -398,7 +398,7 @@ const providerTimeout = { code: 'MODEL_TIMEOUT' };
 test('input expiry cancels a planner in backoff and reports without waiting for its due time', async () => {
   const { coordinator, manager, run, state, clock, scope, proof, addJob } =
     stopFixture();
-  const input = pendingInput(run, clock.now - 1000);
+  const input = pendingInput(run, clock.now - 1000, 'clarification');
   const clarification = pendingInput(run, clock.now + 60000, 'clarification');
   state.inputs.push(input, clarification);
   const waiting = addJob(null, {
@@ -472,7 +472,7 @@ test('the timeout sweep sees a retry inserted after its first job scan without w
     status: 'running',
   });
   manager.status = 'interrupted';
-  const input = pendingInput(run, clock.now - 1000);
+  const input = pendingInput(run, clock.now - 1000, 'clarification');
   state.inputs.push(input);
   let retry;
   fixture.setAfterFirstScan(() => {
@@ -510,6 +510,68 @@ test('the timeout sweep sees a retry inserted after its first job scan without w
   assert.equal(retry.status, 'cancelled');
   assert.equal(run.terminationReason, 'input_timeout');
   assert.equal(run.status, 'completed');
+});
+
+test('the generic tick expires a private OTP task without setting run input_timeout or cancelling siblings', async () => {
+  const fixture = stopFixture();
+  const { client, coordinator, run, state, clock, manager } = fixture;
+  const otp = pendingInput(run, clock.now - 1000);
+  state.inputs.push(otp);
+  const authTask = fixture.addJob(null, {
+    role: 'executor',
+    stage: 'execute',
+    status: 'running',
+  });
+  const sibling = fixture.addJob(null, {
+    role: 'executor',
+    stage: 'execute',
+    status: 'running',
+  });
+  const challenge = {
+    status: 'pending',
+    ciphertext: Buffer.from('encrypted-code'),
+    nonce: Buffer.from('nonce'),
+    auth_tag: Buffer.from('tag'),
+    key_version: 1,
+  };
+  coordinator.leases.recoverExpired = async () => {};
+  coordinator.sessions.advance = async () => true;
+  const query = client.query.bind(client);
+  client.query = async (sql, params = []) => {
+    if (
+      sql.startsWith('UPDATE model_requests') ||
+      sql.startsWith('UPDATE auth_profile_run_locks') ||
+      sql.startsWith('UPDATE budget_reservations')
+    )
+      return { rows: [], rowCount: 0 };
+    if (sql.startsWith("UPDATE auth_otp_challenges SET status='expired'")) {
+      challenge.status = 'expired';
+      challenge.ciphertext = null;
+      challenge.nonce = null;
+      challenge.auth_tag = null;
+      challenge.key_version = null;
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes('UPDATE input_requests SET document=$4')) {
+      Object.assign(otp, params[3]);
+      return { rows: [], rowCount: 1 };
+    }
+    return query(sql, params);
+  };
+
+  await coordinator.tick(run.projectId);
+
+  assert.equal(otp.status, 'expired');
+  assert.equal(challenge.status, 'expired');
+  assert.equal(challenge.ciphertext, null);
+  assert.equal(run.terminationReason, null);
+  assert.equal(authTask.status, 'running');
+  assert.equal(sibling.status, 'running');
+  assert.equal(
+    state.events.filter((event) => event.type === 'input.resolved').length,
+    1,
+  );
+  assert.equal(manager.status, 'running');
 });
 
 test('tick repairs unknown steps after locking jobs and the run, even for a terminal run', async () => {

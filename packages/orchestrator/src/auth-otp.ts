@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { PoolClient } from 'pg';
 import { parseContract, type InputRequest } from '@localqa/contracts';
 import {
   StorageError,
@@ -29,6 +30,43 @@ type Challenge = {
   auth_tag: Buffer | null;
   key_version: number | null;
 };
+
+/**
+ * Expiring a private one-time-code prompt is a task login failure, not a
+ * run-wide user-input timeout. Both the private poll and tick call this while
+ * holding the run/input locks, so whichever observes expiry first publishes
+ * the same expired challenge and InputRequest exactly once.
+ */
+export async function expirePrivateOtpInput(
+  client: PoolClient,
+  projectId: string,
+  runId: string,
+  inputDocument: unknown,
+): Promise<void> {
+  const input = parseContract('InputRequest', inputDocument);
+  if (input.kind !== 'one_time_code')
+    throw new StorageError('VALIDATION_ERROR');
+  await client.query(
+    `UPDATE auth_otp_challenges SET status='expired',
+       ciphertext=NULL,nonce=NULL,auth_tag=NULL,key_version=NULL
+     WHERE project_id=$1 AND run_id=$2 AND input_id=$3
+       AND status IN ('pending','submitted')`,
+    [projectId, runId, input.id],
+  );
+  if (input.status !== 'pending') return;
+  const expired = {
+    ...input,
+    status: 'expired',
+    version: input.version + 1,
+  };
+  const updated = await client.query(
+    `UPDATE input_requests SET document=$4,version=version+1
+     WHERE project_id=$1 AND run_id=$2 AND id=$3 AND document->>'status'='pending'`,
+    [projectId, runId, input.id, expired],
+  );
+  if (updated.rowCount === 0) return;
+  await appendEvent(client, projectId, runId, 'input.resolved', expired);
+}
 
 /** The OTP is never serialized into InputRequest, any event or an HTTP result. */
 export class AuthOtpService {
@@ -400,30 +438,12 @@ export class AuthOtpService {
       if (challenge.status === 'rejected' || challenge.status === 'expired')
         return { status: challenge.status };
       if (challenge.expires_at.getTime() <= Date.now()) {
-        await client.query(
-          `UPDATE auth_otp_challenges SET status='expired',
-             ciphertext=NULL,nonce=NULL,auth_tag=NULL,key_version=NULL WHERE input_id=$1`,
-          [inputId],
+        await expirePrivateOtpInput(
+          client,
+          scope.projectId,
+          run.id,
+          inputRow!.document,
         );
-        const input = parseContract('InputRequest', inputRow?.document);
-        if (input.status === 'pending') {
-          const expired = {
-            ...input,
-            status: 'expired',
-            version: input.version + 1,
-          };
-          await client.query(
-            'UPDATE input_requests SET document=$2,version=version+1 WHERE id=$1',
-            [inputId, expired],
-          );
-          await appendEvent(
-            client,
-            scope.projectId,
-            run.id,
-            'input.resolved',
-            expired,
-          );
-        }
         return { status: 'expired' };
       }
       if (challenge.status === 'pending') return { status: 'pending' };
