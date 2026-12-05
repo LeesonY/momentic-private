@@ -25,6 +25,7 @@ const files = [
   'apps/api/test/project-findings.test.mjs',
   'apps/api/test/knowledge-suggestions.test.mjs',
   'apps/api/test/zentao.test.mjs',
+  'apps/api/test/retest-outcome.test.mjs',
   'apps/api/test/notify.test.mjs',
   'apps/web/scripts/findingQueueNotificationWatcherFixes.test.mjs',
   'apps/web/scripts/test-lqa01-lqa11-findings.mjs',

@@ -16,6 +16,23 @@ const RETEST_BUDGET = {
   concurrency: 2,
 };
 
+/**
+ * A retest's outcome as a reader should see it. A run that has ended leaves
+ * nothing in progress: a retest it never decided (cancelled, failed, or a
+ * session that kept "pending") is inconclusive when its case was dispatched,
+ * and not run otherwise.
+ */
+export function retestOutcome(
+  stored: FindingRetestRecord['outcome'] | undefined,
+  runStatus: string,
+  dispatched: boolean,
+): FindingRetestRecord['outcome'] {
+  const ended = ['completed', 'failed', 'cancelled'].includes(runStatus);
+  if (stored && !(ended && stored === 'pending')) return stored;
+  if (!ended) return 'pending';
+  return dispatched ? 'inconclusive' : 'not_run';
+}
+
 export function registerRetestRoutes(router: Router): void {
   // Start a small session that re-checks one finding, whatever its state,
   // with the environment, sign-in and models of the run that reported it.
@@ -126,11 +143,12 @@ export function registerRetestRoutes(router: Router): void {
           runTitle: item.title ? item.title.slice(0, 200) : null,
           runStatus: item.status,
           createdAt: item.created_at.toISOString(),
-          outcome:
-            (item.retest?.['outcome'] as FindingRetestRecord['outcome']) ??
-            (['completed', 'failed', 'cancelled'].includes(item.status)
-              ? 'not_run'
-              : 'pending'),
+          outcome: retestOutcome(
+            item.retest?.['outcome'] as
+              FindingRetestRecord['outcome'] | undefined,
+            item.status,
+            typeof item.retest?.['caseId'] === 'string',
+          ),
           caseId: (item.retest?.['caseId'] as string | null) ?? null,
           recurrenceFindingId:
             (item.retest?.['recurrenceFindingId'] as string | null) ?? null,
