@@ -1158,3 +1158,227 @@ test('LQA-09 (6): switching currentProject clears old project question cards, cl
 
   h.watcher.unmount();
 });
+
+test('LQA-09 (7): switching away from Alpha hides pending question card + badge, and switching back to Alpha while still pending restores card + (1) badge without duplicate desktop Notification (while manually dismissed cards never resurrect)', async () => {
+  const createdAt = new Date().toISOString();
+  const runsState = [
+    {
+      id: 'run-alpha-stay-pending',
+      projectId: 'proj-alpha',
+      creatorId: 'user-lqa09',
+      createdAt,
+      status: 'running',
+      title: '项目Alpha持续待回答会话',
+    },
+    {
+      id: 'run-beta-idle',
+      projectId: 'proj-beta',
+      creatorId: 'user-lqa09',
+      createdAt,
+      status: 'running',
+      title: '项目Beta空闲会话',
+    },
+  ];
+  const inputsByRunState = new Map([
+    ['run-alpha-stay-pending', []],
+    ['run-beta-idle', []],
+  ]);
+
+  const h = setupWatcherAndRunStore({
+    runsState,
+    inputsByRunState,
+    initialProjectId: 'proj-alpha',
+    enableDesktopNotification: true,
+  });
+
+  // Baseline proj-alpha
+  h.watcher.render();
+  await nextTurn();
+  await nextTurn();
+  assert.deepEqual(h.getToastTestIds(), []);
+  assert.equal(h.env.document.title, 'LocalQA - 自动化网页质量分析工作台');
+
+  // Pending question arrives in proj-alpha -> card + (1) badge + 1 desktop Notification
+  runsState[0].status = 'awaiting_input';
+  inputsByRunState.set('run-alpha-stay-pending', [
+    {
+      id: 'inp-alpha-stay-1',
+      runId: 'run-alpha-stay-pending',
+      kind: 'clarification',
+      status: 'pending',
+      prompt: 'Alpha切走再切回仍待回答的问题',
+      expiresAt: '2099-01-01T00:00:00.000Z',
+      version: 1,
+    },
+  ]);
+  await h.pollWatcher();
+
+  assert.deepEqual(h.getToastTestIds(), [
+    'session-toast-input_pending:inp-alpha-stay-1',
+  ]);
+  assert.equal(h.env.document.title, '(1) LocalQA - 自动化网页质量分析工作台');
+  assert.equal(h.env.desktopNotifications.length, 1);
+  assert.equal(h.env.desktopNotifications[0].closed, false);
+
+  // Switch to proj-beta -> card is hidden, container unmounted, badge becomes clean title, desktop notification closed
+  h.setCurrentProject({ id: 'proj-beta' });
+  h.watcher.render();
+  assert.deepEqual(h.getToastTestIds(), []);
+  assert.equal(h.watcher.getTree(), null);
+  assert.equal(h.env.document.title, 'LocalQA - 自动化网页质量分析工作台');
+  assert.equal(h.env.desktopNotifications[0].closed, true);
+
+  // Let proj-beta baseline & window focus occur while Alpha's card is hidden
+  await nextTurn();
+  await nextTurn();
+  h.env.window.dispatchEvent({ type: 'focus' });
+  h.watcher.render();
+  assert.deepEqual(h.getToastTestIds(), []);
+  assert.equal(h.env.document.title, 'LocalQA - 自动化网页质量分析工作台');
+
+  // Switch back to proj-alpha while inp-alpha-stay-1 is STILL pending:
+  // 1) Immediately restores card and (1) badge
+  h.setCurrentProject({ id: 'proj-alpha' });
+  h.watcher.render();
+  assert.deepEqual(h.getToastTestIds(), [
+    'session-toast-input_pending:inp-alpha-stay-1',
+  ]);
+  assert.equal(h.env.document.title, '(1) LocalQA - 自动化网页质量分析工作台');
+  assert.equal(
+    h.env.desktopNotifications.length,
+    1,
+    'must not send a duplicate 2nd desktop Notification on switch back',
+  );
+
+  // 2) After proj-alpha reconciliation poll finishes (still pending), card & (1) badge stay intact and still 1 desktop Notification
+  await nextTurn();
+  await nextTurn();
+  h.watcher.render();
+  await h.pollWatcher();
+  assert.deepEqual(h.getToastTestIds(), [
+    'session-toast-input_pending:inp-alpha-stay-1',
+  ]);
+  assert.equal(h.env.document.title, '(1) LocalQA - 自动化网页质量分析工作台');
+  assert.equal(
+    h.env.desktopNotifications.length,
+    1,
+    'reconciliation poll must not re-fire desktop Notification',
+  );
+
+  // 3) If user manually clicks × to dismiss while still pending, switching Beta -> Alpha must NOT resurrect it
+  const dismissBtn = h.watcher
+    .nodes()
+    .find(
+      (n) =>
+        n.props?.['data-testid'] ===
+        'btn-dismiss-toast-input_pending:inp-alpha-stay-1',
+    );
+  assert.ok(dismissBtn, 'question toast dismiss button exists');
+  dismissBtn.props.onClick();
+  h.watcher.render();
+  assert.deepEqual(h.getToastTestIds(), []);
+  assert.equal(h.env.document.title, 'LocalQA - 自动化网页质量分析工作台');
+
+  h.setCurrentProject({ id: 'proj-beta' });
+  await nextTurn();
+  await nextTurn();
+  h.setCurrentProject({ id: 'proj-alpha' });
+  await nextTurn();
+  await nextTurn();
+  h.watcher.render();
+  await h.pollWatcher();
+  assert.deepEqual(h.getToastTestIds(), []);
+  assert.equal(h.env.document.title, 'LocalQA - 自动化网页质量分析工作台');
+  assert.equal(h.env.desktopNotifications.length, 1);
+
+  h.watcher.unmount();
+});
+
+test('LQA-09 (8): if Alpha question is answered (resolved) while user is away in Beta, switching back to Alpha reconciles via poll and automatically clears card and (1) badge', async () => {
+  const createdAt = new Date().toISOString();
+  const runsState = [
+    {
+      id: 'run-alpha-resolved-away',
+      projectId: 'proj-alpha',
+      creatorId: 'user-lqa09',
+      createdAt,
+      status: 'running',
+      title: '项目Alpha切走期间已回答会话',
+    },
+    {
+      id: 'run-beta-other',
+      projectId: 'proj-beta',
+      creatorId: 'user-lqa09',
+      createdAt,
+      status: 'running',
+      title: '项目Beta会话',
+    },
+  ];
+  const inputsByRunState = new Map([
+    ['run-alpha-resolved-away', []],
+    ['run-beta-other', []],
+  ]);
+
+  const h = setupWatcherAndRunStore({
+    runsState,
+    inputsByRunState,
+    initialProjectId: 'proj-alpha',
+    enableDesktopNotification: true,
+  });
+
+  // Baseline proj-alpha
+  h.watcher.render();
+  await nextTurn();
+  await nextTurn();
+
+  // Pending question arrives in proj-alpha -> card + (1) badge + 1 desktop Notification
+  const alphaInput = {
+    id: 'inp-alpha-away-1',
+    runId: 'run-alpha-resolved-away',
+    kind: 'clarification',
+    status: 'pending',
+    prompt: '切走期间将被回答的问题',
+    expiresAt: '2099-01-01T00:00:00.000Z',
+    version: 1,
+  };
+  runsState[0].status = 'awaiting_input';
+  inputsByRunState.set('run-alpha-resolved-away', [alphaInput]);
+  await h.pollWatcher();
+
+  assert.deepEqual(h.getToastTestIds(), [
+    'session-toast-input_pending:inp-alpha-away-1',
+  ]);
+  assert.equal(h.env.document.title, '(1) LocalQA - 自动化网页质量分析工作台');
+  assert.equal(h.env.desktopNotifications.length, 1);
+
+  // Switch to proj-beta -> hidden & clean badge
+  h.setCurrentProject({ id: 'proj-beta' });
+  await nextTurn();
+  await nextTurn();
+  h.watcher.render();
+  assert.deepEqual(h.getToastTestIds(), []);
+  assert.equal(h.env.document.title, 'LocalQA - 自动化网页质量分析工作台');
+
+  // While user is in proj-beta, Alpha's question is answered (status becomes 'resolved')
+  runsState[0].status = 'running';
+  inputsByRunState.set('run-alpha-resolved-away', [
+    {
+      ...alphaInput,
+      status: 'resolved',
+      version: 2,
+    },
+  ]);
+
+  // Switch back to proj-alpha -> immediate pollOnce reconciles listRunInputs and clears stale card + (1) badge
+  h.setCurrentProject({ id: 'proj-alpha' });
+  await nextTurn();
+  await nextTurn();
+  h.watcher.render();
+
+  assert.deepEqual(h.getToastTestIds(), []);
+  assert.equal(h.watcher.getTree(), null);
+  assert.equal(h.env.document.title, 'LocalQA - 自动化网页质量分析工作台');
+  assert.equal(h.env.desktopNotifications.length, 1);
+
+  h.watcher.unmount();
+});

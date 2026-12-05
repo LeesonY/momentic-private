@@ -302,14 +302,31 @@ function createMiniReactRuntime() {
   return { React, mount };
 }
 
-function createFakeEnvironment({ initiallyHidden = false } = {}) {
+function createFakeEnvironment({
+  initiallyHidden = false,
+  initialNow = Date.parse('2026-12-05T00:00:00.000Z'),
+} = {}) {
   let nextTimerId = 1;
+  let currentNow = initialNow;
   const timeouts = new Map();
   const intervals = new Map();
   const winListeners = new Map();
   const docListeners = new Map();
   let hiddenState = Boolean(initiallyHidden);
   let visibilityStateValue = hiddenState ? 'hidden' : 'visible';
+
+  const FakeDate = class extends Date {
+    constructor(...args) {
+      if (args.length === 0) {
+        super(currentNow);
+      } else {
+        super(...args);
+      }
+    }
+    static now() {
+      return currentNow;
+    }
+  };
 
   const document = {
     get hidden() {
@@ -380,6 +397,12 @@ function createFakeEnvironment({ initiallyHidden = false } = {}) {
   return {
     window,
     document,
+    Date: FakeDate,
+    now: () => currentNow,
+    advanceTime: (ms) => {
+      currentNow += ms;
+      return currentNow;
+    },
     activeTimerCount: () => timeouts.size + intervals.size,
     activeTimeoutCount: () => timeouts.size,
     activeIntervalCount: () => intervals.size,
@@ -515,6 +538,7 @@ function createDetailHarness({
   const vmGlobals = {
     window: env.window,
     document: env.document,
+    Date: env.Date,
     setTimeout: env.window.setTimeout,
     clearTimeout: env.window.clearTimeout,
   };
@@ -1654,4 +1678,204 @@ test('6) manual refresh displays loading state, switching findingId guards again
   );
 
   view.unmount();
+});
+
+test('7) stops auto-polling after 3 consecutive getRun failures when retest session is missing from retest list, resets count on success, and preserves manual refresh', async () => {
+  const findingState = makeFinding({ version: 5 });
+  let retestsItems = [];
+  let shouldFailGetRun = true;
+  let nextRetestSeq = 1;
+
+  const h = createDetailHarness({
+    initialFinding: findingState,
+    onGetFinding: async () => ({ ...findingState }),
+    onListFindingRetests: async () => ({ items: retestsItems }),
+    onRetestFinding: async () => {
+      const id = `run-missing-${nextRetestSeq++}`;
+      return {
+        id,
+        status: 'running',
+        title: `缺失复测会话 ${id}`,
+      };
+    },
+    onGetRun: async (id) => {
+      if (shouldFailGetRun) {
+        throw new Error(`404 Run ${id} not found`);
+      }
+      return {
+        id,
+        status: 'running',
+        title: `存活复测会话 ${id}`,
+      };
+    },
+  });
+
+  assert.equal(h.retestsModule.RETEST_MAX_GET_RUN_FAILURES, 3);
+
+  // Mount initial detail page (no active retests -> 1 listFindingRetests, 0 getRun)
+  h.render();
+  await flushAsync();
+  h.render();
+  await flushAsync();
+  h.render();
+
+  assert.equal(h.apiCalls.listFindingRetests.length, 1);
+  assert.equal(h.apiCalls.getRun.length, 0);
+  assert.equal(h.env.activeTimerCount(), 0);
+
+  // Part A: Trigger retest whose run is deleted/invisible (not in retests list, getRun fails)
+  // Failure #1 happens inside triggerRetest()'s immediate silent loadRetests
+  h.findByTestId('btn-retest-finding').props.onClick();
+  await flushAsync();
+  h.render();
+
+  assert.equal(h.apiCalls.retestFinding.length, 1);
+  assert.equal(h.apiCalls.listFindingRetests.length, 2);
+  assert.equal(h.apiCalls.getRun.length, 1);
+  assert.equal(
+    h.env.activeTimeoutCount(),
+    1,
+    'Still polls after 1st getRun failure (< 3)',
+  );
+
+  // Tick 1 -> Failure #2 (< 3), polling continues
+  h.env.advanceTime(10_000);
+  h.env.tickTimers();
+  await flushAsync();
+  h.render();
+
+  assert.equal(h.apiCalls.listFindingRetests.length, 3);
+  assert.equal(h.apiCalls.getRun.length, 2);
+  assert.equal(
+    h.env.activeTimeoutCount(),
+    1,
+    'Still polls after 2nd getRun failure (< 3)',
+  );
+
+  // Tick 2 -> Failure #3 (=== RETEST_MAX_GET_RUN_FAILURES) -> auto-polling MUST stop!
+  h.env.advanceTime(10_000);
+  h.env.tickTimers();
+  await flushAsync();
+  h.render();
+
+  assert.equal(h.apiCalls.listFindingRetests.length, 4);
+  assert.equal(h.apiCalls.getRun.length, 3);
+  assert.equal(
+    h.env.activeTimerCount(),
+    0,
+    'Polling timer must stop immediately after 3rd consecutive getRun failure',
+  );
+  assert.equal(h.env.document.listenerCount('visibilitychange'), 0);
+  assert.equal(h.env.window.listenerCount('focus'), 0);
+
+  // Advancing time & firing focus / visibilitychange makes ZERO further requests
+  h.env.advanceTime(60_000);
+  h.env.tickTimers();
+  h.env.window.emit('focus');
+  h.env.document.hidden = true;
+  h.env.document.emit('visibilitychange');
+  h.env.document.hidden = false;
+  h.env.document.emit('visibilitychange');
+  await flushAsync();
+  h.render();
+
+  assert.equal(h.apiCalls.listFindingRetests.length, 4);
+  assert.equal(h.apiCalls.getRun.length, 3);
+  assert.equal(h.env.activeTimerCount(), 0);
+
+  // Manual click on "刷新" (refreshRetests) still works and renders updated retest list!
+  retestsItems = [
+    {
+      runId: 'run-manual-visible',
+      runTitle: '手动刷新拉到的复测记录',
+      runStatus: 'completed',
+      createdAt: '2026-12-05T00:05:00.000Z',
+      outcome: 'fixed',
+      caseId: 'case-manual-1',
+      recurrenceFindingId: null,
+    },
+  ];
+  h.findByTestId('btn-refresh-retests').props.onClick();
+  await flushAsync();
+  h.render();
+
+  assert.equal(
+    h.apiCalls.listFindingRetests.length,
+    5,
+    'Manual refreshRetests still fetches listFindingRetests after auto-poll stopped',
+  );
+  assert.equal(
+    h.apiCalls.getRun.length,
+    3,
+    'Does not keep calling getRun for exhausted runId',
+  );
+  assert.equal(
+    h.textOf(h.findByTestId('finding-retest-outcome-run-manual-visible')),
+    '已修复（没再复现）',
+  );
+  assert.equal(h.env.activeTimerCount(), 0);
+
+  // Part B: Triggering a new retest gets a fresh retry budget, and intermediate getRun success resets consecutive failure count to 0
+  retestsItems = [];
+  shouldFailGetRun = true;
+  h.findByTestId('btn-retest-finding').props.onClick();
+  await flushAsync();
+  h.render();
+  // Failure #1 on run-missing-2
+  assert.equal(h.apiCalls.getRun.length, 4);
+  assert.equal(h.env.activeTimeoutCount(), 1);
+
+  // Failure #2 on run-missing-2
+  h.env.advanceTime(10_000);
+  h.env.tickTimers();
+  await flushAsync();
+  h.render();
+  assert.equal(h.apiCalls.getRun.length, 5);
+  assert.equal(h.env.activeTimeoutCount(), 1);
+
+  // Next poll succeeds -> resets consecutive failure count for run-missing-2 back to 0!
+  shouldFailGetRun = false;
+  h.env.advanceTime(10_000);
+  h.env.tickTimers();
+  await flushAsync();
+  h.render();
+  assert.equal(h.apiCalls.getRun.length, 6);
+  assert.equal(h.env.activeTimeoutCount(), 1);
+
+  // Now fail again: must take 3 NEW consecutive failures (#1, #2 keep polling; #3 stops)
+  shouldFailGetRun = true;
+  h.env.advanceTime(10_000);
+  h.env.tickTimers();
+  await flushAsync();
+  h.render();
+  assert.equal(h.apiCalls.getRun.length, 7);
+  assert.equal(
+    h.env.activeTimeoutCount(),
+    1,
+    '1st failure after reset still polls',
+  );
+
+  h.env.advanceTime(10_000);
+  h.env.tickTimers();
+  await flushAsync();
+  h.render();
+  assert.equal(h.apiCalls.getRun.length, 8);
+  assert.equal(
+    h.env.activeTimeoutCount(),
+    1,
+    '2nd failure after reset still polls',
+  );
+
+  h.env.advanceTime(10_000);
+  h.env.tickTimers();
+  await flushAsync();
+  h.render();
+  assert.equal(h.apiCalls.getRun.length, 9);
+  assert.equal(
+    h.env.activeTimerCount(),
+    0,
+    '3rd consecutive failure after reset stops polling',
+  );
+
+  h.unmount();
 });

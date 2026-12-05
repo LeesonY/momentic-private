@@ -10,6 +10,7 @@ const RECENT_WINDOW_MS = 24 * 60 * 60 * 1000;
 const NOTIFIED_EVENTS_STORAGE_KEY = 'lqa_notified_events_v1';
 const MAX_STORED_EVENT_KEYS = 500;
 const MAX_VISIBLE_TOASTS = 6;
+const MAX_STORED_TOASTS = 60;
 
 export const INPUT_REQUEST_RESOLVED_EVENT = 'lqa:input-request-resolved';
 
@@ -208,8 +209,64 @@ function getToneAccentColor(tone: WatcherToast['tone']): string {
   }
 }
 
+function isToastVisibleInScope(
+  toast: WatcherToast,
+  scopeKey: string | null,
+): boolean {
+  return toast.kind === 'finished' || toast.scopeKey === scopeKey;
+}
+
+function getVisibleToastsForScope(
+  toasts: WatcherToast[],
+  scopeKey: string | null,
+): WatcherToast[] {
+  return toasts
+    .filter((item) => isToastVisibleInScope(item, scopeKey))
+    .slice(0, MAX_VISIBLE_TOASTS);
+}
+
+function boundStoredToasts(items: WatcherToast[]): {
+  kept: WatcherToast[];
+  evictedIds: string[];
+} {
+  const kept: WatcherToast[] = [];
+  const evictedIds: string[] = [];
+  let finishedCount = 0;
+  const questionCountByScope = new Map<string, number>();
+
+  for (const item of items) {
+    if (kept.length >= MAX_STORED_TOASTS) {
+      evictedIds.push(item.id);
+      continue;
+    }
+    if (item.kind === 'finished') {
+      if (finishedCount >= MAX_VISIBLE_TOASTS) {
+        evictedIds.push(item.id);
+        continue;
+      }
+      finishedCount += 1;
+      kept.push(item);
+    } else {
+      const key = item.scopeKey ?? '';
+      const count = questionCountByScope.get(key) ?? 0;
+      if (count >= MAX_VISIBLE_TOASTS) {
+        evictedIds.push(item.id);
+        continue;
+      }
+      questionCountByScope.set(key, count + 1);
+      kept.push(item);
+    }
+  }
+
+  return { kept, evictedIds };
+}
+
 export const SessionNotificationWatcher: React.FC = () => {
   const { currentProject, currentUser, setRoute } = useApp();
+  const currentScopeKey =
+    currentProject?.id && currentUser?.id
+      ? `${currentUser.id}:${currentProject.id}`
+      : null;
 
   const [toasts, setToasts] = useState<WatcherToast[]>([]);
   const [soundEnabled, setSoundEnabled] = useState(false);
@@ -235,6 +292,8 @@ export const SessionNotificationWatcher: React.FC = () => {
   const unreadToastIdsRef = useRef<Set<string>>(new Set());
   const unreadCountRef = useRef(0);
   const notifiedEventsRef = useRef<Set<string> | null>(null);
+  const alertedQuestionKeysRef = useRef<Set<string>>(new Set());
+  const dismissedEventKeysRef = useRef<Set<string>>(new Set());
   const resolvedInputIdsRef = useRef<Set<string>>(new Set());
   const desktopNotificationsRef = useRef<Map<string, Notification>>(new Map());
   const scopeStateMapRef = useRef<Map<string, ScopeTrackingState>>(new Map());
@@ -252,13 +311,34 @@ export const SessionNotificationWatcher: React.FC = () => {
   }, []);
 
   const syncUnreadBadge = useCallback(() => {
-    const nextCount = unreadToastIdsRef.current.size;
+    const visibleInScope = getVisibleToastsForScope(
+      toastsRef.current,
+      activeScopeKeyRef.current,
+    );
+    let nextCount = 0;
+    for (const toast of visibleInScope) {
+      if (unreadToastIdsRef.current.has(toast.id)) {
+        nextCount += 1;
+      }
+    }
     unreadCountRef.current = nextCount;
     applyTitleBadge(nextCount);
   }, []);
 
   const clearUnreadBadge = useCallback(() => {
-    unreadToastIdsRef.current.clear();
+    const activeScopeKey = activeScopeKeyRef.current;
+    const allIds = new Set<string>();
+    for (const toast of toastsRef.current) {
+      allIds.add(toast.id);
+      if (isToastVisibleInScope(toast, activeScopeKey)) {
+        unreadToastIdsRef.current.delete(toast.id);
+      }
+    }
+    for (const id of Array.from(unreadToastIdsRef.current)) {
+      if (!allIds.has(id)) {
+        unreadToastIdsRef.current.delete(id);
+      }
+    }
     if (unreadCountRef.current !== 0) {
       unreadCountRef.current = 0;
     }
@@ -269,6 +349,7 @@ export const SessionNotificationWatcher: React.FC = () => {
     (
       shouldRemove?: (toast: WatcherToast) => boolean,
       addedToasts: WatcherToast[] = [],
+      silentToasts: WatcherToast[] = [],
     ): WatcherToast[] => {
       const prevToasts = toastsRef.current;
       const keptToasts: WatcherToast[] = [];
@@ -278,6 +359,7 @@ export const SessionNotificationWatcher: React.FC = () => {
         if (shouldRemove?.(item)) {
           removedIds.push(item.id);
           unreadToastIdsRef.current.delete(item.id);
+          alertedQuestionKeysRef.current.delete(item.id);
         } else {
           keptToasts.push(item);
         }
@@ -296,23 +378,49 @@ export const SessionNotificationWatcher: React.FC = () => {
         }
       }
 
-      if (removedIds.length === 0 && uniqueNew.length === 0) {
+      const uniqueSilent: WatcherToast[] = [];
+      for (const item of silentToasts) {
+        if (!existingIds.has(item.id)) {
+          existingIds.add(item.id);
+          uniqueSilent.push(item);
+        }
+      }
+
+      if (
+        removedIds.length === 0 &&
+        uniqueNew.length === 0 &&
+        uniqueSilent.length === 0
+      ) {
         return [];
       }
 
-      const nextToasts = [...uniqueNew, ...keptToasts].slice(
-        0,
-        MAX_VISIBLE_TOASTS,
-      );
-      const visibleIds = new Set(nextToasts.map((item) => item.id));
+      const { kept: nextToasts, evictedIds } = boundStoredToasts([
+        ...uniqueNew,
+        ...keptToasts,
+        ...uniqueSilent,
+      ]);
 
+      for (const id of evictedIds) {
+        closeDesktopNotification(id);
+      }
+
+      const sameList =
+        nextToasts.length === prevToasts.length &&
+        nextToasts.every((item, idx) => item.id === prevToasts[idx]?.id);
+      if (sameList && removedIds.length === 0 && uniqueNew.length === 0) {
+        return [];
+      }
+
+      const retainedIds = new Set(nextToasts.map((item) => item.id));
+      const retainedNew: WatcherToast[] = [];
       for (const item of uniqueNew) {
-        if (visibleIds.has(item.id)) {
+        if (retainedIds.has(item.id)) {
           unreadToastIdsRef.current.add(item.id);
+          retainedNew.push(item);
         }
       }
       for (const id of Array.from(unreadToastIdsRef.current)) {
-        if (!visibleIds.has(id)) {
+        if (!retainedIds.has(id)) {
           unreadToastIdsRef.current.delete(id);
         }
       }
@@ -321,7 +429,7 @@ export const SessionNotificationWatcher: React.FC = () => {
       setToasts(nextToasts);
       syncUnreadBadge();
 
-      return uniqueNew;
+      return retainedNew;
     },
     [closeDesktopNotification, syncUnreadBadge],
   );
@@ -372,6 +480,9 @@ export const SessionNotificationWatcher: React.FC = () => {
 
       if (resolvedInputId) {
         rememberNotifiedEvent(resolvedInputIdsRef.current, resolvedInputId);
+        alertedQuestionKeysRef.current.delete(
+          `input_pending:${resolvedInputId}`,
+        );
         const notifiedSet =
           notifiedEventsRef.current ??
           (notifiedEventsRef.current = readNotifiedEvents());
@@ -406,6 +517,8 @@ export const SessionNotificationWatcher: React.FC = () => {
 
   const dismissToast = useCallback(
     (toastId: string) => {
+      rememberNotifiedEvent(dismissedEventKeysRef.current, toastId);
+      alertedQuestionKeysRef.current.delete(toastId);
       reconcileToasts((item) => item.id === toastId);
     },
     [reconcileToasts],
@@ -413,6 +526,8 @@ export const SessionNotificationWatcher: React.FC = () => {
 
   const handleOpenToastRun = useCallback(
     (toast: WatcherToast) => {
+      rememberNotifiedEvent(dismissedEventKeysRef.current, toast.id);
+      alertedQuestionKeysRef.current.delete(toast.id);
       reconcileToasts((item) => item.id === toast.id);
       clearUnreadBadge();
       setRouteRef.current('workbench', { runId: toast.runId });
@@ -443,6 +558,8 @@ export const SessionNotificationWatcher: React.FC = () => {
         };
         notification.onclick = () => {
           window.focus();
+          rememberNotifiedEvent(dismissedEventKeysRef.current, toast.id);
+          alertedQuestionKeysRef.current.delete(toast.id);
           reconcileToasts((item) => item.id === toast.id);
           clearUnreadBadge();
           setRouteRef.current('workbench', { runId: toast.runId });
@@ -461,11 +578,12 @@ export const SessionNotificationWatcher: React.FC = () => {
     const nextScopeKey = projectId && userId ? `${userId}:${projectId}` : null;
     activeScopeKeyRef.current = nextScopeKey;
 
-    if (toastsRef.current.length > 0) {
-      reconcileToasts(
-        (item) => item.kind === 'question' && item.scopeKey !== nextScopeKey,
-      );
+    for (const item of toastsRef.current) {
+      if (item.kind === 'question' && item.scopeKey !== nextScopeKey) {
+        closeDesktopNotification(item.id);
+      }
     }
+    syncUnreadBadge();
 
     if (!projectId || !userId || !nextScopeKey) {
       return;
@@ -538,7 +656,7 @@ export const SessionNotificationWatcher: React.FC = () => {
         }
         for (const toast of toastsRef.current) {
           if (toast.kind !== 'question') continue;
-          if (toast.scopeKey && toast.scopeKey !== scopeKey) continue;
+          if (toast.scopeKey !== scopeKey) continue;
           if (scheduledInputRunIds.has(toast.runId)) continue;
           const latestRun = runById.get(toast.runId);
           if (
@@ -579,7 +697,7 @@ export const SessionNotificationWatcher: React.FC = () => {
 
         const shouldRemoveResolvedQuestion = (item: WatcherToast): boolean => {
           if (item.kind !== 'question') return false;
-          if (item.scopeKey && item.scopeKey !== scopeKey) return false;
+          if (item.scopeKey !== scopeKey) return false;
 
           const targetInputId =
             item.inputRequestId ??
@@ -652,6 +770,7 @@ export const SessionNotificationWatcher: React.FC = () => {
 
         // Subsequent polls: detect active->terminal transitions and newly appearing pending questions
         const firedToasts: WatcherToast[] = [];
+        const silentRestoredToasts: WatcherToast[] = [];
 
         for (const run of terminalRuns) {
           const wasTrackedActive = scopeState.activeRunIds.has(run.id);
@@ -666,6 +785,7 @@ export const SessionNotificationWatcher: React.FC = () => {
 
           const eventKey = `run_done:${run.id}:${run.status}`;
           if (
+            !dismissedEventKeysRef.current.has(eventKey) &&
             (wasTrackedActive || createdAfterBaseline) &&
             rememberNotifiedEvent(notifiedSet, eventKey)
           ) {
@@ -707,7 +827,10 @@ export const SessionNotificationWatcher: React.FC = () => {
           for (const input of inputPage.items) {
             if (input.status !== 'pending') continue;
             const inputKey = `input_pending:${input.id}`;
-            if (resolvedInputIdsRef.current.has(input.id)) {
+            if (
+              resolvedInputIdsRef.current.has(input.id) ||
+              dismissedEventKeysRef.current.has(inputKey)
+            ) {
               if (rememberNotifiedEvent(notifiedSet, inputKey)) {
                 storageMutated = true;
               }
@@ -715,7 +838,15 @@ export const SessionNotificationWatcher: React.FC = () => {
             }
             if (rememberNotifiedEvent(notifiedSet, inputKey)) {
               storageMutated = true;
+              rememberNotifiedEvent(alertedQuestionKeysRef.current, inputKey);
               firedToasts.push(
+                buildQuestionToast(run, input, inputKey, scopeKey),
+              );
+            } else if (
+              alertedQuestionKeysRef.current.has(inputKey) &&
+              !toastsRef.current.some((item) => item.id === inputKey)
+            ) {
+              silentRestoredToasts.push(
                 buildQuestionToast(run, input, inputKey, scopeKey),
               );
             }
@@ -729,6 +860,7 @@ export const SessionNotificationWatcher: React.FC = () => {
         const newlyAdded = reconcileToasts(
           shouldRemoveResolvedQuestion,
           firedToasts,
+          silentRestoredToasts,
         );
 
         if (newlyAdded.length > 0) {
@@ -757,10 +889,12 @@ export const SessionNotificationWatcher: React.FC = () => {
       window.clearInterval(timer);
     };
   }, [
+    closeDesktopNotification,
     currentProject?.id,
     currentUser?.id,
     dispatchDesktopNotification,
     reconcileToasts,
+    syncUnreadBadge,
   ]);
 
   const canRequestDesktopPermission =
@@ -789,7 +923,9 @@ export const SessionNotificationWatcher: React.FC = () => {
     });
   };
 
-  if (toasts.length === 0) return null;
+  const visibleToasts = getVisibleToastsForScope(toasts, currentScopeKey);
+
+  if (visibleToasts.length === 0) return null;
 
   return (
     <aside
@@ -841,7 +977,7 @@ export const SessionNotificationWatcher: React.FC = () => {
         </button>
       </div>
 
-      {toasts
+      {visibleToasts
         .slice()
         .reverse()
         .map((toast) => {
