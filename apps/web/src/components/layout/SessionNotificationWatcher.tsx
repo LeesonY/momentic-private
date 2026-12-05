@@ -1,4 +1,10 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import type { InputRequest, Run } from '@localqa/contracts';
 import { defaultApiClient } from '../../api/index.ts';
 import { useApp } from '../../state/AppContext.tsx';
@@ -263,7 +269,13 @@ function boundStoredToasts(items: WatcherToast[]): {
 }
 
 export const SessionNotificationWatcher: React.FC = () => {
-  const { currentProject, currentUser, setRoute, logout } = useApp();
+  const {
+    currentProject,
+    currentUser,
+    setRoute,
+    getSessionGeneration,
+    expireSession,
+  } = useApp();
   const currentScopeKey =
     currentProject?.id && currentUser?.id
       ? `${currentUser.id}:${currentProject.id}`
@@ -288,8 +300,6 @@ export const SessionNotificationWatcher: React.FC = () => {
 
   const setRouteRef = useRef(setRoute);
   setRouteRef.current = setRoute;
-  const logoutRef = useRef(logout);
-  logoutRef.current = logout;
 
   const toastsRef = useRef<WatcherToast[]>([]);
   const unreadToastIdsRef = useRef<Set<string>>(new Set());
@@ -301,6 +311,15 @@ export const SessionNotificationWatcher: React.FC = () => {
   const desktopNotificationsRef = useRef<Map<string, Notification>>(new Map());
   const scopeStateMapRef = useRef<Map<string, ScopeTrackingState>>(new Map());
   const activeScopeKeyRef = useRef<string | null>(null);
+
+  // The previous poll must be stale at commit, not only after the next
+  // passive effect (a pending 401 can settle in between).
+  useLayoutEffect(() => {
+    activeScopeKeyRef.current = currentScopeKey;
+    return () => {
+      activeScopeKeyRef.current = null;
+    };
+  }, [currentScopeKey]);
 
   const closeDesktopNotification = useCallback((toastId: string) => {
     const existing = desktopNotificationsRef.current.get(toastId);
@@ -579,7 +598,6 @@ export const SessionNotificationWatcher: React.FC = () => {
     const projectId = currentProject?.id;
     const userId = currentUser?.id;
     const nextScopeKey = projectId && userId ? `${userId}:${projectId}` : null;
-    activeScopeKeyRef.current = nextScopeKey;
 
     for (const item of toastsRef.current) {
       if (item.kind === 'question' && item.scopeKey !== nextScopeKey) {
@@ -596,16 +614,15 @@ export const SessionNotificationWatcher: React.FC = () => {
 
     let cancelled = false;
     let inFlight = false;
-    let expiredSession = false;
-    let timer: number | undefined;
+    const isCurrentPoll = (generation: number) =>
+      !cancelled &&
+      activeScopeKeyRef.current === scopeKey &&
+      getSessionGeneration() === generation;
 
-    const stopForExpiredSession = async () => {
-      if (expiredSession) return;
-      expiredSession = true;
+    const stopForExpiredSession = (generation: number) => {
+      if (!isCurrentPoll(generation) || !expireSession(generation)) return;
       cancelled = true;
-      if (timer !== undefined) window.clearInterval(timer);
-      await logoutRef.current();
-      setRouteRef.current('login', { sessionExpired: '1' });
+      window.clearInterval(timer);
     };
 
     const getOrCreateScopeState = (): ScopeTrackingState => {
@@ -623,9 +640,8 @@ export const SessionNotificationWatcher: React.FC = () => {
     };
 
     const pollOnce = async () => {
-      if (cancelled || activeScopeKeyRef.current !== scopeKey || inFlight) {
-        return;
-      }
+      const generation = getSessionGeneration();
+      if (generation === null || inFlight || !isCurrentPoll(generation)) return;
       inFlight = true;
 
       try {
@@ -633,7 +649,7 @@ export const SessionNotificationWatcher: React.FC = () => {
           projectId,
           limit: 50,
         });
-        if (cancelled || activeScopeKeyRef.current !== scopeKey) return;
+        if (!isCurrentPoll(generation)) return;
 
         const runById = new Map<string, Run>(
           page.items.map((run) => [run.id, run]),
@@ -691,16 +707,17 @@ export const SessionNotificationWatcher: React.FC = () => {
             page: await defaultApiClient.listRunInputs(run.id),
           })),
         );
-        const expiredFromInputs = inputResults.some(
-          (result) =>
-            result.status === 'rejected' &&
-            isUnauthenticatedApiError(result.reason),
-        );
-        if (expiredFromInputs) {
-          await stopForExpiredSession();
+        if (!isCurrentPoll(generation)) return;
+        if (
+          inputResults.some(
+            (result) =>
+              result.status === 'rejected' &&
+              isUnauthenticatedApiError(result.reason),
+          )
+        ) {
+          stopForExpiredSession(generation);
           return;
         }
-        if (cancelled || activeScopeKeyRef.current !== scopeKey) return;
 
         const fulfilledPendingIdsByRun = new Map<string, Set<string>>();
         for (const result of inputResults) {
@@ -896,30 +913,29 @@ export const SessionNotificationWatcher: React.FC = () => {
           }
         }
       } catch (error) {
-        if (isUnauthenticatedApiError(error)) {
-          await stopForExpiredSession();
-          return;
-        }
+        if (isUnauthenticatedApiError(error)) stopForExpiredSession(generation);
         // Ignore transient background polling errors
       } finally {
         inFlight = false;
       }
     };
 
-    void pollOnce();
-    timer = window.setInterval(() => {
+    const timer = window.setInterval(() => {
       void pollOnce();
     }, POLL_INTERVAL_MS);
+    void pollOnce();
 
     return () => {
+      if (!cancelled) window.clearInterval(timer);
       cancelled = true;
-      if (timer !== undefined) window.clearInterval(timer);
     };
   }, [
     closeDesktopNotification,
     currentProject?.id,
     currentUser?.id,
     dispatchDesktopNotification,
+    expireSession,
+    getSessionGeneration,
     reconcileToasts,
     syncUnreadBadge,
   ]);

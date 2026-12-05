@@ -156,19 +156,6 @@ test('session expiry errors are identified using the existing API status/code sh
     new URL('../src/pages/LoginPage.tsx', import.meta.url),
     'utf8',
   );
-  const watcher = readFileSync(
-    new URL(
-      '../src/components/layout/SessionNotificationWatcher.tsx',
-      import.meta.url,
-    ),
-    'utf8',
-  );
   assert.match(loginPage, /testId="login-session-expired"/);
   assert.match(loginPage, /placeholder="name@example\.com"/);
-  assert.match(watcher, /stopForExpiredSession/);
-  assert.match(
-    watcher,
-    /setRouteRef\.current\('login', \{ sessionExpired: '1' \}\)/,
-  );
-  assert.match(watcher, /window\.clearInterval\(timer\)/);
 });

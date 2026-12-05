@@ -79,12 +79,14 @@ const createHookHarness = (
   React.useMemo = useMemo;
   React.useCallback = (callback, deps) => useMemo(() => callback, deps);
   React.useEffect = useEffect;
+  React.useLayoutEffect = useEffect;
   setHooks({
     useState,
     useRef,
     useMemo,
     useCallback: React.useCallback,
     useEffect,
+    useLayoutEffect: useEffect,
   });
 
   const render = () => {
@@ -143,9 +145,14 @@ const loadComponent = (
 ) => {
   const hookMethods = {};
   const delegatedHooks = Object.fromEntries(
-    ['useState', 'useRef', 'useMemo', 'useCallback', 'useEffect'].map(
-      (name) => [name, (...args) => hookMethods[name](...args)],
-    ),
+    [
+      'useState',
+      'useRef',
+      'useMemo',
+      'useCallback',
+      'useEffect',
+      'useLayoutEffect',
+    ].map((name) => [name, (...args) => hookMethods[name](...args)]),
   );
   const React = reactFor(delegatedHooks);
   const source = readFileSync(new URL(path, import.meta.url), 'utf8');
@@ -474,9 +481,9 @@ test('undo removes same-finding records when the earlier disposition breaks the 
   );
 });
 
-function watcherHarness({ runs, listRunInputs, listRuns, logout } = {}) {
+function watcherHarness({ runs, listRunInputs, listRuns } = {}) {
   let intervalsCleared = 0;
-  let logoutCalls = 0;
+  let expiryCalls = 0;
   const routes = [];
   let intervalCallback;
   let storageReads = 0;
@@ -522,6 +529,13 @@ function watcherHarness({ runs, listRunInputs, listRuns, logout } = {}) {
         items: inputPoll++ === 0 ? [] : [input],
       })),
   };
+  const getSessionGeneration = () => (expiryCalls === 0 ? 1 : null);
+  const expireSession = (generation) => {
+    assert.equal(generation, getSessionGeneration());
+    expiryCalls++;
+    routes.push({ route: 'login', params: { sessionExpired: '1' } });
+    return true;
+  };
   const imports = {
     '../../api/index.ts': { defaultApiClient: api },
     '../../state/AppContext.tsx': {
@@ -531,10 +545,8 @@ function watcherHarness({ runs, listRunInputs, listRuns, logout } = {}) {
         setRoute(route, params) {
           routes.push({ route, params });
         },
-        logout: async () => {
-          logoutCalls++;
-          await logout?.();
-        },
+        getSessionGeneration,
+        expireSession,
       }),
     },
     '../ui/AppIcon.tsx': { AppIcon: 'AppIcon' },
@@ -559,7 +571,7 @@ function watcherHarness({ runs, listRunInputs, listRuns, logout } = {}) {
     poll,
     storageReads: () => storageReads,
     storageWrites: () => storageWrites,
-    logoutCalls: () => logoutCalls,
+    expiryCalls: () => expiryCalls,
     routes,
     intervalsCleared: () => intervalsCleared,
   };
@@ -594,10 +606,8 @@ test('an unauthenticated notification poll logs out, points to login and stops f
   });
 
   harness.render();
-  for (let turn = 0; turn < 6 && harness.logoutCalls() === 0; turn++)
-    await nextTurn();
-
-  assert.equal(harness.logoutCalls(), 1);
+  await nextTurn();
+  assert.equal(harness.expiryCalls(), 1);
   assert.equal(harness.intervalsCleared(), 1);
   assert.deepEqual(harness.routes.at(-1), {
     route: 'login',
@@ -621,10 +631,9 @@ test('an unauthenticated run-list poll also logs out and does not repeat', async
     },
   });
   harness.render();
-  for (let turn = 0; turn < 6 && harness.logoutCalls() === 0; turn++)
-    await nextTurn();
+  await nextTurn();
   assert.equal(runPolls, 1);
-  assert.equal(harness.logoutCalls(), 1);
+  assert.equal(harness.expiryCalls(), 1);
   assert.equal(harness.intervalsCleared(), 1);
   assert.equal(isUnauthenticatedApiError(expired), true);
   await harness.poll();
@@ -641,7 +650,7 @@ test('transient notification polling errors remain silent and keep the polling i
   });
   harness.render();
   for (let turn = 0; turn < 4; turn++) await nextTurn();
-  assert.equal(harness.logoutCalls(), 0);
+  assert.equal(harness.expiryCalls(), 0);
   assert.equal(harness.intervalsCleared(), 0);
   await harness.poll();
   assert.ok(inputPolls >= 2);

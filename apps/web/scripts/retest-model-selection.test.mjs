@@ -75,9 +75,10 @@ test('finding retest picker reuses authorized project models and can omit model 
     new URL('./generateClient.mjs', import.meta.url),
     'utf8',
   );
+  assert.match(section, /getRun\(sourceRunId\)/);
   assert.match(
     section,
-    /listProjectModels\(currentProject\.id, \{ limit: 100 \}\)/,
+    /listProjectModels\(\s*sourceRun\.projectId,\s*\{ limit: 100 \},?\s*\)/,
   );
   assert.match(
     section,

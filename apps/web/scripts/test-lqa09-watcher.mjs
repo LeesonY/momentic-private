@@ -89,6 +89,7 @@ function createHookHarness(component, React, props = {}, setHooks = () => {}) {
   React.useMemo = useMemo;
   React.useCallback = useCallback;
   React.useEffect = useEffect;
+  React.useLayoutEffect = useEffect;
   React.useContext = useContext;
 
   setHooks({
@@ -97,6 +98,7 @@ function createHookHarness(component, React, props = {}, setHooks = () => {}) {
     useMemo,
     useCallback,
     useEffect,
+    useLayoutEffect: useEffect,
     useContext,
   });
 
@@ -151,6 +153,7 @@ function loadModuleComponent(path, exportName, imports, props, vmGlobals) {
       'useMemo',
       'useCallback',
       'useEffect',
+      'useLayoutEffect',
       'useContext',
     ].map((name) => [name, (...args) => hookMethods[name](...args)]),
   );
@@ -351,6 +354,10 @@ function setupWatcherAndRunStore({
       }),
   };
 
+  const getSessionGeneration = () => 1;
+  const expireSession = () => {
+    assert.fail('authenticated fixture should not expire');
+  };
   const watcherImports = {
     '../../api/index.ts': { defaultApiClient: api },
     '../../state/AppContext.tsx': {
@@ -358,6 +365,8 @@ function setupWatcherAndRunStore({
         currentProject,
         currentUser: { id: 'user-lqa09' },
         setRoute: (route, params) => routes.push({ route, params }),
+        getSessionGeneration,
+        expireSession,
       }),
     },
     '../ui/AppIcon.tsx': { AppIcon: 'AppIcon' },

@@ -2,6 +2,7 @@ import React, {
   createContext,
   useCallback,
   useContext,
+  useRef,
   useState,
   useEffect,
 } from 'react';
@@ -43,6 +44,8 @@ interface AppContextValue {
   /** Re-read the project list (admin pages act on projects outside the shell). */
   refreshProjects: () => Promise<Project[]>;
   toggleMock: (enabled: boolean) => void;
+  getSessionGeneration: () => number | null;
+  expireSession: (expectedGeneration: number) => boolean;
   logout: () => Promise<void>;
   login: (username: string, password?: string) => Promise<void>;
 }
@@ -53,6 +56,28 @@ import { mockCurrentUser, mockProject } from '../mocks/data.ts';
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [isMock] = useState(isUsingMock());
+  // Update synchronously: an old request may settle before React re-renders.
+  const session = useRef({ generation: 0, signedIn: isMock, changing: false });
+  const authRequests = useRef(Promise.resolve());
+  const getSessionGeneration = useCallback(() => {
+    const { generation, signedIn, changing } = session.current;
+    return signedIn && !changing ? generation : null;
+  }, []);
+  // Finish a login (including its project selection) before the next login
+  // or manual logout can change the cookie or the corresponding UI state.
+  const changeSession = (work: () => Promise<void>) => {
+    const generation = ++session.current.generation;
+    session.current.changing = true;
+    const request = authRequests.current.then(work).finally(() => {
+      if (session.current.generation === generation)
+        session.current.changing = false;
+    });
+    authRequests.current = request.then(
+      () => undefined,
+      () => undefined,
+    );
+    return request;
+  };
   const [currentUser, setCurrentUser] = useState<User | null>(
     isUsingMock() ? mockCurrentUser : null,
   );
@@ -94,17 +119,44 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   // Update hash when route changes
-  const setRoute = (route: AppRoute, params: Record<string, string> = {}) => {
-    setCurrentRouteState(route);
-    setRouteParams(params);
+  const setRoute = useCallback(
+    (route: AppRoute, params: Record<string, string> = {}) => {
+      setCurrentRouteState(route);
+      setRouteParams(params);
 
-    const query = new URLSearchParams(params).toString();
-    const hash = query ? `#/${route}?${query}` : `#/${route}`;
-    window.location.hash = hash;
-  };
+      const query = new URLSearchParams(params).toString();
+      const hash = query ? `#/${route}?${query}` : `#/${route}`;
+      window.location.hash = hash;
+    },
+    [],
+  );
+
+  const clearSession = useCallback(
+    (params?: Record<string, string>) => {
+      session.current.signedIn = false;
+      setCurrentUser(null);
+      setCurrentProject(null);
+      setProjects([]);
+      setRoute('login', params);
+    },
+    [setRoute],
+  );
+
+  const expireSession = useCallback(
+    (expectedGeneration: number): boolean => {
+      if (getSessionGeneration() !== expectedGeneration) return false;
+      session.current.generation++;
+      // The server rejected that request's session. Don't POST logout using
+      // whichever cookie happens to be current (e.g. after another tab logs in).
+      clearSession({ sessionExpired: '1' });
+      return true;
+    },
+    [clearSession, getSessionGeneration],
+  );
 
   const createProject = async (name: string): Promise<Project> => {
-    if (!currentUser || currentUser.globalRole !== 'admin') {
+    const generation = getSessionGeneration();
+    if (generation === null || currentUser?.globalRole !== 'admin') {
       throw new Error('仅平台管理员可以创建项目');
     }
     const trimmed = name.trim();
@@ -112,6 +164,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       throw new Error('项目名称长度必须为 1–120 个字符');
     }
     const created = await defaultApiClient.createProject({ name: trimmed });
+    if (getSessionGeneration() !== generation) return created;
     setProjects((previous) => [
       created,
       ...previous.filter((p) => p.id !== created.id),
@@ -144,7 +197,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // Stable identity: pages list it as an effect dependency.
   const refreshProjects = useCallback(async (): Promise<Project[]> => {
+    const generation = getSessionGeneration();
+    if (generation === null) return [];
     const page = await defaultApiClient.listProjects();
+    if (getSessionGeneration() !== generation) return [];
     // Archived projects stay listed: the page manages them too.
     const items = page.items;
     setProjects(items);
@@ -157,27 +213,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return stillThere ?? nextProjectAfterRemoval(items, previous?.id ?? '');
     });
     return items;
-  }, []);
+  }, [getSessionGeneration]);
 
   // Initial user & project load
   useEffect(() => {
+    const generation = session.current.generation;
+    let cancelled = false;
+    const isStale = () =>
+      cancelled || session.current.generation !== generation;
     async function init() {
       try {
         const user = await defaultApiClient.currentUser();
+        if (isStale()) return;
+        session.current.signedIn = true;
         setCurrentUser(user);
 
         const projRes = await defaultApiClient.listProjects();
+        if (isStale()) return;
         setProjects(projRes.items);
         if (projRes.items.length > 0) {
           setCurrentProject(projRes.items[0]);
         }
       } catch (err) {
-        console.warn('Initial session fetch failed:', err);
+        if (!cancelled) console.warn('Initial session fetch failed:', err);
       } finally {
-        setSessionLoading(false);
+        if (!cancelled) setSessionLoading(false);
       }
     }
-    init();
+    void init();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -190,35 +256,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [currentProject]);
 
-  const login = async (username: string, password = '') => {
-    const res = await defaultApiClient.login({
-      email: username,
-      password,
+  const login = (username: string, password = '') =>
+    changeSession(async () => {
+      const res = await defaultApiClient.login({ email: username, password });
+      const { items } = await defaultApiClient
+        .listProjects()
+        .catch(() => ({ items: [] }));
+      session.current.signedIn = true;
+      setCurrentUser(res.user);
+      setProjects(items);
+      setCurrentProject(items[0] ?? null);
+      setRoute('home');
     });
-    setCurrentUser(res.user);
-    try {
-      const projRes = await defaultApiClient.listProjects();
-      setProjects(projRes.items);
-      if (projRes.items.length > 0) {
-        setCurrentProject(projRes.items[0]);
-      }
-    } catch {
-      // ignore
-    }
-    setRoute('home');
-  };
 
-  const logout = async () => {
-    try {
-      await defaultApiClient.logout();
-    } catch {
-      // ignore
-    }
-    setCurrentUser(null);
-    setCurrentProject(null);
-    setProjects([]);
-    setRoute('login');
-  };
+  const logout = () =>
+    changeSession(async () => {
+      try {
+        await defaultApiClient.logout();
+      } catch {
+        // ignore
+      }
+      clearSession();
+    });
 
   return (
     <AppContext.Provider
@@ -237,6 +296,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         createProject,
         refreshProjects,
         toggleMock: setUseMock,
+        getSessionGeneration,
+        expireSession,
         logout,
         login,
       }}

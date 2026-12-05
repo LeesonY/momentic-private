@@ -34,12 +34,25 @@ const recordingOf = (finding: Finding) =>
     ? finding.recording
     : null;
 
+// PostgreSQL UUIDs are case-insensitive; opaque demo IDs are not.
+const canonicalFindingId = (id: string) =>
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
+    ? id.toLowerCase()
+    : id;
+
 export const FindingDetailPage: React.FC = () => {
   const { routeParams, setRoute } = useApp();
-  const findingId = routeParams.findingId || 'find_mock_01_calc_error';
+  const findingId = canonicalFindingId(
+    routeParams.findingId || 'find_mock_01_calc_error',
+  );
   const runId = routeParams.runId || 'run_mock_001_completed';
 
-  const [finding, setFinding] = useState<Finding | null>(null);
+  const [loadedFinding, setFinding] = useState<Finding | null>(null);
+  // Navigation renders before the load effect clears the previous finding.
+  const finding =
+    loadedFinding && canonicalFindingId(loadedFinding.id) === findingId
+      ? loadedFinding
+      : null;
   const recording = finding ? recordingOf(finding) : null;
   // Repro recorder only exists for a confirmed reproduction; a static defect
   // keeps its screenshots and never pretends to have a replay.
@@ -112,7 +125,7 @@ export const FindingDetailPage: React.FC = () => {
       const isCurrent = () =>
         mountedRef.current &&
         activeRouteFindingIdRef.current === routeSnapshot &&
-        activeRouteFindingIdRef.current === targetId;
+        activeRouteFindingIdRef.current === canonicalFindingId(targetId);
       try {
         const refreshed = await defaultApiClient.getFinding(targetId);
         if (!isCurrent()) return;
@@ -236,7 +249,7 @@ export const FindingDetailPage: React.FC = () => {
         if (
           refreshed &&
           mountedRef.current &&
-          activeRouteFindingIdRef.current === finding.id
+          activeRouteFindingIdRef.current === canonicalFindingId(finding.id)
         ) {
           setFinding((prev) => {
             if (
@@ -280,7 +293,7 @@ export const FindingDetailPage: React.FC = () => {
     if (
       refreshed &&
       mountedRef.current &&
-      activeRouteFindingIdRef.current === updated.id
+      activeRouteFindingIdRef.current === canonicalFindingId(updated.id)
     ) {
       setFinding((prev) => {
         if (
@@ -646,6 +659,7 @@ export const FindingDetailPage: React.FC = () => {
 
       <FindingRetestsSection
         findingId={finding.id}
+        sourceRunId={finding.runId}
         items={retests}
         loading={loadingRetests}
         error={retestsError}

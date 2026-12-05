@@ -856,8 +856,104 @@ export const FindingRetestNotice: React.FC<FindingRetestNoticeProps> = ({
   );
 };
 
+interface FindingRetestModelControlsProps {
+  sourceRunId: string;
+  onRetest: (modelProfileId: string) => Promise<Run | null>;
+  retesting: boolean;
+}
+
+const FindingRetestModelControls: React.FC<FindingRetestModelControlsProps> = ({
+  sourceRunId,
+  onRetest,
+  retesting,
+}) => {
+  const [projectModels, setProjectModels] = useState<ModelProfile[]>([]);
+  const [selectedModelProfileId, setSelectedModelProfileId] = useState('');
+  const [modelOptionsLoading, setModelOptionsLoading] = useState(true);
+  const [modelOptionsError, setModelOptionsError] = useState<string | null>(
+    null,
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadModels() {
+      try {
+        const sourceRun = await defaultApiClient.getRun(sourceRunId);
+        if (cancelled) return;
+        if (sourceRun?.id !== sourceRunId || !sourceRun.projectId) {
+          throw new Error('无法确定原会话所属项目');
+        }
+        const page = await defaultApiClient.listProjectModels(
+          sourceRun.projectId,
+          { limit: 100 },
+        );
+        if (!cancelled) {
+          setProjectModels(
+            page.items.filter((model) => model.status !== 'disabled'),
+          );
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setModelOptionsError(
+            error instanceof Error ? error.message : '读取项目授权模型失败',
+          );
+        }
+      } finally {
+        if (!cancelled) setModelOptionsLoading(false);
+      }
+    }
+    void loadModels();
+    return () => {
+      cancelled = true;
+    };
+  }, [sourceRunId]);
+
+  const canRetestWithModel =
+    !retesting &&
+    !modelOptionsLoading &&
+    projectModels.some((model) => model.id === selectedModelProfileId);
+
+  const handleRetestWithSelectedModel = () => {
+    if (!canRetestWithModel) return;
+    void onRetest(selectedModelProfileId);
+  };
+
+  return (
+    <div className="stack stack-xs" data-testid="finding-retest-model-controls">
+      <div className="row row-wrap">
+        <ProjectModelPicker
+          models={projectModels}
+          value={selectedModelProfileId}
+          onChange={setSelectedModelProfileId}
+          defaultOptionLabel="沿用原会话模型"
+          label="复测模型"
+          ariaLabel="复测模型"
+          testId="select-retest-model-profile"
+          disabled={modelOptionsLoading || retesting}
+        />
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          disabled={!canRetestWithModel}
+          onClick={handleRetestWithSelectedModel}
+          data-testid="btn-retest-with-model"
+        >
+          {retesting ? '重测中…' : '换个模型复测'}
+        </button>
+      </div>
+      {modelOptionsError && (
+        <Alert tone="warning" testId="retest-model-options-error">
+          无法读取项目授权模型：{modelOptionsError}
+          。仍可使用上方「重测」沿用原会话模型。
+        </Alert>
+      )}
+    </div>
+  );
+};
+
 export interface FindingRetestsSectionProps {
   findingId: string;
+  sourceRunId?: string;
   items?: FindingRetestRecord[];
   loading?: boolean;
   error?: string | null;
@@ -869,6 +965,7 @@ export interface FindingRetestsSectionProps {
 
 export const FindingRetestsSection: React.FC<FindingRetestsSectionProps> = ({
   findingId,
+  sourceRunId,
   items: externalItems,
   loading: externalLoading,
   error: externalError,
@@ -877,7 +974,7 @@ export const FindingRetestsSection: React.FC<FindingRetestsSectionProps> = ({
   retesting = false,
   compact = false,
 }) => {
-  const { currentProject, setRoute } = useApp();
+  const { setRoute } = useApp();
   const internal = useFindingRetest(
     externalItems === undefined ? findingId : null,
   );
@@ -891,46 +988,6 @@ export const FindingRetestsSection: React.FC<FindingRetestsSectionProps> = ({
   const error =
     externalError !== undefined ? externalError : internal.retestsError;
   const handleRefresh = onRefresh ?? (() => void internal.refreshRetests());
-  const [projectModels, setProjectModels] = useState<ModelProfile[]>([]);
-  const [selectedModelProfileId, setSelectedModelProfileId] = useState('');
-  const [modelOptionsLoading, setModelOptionsLoading] = useState(false);
-  const [modelOptionsError, setModelOptionsError] = useState<string | null>(
-    null,
-  );
-
-  useEffect(() => {
-    setSelectedModelProfileId('');
-    setProjectModels([]);
-    setModelOptionsError(null);
-    if (!onRetest || !currentProject) return;
-    let cancelled = false;
-    setModelOptionsLoading(true);
-    void defaultApiClient
-      .listProjectModels(currentProject.id, { limit: 100 })
-      .then((page) => {
-        if (!cancelled)
-          setProjectModels(
-            page.items.filter((model) => model.status !== 'disabled'),
-          );
-      })
-      .catch((error) => {
-        if (!cancelled)
-          setModelOptionsError(
-            error instanceof Error ? error.message : '读取项目授权模型失败',
-          );
-      })
-      .finally(() => {
-        if (!cancelled) setModelOptionsLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [currentProject?.id, findingId, onRetest]);
-
-  const handleRetestWithSelectedModel = () => {
-    if (!onRetest || !selectedModelProfileId || retesting) return;
-    void onRetest(selectedModelProfileId);
-  };
 
   return (
     <Section
@@ -960,44 +1017,13 @@ export const FindingRetestsSection: React.FC<FindingRetestsSectionProps> = ({
       }
       testId="finding-retests-section"
     >
-      {onRetest && (
-        <div
-          className="stack stack-xs"
-          data-testid="finding-retest-model-controls"
-        >
-          <div className="row row-wrap">
-            <ProjectModelPicker
-              models={projectModels}
-              value={selectedModelProfileId}
-              onChange={setSelectedModelProfileId}
-              defaultOptionLabel="沿用原会话模型"
-              label="复测模型"
-              ariaLabel="复测模型"
-              testId="select-retest-model-profile"
-              disabled={modelOptionsLoading || retesting}
-            />
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              disabled={
-                retesting ||
-                modelOptionsLoading ||
-                !selectedModelProfileId ||
-                projectModels.length === 0
-              }
-              onClick={handleRetestWithSelectedModel}
-              data-testid="btn-retest-with-model"
-            >
-              {retesting ? '重测中…' : '换个模型复测'}
-            </button>
-          </div>
-          {modelOptionsError && (
-            <Alert tone="warning" testId="retest-model-options-error">
-              无法读取项目授权模型：{modelOptionsError}
-              。仍可使用上方「重测」沿用原会话模型。
-            </Alert>
-          )}
-        </div>
+      {onRetest && sourceRunId && (
+        <FindingRetestModelControls
+          key={`${findingId}:${sourceRunId}`}
+          sourceRunId={sourceRunId}
+          onRetest={onRetest}
+          retesting={retesting}
+        />
       )}
       {error && (
         <Alert tone="danger" role="alert" testId="finding-retests-list-error">
