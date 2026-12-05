@@ -13,7 +13,11 @@ import type {
   BrowserSnapshot,
   Artifact,
 } from '@localqa/contracts';
-import type { BrowserPort, BrowserSession } from './port.js';
+import type {
+  BrowserExecuteToolOptions,
+  BrowserPort,
+  BrowserSession,
+} from './port.js';
 import type { BrowserSessionOptions, SessionRecording } from './types.js';
 import { getRrwebScript } from './rrweb-script.js';
 import { PolicyInterceptor } from './policy.js';
@@ -330,8 +334,9 @@ export class BrowserSessionImpl implements BrowserSession {
 
   public async executeTool(
     toolCall: ToolCall,
-    options?: { signal?: AbortSignal },
+    options?: BrowserExecuteToolOptions,
   ): Promise<ToolResult> {
+    options?.onWritePhase?.('pre_dispatch');
     return this.withSessionLock(async () => {
       // Write-ahead intent is fsynced before any potentially mutating
       // browser command. The journal holds IDs and allowlisted tool names
@@ -365,7 +370,9 @@ export class BrowserSessionImpl implements BrowserSession {
       if (callerSignal?.aborted) callerAborted();
       else
         callerSignal?.addEventListener('abort', callerAborted, { once: true });
+      let writeUnconfirmed = false;
       try {
+        const onWritePhase = options?.onWritePhase;
         const { result, snapshot } = await this.executor.execute(toolCall, {
           page: this.page,
           pageId: this.activePageId,
@@ -376,6 +383,12 @@ export class BrowserSessionImpl implements BrowserSession {
           recorder: this.recorder,
           waiter: this.waiter,
           signal: combinedController.signal,
+          onWritePhase: onWritePhase
+            ? (phase) => {
+                if (phase === 'unconfirmed') writeUnconfirmed = true;
+                onWritePhase(phase);
+              }
+            : undefined,
         });
         this.currentSnapshot = snapshot;
         // The task continues in its login browser. Known auth values remain
@@ -405,8 +418,11 @@ export class BrowserSessionImpl implements BrowserSession {
             attemptId,
             tool: toolCall.name,
             phase: 'settlement',
-            outcome: result.status,
-            reasonCode: result.reasonCode,
+            // Keep this recovery signal out of the compatibility result.
+            outcome: writeUnconfirmed ? 'unknown' : result.status,
+            reasonCode: writeUnconfirmed
+              ? 'ACTION_OUTCOME_UNKNOWN'
+              : result.reasonCode,
             actionId: result.actionId,
           });
         return result;

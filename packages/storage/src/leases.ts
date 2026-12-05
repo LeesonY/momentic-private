@@ -8,6 +8,7 @@ import type {
   TaskComplete,
   Verdict,
   CredentialMaterial,
+  BudgetLimits,
 } from '@localqa/contracts';
 import {
   Database,
@@ -18,6 +19,7 @@ import {
 import type { WorkerScope } from './database.js';
 import { newToken, hashToken, hashPayload, SecretVault } from './crypto.js';
 import { appendEvent } from './repositories.js';
+import { WRITE_RECONCILIATION_NOTE } from './business-write.js';
 
 export type LeaseProof = {
   taskId: string;
@@ -449,6 +451,107 @@ async function currentLease(
     throw new StorageError('SCOPE_CHANGED');
   return row;
 }
+
+/** Settle only the newly abandoned, classified writes of a locked lease. */
+async function settleClassifiedPendingWrites(
+  client: PoolClient,
+  job: JobRow,
+  isAdmin: boolean,
+): Promise<boolean> {
+  const { project_id: projectId, run_id: runId } = job;
+  const taskScope = [projectId, runId, job.id];
+  const fenceScope = [...taskScope, job.fencing_token];
+  // Completion closes the whole fence, including grants made in an older
+  // context of that fence. The caller has already validated the current lease.
+  const pending = `WHERE project_id=$1 AND run_id=$2 AND task_id=$3 AND fencing_token=$4
+      AND outcome='pending' AND business_write_kind IS NOT NULL AND auth_session_id IS NULL`;
+  const held = await client.query(
+    `SELECT 1 FROM action_intents ${pending} LIMIT 1`,
+    fenceScope,
+  );
+  if (!held.rowCount) return false;
+  // localqa_worker cannot update public Steps or sample active time. Do not
+  // let the low-level worker primitive close an unsettled classified write.
+  if (!isAdmin) throw new StorageError('VALIDATION_ERROR');
+  // currentLease initially observes expires-at before waiting for the run
+  // lock. Do not use that stale observation to authorize new write-ledger
+  // settlement; the job and lease locks are still held here.
+  const live = await client.query<{ active: boolean }>(
+    `SELECT j.lease_until>clock_timestamp() AND l.lease_until>clock_timestamp() AS active
+     FROM jobs j JOIN task_leases l ON l.task_id=j.id AND l.fencing_token=j.fencing_token
+     WHERE j.project_id=$1 AND j.run_id=$2 AND j.id=$3 AND j.fencing_token=$4 AND l.released_at IS NULL`,
+    fenceScope,
+  );
+  if (live.rows[0]?.active !== true) throw new StorageError('LEASE_EXPIRED');
+  const intents = await client.query<{ id: string; reservation_id: string }>(
+    `UPDATE action_intents SET outcome='unknown', execution_state='completed'
+     ${pending} RETURNING id,reservation_id`,
+    fenceScope,
+  );
+  if (!intents.rows.length) return false;
+  const steps = await client.query<{ document: unknown }>(
+    `UPDATE steps SET document=document||$5::jsonb
+     WHERE project_id=$1 AND run_id=$2 AND task_id=$3
+       AND action_id=ANY($4::uuid[]) AND document->>'status'='running'
+     RETURNING document`,
+    [
+      ...taskScope,
+      intents.rows.map((intent) => intent.id),
+      {
+        status: 'unknown',
+        finishedAt: new Date().toISOString(),
+        reasonCode: 'ACTION_OUTCOME_UNKNOWN',
+        summary: `${WRITE_RECONCILIATION_NOTE}。`,
+      },
+    ],
+  );
+  // CAS on the corresponding action reservations: charge the full reserved
+  // amount as on recovery, never charge already settled reservations again.
+  const reservations = await client.query<{ reserved: Record<string, number> }>(
+    `UPDATE budget_reservations SET status='unknown',charged=reserved
+     WHERE project_id=$1 AND run_id=$2 AND task_id=$3 AND fencing_token=$4
+       AND kind='action' AND status='reserved' AND id=ANY($5::uuid[])
+     RETURNING reserved`,
+    [...fenceScope, intents.rows.map((intent) => intent.reservation_id)],
+  );
+  await pulseActiveTime(client, projectId, runId);
+  if (reservations.rows.length) {
+    const budget = (
+      await client.query<{
+        used: Record<string, number>;
+        reserved: Record<string, number>;
+        limits: BudgetLimits;
+      }>(
+        'SELECT used,reserved,limits FROM run_budgets WHERE project_id=$1 AND run_id=$2 FOR UPDATE',
+        [projectId, runId],
+      )
+    ).rows[0]!;
+    for (const reservation of reservations.rows) {
+      for (const [key, value] of Object.entries(reservation.reserved)) {
+        budget.used[key] = (budget.used[key] ?? 0) + value;
+        budget.reserved[key] = Math.max(0, (budget.reserved[key] ?? 0) - value);
+      }
+    }
+    await client.query(
+      'UPDATE run_budgets SET used=$3,reserved=$4 WHERE project_id=$1 AND run_id=$2',
+      [projectId, runId, budget.used, budget.reserved],
+    );
+    await appendEvent(client, projectId, runId, 'budget.updated', {
+      used: budget.used,
+      limits: budget.limits,
+    });
+  }
+  for (const { document } of steps.rows)
+    await appendEvent(
+      client,
+      projectId,
+      runId,
+      'step.recorded',
+      parseContract('Step', document),
+    );
+  return true;
+}
+
 export class LeaseRepository {
   constructor(
     private readonly db: Database,
@@ -549,6 +652,14 @@ export class LeaseRepository {
       );
       if (hashPayload(data.result) !== data.resultHash)
         throw new StorageError('VALIDATION_ERROR');
+      // After releasing this lease no action result can be submitted. Keep the
+      // task's exact result/hash, but settle its classified pending ledger in
+      // this transaction before making the job terminal.
+      const reconciled = await settleClassifiedPendingWrites(
+        client,
+        job,
+        readRunSignals,
+      );
       // Structured role-specific result validation/atomic verdict submission is T05.
       const updated = (
         await client.query<JobRow>(
@@ -560,6 +671,8 @@ export class LeaseRepository {
         'UPDATE task_leases SET released_at=clock_timestamp() WHERE task_id=$1 AND fencing_token=$2',
         [job.id, proof.fencingToken],
       );
+      if (reconciled)
+        await pulseActiveTime(client, scope.projectId, job.run_id);
       await appendEvent(
         client,
         scope.projectId,

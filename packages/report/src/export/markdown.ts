@@ -1,4 +1,9 @@
-import type { Report } from '@localqa/contracts';
+import type {
+  CaseRecord,
+  Finding,
+  Report,
+  SessionRetest,
+} from '@localqa/contracts';
 import type { ManifestMap } from '../artifacts/types.js';
 
 // Chinese labels for the codes a reader meets in the export. The code stays
@@ -86,6 +91,40 @@ function label(kind: keyof typeof LABELS, code: string | null | undefined) {
   return text ? `${text}（\`${code}\`）` : `\`${code}\``;
 }
 
+/** A Finding is the stored observation, including its historical links.
+ * An exact associated retest with no current conclusion cannot also supply
+ * a confirmed recurrence in the current comparison. An independent,
+ * conclusive retest of that same Finding still counts. */
+function unconfirmedLinkedFinding(
+  finding: Finding,
+  retests: readonly SessionRetest[],
+  casesById: ReadonlyMap<string, CaseRecord>,
+): boolean {
+  if (!finding.recurrenceOf && !finding.knownFindingId) return false;
+  const findingId = finding.id.toLowerCase();
+  const caseIds = new Set(finding.caseIds.map((id) => id.toLowerCase()));
+  const related = retests.filter(
+    (retest) =>
+      retest.recurrenceFindingId?.toLowerCase() === findingId ||
+      (retest.caseId && caseIds.has(retest.caseId.toLowerCase())),
+  );
+  if (related.some((r) => r.outcome === 'recurred')) return false;
+  const cases = [...caseIds].map((id) => casesById.get(id));
+  if (cases.some((record) => record?.outcome === 'issue_found')) return false; // an independent clear member still supports the finding
+  return (
+    related.some(
+      (r) => r.outcome === 'inconclusive' || r.outcome === 'pending',
+    ) ||
+    cases.some(
+      (record) =>
+        record?.outcome === 'inconclusive' &&
+        ['ACTION_WRITE_PENDING', 'ACTION_OUTCOME_UNKNOWN'].includes(
+          record.verdict?.reasonCode ?? '',
+        ),
+    )
+  );
+}
+
 export function renderMarkdownReport(
   report: Report,
   manifest?: ManifestMap,
@@ -95,6 +134,7 @@ export function renderMarkdownReport(
     report.run.status,
   );
   const title = report.session?.title || report.run.title;
+  const retests = report.session?.retests ?? [];
 
   lines.push(`# LocalQA 测试报告${title ? `：${title}` : ''}`);
   lines.push('');
@@ -185,8 +225,15 @@ export function renderMarkdownReport(
 
     if (c.verdict) {
       lines.push(`- **判定 ID**：\`${c.verdict.id}\``);
-      if (c.verdict.summary)
-        lines.push(`- **最近一次执行报告**：${c.verdict.summary}`);
+      if (c.verdict.summary) {
+        const held = [
+          'ACTION_OUTCOME_UNKNOWN',
+          'ACTION_WRITE_PENDING',
+        ].includes(c.verdict.reasonCode);
+        lines.push(
+          `- **${held ? '当前判定' : '最近一次执行报告'}**：${c.verdict.summary}`,
+        );
+      }
       lines.push(`- **验收标准**：`);
       for (const cr of c.verdict.criterionResults) {
         lines.push(
@@ -227,6 +274,14 @@ export function renderMarkdownReport(
   const duplicates = report.findings.filter(
     (f) => f.triageDisposition === 'duplicate',
   );
+  const casesById = new Map(
+    report.cases.map((c) => [c.definition.id.toLowerCase(), c]),
+  );
+  const unconfirmedLinks = new Set(
+    findings
+      .filter((f) => unconfirmedLinkedFinding(f, retests, casesById))
+      .map((f) => f.id),
+  );
   lines.push(`## 4. 发现的问题与复现（${findings.length} 个独立问题）`);
   lines.push('');
   if (findings.length === 0) {
@@ -234,19 +289,26 @@ export function renderMarkdownReport(
   } else {
     let findingIndex = 1;
     for (const f of findings) {
+      const historicalLink = unconfirmedLinks.has(f.id);
       lines.push(`### 4.${findingIndex++} 问题：${f.title}`);
       lines.push('');
       lines.push(`- **问题 ID**：\`${f.id}\``);
-      lines.push(`- **状态**：${label('findingStatus', f.status)}`);
+      lines.push(
+        `- **状态${historicalLink ? '（历史记录）' : ''}**：${label('findingStatus', f.status)}`,
+      );
       lines.push(`- **严重程度**：${label('severity', f.severity)}`);
       lines.push(`- **审核**：${label('triage', f.triageDisposition)}`);
       if (f.knownFindingId)
         lines.push(
-          `- **已知问题**：与之前会话的 \`${f.knownFindingId}\` 是同一个问题`,
+          historicalLink
+            ? `- **历史已知问题关联**：\`${f.knownFindingId}\`（关联复测未确认）`
+            : `- **已知问题**：与之前会话的 \`${f.knownFindingId}\` 是同一个问题`,
         );
       if (f.recurrenceOf)
         lines.push(
-          `- **又出现**：与 \`${f.recurrenceOf}\` 是同一个问题，它之前已关闭、在禅道里已解决或无法复现`,
+          historicalLink
+            ? `- **历史再次出现关联**：\`${f.recurrenceOf}\`（关联复测未确认）`
+            : `- **又出现**：与 \`${f.recurrenceOf}\` 是同一个问题，它之前已关闭、在禅道里已解决或无法复现`,
         );
       if (f.externalIssue)
         lines.push(
@@ -336,7 +398,7 @@ export function renderMarkdownReport(
   const unique = report.findings.filter(
     (f) => f.triageDisposition !== 'duplicate' && !f.duplicateOf,
   );
-  const retests = report.session?.retests ?? [];
+  const current = unique.filter((f) => !unconfirmedLinks.has(f.id));
   if (
     retests.length ||
     unique.some((f) => f.knownFindingId || f.recurrenceOf)
@@ -349,18 +411,21 @@ export function renderMarkdownReport(
       `- 新问题：${unique.filter((f) => !f.knownFindingId && !f.recurrenceOf).length}`,
     );
     lines.push(
-      `- 再次出现的已知问题：${unique.filter((f) => f.knownFindingId).length}`,
+      `- 再次出现的已知问题：${current.filter((f) => f.knownFindingId && !f.recurrenceOf).length}`,
     );
     lines.push(
-      `- 已修复又出现：${unique.filter((f) => f.recurrenceOf).length}`,
+      `- 已修复又出现：${current.filter((f) => f.recurrenceOf).length}`,
     );
+    if (current.length !== unique.length)
+      lines.push(
+        `- 仅有历史问题关联、复测未确认：${unique.length - current.length}`,
+      );
     lines.push(`- 复测确认已修复：${outcome('fixed')}`);
     if (outcome('inconclusive') + outcome('pending'))
       lines.push(
         `- 复测没有结论：${outcome('inconclusive') + outcome('pending')}`,
       );
-    if (outcome('not_run'))
-      lines.push(`- 已修复但未复测：${outcome('not_run')}`);
+    if (outcome('not_run')) lines.push(`- 未执行复测：${outcome('not_run')}`);
     lines.push('');
     for (const retest of retests)
       lines.push(

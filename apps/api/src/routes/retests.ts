@@ -1,12 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import { parseContract } from '@localqa/contracts';
-import type { Finding, FindingRetestRecord } from '@localqa/contracts';
-import { StorageError, authorize, runDTO } from '@localqa/storage';
+import type { FindingRetestRecord } from '@localqa/contracts';
+import { isConclusiveRetest, projectRetestResult } from '@localqa/report';
+import {
+  StorageError,
+  authorize,
+  readCaseWriteHolds,
+  resolveFindingGroups,
+  runDTO,
+  runDTOs,
+} from '@localqa/storage';
 import { requireAuth } from '../auth.js';
 import type { Router } from '../router.js';
 import type { RequestContext } from '../types.js';
 import { tx } from '../tx.js';
-import { startTrustedSmokeRun } from './runs.js';
+import { assertRetestAdmission, startTrustedSmokeRun } from './runs.js';
 
 /** A retest session is small: one case per named problem, a page or two. */
 const RETEST_BUDGET = {
@@ -68,8 +76,25 @@ export function registerRetestRoutes(router: Router): void {
     '/api/v1/findings/{findingId}/retest',
     async (ctx: RequestContext) => {
       await requireAuth(ctx);
-      const findingId = ctx.params.findingId!;
+      const requestedId = ctx.params.findingId!;
       const source = await tx(ctx.api, ctx.actor!, async (client) => {
+        const requested = (
+          await client.query<{ project_id: string; run_id: string }>(
+            'SELECT project_id,run_id FROM findings WHERE id=$1',
+            [requestedId],
+          )
+        ).rows[0];
+        if (!requested) throw new StorageError('NOT_FOUND');
+        await authorize(client, requested.project_id, 'run');
+        const group = (
+          await resolveFindingGroups(client, requested.project_id, [
+            requestedId,
+          ])
+        ).get(requestedId.toLowerCase());
+        if (!group) throw new StorageError('NOT_FOUND');
+
+        // Retest the retained Finding, not its obsolete alias. The source
+        // must still be visible and belong to the exact authorized run.
         const row = (
           await client.query<{
             project_id: string;
@@ -80,19 +105,17 @@ export function registerRetestRoutes(router: Router): void {
           }>(
             `SELECT f.project_id,f.run_id,f.document,r.environment_id,r.auth_profile_id
              FROM findings f JOIN runs r ON r.project_id=f.project_id AND r.id=f.run_id
-             WHERE f.id=$1`,
-            [findingId],
+             WHERE f.id=$1 AND f.project_id=$2 AND f.run_id=$3`,
+            [group.findingId, requested.project_id, requested.run_id],
           )
         ).rows[0];
         if (!row) throw new StorageError('NOT_FOUND');
-        await authorize(client, row.project_id, 'run');
-        return {
-          row,
-          finding: parseContract('Finding', row.document) as Finding,
-          run: await runDTO(client, row.project_id, row.run_id),
-        };
+        const finding = parseContract('Finding', row.document);
+        const run = await runDTO(client, row.project_id, row.run_id);
+        await assertRetestAdmission(client, run, [group.findingId]);
+        return { row, finding, run, findingId: group.findingId };
       });
-      const { row, finding, run } = source;
+      const { row, finding, run, findingId } = source;
       const config = run.effectiveConfig;
       const modelProfileId = retestModelProfileId(
         ctx.body,
@@ -149,6 +172,14 @@ export function registerRetestRoutes(router: Router): void {
           )
         ).rows[0];
         if (!row) throw new StorageError('NOT_FOUND');
+        const group = (
+          await resolveFindingGroups(client, row.project_id, [findingId])
+        ).get(findingId.toLowerCase());
+        if (!group) throw new StorageError('NOT_FOUND');
+        // Include persisted references to any member of the same-run group.
+        // A run may contain old canonical and alias entries: prefer one that
+        // was actually assigned a case, then the retained Finding's entry.
+        const groupIds = [...new Set([group.findingId, ...group.memberIds])];
         const rows = (
           await client.query<{
             run_id: string;
@@ -158,31 +189,68 @@ export function registerRetestRoutes(router: Router): void {
             retest: Record<string, unknown> | null;
           }>(
             `SELECT r.id AS run_id, s.document->>'title' AS title, r.status, r.created_at,
-                    (SELECT e FROM jsonb_array_elements(COALESCE(s.document->'retests','[]'::jsonb)) e
-                     WHERE e->>'findingId'=$2 LIMIT 1) AS retest
+                    (SELECT e FROM jsonb_array_elements(COALESCE(s.document->'retests','[]'::jsonb))
+                       WITH ORDINALITY AS entries(e,idx)
+                     WHERE lower(e->>'findingId')=ANY($2::text[])
+                     ORDER BY (e->>'caseId' IS NULL),array_position($2::text[],lower(e->>'findingId')),idx LIMIT 1) AS retest
              FROM runs r LEFT JOIN run_sessions s ON s.project_id=r.project_id AND s.run_id=r.id
              WHERE r.project_id=$1 AND run_visible(r.project_id,r.id)
-               AND (r.effective_config->'retestFindingIds' ? $2
-                 OR s.document->'retests' @> jsonb_build_array(jsonb_build_object('findingId',$2::text)))
-             ORDER BY r.created_at DESC LIMIT 50`,
-            [row.project_id, findingId],
+               AND (EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(r.effective_config->'retestFindingIds','[]'::jsonb)) AS requested(id)
+                            WHERE lower(requested.id)=ANY($2::text[]))
+                 OR EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(s.document->'retests','[]'::jsonb)) e
+                            WHERE lower(e->>'findingId')=ANY($2::text[])))
+             ORDER BY r.created_at DESC, r.id DESC LIMIT 50`,
+            [row.project_id, groupIds],
           )
         ).rows;
-        return rows.map((item): FindingRetestRecord => ({
-          runId: item.run_id,
-          runTitle: item.title ? item.title.slice(0, 200) : null,
-          runStatus: item.status,
-          createdAt: item.created_at.toISOString(),
-          outcome: retestOutcome(
-            item.retest?.['outcome'] as
-              FindingRetestRecord['outcome'] | undefined,
-            item.status,
-            typeof item.retest?.['caseId'] === 'string',
-          ),
-          caseId: (item.retest?.['caseId'] as string | null) ?? null,
-          recurrenceFindingId:
-            (item.retest?.['recurrenceFindingId'] as string | null) ?? null,
-        }));
+        // A read-only retest can inspect the source, but its exact linked
+        // write still matters to an asserted conclusion. Unrelated cases and
+        // later retest peers do not belong to this historical report.
+        const decidedRunIds = rows
+          .filter(
+            (item) =>
+              isConclusiveRetest(item.retest?.['outcome']) &&
+              typeof item.retest?.['caseId'] === 'string',
+          )
+          .map((item) => item.run_id);
+        const runs = decidedRunIds.length
+          ? await runDTOs(client, row.project_id, decidedRunIds)
+          : [];
+        const runsById = new Map(runs.map((run) => [run.id, run]));
+        const projected: FindingRetestRecord[] = [];
+        for (const item of rows) {
+          const caseId = (item.retest?.['caseId'] as string | null) ?? null;
+          const run = runsById.get(item.run_id);
+          const hold =
+            run && caseId
+              ? (await readCaseWriteHolds(client, run, [caseId], 'report')).get(
+                  caseId.toLowerCase(),
+                )
+              : undefined;
+          const result = projectRetestResult(
+            {
+              outcome: retestOutcome(
+                item.retest?.['outcome'] as
+                  FindingRetestRecord['outcome'] | undefined,
+                item.status,
+                typeof item.retest?.['caseId'] === 'string',
+              ),
+              recurrenceFindingId:
+                (item.retest?.['recurrenceFindingId'] as string | null) ?? null,
+            },
+            hold,
+          );
+          projected.push({
+            runId: item.run_id,
+            runTitle: item.title ? item.title.slice(0, 200) : null,
+            runStatus: item.status,
+            createdAt: item.created_at.toISOString(),
+            outcome: result.outcome,
+            caseId,
+            recurrenceFindingId: result.recurrenceFindingId ?? null,
+          });
+        }
+        return projected;
       });
       ctx.res.statusCode = 200;
       return parseContract('FindingRetestPage', { items });

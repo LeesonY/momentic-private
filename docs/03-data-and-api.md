@@ -204,7 +204,10 @@ payload 为各 type 对应资源摘要；UI 从这些摘要更新状态，并按
 | RATE_LIMITED | 429，Retry-After |
 | BROWSER_UNAVAILABLE / SERVICE_UNAVAILABLE | 503 |
 | ARTIFACT_TOO_LARGE | 413 |
-| LEASE_EXPIRED / ACTION_OUTCOME_UNKNOWN | 内部 409；不自动重放动作 |
+| LEASE_EXPIRED / ACTION_OUTCOME_UNKNOWN | 409；不自动重放动作，未知写需人工核对 |
+| ACTION_WRITE_PENDING | 409 或授权拒绝；相关写尚未结算，等待/只读核对，不能当作未知或确定的复测结论 |
+| BUSINESS_WRITE_REQUIRES_CASE | 授权拒绝；无用例的探索不能执行已分类业务写，先规划具体用例 |
+| BUSINESS_WRITE_REQUIRES_RETEST_LINK | 授权拒绝；专项复测用例须已关联到冻结的点名 Finding 才能执行已分类业务写 |
 | AUTH_REQUIRED / AUTH_FAILED / CAPTCHA_REQUIRED | InputRequest 或 blocked reason，非自动产品 Bug |
 | MODEL_CAPABILITY_MISSING / MODEL_TIMEOUT | 能力/模型受阻；不假造结论 |
 | MODEL_OUTPUT_TRUNCATED | Anthropic Messages stop_reason=max_tokens；不可执行不完整输出，不自动重复计费请求；保留实际 token 用量 |
@@ -236,7 +239,7 @@ enum 不能让前端通过解析自然语言猜状态。新 provider 的原始�
 | SAVED_CREDENTIAL_INPUT | POLICY_DENIED | 输入值与已保存凭据相同：改用虚构测试值，不重试 |
 | OUT_OF_SCOPE_MUTATION | POLICY_DENIED | 非提交策略下的 Enter/提交类按钮：不重试 |
 
-定位失败、策略拒绝、取消、入参校验失败等其他执行层含义一律使用本节既有错误码，不再另设同义词；新增执行层码须先在此登记并说明归类。授权阶段（`grantAction`）的拒绝同样写进步骤的 `reasonCode`，但只记录码和目标的 role/name，不记录输入值或凭据。
+定位失败、策略拒绝、取消、入参校验失败等其他执行层含义一律使用本节既有错误码，不再另设同义词；新增执行层码须先在此登记并说明归类。授权阶段（`grantAction`）的拒绝同样写进步骤的 `reasonCode`，但只记录码和目标的 role/name，不记录输入值或凭据。`ACTION_WRITE_PENDING`、`BUSINESS_WRITE_REQUIRES_CASE` 与 `BUSINESS_WRITE_REQUIRES_RETEST_LINK` 是发前拒绝，不宣称写已发生；分别要求等确切关联账本结算、建立具体用例、冻结实际复测关系。
 
 ## 8. 导出和审查
 

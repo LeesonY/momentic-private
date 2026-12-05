@@ -150,6 +150,9 @@ D["SessionRound"] = obj({"round": integer(1, 1000), "reason": text(2000), "caseI
 D["SessionReport"] = obj({"objective": text(4000), "round": integer(0, 1000), "status": enum("planning", "working", "reviewing", "finalizing", "complete"), "plan": text(2000), "caseIds": arr(UUID, 500), "exploredUrls": arr(URI, 300), "coverageGaps": arr(text(2000), 100), "summary": text(4000), "history": arr(ref("SessionRound"), 64)})
 D["SessionReport"]["properties"]["messageCursor"] = nullable(UUID)
 D["SessionReport"]["properties"]["reviewedTaskIds"] = arr(UUID, 5000)
+# Server-owned, bounded wait for explicitly held writes. Keep the first deadline
+# across planner rounds, even when all subjects have settled; omit on terminal.
+D["SessionReport"]["properties"]["writeWait"] = obj({"deadlineAt": DATE, "findingIds": arr(UUID, 5000), "caseIds": arr(UUID, 500), "reportCaseIds": arr(UUID, 500), "reproductionFindingIds": arr(UUID, 5000)})
 # The planner's latest view of what is still uncovered. Replaced every round
 # (platform notes stay in coverageGaps), so the report never piles up stale
 # restatements of the same gap.
@@ -297,6 +300,9 @@ D["CaseAttempt"] = obj({"id": UUID, "caseId": UUID, "taskId": UUID, "attemptNumb
 D["Bounds"] = obj({"left": {"type": "number"}, "top": {"type": "number"}, "width": {"type": "number", "minimum": 0}, "height": {"type": "number", "minimum": 0}})
 D["SnapshotNode"] = obj({"nodeId": text(120, minLength=1), "frameId": text(120), "role": text(120), "name": text(1000), "text": text(2000), "visible": BOOL, "enabled": BOOL, "bounds": ref("Bounds")})
 D["SnapshotNode"]["properties"]["inputType"] = text(40)
+# A native submitter of an owned POST form, after any formmethod override.
+# The browser publishes only this optional bit, not the form URL or values.
+D["SnapshotNode"]["properties"]["isDangerousMutation"] = BOOL
 D["SnapshotNode"]["properties"]["sensitive"] = BOOL
 # Current content of a value-bearing control (text-like input, textarea, select)
 # and the control a visible text node belongs to. Both are optional so earlier

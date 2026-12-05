@@ -182,6 +182,7 @@ export class RuntimeClient {
     snapshot: BrowserSnapshot | null,
     evidence: string[] = [],
     reasonCode?: string | null,
+    notDispatched?: true,
   ): Promise<void> {
     return this.#coordinator.recordAction(
       this.#scope,
@@ -191,6 +192,7 @@ export class RuntimeClient {
       snapshot,
       evidence,
       reasonCode,
+      notDispatched,
     );
   }
   upload(

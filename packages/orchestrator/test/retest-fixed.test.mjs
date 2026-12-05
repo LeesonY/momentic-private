@@ -168,7 +168,7 @@ test('the planner is offered problems closed in review or resolved in ZenTao, on
   );
 });
 
-test('retestOf is kept only for an offered, unclaimed problem', () => {
+test('an offered retest keeps its link; known duplicates are skipped, not dispatched unlinked', () => {
   const offered = { id: randomUUID(), title: '已修复' };
   const claimed = { id: randomUUID(), title: '已在复测' };
   const base = {
@@ -212,11 +212,15 @@ test('retestOf is kept only for an offered, unclaimed problem', () => {
   );
   assert.deepEqual(
     accepted.cases.map((c) => c.retestOf ?? null),
-    [offered.id, null, null, null],
+    [offered.id, null],
+  );
+  assert.equal(
+    accepted.coverageGaps.filter((g) => g.startsWith('重复复测已跳过')).length,
+    2,
   );
   assert.equal(
     accepted.coverageGaps.filter((g) => g.startsWith('复测关联已忽略')).length,
-    3,
+    1,
   );
 });
 
@@ -320,7 +324,10 @@ test('a retest session offers only the problems it was started for, in any state
     title: '用户点名复测',
     triageDisposition: 'accepted',
   });
-  f.run.effectiveConfig = { ...f.run.effectiveConfig, retestFindingIds: [named.id] };
+  f.run.effectiveConfig = {
+    ...f.run.effectiveConfig,
+    retestFindingIds: [named.id],
+  };
   const context = await f.agent.context(f.client, f.run);
   assert.deepEqual(
     context.retestFindings.map((t) => [t.finding.title, t.requested]),
@@ -335,11 +342,29 @@ test('a retest session offers only the problems it was started for, in any state
     f.client,
     f.run,
     f.manager,
-    proposal({ cases: [{ ...candidate('复测：点名问题', 'https://fixture.test/orders', '重走一遍'), retestOf: named.id }] }),
+    proposal({
+      cases: [
+        {
+          ...candidate(
+            '复测：点名问题',
+            'https://fixture.test/orders',
+            '重走一遍',
+          ),
+          retestOf: named.id,
+        },
+      ],
+    }),
   );
   const [retest] = f.state.session.retests;
   assert.equal(retest.findingId, named.id);
   f.addAttempt(f.state.cases.get(retest.caseId), { outcome: 'passed' });
-  await f.agent.conclude(f.client, f.run, { overview: '完成', caseComments: [], coverageGaps: [] });
-  assert.deepEqual(f.state.session.retests.map((r) => r.outcome), ['fixed']);
+  await f.agent.conclude(f.client, f.run, {
+    overview: '完成',
+    caseComments: [],
+    coverageGaps: [],
+  });
+  assert.deepEqual(
+    f.state.session.retests.map((r) => r.outcome),
+    ['fixed'],
+  );
 });

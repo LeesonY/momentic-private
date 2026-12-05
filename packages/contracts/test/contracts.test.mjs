@@ -552,6 +552,8 @@ test('error registry exactly covers documented §7 codes; does not tighten Error
   ].flatMap((match) => match[1].split(' / '));
   assert.deepEqual([...ERROR_CODES].sort(), documented.sort());
   assert.equal(ERROR_HTTP_STATUS.LEASE_EXPIRED, 409);
+  assert.equal(ERROR_HTTP_STATUS.ACTION_WRITE_PENDING, 409);
+  assert.equal(ERROR_HTTP_STATUS.BUSINESS_WRITE_REQUIRES_CASE, null);
   assert.equal(ERROR_HTTP_STATUS.AUTH_REQUIRED, null);
   assert(isErrorCode('EVENTS_EXPIRED'));
   assert.equal(isErrorCode('toString'), false);

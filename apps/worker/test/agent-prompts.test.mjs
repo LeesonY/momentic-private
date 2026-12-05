@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import {
   AGENT_ROLES,
   PROMPT_VERSION,
+  SESSION_AGENT_PROMPT,
   renderAssertionPrompt,
   renderPrompt,
   toolsForRole,
@@ -182,14 +183,42 @@ test('browser role prompts explain onDialog, promptText, and hover, while non-br
   assert.equal(renderPrompt('assertion').text.includes('hover'), false);
 });
 
-test('prompt version is mo.19 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.19');
+test('prompt version is mo.20 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.20');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.19', `${role} version is mo.19`);
-    assert.match(rendered.text, /^promptVersion=mo\.19$/m);
+    assert.equal(rendered.version, 'mo.20', `${role} version is mo.20`);
+    assert.match(rendered.text, /^promptVersion=mo\.20$/m);
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.19');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.19$/m);
+  assert.equal(assertionPrompt.version, 'mo.20');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.20$/m);
+});
+
+test('the session planner splits independent pages and budgets individual actions', () => {
+  assert.match(SESSION_AGENT_PROMPT, /一条用例只验证一个独立模块或页面/);
+  assert.match(SESSION_AGENT_PROMPT, /用户管理与操作日志分别写用例/);
+  assert.match(SESSION_AGENT_PROMPT, /数据检索与报告管理也分别写/);
+  assert.match(SESSION_AGENT_PROMPT, /每条只写一次实际浏览器动作/);
+  assert.match(SESSION_AGENT_PROMPT, /maxActionsPerCase.*最终观察至少留 2 步/);
+  assert.match(SESSION_AGENT_PROMPT, /【仅首末观察】.*至少需要 3 步预算/);
+  assert.match(SESSION_AGENT_PROMPT, /不能用于必须交互或比较首末页面状态/);
+  assert.match(SESSION_AGENT_PROMPT, /超出上限.*在 cases 里拆成/);
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /remainingCases 不够.*coverageGaps.*不能重新合并/,
+  );
+  assert.doesNotMatch(SESSION_AGENT_PROMPT, /每条只覆盖几个页面/);
+});
+
+test('the planner distinguishes a repeated blocker from an actually changed precondition', () => {
+  assert.match(SESSION_AGENT_PROMPT, /report\.reasonCode/);
+  assert.match(SESSION_AGENT_PROMPT, /不要仅凭 AGENT_BLOCKED 判断是同一阻因/);
+  assert.match(SESSION_AGENT_PROMPT, /只有本案前提实际修正.*retryCaseIds/);
+  assert.match(SESSION_AGENT_PROMPT, /单说“再试一次”.*不算变化/);
+  assert.match(SESSION_AGENT_PROMPT, /同一原因码、同一受阻点.*不再整条重跑/);
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /不依赖该受阻点且未验证的检查.*coverageGaps/,
+  );
 });

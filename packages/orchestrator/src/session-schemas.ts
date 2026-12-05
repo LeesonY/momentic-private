@@ -3,12 +3,17 @@ import {
   type ContractName,
   type Finding,
 } from '@localqa/contracts';
+import { redactText } from '@localqa/model-gateway';
 import {
   INVALID_PLAN_STREAK_LIMIT,
+  WRITE_HELD_SESSION_SUMMARY,
+  writeUncertainVerdict,
   type SessionContext,
 } from './session-agent.js';
 import { CASE_RETRY_LIMIT } from './session-retries.js';
 import { sessionEntryUrl } from './session-planning.js';
+import { projectRetests } from './session-retests.js';
+import { writeReconciliationNote, type CaseWriteHold } from './write-safety.js';
 
 /** Only reachable contract definitions, so planning does not send the entire API schema. */
 export function sessionOutputSchema(
@@ -104,22 +109,55 @@ export function planningNodes<
   return nodes.filter((_, index) => keep.has(index));
 }
 
-/** Safe, schema-path-only account of why the previous round was rejected. */
+const DISPATCH_REFUSAL_PREFIXES = [
+  '用例未派发',
+  '重复用例已跳过',
+  '用例预算不足',
+  '用例重跑已忽略',
+  '用例重跑第 ',
+  'retryCaseIds ',
+  'signedOutExploreTargets ',
+  '本轮重复提出探索',
+  '探索任务仍在进行',
+  '之前已探索',
+  '之前探索过',
+  '页面预算不足',
+  '本轮重复提出未登录探索',
+  '未登录探索任务仍在进行',
+  '之前未登录探索过',
+];
+
+/** Keep the recent persisted refusal notes even if ordinary gaps crowd the tail. */
+function recentDispatchNotes(gaps: readonly string[]): string[] {
+  return gaps
+    .filter((gap) =>
+      DISPATCH_REFUSAL_PREFIXES.some((prefix) => gap.startsWith(prefix)),
+    )
+    .slice(-6)
+    .map((gap) => redactText(gap).slice(0, 200));
+}
+
+/** Safe account of the previous rejection: schema paths or bounded dispatch notes. */
 function rejectedPlanNotice(
   context: SessionContext,
 ): Record<string, unknown> | null {
   const streak = context.session.invalidPlanStreak ?? 0;
   const failure = context.session.lastPlanFailure ?? null;
   if (streak <= 0 || !failure) return null;
-  if (failure.reasonCode === 'EMPTY_DISPATCH')
+  if (failure.reasonCode === 'EMPTY_DISPATCH') {
+    const dispatchNotes = recentDispatchNotes(context.session.coverageGaps);
+    const where = dispatchNotes.length
+      ? '，可参考 previousPlanRejected.dispatchNotes 中近期的拒绝提示'
+      : '';
     return {
       attempt: streak,
       limit: INVALID_PLAN_STREAK_LIMIT,
       reasonCode: failure.reasonCode,
       schemaErrors: [],
-      instruction:
-        '上一轮 action=dispatch，但 cases、exploreTargets、signedOutExploreTargets 和 retryCaseIds 都是空的（或全部被平台按重复、上限规则去掉，原因见 sessionState.coverageGaps），没有派出任何任务。上一轮 rationale 里打算补测的内容，如果还需要测，请写成 cases（或先用 exploreTargets / signedOutExploreTargets 探索）；确实不再需要测试时用 action=finish。再次空派工将直接收尾。',
+      dispatchNotes,
+      instruction: `上一轮 action=dispatch，但 cases、exploreTargets、signedOutExploreTargets 和 retryCaseIds 都为零（或全部被平台按范围、步数、重复、重跑条件或名额规则去掉${where}），没有派出任何任务。上一轮 rationale 里打算补测的内容，如果还需要测，请写成 cases（或先用 exploreTargets / signedOutExploreTargets 探索）；确实不再需要测试时用 action=finish。再次空派工将直接收尾。`,
     };
+  }
   const reason = failure.providerStatus
     ? `上一轮规划请求被模型服务拒绝（HTTP ${failure.providerStatus}），没有得到输出，不是你的输出有误。`
     : failure.reasonCode === 'MODEL_OUTPUT_TRUNCATED'
@@ -139,6 +177,20 @@ function rejectedPlanNotice(
   };
 }
 
+function writeHoldContext(hold: CaseWriteHold) {
+  return {
+    ...(hold.unknown
+      ? {
+          unknown: {
+            ...hold.unknown,
+            note: writeReconciliationNote(hold.unknown),
+          },
+        }
+      : {}),
+    ...(hold.pending ? { pending: hold.pending } : {}),
+  };
+}
+
 /** Keep identities, latest results, retry fences and finding review fields even
  * when long narrative context is trimmed. Summaries retain only unique findings. */
 export function sessionModelContext(
@@ -150,6 +202,63 @@ export function sessionModelContext(
     (finding) =>
       purpose !== 'summarize' || finding.triageDisposition !== 'duplicate',
   );
+  // Keep historical verdicts in storage. A held case cannot project its
+  // prior pass, issue, criteria or verified text as current evidence.
+  const cases = context.cases.map((c): SessionContext['cases'][number] => {
+    if (!context.caseWriteHolds?.[c.definition.id]) return c;
+    if (c.outcome === 'passed' || c.outcome === 'issue_found')
+      return { ...c, outcome: 'inconclusive', verdict: null };
+    return c.verdict && !writeUncertainVerdict(c)
+      ? {
+          ...c,
+          verdict: {
+            ...c.verdict,
+            summary: '',
+            criterionResults: [],
+            verified: [],
+          },
+        }
+      : c;
+  });
+  const uncertainCases = new Set(
+    context.cases
+      .filter(
+        (c) =>
+          context.caseWriteHolds?.[c.definition.id] || writeUncertainVerdict(c),
+      )
+      .map((c) => c.definition.id),
+  );
+  const currentEvidence = new Set(
+    cases
+      .filter((c) => c.outcome === 'issue_found')
+      .map((c) => c.definition.id),
+  );
+  const currentRetests = context.session.retests
+    ? projectRetests(
+        context.session.retests,
+        context.cases,
+        context.findings,
+        context.caseWriteHolds,
+      )
+    : undefined;
+  const linked = new Set(
+    context.cases.flatMap(({ definition }) =>
+      definition.retestOf
+        ? [
+            context.retestFindingAliases?.[definition.retestOf] ??
+              definition.retestOf,
+          ]
+        : [],
+    ),
+  );
+  const heldOverview =
+    uncertainCases.size ||
+    (context.requestedRetestFindingIds ?? []).some(
+      (id) => !linked.has(id) && context.retestWriteHolds?.[id],
+    );
+  const overview = heldOverview
+    ? WRITE_HELD_SESSION_SUMMARY
+    : context.session.summary;
   const caseContext = (c: SessionContext['cases'][number], compact = 0) => {
     const navigation = c.definition.outline[0]?.startsWith('Navigate ');
     const outline = navigation
@@ -157,6 +266,31 @@ export function sessionModelContext(
       : c.definition.outline;
     const criteria = c.definition.criteria.slice(0, compact ? 3 : 20);
     const retry = context.caseRetries?.[c.definition.id];
+    const hold = context.caseWriteHolds?.[c.definition.id];
+    const decisionHold = context.caseDecisionWriteHolds?.[c.definition.id];
+    const retryHold =
+      purpose === 'plan' &&
+      decisionHold &&
+      ((decisionHold.unknown && !hold?.unknown) ||
+        (decisionHold.pending && !hold?.pending))
+        ? decisionHold
+        : undefined;
+    const retestOf = c.definition.retestOf;
+    const sourceHold = retestOf
+      ? context.retestSourceWriteHolds?.[retestOf.toLowerCase()]
+      : undefined;
+    const verdict = c.verdict;
+    const results = !compact
+      ? verdict?.criterionResults
+      : purpose === 'plan' &&
+          (verdict?.status === 'blocked' || verdict?.status === 'inconclusive')
+        ? criteria.flatMap(({ id }) => {
+            const judged = verdict.criterionResults.find(
+              (item) => item.criterionId === id,
+            );
+            return judged ? [{ criterionId: id, result: judged.result }] : [];
+          })
+        : undefined;
     return {
       caseId: c.definition.id,
       entryUrl: sessionEntryUrl(c.definition, context.targetUrl),
@@ -166,6 +300,14 @@ export function sessionModelContext(
         compact === 2 ? 60 : compact ? 80 : 120,
       ),
       outcome: c.outcome,
+      ...(hold ? { writeReconciliation: writeHoldContext(hold) } : {}),
+      ...(retryHold
+        ? { retryWriteReconciliation: writeHoldContext(retryHold) }
+        : {}),
+      ...(retestOf ? { retestOf } : {}),
+      ...(sourceHold
+        ? { retestSourceWriteReconciliation: writeHoldContext(sourceHold) }
+        : {}),
       retryCount: retry?.retries ?? 0,
       lastAttempt: retry?.lastAttempt ?? (c.verdict ? 1 : 0),
       preconditions: c.definition.preconditions
@@ -187,10 +329,11 @@ export function sessionModelContext(
       ...(criteria.length < c.definition.criteria.length
         ? { criteriaOmitted: c.definition.criteria.length - criteria.length }
         : {}),
-      ...(!compact ? { results: c.verdict?.criterionResults } : {}),
+      ...(!compact || results !== undefined ? { results } : {}),
       report: c.verdict
         ? {
             status: c.verdict.status,
+            reasonCode: c.verdict.reasonCode,
             summary: c.verdict.summary.slice(
               0,
               compact === 2 ? 120 : compact ? 200 : 400,
@@ -210,18 +353,26 @@ export function sessionModelContext(
   const findingContext = (
     f: SessionContext['findings'][number],
     compact = 0,
-  ) => ({
-    id: f.id,
-    title: f.title.slice(0, compact === 2 ? 60 : compact ? 80 : 120),
-    status: f.status,
-    triageDisposition: f.triageDisposition,
-    duplicateOf: f.duplicateOf ?? null,
-    ...(f.knownFindingId ? { knownFindingId: f.knownFindingId } : {}),
-    ...(f.recurrenceOf ? { recurrenceOf: f.recurrenceOf } : {}),
-    caseIds: f.caseIds,
-    expected: f.expected.slice(0, compact === 2 ? 64 : compact ? 80 : 200),
-    actual: f.actual.slice(0, compact === 2 ? 64 : compact ? 80 : 200),
-  });
+  ) => {
+    const historical =
+      f.caseIds.some((id) => uncertainCases.has(id)) &&
+      !f.caseIds.some((id) => currentEvidence.has(id));
+    return {
+      id: f.id,
+      title: f.title.slice(0, compact === 2 ? 60 : compact ? 80 : 120),
+      status: historical ? 'unconfirmed' : f.status,
+      ...(historical ? { historicalWriteEvidence: true } : {}),
+      triageDisposition: f.triageDisposition,
+      duplicateOf: f.duplicateOf ?? null,
+      ...(f.knownFindingId ? { knownFindingId: f.knownFindingId } : {}),
+      ...(f.recurrenceOf && !historical
+        ? { recurrenceOf: f.recurrenceOf }
+        : {}),
+      caseIds: f.caseIds,
+      expected: f.expected.slice(0, compact === 2 ? 64 : compact ? 80 : 200),
+      actual: f.actual.slice(0, compact === 2 ? 64 : compact ? 80 : 200),
+    };
+  };
   const rejectedPlan = purpose === 'plan' ? rejectedPlanNotice(context) : null;
   // Earlier runs' problems, only for planning (linking happens there).
   const knownFinding = (f: Finding, compact = false) => ({
@@ -237,24 +388,38 @@ export function sessionModelContext(
   const known = purpose === 'plan' ? (context.knownFindings ?? []) : [];
   // Problems marked fixed since an earlier run, to re-check (cases[].retestOf).
   const retest = purpose === 'plan' ? (context.retestFindings ?? []) : [];
-  const retestFinding = (t: (typeof retest)[number], compact = false) => ({
-    id: t.finding.id,
-    title: t.finding.title.slice(0, compact ? 60 : 120),
-    severity: t.finding.severity,
-    fixedBy: t.requested
-      ? 'not_yet'
-      : t.finding.triageDisposition === 'closed'
-        ? 'review'
-        : 'zentao',
-    entryUrl: t.entryUrl,
-    requiresLogin: t.requiresLogin,
-    ...(t.requested ? { requested: true } : {}),
-    reproSteps: t.finding.reproSteps
-      .slice(0, compact ? 3 : 6)
-      .map((step) => step.slice(0, compact ? 80 : 160)),
-    expected: t.finding.expected.slice(0, compact ? 80 : 200),
-    ...(compact ? {} : { actual: t.finding.actual.slice(0, 160) }),
+  const requestedRetestWriteHolds = (
+    context.requestedRetestFindingIds ?? []
+  ).flatMap((findingId) => {
+    const hold = context.retestWriteHolds?.[findingId];
+    return hold &&
+      (purpose === 'plan' || !linked.has(findingId)) &&
+      !retest.some((target) => target.finding.id === findingId)
+      ? [{ findingId, writeReconciliation: writeHoldContext(hold) }]
+      : [];
   });
+  const retestFinding = (t: (typeof retest)[number], compact = false) => {
+    const hold = context.retestWriteHolds?.[t.finding.id];
+    return {
+      id: t.finding.id,
+      title: t.finding.title.slice(0, compact ? 60 : 120),
+      severity: t.finding.severity,
+      fixedBy: t.requested
+        ? 'not_yet'
+        : t.finding.triageDisposition === 'closed'
+          ? 'review'
+          : 'zentao',
+      entryUrl: t.entryUrl,
+      requiresLogin: t.requiresLogin,
+      ...(t.requested ? { requested: true } : {}),
+      ...(hold ? { writeReconciliation: writeHoldContext(hold) } : {}),
+      reproSteps: t.finding.reproSteps
+        .slice(0, compact ? 3 : 6)
+        .map((step) => step.slice(0, compact ? 80 : 160)),
+      expected: t.finding.expected.slice(0, compact ? 80 : 200),
+      ...(compact ? {} : { actual: t.finding.actual.slice(0, 160) }),
+    };
+  };
   const observationsFor = (nodes: number, pages: number) =>
     context.observations.slice(0, pages).map((observation) => ({
       ...observation,
@@ -269,6 +434,9 @@ export function sessionModelContext(
     sessionState: {
       ...context.session,
       reviewedTaskIds: undefined,
+      // The exact wait ledger is scheduler-owned, not a model decision.
+      writeWait: undefined,
+      ...(currentRetests ? { retests: currentRetests } : {}),
       objective: brief.slice(0, 1800),
       plan: context.session.plan.slice(0, 500),
       history: context.session.history.slice(-12).map((round) => ({
@@ -279,7 +447,7 @@ export function sessionModelContext(
         .slice(-10)
         .map((gap) => gap.slice(0, 200)),
       plannerGaps: context.session.plannerGaps?.map((gap) => gap.slice(0, 200)),
-      summary: context.session.summary.slice(0, 1000),
+      summary: overview.slice(0, 1000),
     },
     actionPolicy: context.actionPolicy,
     taskIntent: context.taskIntent,
@@ -302,13 +470,24 @@ export function sessionModelContext(
       text: source.text.slice(0, source.kind === 'user_spec' ? 2400 : 1000),
     })),
     observations: observationsFor(40, 4),
-    cases: context.cases.map((c) => caseContext(c)),
+    cases: cases.map((c) => caseContext(c)),
     findings: findings.map((f) => findingContext(f)),
     ...(known.length
       ? { knownFindings: known.map((f) => knownFinding(f)) }
       : {}),
     ...(retest.length
       ? { retestFindings: retest.map((t) => retestFinding(t)) }
+      : {}),
+    ...(requestedRetestWriteHolds.length ? { requestedRetestWriteHolds } : {}),
+    ...(context.caseWriteHolds ||
+    context.caseDecisionWriteHolds ||
+    context.retestWriteHolds
+      ? {
+          writeReconciliationGuidance:
+            purpose === 'plan'
+              ? '仅对带 writeReconciliation、retryWriteReconciliation 或 retestSourceWriteReconciliation 的用例或缺陷：不要重跑、复现、去掉 retestOf 或换名重放原写流程；pending 等待结算，unknown 仅做只读检查或交由人工核对。其他用例不受影响。requestedRetestWriteHolds 是已点名复测缺陷的同类约束。historicalWriteEvidence 只供追溯，不是本次复现确认。'
+              : '仅对标记 unknown 的用例或点名复测缺陷保留写入覆盖缺口，不把对应业务变化当作已验证；pending 仍在结算，不写入长期覆盖缺口。historicalWriteEvidence 只供追溯，不是本次复现确认。',
+        }
       : {}),
     contextNote:
       '上下文包含全部用例/缺陷标识、最近执行结果、重跑次数及合并关系；长文本、部分验收描述、旧观察和旧规划轮次经过裁剪。cases[].report 仅是最近一次非复现的执行尝试；新尝试无有效报告时为 null，不得套用旧报告。activeTasks 是尚未完成的任务，不要把它们判为失败、重复派工或提前报告完成。duplicate 缺陷仅供追溯，不作为独立缺陷计数或 sameAs 目标。knownFindings 是本项目之前运行报告过的问题（只读），用于判断本运行的缺陷是不是老问题。retestFindings 是之前报告、现已标记修复（审核关闭或禅道已解决）且本运行还没复测的问题；sessionState.retests 是本运行已派出的复测及结果。',
@@ -326,14 +505,15 @@ export function sessionModelContext(
       .map((f) => knownFinding(f, true));
   if (size() > 24000 && retest.length)
     result['retestFindings'] = retest
-      .slice(0, 10)
+      .filter(
+        (t, index) => index < 10 || context.retestWriteHolds?.[t.finding.id],
+      )
       .map((t) => retestFinding(t, true));
   if (size() > 24000)
     result['sources'] = context.sources
       .slice(0, 4)
       .map((source) => ({ ...source, text: source.text.slice(0, 500) }));
-  if (size() > 24000)
-    result['cases'] = context.cases.map((c) => caseContext(c, 1));
+  if (size() > 24000) result['cases'] = cases.map((c) => caseContext(c, 1));
   if (size() > 24000)
     result['findings'] = findings.map((f) => findingContext(f, 1));
   if (size() > 24000) {
@@ -341,7 +521,7 @@ export function sessionModelContext(
       round: context.session.round,
       status: context.session.status,
       objective: brief.slice(0, 500),
-      summary: context.session.summary.slice(0, 500),
+      summary: overview.slice(0, 500),
       history: context.session.history.slice(-6).map((round) => ({
         round: round.round,
         reason: round.reason.slice(0, 80),
@@ -355,8 +535,7 @@ export function sessionModelContext(
       summary: task.summary.slice(0, 40),
     }));
   }
-  if (size() > 24000)
-    result['cases'] = context.cases.map((c) => caseContext(c, 2));
+  if (size() > 24000) result['cases'] = cases.map((c) => caseContext(c, 2));
   if (size() > 24000)
     result['findings'] = findings.map((f) => findingContext(f, 2));
   return result;

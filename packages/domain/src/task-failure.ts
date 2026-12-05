@@ -40,12 +40,18 @@ export function taskFailure(
     outcome && Object.hasOwn(outcomes, outcome) ? outcome : null;
   const detail = safeOutcome
     ? `${safeOutcome}: ${outcomes[safeOutcome]}`
-    : safeCode === 'LEASE_EXPIRED'
-      ? '租约丢失，任务未完成'
-      : safeCode === 'TASK_INTERRUPTED'
-        ? '任务执行中断，未得到复现结论'
-        : safeCode === 'WORKER_FAILURE'
-          ? '执行器偶发失败，任务未完成'
-          : `任务未完成（${safeCode}）`;
+    : safeCode === 'ACTION_OUTCOME_UNKNOWN'
+      ? '写操作结果未知，需人工核对。不要重放；先只读核对业务状态。'
+      : safeCode === 'ACTION_WRITE_PENDING'
+        ? '关联写操作尚未结算，在限定时间内未能确认，本次没有结论。不要重放。'
+        : safeCode === 'BUSINESS_WRITE_REQUIRES_CASE'
+          ? '探索任务没有关联具体用例，不能执行已分类的业务写操作。请先规划用例。'
+          : safeCode === 'LEASE_EXPIRED'
+            ? '租约丢失，任务未完成'
+            : safeCode === 'TASK_INTERRUPTED'
+              ? '任务执行中断，未得到复现结论'
+              : safeCode === 'WORKER_FAILURE'
+                ? '执行器偶发失败，任务未完成'
+                : `任务未完成（${safeCode}）`;
   return { code: safeCode, detail: detail.slice(0, 300) };
 }

@@ -763,6 +763,7 @@ export interface SnapshotNode {
   enabled: boolean;
   bounds: Bounds;
   inputType?: string;
+  isDangerousMutation?: boolean;
   sensitive?: boolean;
   value?: string;
   relatedNodeId?: string;
@@ -1801,6 +1802,29 @@ export interface SessionReport {
    * @maxItems 5000
    */
   reviewedTaskIds?: string[];
+  writeWait?: {
+    deadlineAt: string;
+    /**
+     * @minItems 0
+     * @maxItems 5000
+     */
+    findingIds: string[];
+    /**
+     * @minItems 0
+     * @maxItems 500
+     */
+    caseIds: string[];
+    /**
+     * @minItems 0
+     * @maxItems 500
+     */
+    reportCaseIds: string[];
+    /**
+     * @minItems 0
+     * @maxItems 5000
+     */
+    reproductionFindingIds: string[];
+  };
   /**
    * @minItems 0
    * @maxItems 30

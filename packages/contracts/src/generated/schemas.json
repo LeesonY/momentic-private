@@ -3556,6 +3556,59 @@
             "maxItems": 5000,
             "minItems": 0
           },
+          "writeWait": {
+            "type": "object",
+            "properties": {
+              "deadlineAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "findingIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "maxItems": 5000,
+                "minItems": 0
+              },
+              "caseIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "maxItems": 500,
+                "minItems": 0
+              },
+              "reportCaseIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "maxItems": 500,
+                "minItems": 0
+              },
+              "reproductionFindingIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "maxItems": 5000,
+                "minItems": 0
+              }
+            },
+            "required": [
+              "deadlineAt",
+              "findingIds",
+              "caseIds",
+              "reportCaseIds",
+              "reproductionFindingIds"
+            ],
+            "additionalProperties": false
+          },
           "plannerGaps": {
             "type": "array",
             "items": {
@@ -6464,6 +6517,9 @@
           "inputType": {
             "type": "string",
             "maxLength": 40
+          },
+          "isDangerousMutation": {
+            "type": "boolean"
           },
           "sensitive": {
             "type": "boolean"
@@ -10992,6 +11048,59 @@
             },
             "maxItems": 5000,
             "minItems": 0
+          },
+          "writeWait": {
+            "type": "object",
+            "properties": {
+              "deadlineAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "findingIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "maxItems": 5000,
+                "minItems": 0
+              },
+              "caseIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "maxItems": 500,
+                "minItems": 0
+              },
+              "reportCaseIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "maxItems": 500,
+                "minItems": 0
+              },
+              "reproductionFindingIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "maxItems": 5000,
+                "minItems": 0
+              }
+            },
+            "required": [
+              "deadlineAt",
+              "findingIds",
+              "caseIds",
+              "reportCaseIds",
+              "reproductionFindingIds"
+            ],
+            "additionalProperties": false
           },
           "plannerGaps": {
             "type": "array",
@@ -23303,6 +23412,59 @@
               "maxItems": 5000,
               "minItems": 0
             },
+            "writeWait": {
+              "type": "object",
+              "properties": {
+                "deadlineAt": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "findingIds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "maxItems": 5000,
+                  "minItems": 0
+                },
+                "caseIds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "maxItems": 500,
+                  "minItems": 0
+                },
+                "reportCaseIds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "maxItems": 500,
+                  "minItems": 0
+                },
+                "reproductionFindingIds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "maxItems": 5000,
+                  "minItems": 0
+                }
+              },
+              "required": [
+                "deadlineAt",
+                "findingIds",
+                "caseIds",
+                "reportCaseIds",
+                "reproductionFindingIds"
+              ],
+              "additionalProperties": false
+            },
             "plannerGaps": {
               "type": "array",
               "items": {
@@ -26211,6 +26373,9 @@
             "inputType": {
               "type": "string",
               "maxLength": 40
+            },
+            "isDangerousMutation": {
+              "type": "boolean"
             },
             "sensitive": {
               "type": "boolean"
@@ -32645,6 +32810,59 @@
             "maxItems": 5000,
             "minItems": 0
           },
+          "writeWait": {
+            "type": "object",
+            "properties": {
+              "deadlineAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "findingIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "maxItems": 5000,
+                "minItems": 0
+              },
+              "caseIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "maxItems": 500,
+                "minItems": 0
+              },
+              "reportCaseIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "maxItems": 500,
+                "minItems": 0
+              },
+              "reproductionFindingIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "maxItems": 5000,
+                "minItems": 0
+              }
+            },
+            "required": [
+              "deadlineAt",
+              "findingIds",
+              "caseIds",
+              "reportCaseIds",
+              "reproductionFindingIds"
+            ],
+            "additionalProperties": false
+          },
           "plannerGaps": {
             "type": "array",
             "items": {
@@ -33797,6 +34015,9 @@
           "inputType": {
             "type": "string",
             "maxLength": 40
+          },
+          "isDangerousMutation": {
+            "type": "boolean"
           },
           "sensitive": {
             "type": "boolean"

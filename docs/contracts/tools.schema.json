@@ -944,6 +944,9 @@
           "type": "string",
           "maxLength": 40
         },
+        "isDangerousMutation": {
+          "type": "boolean"
+        },
         "sensitive": {
           "type": "boolean"
         },

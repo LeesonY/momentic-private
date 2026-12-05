@@ -14,6 +14,7 @@ function fixture(session) {
     projectId: randomUUID(),
     phase: 'execute',
     terminationReason: null,
+    effectiveConfig: { actionPolicy: 'non_submitting', taskIntent: 'flow' },
   };
   const coordinator = {
     enqueueReproductions: async () => 0,
@@ -26,6 +27,7 @@ function fixture(session) {
       dispatched.push({ role, stage }),
   };
   const agent = new SessionAgent(coordinator);
+  session.caseIds ??= [];
   agent.read = async () => session;
   agent.write = async (_client, _run, next) => Object.assign(session, next);
   const client = { query: async () => ({ rows: [] }) };

@@ -33,6 +33,9 @@ const STATUS_MAP: Record<string, number> = {
   ARTIFACT_TOO_LARGE: 413,
   LEASE_EXPIRED: 409,
   ACTION_OUTCOME_UNKNOWN: 409,
+  ACTION_WRITE_PENDING: 409,
+  BUSINESS_WRITE_REQUIRES_CASE: 409,
+  BUSINESS_WRITE_REQUIRES_RETEST_LINK: 409,
   // Action-ledger refusals. They stay inside the Worker/internal boundary;
   // mapping them keeps a leaked one from surfacing as a 500.
   TARGET_NOT_FOUND: 422,

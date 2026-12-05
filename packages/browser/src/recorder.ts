@@ -37,6 +37,11 @@ interface DialogWindow {
   used: boolean;
 }
 
+interface WriteDialogReplies {
+  pending: number;
+  failed: boolean;
+}
+
 function canAcceptDialog(answer: DialogAnswer): boolean {
   try {
     return answer.kind === 'accept' && answer.canAccept();
@@ -68,6 +73,7 @@ const DOWNLOAD_SETTLE_WAIT_MS = 150;
 export class SessionRecorder {
   private readonly dialogAnswers = new WeakMap<Page, DialogWindow>();
   private readonly dialogRecords = new WeakMap<Page, DialogRecord[]>();
+  private readonly writeDialogReplies = new WeakMap<Page, WriteDialogReplies>();
   private readonly downloadQueues = new WeakMap<Page, TrackedDownload[]>();
   private readonly pendingDownloads = new WeakMap<Page, Set<Promise<void>>>();
   private readonly closedDialogs = new WeakSet<Dialog>();
@@ -281,6 +287,23 @@ export class SessionRecorder {
     return revoke;
   }
 
+  /** Observe native decision replies started on this page during the write.
+   * This neither grants an answer nor depends on the drained snapshot queue. */
+  public watchWriteDialogReplies(page: Page): {
+    isConfirmed(): boolean;
+    stop(): void;
+  } {
+    const replies: WriteDialogReplies = { pending: 0, failed: false };
+    this.writeDialogReplies.set(page, replies);
+    return {
+      isConfirmed: () => replies.pending === 0 && !replies.failed,
+      stop: () => {
+        if (this.writeDialogReplies.get(page) === replies)
+          this.writeDialogReplies.delete(page);
+      },
+    };
+  }
+
   /** Settled dialog reply attempts on this page since the last call. */
   public takeDialogs(page: Page): DialogRecord[] {
     const records = this.dialogRecords.get(page) ?? [];
@@ -307,6 +330,11 @@ export class SessionRecorder {
         if (timer) clearTimeout(timer);
       }
     }
+    return this.takeQueuedDownloads(page);
+  }
+
+  /** Drain only facts already queued, without starting any asynchronous wait. */
+  public takeQueuedDownloads(page: Page): DownloadNote[] {
     const queue = this.downloadQueues.get(page) ?? [];
     this.downloadQueues.delete(page);
     for (const record of queue) record.queued = false;
@@ -432,6 +460,14 @@ export class SessionRecorder {
     context: BrowserContext,
   ): Promise<void> {
     const type = dialog.type() as DialogRecord['type'];
+    // Attribute the RPC at start, not at settlement: it can outlive the
+    // action. Beforeunload can block its navigation; alerts aren't choices.
+    const writeReplies =
+      page &&
+      (type === 'confirm' || type === 'prompt' || type === 'beforeunload')
+        ? this.writeDialogReplies.get(page)
+        : undefined;
+    if (writeReplies) writeReplies.pending++;
     const scope = page ? this.dialogAnswers.get(page) : undefined;
     const answer = scope?.answer;
     let accept = false;
@@ -492,6 +528,10 @@ export class SessionRecorder {
         (accept || this.closedDialogs.has(dialog));
     } catch {
       // Leave the reply unconfirmed; do not record raw driver errors.
+    }
+    if (writeReplies) {
+      writeReplies.pending--;
+      if (!confirmed) writeReplies.failed = true;
     }
     // A dialog without a page has no safe snapshot to attribute it to.
     if (!page) return;

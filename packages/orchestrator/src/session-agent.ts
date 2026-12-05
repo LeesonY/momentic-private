@@ -13,6 +13,7 @@ import { DomainError, displayUrl, smokeCase } from '@localqa/domain';
 import { appendEvent, hashPayload, StorageError } from '@localqa/storage';
 import type { Coordinator, JobRow } from './core.js';
 import {
+  parseSessionDecision,
   reviewSessionProposal,
   sessionEntryUrl,
   type SessionSource,
@@ -22,6 +23,7 @@ import { planningNodes, sessionModelContext } from './session-schemas.js';
 import {
   RETEST_LIMIT,
   closeRetests,
+  maskHeldRetest,
   refreshRetests,
   type RetestTarget,
 } from './session-retests.js';
@@ -30,6 +32,15 @@ import {
   retrySessionCases,
   type CaseRetryState,
 } from './session-retries.js';
+import {
+  readCaseWriteHolds,
+  readFindingWriteHolds,
+  readFindingSourceWriteHolds,
+  resolveFindingGroups,
+  WRITE_HOLD_WAIT_MS,
+  writeReconciliationNote,
+  type CaseWriteHold,
+} from './write-safety.js';
 
 /** Each round adds at most 4 cases, so 100+ case sessions need many rounds;
  * budgets bound the cost. History keeps only the latest rounds. */
@@ -94,6 +105,270 @@ export function distinctGaps(gaps: readonly string[]): string[] {
   return [...seen.values()];
 }
 
+function sourceWriteNote(
+  action: NonNullable<CaseWriteHold['unknown']>,
+  caseId?: string,
+): string {
+  const source =
+    action.sourceCaseId && action.sourceCaseId !== caseId
+      ? `来源用例 ${action.sourceCaseId}：`
+      : '';
+  return `${source}${writeReconciliationNote(action)}`;
+}
+
+function unknownCaseWriteGaps(
+  holds: Iterable<[string, CaseWriteHold]>,
+): string[] {
+  return [...holds].flatMap(([caseId, { unknown }]) =>
+    unknown ? [`用例（${caseId}）：${sourceWriteNote(unknown, caseId)}`] : [],
+  );
+}
+
+function unknownRetestWriteGaps(
+  ids: readonly string[],
+  holds?: Readonly<Record<string, CaseWriteHold>>,
+): string[] {
+  return ids.flatMap((findingId) => {
+    const unknown = holds?.[findingId]?.unknown;
+    return unknown
+      ? [`复测缺陷（${findingId}）：${sourceWriteNote(unknown)}`]
+      : [];
+  });
+}
+
+// A model overview is unstructured and can claim a held check was verified.
+// This stable replacement stays true even after a pending-only hold clears.
+export const WRITE_HELD_SESSION_SUMMARY =
+  '请以各用例与复测的当前结论为准，历史执行记录仅供追溯。';
+
+export function writeUncertainVerdict(record: CaseRecord): boolean {
+  return ['ACTION_WRITE_PENDING', 'ACTION_OUTCOME_UNKNOWN'].includes(
+    record.verdict?.reasonCode ?? '',
+  );
+}
+
+type WriteWait = NonNullable<SessionReport['writeWait']>;
+
+function extendWriteWait(
+  previous: WriteWait | undefined,
+  findingIds: readonly string[],
+  caseIds: readonly string[] = [],
+): WriteWait {
+  return {
+    deadlineAt:
+      previous?.deadlineAt ??
+      new Date(Date.now() + WRITE_HOLD_WAIT_MS).toISOString(),
+    findingIds: [...new Set([...(previous?.findingIds ?? []), ...findingIds])],
+    caseIds: [...new Set([...(previous?.caseIds ?? []), ...caseIds])],
+    reportCaseIds: previous?.reportCaseIds ?? [],
+    reproductionFindingIds: previous?.reproductionFindingIds ?? [],
+  };
+}
+
+function waitingForWrites(wait: WriteWait | undefined): boolean {
+  return Boolean(
+    wait &&
+    (wait.findingIds.length ||
+      wait.caseIds.length ||
+      wait.reportCaseIds.length ||
+      wait.reproductionFindingIds.length),
+  );
+}
+
+function canonicalFindingId(
+  id: string,
+  aliases: Readonly<Record<string, string>>,
+): string {
+  return aliases[id.toLowerCase()] ?? id.toLowerCase();
+}
+
+async function findingAliases(
+  client: PoolClient,
+  run: Run,
+  ids: readonly string[],
+): Promise<Record<string, string>> {
+  const groups = await resolveFindingGroups(client, run.projectId, ids);
+  return Object.fromEntries(
+    [...groups.values()].flatMap(({ findingId, memberIds }) =>
+      memberIds.map((id) => [id, findingId] as const),
+    ),
+  );
+}
+
+function retestClaims(
+  session: SessionReport,
+  aliases: Readonly<Record<string, string>>,
+): Set<string> {
+  return new Set(
+    (session.retests ?? []).map(({ findingId }) =>
+      canonicalFindingId(findingId, aliases),
+    ),
+  );
+}
+
+function retestTarget(
+  run: Run,
+  row: { document: unknown; first_case: unknown },
+  requested: boolean,
+): RetestTarget {
+  const finding = parseContract('Finding', row.document);
+  const first = row.first_case
+    ? parseContract('CaseDefinition', row.first_case)
+    : null;
+  return {
+    finding,
+    entryUrl: first ? sessionEntryUrl(first, run.targetUrl) : null,
+    requiresLogin: first ? first.requiresLogin !== false : true,
+    ...(requested ? { requested: true } : {}),
+  };
+}
+
+/** Look up only earlier, named subjects; never turn a same-run reproduction
+ * into a retest row. */
+async function readRetestTargets(
+  client: PoolClient,
+  run: Run,
+  ids: readonly string[],
+): Promise<RetestTarget[]> {
+  if (!ids.length) return [];
+  return (
+    await client.query<{ document: unknown; first_case: unknown }>(
+      `SELECT f.document, c.document AS first_case FROM findings f
+       LEFT JOIN run_cases c ON c.project_id=f.project_id
+         AND c.id::text=f.document->'caseIds'->>0
+       WHERE f.project_id=$1 AND f.run_id<>$2 AND f.id = ANY($3::uuid[])
+       ORDER BY f.id`,
+      [run.projectId, run.id, ids],
+    )
+  ).rows.map((row) => retestTarget(run, row, true));
+}
+
+type DeferredWriteScope = Pick<WriteWait, 'findingIds' | 'caseIds'>;
+
+/** These are the exact executable decisions deferred by a planner round or
+ * by finalization of an unattempted named retest. Positions in the marker
+ * are consumed when settled, so only one review is owed for that transition. */
+async function checkDeferredWrites(
+  client: PoolClient,
+  run: Run,
+  session: SessionReport,
+  wait: WriteWait,
+): Promise<{ session: SessionReport; cleared: boolean }> {
+  const findingHolds = await readFindingWriteHolds(
+    client,
+    run,
+    wait.findingIds,
+    'decision',
+  );
+  const caseHolds = await readCaseWriteHolds(
+    client,
+    run,
+    wait.caseIds,
+    'decision',
+  );
+  const expired = Date.now() >= Date.parse(wait.deadlineAt);
+  const blocked: DeferredWriteScope = { findingIds: [], caseIds: [] };
+  const gaps: string[] = [];
+  const inconclusive: string[] = [];
+  let cleared = false;
+  const check = (
+    id: string,
+    hold: CaseWriteHold | undefined,
+    kind: keyof DeferredWriteScope,
+  ) => {
+    if (!hold) {
+      cleared = true;
+      return;
+    }
+    if (!hold.unknown && !expired) {
+      blocked[kind].push(id);
+      return;
+    }
+    const label = kind === 'findingIds' ? '复测缺陷' : '用例重跑';
+    gaps.push(
+      hold.unknown
+        ? `${label}（${id}）未执行：${writeReconciliationNote(hold.unknown)}`
+        : `${label}（${id}）未执行：在等待时限内未取得关联写入结果，没有结论。`,
+    );
+    if (kind === 'findingIds') inconclusive.push(id);
+  };
+  for (const id of wait.findingIds)
+    check(id, findingHolds.get(id), 'findingIds');
+  for (const id of wait.caseIds) check(id, caseHolds.get(id), 'caseIds');
+  if (!cleared && !gaps.length) return { session, cleared };
+
+  const retests = [...(session.retests ?? [])];
+  if (inconclusive.length && retests.length < 50) {
+    // Do not replace an actual attempt just because its source or a peer
+    // later acquired a hold. Only create lines for unattempted retests.
+    const aliases = await findingAliases(client, run, [
+      ...inconclusive,
+      ...retests.map(({ findingId }) => findingId),
+    ]);
+    const claimed = retestClaims(session, aliases);
+    const unclaimed = [
+      ...new Set(inconclusive.map((id) => canonicalFindingId(id, aliases))),
+    ].filter((id) => !claimed.has(id));
+    for (const { finding } of await readRetestTargets(client, run, unclaimed)) {
+      if (retests.length >= 50) break;
+      retests.push({
+        findingId: finding.id,
+        title: finding.title.slice(0, 200),
+        caseId: null,
+        outcome: 'inconclusive',
+        recurrenceFindingId: null,
+      });
+    }
+  }
+  return {
+    cleared,
+    session: {
+      ...session,
+      writeWait: { ...wait, ...blocked },
+      coverageGaps: distinctGaps([...session.coverageGaps, ...gaps]).slice(
+        -100,
+      ),
+      ...(retests.length ? { retests } : {}),
+    },
+  };
+}
+
+async function readSessionCases(
+  client: PoolClient,
+  run: Run,
+  ids?: readonly string[],
+): Promise<CaseRecord[]> {
+  if (ids?.length === 0) return [];
+  const rows = (
+    await client.query<{
+      definition: unknown;
+      verdict: unknown;
+      outcome: string;
+    }>(
+      `SELECT c.document AS definition,v.document AS verdict,COALESCE(v.document->>'status',
+         CASE WHEN EXISTS(SELECT 1 FROM case_attempts a WHERE a.project_id=c.project_id AND a.case_id=c.id AND a.status IN ('running','completed','interrupted','cancelled')) THEN 'inconclusive' ELSE 'not_run' END) AS outcome
+       FROM run_cases c LEFT JOIN final_valid_verdicts v ON v.project_id=c.project_id AND v.case_id=c.id
+       WHERE c.project_id=$1 AND c.run_id=$2${ids ? ' AND c.id=ANY($3::uuid[])' : ''} ORDER BY c.id`,
+      [run.projectId, run.id, ...(ids ? [ids] : [])],
+    )
+  ).rows;
+  return rows.map((row) =>
+    parseContract('CaseRecord', { ...row, verdict: row.verdict ?? null }),
+  );
+}
+
+async function readSessionFindings(
+  client: PoolClient,
+  run: Run,
+): Promise<Finding[]> {
+  return (
+    await client.query<{ document: unknown }>(
+      'SELECT document FROM findings WHERE project_id=$1 AND run_id=$2 ORDER BY id',
+      [run.projectId, run.id],
+    )
+  ).rows.map((row) => parseContract('Finding', row.document));
+}
+
 interface ObservedExplorations {
   exploredUrls: string[];
   signedOutExploredUrls: string[];
@@ -139,7 +414,12 @@ async function observedExplorationUrls(
   const signedOut = new Set<string>();
   const seen = new Map<string, Set<string>>();
   const pastSignIn = new Set<string>();
-  for (const { task_id: taskId, display_url: shown, redacted, sign_in } of rows) {
+  for (const {
+    task_id: taskId,
+    display_url: shown,
+    redacted,
+    sign_in,
+  } of rows) {
     if (!byId.has(taskId) || redacted !== true || typeof shown !== 'string')
       continue;
     try {
@@ -295,6 +575,14 @@ export interface SessionContext {
   >;
   cases: CaseRecord[];
   caseRetries?: CaseRetryState;
+  /** Report holds follow own/actual source only. Decision and admission holds
+   * may also include exact retest peers, but cannot invalidate old evidence. */
+  caseWriteHolds?: Readonly<Record<string, CaseWriteHold>>;
+  caseDecisionWriteHolds?: Readonly<Record<string, CaseWriteHold>>;
+  retestWriteHolds?: Readonly<Record<string, CaseWriteHold>>;
+  retestSourceWriteHolds?: Readonly<Record<string, CaseWriteHold>>;
+  retestFindingAliases?: Readonly<Record<string, string>>;
+  requestedRetestFindingIds?: readonly string[];
   findings: Finding[];
   /** Unique problems reported by earlier runs of this project, newest first.
    * Loaded only while this run has a finding not yet merged or linked. */
@@ -404,12 +692,39 @@ export class SessionAgent {
       'UPDATE run_sessions SET document=$3 WHERE project_id=$1 AND run_id=$2',
       [run.projectId, run.id, checked],
     );
+    // The persisted history can keep a valid earlier decision under a
+    // transient hold. Notify live consumers with its current projection,
+    // not the raw conclusive history while the write remains unresolved.
+    const decidedRetests = (checked.retests ?? []).flatMap((retest) =>
+      retest.caseId && ['fixed', 'recurred'].includes(retest.outcome)
+        ? [retest.caseId]
+        : [],
+    );
+    const holds = await readCaseWriteHolds(
+      client,
+      run,
+      decidedRetests,
+      'report',
+    );
+    const current = holds.size
+      ? {
+          ...checked,
+          retests: checked.retests!.map((retest) =>
+            maskHeldRetest(
+              retest,
+              retest.caseId
+                ? holds.get(retest.caseId.toLowerCase())
+                : undefined,
+            ),
+          ),
+        }
+      : checked;
     await appendEvent(
       client,
       run.projectId,
       run.id,
       'session.updated',
-      checked,
+      current,
     );
   }
   async context(client: PoolClient, run: Run): Promise<SessionContext | null> {
@@ -505,28 +820,8 @@ export class SessionAgent {
         text: JSON.stringify(observed),
       });
     }
-    const rows = (
-      await client.query<{
-        definition: unknown;
-        verdict: unknown;
-        outcome: string;
-      }>(
-        `SELECT c.document AS definition,v.document AS verdict,COALESCE(v.document->>'status',
-         CASE WHEN EXISTS(SELECT 1 FROM case_attempts a WHERE a.project_id=c.project_id AND a.case_id=c.id AND a.status IN ('running','completed','interrupted','cancelled')) THEN 'inconclusive' ELSE 'not_run' END) AS outcome
-       FROM run_cases c LEFT JOIN final_valid_verdicts v ON v.project_id=c.project_id AND v.case_id=c.id
-       WHERE c.project_id=$1 AND c.run_id=$2 ORDER BY c.id`,
-        [run.projectId, run.id],
-      )
-    ).rows;
-    const cases = rows.map((row) =>
-      parseContract('CaseRecord', { ...row, verdict: row.verdict ?? null }),
-    );
-    const findings = (
-      await client.query<{ document: unknown }>(
-        'SELECT document FROM findings WHERE project_id=$1 AND run_id=$2 ORDER BY id',
-        [run.projectId, run.id],
-      )
-    ).rows.map((row) => parseContract('Finding', row.document));
+    const cases = await readSessionCases(client, run);
+    const findings = await readSessionFindings(client, run);
     // Earlier runs' unique problems, so a finding seen again is linked instead
     // of being reviewed again every release. Nothing to compare while every
     // finding of this run is already merged or linked.
@@ -551,43 +846,36 @@ export class SessionAgent {
           )
         ).rows.map((row) => parseContract('Finding', row.document))
       : [];
+    // Resolve old same-run aliases to the kept Finding both for frozen
+    // requested IDs and for cases already claimed by this session. Historical
+    // links (knownFindingId/recurrenceOf) are not treated as aliases.
+    const requested = run.effectiveConfig.retestFindingIds ?? [];
+    const linkedFindingIds = cases.flatMap(({ definition: { retestOf } }) =>
+      retestOf ? [retestOf.toLowerCase()] : [],
+    );
+    const aliases = await findingAliases(client, run, [
+      ...requested,
+      ...(session.retests ?? []).map(({ findingId }) => findingId),
+      ...linkedFindingIds,
+      ...(session.writeWait?.findingIds ?? []),
+    ]);
+    const canonical = (id: string) => canonicalFindingId(id, aliases);
     // Earlier problems marked fixed since, not yet re-checked by this session,
     // not verified (or seen back) by another one, and not already recurred.
-    const claimed = new Set((session.retests ?? []).map((r) => r.findingId));
-    const toTarget = (
-      row: { document: unknown; first_case: unknown },
-      requested: boolean,
-    ): RetestTarget => {
-      const finding = parseContract('Finding', row.document);
-      const first = row.first_case
-        ? parseContract('CaseDefinition', row.first_case)
-        : null;
-      return {
-        finding,
-        entryUrl: first ? sessionEntryUrl(first, run.targetUrl) : null,
-        requiresLogin: first ? first.requiresLogin !== false : true,
-        ...(requested ? { requested: true } : {}),
-      };
-    };
+    // Existing raw cross-run facts still exclude recommendations; we do not
+    // rescan/project historical reports here. Admission rechecks actual holds.
+    const claimed = retestClaims(session, aliases);
     // A retest session re-checks only the problems it was started for, in
     // whatever state they are.
-    const requestedIds = run.effectiveConfig.retestFindingIds ?? [];
+    const requestedIds = [...new Set(requested.map(canonical))];
     // The report keeps 50 retests; past that, claims would be forgotten and
     // problems re-checked again, so stop offering new ones.
-    const retestRoom = claimed.size < 50;
+    const retestCount = session.retests?.length ?? 0;
+    const retestRoom = retestCount < 50;
     const retestFindings: RetestTarget[] = !retestRoom
       ? []
       : (requestedIds.length
-          ? (
-              await client.query<{ document: unknown; first_case: unknown }>(
-                `SELECT f.document, c.document AS first_case FROM findings f
-               LEFT JOIN run_cases c ON c.project_id=f.project_id
-                 AND c.id::text=f.document->'caseIds'->>0
-               WHERE f.project_id=$1 AND f.run_id<>$2 AND f.id = ANY($3::uuid[])
-               ORDER BY f.id`,
-                [run.projectId, run.id, requestedIds],
-              )
-            ).rows.map((row) => toTarget(row, true))
+          ? await readRetestTargets(client, run, requestedIds)
           : (
               await client.query<{
                 document: unknown;
@@ -612,10 +900,44 @@ export class SessionAgent {
              ORDER BY r.created_at DESC,f.id LIMIT $3`,
                 [run.projectId, run.id, RETEST_LIMIT + claimed.size],
               )
-            ).rows.map((row) => toTarget(row, false))
+            ).rows.map((row) => retestTarget(run, row, false))
         )
           .filter((target) => !claimed.has(target.finding.id))
-          .slice(0, Math.max(0, Math.min(RETEST_LIMIT, 50 - claimed.size)));
+          .slice(0, Math.max(0, Math.min(RETEST_LIMIT, 50 - retestCount)));
+    const mayWrite = run.effectiveConfig.actionPolicy === 'approved_workflows';
+    const linkedCases = cases.filter((c) => c.definition.retestOf);
+    const caseWriteHolds = await readCaseWriteHolds(
+      client,
+      run,
+      (mayWrite ? cases : linkedCases).map(({ definition }) => definition.id),
+      'report',
+    );
+    const caseDecisionWriteHolds = await readCaseWriteHolds(
+      client,
+      run,
+      linkedCases.map(({ definition }) => definition.id),
+      'decision',
+    );
+    const retestIds = [
+      ...new Set([
+        ...requestedIds,
+        ...(mayWrite ? retestFindings.map((target) => target.finding.id) : []),
+        ...linkedFindingIds,
+        ...linkedFindingIds.map(canonical),
+        ...(session.writeWait?.findingIds ?? []),
+      ]),
+    ];
+    const retestWriteHolds = await readFindingWriteHolds(
+      client,
+      run,
+      retestIds,
+      'decision',
+    );
+    const retestSourceWriteHolds = await readFindingSourceWriteHolds(
+      client,
+      run,
+      linkedFindingIds,
+    );
     const activeJobRows = (
       await client.query<JobRow>(
         "SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2 AND role IN ('explorer','executor','reproducer') AND status IN ('queued','running','waiting') ORDER BY available_at,id",
@@ -716,6 +1038,22 @@ export class SessionAgent {
       observations,
       cases,
       caseRetries: await readCaseRetries(client, run),
+      ...(caseWriteHolds.size
+        ? { caseWriteHolds: Object.fromEntries(caseWriteHolds) }
+        : {}),
+      ...(caseDecisionWriteHolds.size
+        ? { caseDecisionWriteHolds: Object.fromEntries(caseDecisionWriteHolds) }
+        : {}),
+      ...(retestWriteHolds.size
+        ? { retestWriteHolds: Object.fromEntries(retestWriteHolds) }
+        : {}),
+      ...(retestSourceWriteHolds.size
+        ? { retestSourceWriteHolds: Object.fromEntries(retestSourceWriteHolds) }
+        : {}),
+      ...(Object.keys(aliases).length ? { retestFindingAliases: aliases } : {}),
+      ...(requestedIds.length
+        ? { requestedRetestFindingIds: requestedIds }
+        : {}),
       findings,
       ...(knownFindings.length ? { knownFindings } : {}),
       ...(retestFindings.length ? { retestFindings } : {}),
@@ -767,10 +1105,15 @@ export class SessionAgent {
       'SELECT run_id FROM run_sessions WHERE project_id=$1 AND run_id=$2 FOR UPDATE',
       [run.projectId, run.id],
     );
+    // Coordinator calls applyPlan under the run lock taken by validateLease.
+    // Re-read the ledger here; the planner's earlier Work view may be stale.
     const context = await this.context(client, run);
     if (!context || context.session.round !== job.result['sessionRound'])
       throw new StorageError('VERSION_CONFLICT');
+    const planningOnly = run.effectiveConfig.taskIntent === 'plan';
+    const mayWrite = context.actionPolicy === 'approved_workflows';
     let accepted: ReturnType<typeof reviewSessionProposal>;
+    let aliases = context.retestFindingAliases ?? {};
     let fallbackToTechnicalSmoke = false;
     /** Set when this round's planner output was not acceptable as a plan. */
     let invalidPlan: PlanFailure | null = null;
@@ -818,12 +1161,12 @@ export class SessionAgent {
         context.session.round === 1 &&
         context.session.exploredUrls.length === 0 &&
         context.remainingPages > 0 &&
-        run.effectiveConfig.taskIntent !== 'plan';
+        !planningOnly;
       fallbackToTechnicalSmoke =
         !exploreBeforeFallback &&
         context.cases.length === 0 &&
         context.remainingCases > 0 &&
-        run.effectiveConfig.taskIntent !== 'plan';
+        !planningOnly;
       accepted = {
         action: 'dispatch',
         rationale: exploreBeforeFallback
@@ -851,8 +1194,49 @@ export class SessionAgent {
       };
     } else {
       try {
+        // Inspect every explicit ID, including unoffered or claimed ones.
+        // An invalid link must not erase a currently known safety relation.
+        const { decision } = parseSessionDecision(input);
+        const explicitIds = decision.cases.flatMap(({ retestOf }) =>
+          retestOf ? [retestOf.toLowerCase()] : [],
+        );
+        aliases = {
+          ...aliases,
+          ...(await findingAliases(client, run, explicitIds)),
+        };
+        const canonical = (id: string) => canonicalFindingId(id, aliases);
+        const claimed = retestClaims(context.session, aliases);
+        const offered = new Set(
+          context.retestFindings?.map((t) => canonical(t.finding.id)),
+        );
+        const dedicatedRetestFindingIds =
+          mayWrite && run.effectiveConfig.taskIntent === 'reproduce'
+            ? (context.requestedRetestFindingIds ?? []).map(canonical)
+            : [];
+        const needsFallback = decision.cases.some(({ retestOf }) => {
+          const id = retestOf ? canonical(retestOf) : undefined;
+          return !id || (!offered.has(id) && !claimed.has(id));
+        });
+        // Exact explicit relationships can suppress a read-only verdict too;
+        // absence of a link only falls back to named sources for write admission.
+        const holds = !planningOnly
+          ? await readFindingWriteHolds(
+              client,
+              run,
+              [
+                ...new Set([
+                  ...explicitIds.map(canonical),
+                  ...(needsFallback ? dedicatedRetestFindingIds : []),
+                ]),
+              ],
+              mayWrite ? 'admission' : 'decision',
+            )
+          : new Map<string, CaseWriteHold>();
         accepted = reviewSessionProposal(input, {
           ...context,
+          retestFindingAliases: aliases,
+          retestWriteHolds: Object.fromEntries(holds),
+          dedicatedRetestFindingIds,
           targetUrl: run.targetUrl,
           allowedOrigins: run.effectiveConfig.allowedOrigins,
           protectedOrigins: this.coordinator.protectedOrigins,
@@ -861,9 +1245,7 @@ export class SessionAgent {
           signedOutExploredUrls: context.session.signedOutExploredUrls ?? [],
           attachedObservationUrls: observationUrlsInPlanContext(context),
           imageInput: context.assertionCapabilities.imageInput,
-          claimedRetests: (context.session.retests ?? []).map(
-            (r) => r.findingId,
-          ),
+          claimedRetests: [...claimed],
         });
       } catch (error) {
         // A model's invalid source attribution or unauthorized proposed case
@@ -881,7 +1263,7 @@ export class SessionAgent {
         fallbackToTechnicalSmoke =
           context.cases.length === 0 &&
           context.remainingCases > 0 &&
-          run.effectiveConfig.taskIntent !== 'plan';
+          !planningOnly;
         accepted = {
           action: 'dispatch',
           rationale: 'AI 规划不符合源引用或授权约束，已拒绝原方案。',
@@ -897,16 +1279,38 @@ export class SessionAgent {
         };
       }
     }
-    // A problem reported by a retest case is the earlier one coming back:
-    // link it even when the planner did not say so.
+    // Only a current, actual issue verdict can establish a recurrence.
+    // Earlier findings/attempts stay stored, but a held or timed-out attempt
+    // cannot use them to link a new recurrence (even via a model suggestion).
     const retestOfCase = new Map(
-      (context.session.retests ?? [])
-        .filter((r) => r.caseId)
-        .map((r) => [r.caseId!, r.findingId]),
+      context.cases.flatMap((c) => {
+        const { id, retestOf } = c.definition;
+        return retestOf &&
+          c.outcome === 'issue_found' &&
+          !context.caseWriteHolds?.[id]
+          ? [[id, canonicalFindingId(retestOf, aliases)] as const]
+          : [];
+      }),
     );
-    const named = new Set(
-      (accepted.duplicateFindings ?? []).map((d) => d.findingId),
+    const heldCaseIds = new Set(
+      context.cases
+        .filter(
+          (c) =>
+            context.caseWriteHolds?.[c.definition.id] ||
+            writeUncertainVerdict(c),
+        )
+        .map((c) => c.definition.id),
     );
+    const localFindings = new Set(context.findings.map((f) => f.id));
+    const heldFindings = new Set(
+      context.findings
+        .filter((f) => f.caseIds.some((id) => heldCaseIds.has(id)))
+        .map((f) => f.id),
+    );
+    const proposedLinks = (accepted.duplicateFindings ?? []).filter(
+      (d) => localFindings.has(d.sameAs) || !heldFindings.has(d.findingId),
+    );
+    const named = new Set(proposedLinks.map((d) => d.findingId));
     const recurrences = context.findings.flatMap((finding) => {
       const earlier = finding.caseIds
         .map((id) => retestOfCase.get(id))
@@ -927,7 +1331,7 @@ export class SessionAgent {
         : [];
     });
     const reviewNotes = await mergeSessionFindings(client, run, [
-      ...(accepted.duplicateFindings ?? []),
+      ...proposedLinks,
       ...recurrences,
     ]);
     const retries = await retrySessionCases(
@@ -938,8 +1342,7 @@ export class SessionAgent {
       accepted.retryCaseIds ?? [],
     );
     const caseIds: string[] = [...retries.caseIds];
-    const planningOnly = run.effectiveConfig.taskIntent === 'plan';
-    if (fallbackToTechnicalSmoke && !planningOnly) {
+    if (fallbackToTechnicalSmoke) {
       const c = smokeCase(run, run.targetUrl);
       await this.coordinator.insertCase(client, c);
       await this.coordinator.enqueue(
@@ -980,13 +1383,14 @@ export class SessionAgent {
       caseIds.push(definition.id);
       const target = candidate.retestOf
         ? context.retestFindings?.find(
-            (t) => t.finding.id === candidate.retestOf,
+            (t) =>
+              canonicalFindingId(t.finding.id, aliases) === candidate.retestOf,
           )
         : undefined;
       // A plan-only run dispatches nothing, so it re-checks nothing either.
-      if (target && !planningOnly)
+      if (target && definition.retestOf && !planningOnly)
         retestsAdded.push({
-          findingId: target.finding.id,
+          findingId: definition.retestOf,
           title: target.finding.title.slice(0, 200),
           caseId: definition.id,
           outcome: 'pending',
@@ -1022,10 +1426,29 @@ export class SessionAgent {
       ['explore', 'plan'].includes(run.phase)
     )
       await this.coordinator.change(client, run, 'running', 'execute');
+    let wait = context.session.writeWait;
+    if (accepted.pendingRetestIds?.length || retries.pendingCaseIds?.length)
+      wait = extendWriteWait(
+        wait,
+        accepted.pendingRetestIds ?? [],
+        retries.pendingCaseIds ?? [],
+      );
+    if (wait) {
+      const admitted = new Set(retestsAdded.map((r) => r.findingId));
+      wait = {
+        ...wait,
+        findingIds: wait.findingIds.filter(
+          (id) => !admitted.has(canonicalFindingId(id, aliases)),
+        ),
+        caseIds: wait.caseIds.filter((id) => !retries.caseIds.includes(id)),
+      };
+    }
+    const waiting = waitingForWrites(wait);
     const hasWork =
       caseIds.length > 0 ||
-      accepted.exploreTargets.length > 0 ||
-      accepted.signedOutExploreTargets.length > 0;
+      (!planningOnly &&
+        (accepted.exploreTargets.length > 0 ||
+          accepted.signedOutExploreTargets.length > 0));
     // A dispatch that sends nothing contradicts itself: the prompt says to
     // finish when there is no new work. A rationale promising wrong-password
     // cases next to an empty cases list ended a session without testing them.
@@ -1033,6 +1456,7 @@ export class SessionAgent {
     // before. With tasks still running, their results bring a review anyway.
     if (
       !hasWork &&
+      !waiting &&
       !invalidPlan &&
       accepted.action === 'dispatch' &&
       !planningOnly &&
@@ -1063,9 +1487,15 @@ export class SessionAgent {
             : `主 AI 本轮规划输出不合格（${invalidPlan.reasonCode}），未采用其业务用例，稍后重试规划。`,
       );
     }
-    if (!hasWork && accepted.action === 'dispatch' && !invalidPlan)
+    if (
+      !hasWork &&
+      !waiting &&
+      !planningOnly &&
+      accepted.action === 'dispatch' &&
+      !invalidPlan
+    )
       gaps.push('主 AI 未提出可执行的新任务，已停止重复派工。');
-    if (!hasWork && !context.cases.length)
+    if (!hasWork && !waiting && !context.cases.length)
       gaps.push('本次没有可执行用例，不能据此认为目标系统通过测试。');
     const document: SessionReport = {
       ...context.session,
@@ -1078,12 +1508,13 @@ export class SessionAgent {
           ? 'reviewing'
           : planningOnly || planExhausted
             ? 'finalizing'
-            : hasWork
+            : hasWork || waiting
               ? 'working'
               : invalidPlan
                 ? 'reviewing'
                 : 'finalizing',
       planningStopped: planningOnly || planExhausted,
+      ...(wait ? { writeWait: wait } : {}),
       invalidPlanStreak,
       lastPlanFailure: invalidPlan,
       plan: clean(accepted.rationale),
@@ -1135,7 +1566,7 @@ export class SessionAgent {
           round: context.session.round,
           reason: clean(accepted.rationale),
           caseIds,
-          exploreTargets: accepted.exploreTargets,
+          exploreTargets: planningOnly ? [] : accepted.exploreTargets,
         },
       ].slice(-SESSION_HISTORY_LIMIT),
       ...(context.session.retests?.length || retestsAdded.length
@@ -1144,34 +1575,101 @@ export class SessionAgent {
               [...(context.session.retests ?? []), ...retestsAdded],
               context.cases,
               context.findings,
+              context.caseWriteHolds,
             ).slice(-50),
           }
         : {}),
     };
     await this.write(client, run, document);
   }
-  async conclude(client: PoolClient, run: Run, input: unknown): Promise<void> {
+  async conclude(
+    client: PoolClient,
+    run: Run,
+    input: unknown,
+    writeWaitDeadline?: number,
+  ): Promise<'write_pending' | void> {
     const conclusion = parseContract('SessionConclusion', input);
     const context = await this.context(client, run);
     if (!context) throw new StorageError('NOT_FOUND');
     const ids = new Set(context.cases.map((c) => c.definition.id));
     if (conclusion.caseComments.some((comment) => !ids.has(comment.caseId)))
       throw new StorageError('VALIDATION_ERROR');
+    const { writeWait, ...session } = context.session;
+    const aliases = context.retestFindingAliases ?? {};
+    const canonical = (id: string) => canonicalFindingId(id, aliases);
+    const linked = new Set(
+      context.cases.flatMap(({ definition }) =>
+        definition.retestOf ? [canonical(definition.retestOf)] : [],
+      ),
+    );
+    const relevant = [
+      ...new Set([
+        ...(context.requestedRetestFindingIds ?? []),
+        ...(writeWait?.findingIds ?? []),
+      ]),
+    ].filter((id) => !linked.has(canonical(id)));
+    const pendingOnly = (hold: CaseWriteHold | undefined) =>
+      Boolean(hold?.pending && !hold?.unknown);
+    if (
+      writeWaitDeadline !== undefined &&
+      performance.now() < writeWaitDeadline &&
+      (!writeWait || Date.now() < Date.parse(writeWait.deadlineAt)) &&
+      (relevant.some((id) => pendingOnly(context.retestWriteHolds?.[id])) ||
+        context.cases.some(
+          (record) =>
+            record.definition.retestOf &&
+            !writeUncertainVerdict(record) &&
+            pendingOnly(context.caseWriteHolds?.[record.definition.id]),
+        ))
+    )
+      // A source may start a write after the scheduling tick queued this
+      // finalizer. Reuse the fenced finish wait without holding the run lock.
+      return 'write_pending';
+    const blocked = new Set(
+      relevant
+        .filter(
+          (id) =>
+            context.retestWriteHolds?.[id] ||
+            writeWait?.findingIds.includes(id),
+        )
+        .map(canonical),
+    );
+    const offered = context.retestFindings ?? [];
+    const known = new Set([
+      ...offered.map(({ finding }) => finding.id),
+      ...retestClaims(session, aliases),
+    ]);
+    const unlisted = await readRetestTargets(
+      client,
+      run,
+      [...blocked].filter((id) => !known.has(id)),
+    );
     const retests = closeRetests(
-      context.session,
-      context.retestFindings ?? [],
+      session,
+      [...unlisted, ...offered],
       context.cases,
       context.findings,
+      context.caseWriteHolds,
+      blocked,
+      aliases,
     );
     await this.write(client, run, {
-      ...context.session,
+      ...session,
       status: 'complete',
-      summary: clean(conclusion.overview),
+      summary:
+        context.caseWriteHolds ||
+        blocked.size ||
+        context.cases.some(writeUncertainVerdict) ||
+        retests.retests.some((r) => !r.caseId && r.outcome === 'inconclusive')
+          ? WRITE_HELD_SESSION_SUMMARY
+          : clean(conclusion.overview),
       ...(retests.retests.length ? { retests: retests.retests } : {}),
       // The conclusion is the planner's final view; without one, its last
       // round's gaps stand.
       plannerGaps: [],
       coverageGaps: distinctGaps([
+        ...unknownCaseWriteGaps(Object.entries(context.caseWriteHolds ?? {})),
+        ...unknownRetestWriteGaps(relevant, context.retestWriteHolds),
         ...context.session.coverageGaps,
         ...(conclusion.coverageGaps.length
           ? conclusion.coverageGaps
@@ -1287,6 +1785,27 @@ export class SessionAgent {
       };
     const hasNewResult = completed.some((id) => !reviewed.has(id));
     const hasNewMessage = latestMessage !== (session.messageCursor ?? null);
+    const mayWait =
+      run.phase !== 'finalize' &&
+      session.status !== 'complete' &&
+      run.effectiveConfig.taskIntent !== 'plan';
+    let settledDecision = false;
+    if (
+      mayWait &&
+      session.writeWait &&
+      (session.writeWait.findingIds.length || session.writeWait.caseIds.length)
+    ) {
+      const checked = await checkDeferredWrites(
+        client,
+        run,
+        session,
+        session.writeWait,
+      );
+      if (checked.session !== session)
+        await this.write(client, run, checked.session);
+      session = checked.session;
+      settledDecision = checked.cleared;
+    }
     const invalidPlanStreak = session.invalidPlanStreak ?? 0;
     // An invalid round is immediately re-planned while nothing is in flight:
     // there is no new result to wait for, and the streak limit plus the round
@@ -1295,6 +1814,7 @@ export class SessionAgent {
       invalidPlanStreak > 0 &&
       invalidPlanStreak < INVALID_PLAN_STREAK_LIMIT &&
       !session.planningStopped &&
+      !waitingForWrites(session.writeWait) &&
       !children.some(pending);
     const reviewDue =
       run.phase !== 'finalize' &&
@@ -1304,7 +1824,9 @@ export class SessionAgent {
       (session.round === 0 ||
         hasNewResult ||
         hasNewMessage ||
+        settledDecision ||
         retryInvalidPlan);
+    const pendingReproductions = new Set<string>();
     const reproduced =
       run.phase !== 'finalize' && !reviewDue
         ? await this.coordinator.enqueueReproductions(
@@ -1314,6 +1836,8 @@ export class SessionAgent {
             session.planningStopped || session.round >= SESSION_ROUND_LIMIT
               ? undefined
               : (session.reviewedTaskIds ?? []),
+            undefined,
+            pendingReproductions,
           )
         : 0;
     if (reproduced && run.phase !== 'reproduce')
@@ -1381,6 +1905,101 @@ export class SessionAgent {
     // A finish proposal stops adding work until fresh results arrive. Reporting
     // is allowed only after every browser job (including waiting jobs) settles.
     if (childrenPending) return true;
+    if (mayWait) {
+      // A dedicated planner can propose finish without nominating a held
+      // requested retest. Give those exact unattempted sources the same
+      // bounded opportunity to settle. Ordinary flows do not have this guard.
+      const requested =
+        run.effectiveConfig.taskIntent === 'reproduce'
+          ? (run.effectiveConfig.retestFindingIds ?? [])
+          : [];
+      const aliases = await findingAliases(client, run, [
+        ...requested,
+        ...(requested.length
+          ? (session.retests ?? []).map(({ findingId }) => findingId)
+          : []),
+      ]);
+      const claimed = retestClaims(session, aliases);
+      const beforeWait = session.writeWait;
+      const unclaimed = [
+        ...new Set(requested.map((id) => canonicalFindingId(id, aliases))),
+      ].filter(
+        (id) => !claimed.has(id) && !beforeWait?.findingIds.includes(id),
+      );
+      const findingHolds = await readFindingWriteHolds(
+        client,
+        run,
+        unclaimed,
+        'decision',
+      );
+      const deferred = [...findingHolds]
+        .filter(([, hold]) => hold.pending && !hold.unknown)
+        .map(([id]) => id);
+      // A current attempt that already exhausted core's fenced write wait
+      // has its own inconclusive verdict. Do not start a second window for it.
+      const latestExecutors = new Map<string, JobRow>();
+      for (const job of children) {
+        if (job.role !== 'executor' || !job.case_id) continue;
+        const latest = latestExecutors.get(job.case_id);
+        if (!latest || job.document.attempt > latest.document.attempt)
+          latestExecutors.set(job.case_id, job);
+      }
+      const linkedCases = (session.retests ?? []).flatMap(({ caseId }) => {
+        if (!caseId) return [];
+        const failure = latestExecutors.get(caseId)?.result?.['failure'] as
+          { code?: string } | undefined;
+        return failure?.code === 'ACTION_WRITE_PENDING' ? [] : [caseId];
+      });
+      const reportHolds = await readCaseWriteHolds(
+        client,
+        run,
+        linkedCases,
+        'report',
+      );
+      const reportPending = [...reportHolds]
+        .filter(([, hold]) => hold.pending && !hold.unknown)
+        .map(([id]) => id);
+      if (
+        beforeWait ||
+        deferred.length ||
+        reportPending.length ||
+        pendingReproductions.size
+      ) {
+        const wait = extendWriteWait(beforeWait, deferred);
+        const expired = Date.now() >= Date.parse(wait.deadlineAt);
+        const changed: WriteWait = {
+          ...wait,
+          reportCaseIds: expired ? [] : reportPending,
+          reproductionFindingIds: expired ? [] : [...pendingReproductions],
+        };
+        const gaps = expired
+          ? [...pendingReproductions].map(
+              (id) =>
+                `缺陷复现（${id}）未执行：在等待时限内未取得关联写入结果，没有结论。`,
+            )
+          : [];
+        if (
+          JSON.stringify(beforeWait) !== JSON.stringify(changed) ||
+          gaps.length
+        ) {
+          session = {
+            ...session,
+            writeWait: changed,
+            coverageGaps: distinctGaps([
+              ...session.coverageGaps,
+              ...gaps,
+            ]).slice(-100),
+          };
+          // A source first noticed after the existing deadline gets no new
+          // window, including a never-dispatched named retest at conclusion.
+          if (expired && deferred.length)
+            session = (await checkDeferredWrites(client, run, session, changed))
+              .session;
+          await this.write(client, run, session);
+        }
+        if (waitingForWrites(session.writeWait)) return true;
+      }
+    }
     if (!['finalizing', 'complete'].includes(session.status))
       await this.write(client, run, {
         ...session,
@@ -1409,20 +2028,96 @@ export class SessionAgent {
     return true;
   }
   async finishRun(client: PoolClient, run: Run, reason: string): Promise<void> {
-    const session = await this.read(client, run);
-    if (!session) return;
+    const document = await this.read(client, run);
+    if (!document) return;
+    const { writeWait, ...session } = document;
+    const linkedCaseIds = (session.retests ?? []).flatMap(({ caseId }) =>
+      caseId ? [caseId] : [],
+    );
+    const holds = await readCaseWriteHolds(
+      client,
+      run,
+      run.effectiveConfig.actionPolicy === 'approved_workflows'
+        ? undefined
+        : linkedCaseIds,
+      'report',
+    );
+    const requested = run.effectiveConfig.retestFindingIds ?? [];
+    const aliases = await findingAliases(client, run, [
+      ...requested,
+      ...(writeWait?.findingIds ?? []),
+      ...(session.retests ?? []).map(({ findingId }) => findingId),
+    ]);
+    const canonical = (id: string) => canonicalFindingId(id, aliases);
+    const linked = new Set(
+      (session.retests ?? []).flatMap((r) =>
+        r.caseId ? [canonical(r.findingId)] : [],
+      ),
+    );
+    const deferred = new Set(
+      (writeWait?.findingIds ?? [])
+        .map(canonical)
+        .filter((id) => !linked.has(id)),
+    );
+    const relevant = [
+      ...new Set([...requested.map(canonical), ...deferred]),
+    ].filter((id) => !linked.has(id));
+    const findingHolds = await readFindingWriteHolds(
+      client,
+      run,
+      relevant,
+      'decision',
+    );
+    const blocked = new Set([...deferred, ...findingHolds.keys()]);
+    const claimed = retestClaims(session, aliases);
+    const targets = await readRetestTargets(
+      client,
+      run,
+      [...blocked].filter((id) => !claimed.has(id)),
+    );
+    const cases = await readSessionCases(client, run, linkedCaseIds);
+    const retests = closeRetests(
+      session,
+      targets,
+      // Once a finalizer has recorded a bounded no-conclusion, a later
+      // settlement is not a new attempt and must not rewrite that outcome.
+      session.status === 'complete' ? [] : cases,
+      cases.length && session.status !== 'complete'
+        ? await readSessionFindings(client, run)
+        : [],
+      Object.fromEntries(holds),
+      blocked,
+      aliases,
+    );
+    const writeGaps = [
+      ...unknownCaseWriteGaps(holds),
+      ...unknownRetestWriteGaps(relevant, Object.fromEntries(findingHolds)),
+    ];
     await this.write(client, run, {
       ...session,
       status: 'complete',
+      summary:
+        (holds.size ||
+          blocked.size ||
+          cases.some(writeUncertainVerdict) ||
+          retests.retests.some(
+            (r) => !r.caseId && r.outcome === 'inconclusive',
+          )) &&
+        session.summary
+          ? WRITE_HELD_SESSION_SUMMARY
+          : session.summary,
+      ...(retests.retests.length ? { retests: retests.retests } : {}),
       coverageGaps:
-        reason === 'normal'
+        reason === 'normal' && !writeGaps.length && !retests.gaps.length
           ? session.coverageGaps
-          : [
-              ...new Set([
-                ...session.coverageGaps,
-                `运行提前结束：${reason}，覆盖范围以实际执行记录为准。`,
-              ]),
-            ].slice(0, 100),
+          : distinctGaps([
+              ...writeGaps,
+              ...session.coverageGaps,
+              ...retests.gaps,
+              ...(reason === 'normal'
+                ? []
+                : [`运行提前结束：${reason}，覆盖范围以实际执行记录为准。`]),
+            ]).slice(0, 100),
     });
   }
 }

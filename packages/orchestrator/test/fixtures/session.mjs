@@ -282,6 +282,18 @@ export function sessionFixture(extra = {}, options = {}) {
     });
     return document;
   };
+  const findingGroup = (id) => {
+    let current = state.findings.get(id.toLowerCase())?.document;
+    const runId = current?.runId;
+    const seen = new Set();
+    while (current?.duplicateOf) {
+      if (seen.has(current.id)) return undefined;
+      seen.add(current.id);
+      current = state.findings.get(current.duplicateOf)?.document;
+      if (current?.runId !== runId) return undefined;
+    }
+    return current?.id;
+  };
   const scopedCases = () =>
     [...state.cases.values()].filter(
       (c) => c.projectId === run.projectId && c.runId === run.id,
@@ -300,6 +312,23 @@ export function sessionFixture(extra = {}, options = {}) {
       // The shared unit fixture has no PostgreSQL session, but heartbeat code
       // scopes lock_timeout before issuing the fenced queries.
       if (sql === "SET LOCAL lock_timeout = '3s'") return rows();
+      if (
+        sql.includes('action_intents a') &&
+        sql.includes('business_write_kind')
+      )
+        return rows(); // shared read-only fixtures have no classified ledger
+      if (sql.includes('SELECT a.subject_id,a.finding_id,m.member_id')) {
+        assert.equal(params[0], run.projectId);
+        return rows(
+          params[1].flatMap((subject_id) => {
+            const finding_id = findingGroup(subject_id);
+            if (!finding_id) return [];
+            return [...state.findings.keys()]
+              .filter((id) => findingGroup(id) === finding_id)
+              .map((member_id) => ({ subject_id, finding_id, member_id }));
+          }),
+        );
+      }
       // Earlier runs of the same project: a fixture finding with another runId.
       if (sql.includes('AND id=$2 AND run_id<>$3'))
         return rows(
@@ -474,7 +503,11 @@ export function sessionFixture(extra = {}, options = {}) {
           sql.includes('final_valid_verdicts'),
           'context must use the authoritative latest-execution projection',
         );
-        return rows(scopedCases().map(currentCase));
+        return rows(
+          scopedCases()
+            .filter((c) => !params[2] || params[2].includes(c.id))
+            .map(currentCase),
+        );
       }
       if (sql.includes('SELECT id FROM run_cases')) {
         assert.deepEqual(params.slice(0, 2), [run.projectId, run.id]);
@@ -687,6 +720,7 @@ export function sessionFixture(extra = {}, options = {}) {
     manager,
     addCase,
     addFinding,
+    findingGroup,
     addJob,
     addAttempt,
     currentCase,

@@ -31,9 +31,18 @@ import {
   isSameOriginOwnedFrame,
   snapshotEnterButton,
   snapshotNodeElement,
+  type SnapshotOptions,
+  type SnapshotPublication,
 } from './snapshot.js';
+import type { BrowserExecuteToolOptions } from './port.js';
 import type { DialogAnswer, SessionRecorder } from './recorder.js';
-import type { WaitAndRecoveryManager } from './waiter.js';
+import type {
+  DomSettleResult,
+  WaitAndRecoveryManager,
+  WriteDomSettle,
+  WriteNetworkWatch,
+} from './waiter.js';
+import { beforeWriteDeadline } from './write-observation.js';
 
 export interface ExecutorContext {
   page: Page;
@@ -45,6 +54,7 @@ export interface ExecutorContext {
   recorder: SessionRecorder;
   waiter: WaitAndRecoveryManager;
   signal?: AbortSignal;
+  onWritePhase?: BrowserExecuteToolOptions['onWritePhase'];
 }
 
 function getTargetPage(ctx: ExecutorContext, pageId?: string): Page | null {
@@ -261,13 +271,16 @@ async function captureSettledSnapshot(
   page: Page,
   pageId: string,
   settled: { stable: boolean },
-  lastResponseStatus?: number | null,
+  options: Pick<
+    SnapshotOptions,
+    'lastResponseStatus' | 'onIncomplete' | 'prepare'
+  > = {},
 ): Promise<BrowserSnapshot> {
   return captureBrowserSnapshot(page, {
+    ...options,
     pageId,
     stateVersion: ++ctx.stateVersion,
     recorder: ctx.recorder,
-    ...(lastResponseStatus !== undefined ? { lastResponseStatus } : {}),
     ...(settled.stable ? {} : { settled: false }),
   });
 }
@@ -418,6 +431,193 @@ export class ToolExecutor {
       );
     }
 
+    let writeNetwork: WriteNetworkWatch | undefined;
+    let writeDom: WriteDomSettle | undefined;
+    let writeReplies:
+      ReturnType<SessionRecorder['watchWriteDialogReplies']> | undefined;
+    let networkCheckpoint: number | undefined;
+    const beginWriteDispatch = (page: Page) => {
+      if (!ctx.onWritePhase) return;
+      if (ctx.signal?.aborted)
+        throw new Error(STABLE_REASON_CODES.USER_CANCELLED);
+      // Trusted opt-in from the grant, never inferred from the tool name.
+      // Subscriptions precede the first driver command that can send input.
+      writeNetwork ??= ctx.waiter.watchWriteNetwork(page);
+      writeReplies ??= ctx.recorder.watchWriteDialogReplies(page);
+      ctx.onWritePhase('dispatching');
+    };
+    const beginActionDomSettle = (page: Page) =>
+      !ctx.onWritePhase
+        ? ctx.waiter.beginDomSettle(page)
+        : ctx.waiter
+            .beginWriteDomSettle(page, {
+              signal: ctx.signal,
+              replacementDocument: () => {
+                const replacement = writeNetwork?.replacementDocument();
+                if (
+                  replacement &&
+                  ctx.policy.checkNavigationUrl(replacement.request.url())
+                    .allowed
+                )
+                  return replacement;
+                return undefined;
+              },
+            })
+            .then((dom) => (writeDom = dom));
+    const settleTracked = async (
+      network: WriteNetworkWatch,
+      dom: {
+        settle: (signal?: AbortSignal) => Promise<DomSettleResult>;
+      },
+    ) => {
+      networkCheckpoint = await network.settle(ctx.signal);
+      return dom.settle(ctx.signal);
+    };
+    const settleWrite = (dom: {
+      settle: (signal?: AbortSignal) => Promise<DomSettleResult>;
+    }) =>
+      writeNetwork ? settleTracked(writeNetwork, dom) : dom.settle(ctx.signal);
+    let writeUnconfirmed = false;
+    const captureTrackedSnapshot = async (
+      page: Page,
+      pageId: string,
+      settled: DomSettleResult,
+      network: WriteNetworkWatch,
+      dom: WriteDomSettle,
+    ) => {
+      const take = async (
+        state: DomSettleResult,
+        prepare?: SnapshotOptions['prepare'],
+      ) => {
+        let incomplete = false;
+        const snapshot = await captureSettledSnapshot(
+          ctx,
+          page,
+          pageId,
+          state,
+          {
+            ...(prepare ? { prepare } : {}),
+            onIncomplete: () => {
+              incomplete = true;
+            },
+          },
+        );
+        return { snapshot, incomplete };
+      };
+      const provesWriteObservation = async (
+        observation: Awaited<ReturnType<typeof take>>,
+        state: DomSettleResult,
+      ) =>
+        state.stable &&
+        !state.observationFailed &&
+        !observation.incomplete &&
+        network.isConfirmed(networkCheckpoint) &&
+        (await dom.verify()) &&
+        network.isConfirmed(networkCheckpoint);
+      // Take the usual first observation even on a settle cap (diagnostic
+      // evidence). A late or incomplete capture cannot itself prove success.
+      let observation = await take(settled);
+      let proven = await provesWriteObservation(observation, settled);
+      const deadline = dom.deadline();
+      if (
+        !proven &&
+        networkCheckpoint !== undefined &&
+        !ctx.signal?.aborted &&
+        performance.now() < deadline
+      ) {
+        // A new request/commit or a document change may have invalidated the
+        // first snapshot. Re-observe once, without issuing another input or
+        // starting a fresh network/DOM time budget.
+        networkCheckpoint = await network.settle(ctx.signal, deadline);
+        if (networkCheckpoint !== undefined) {
+          const next = await dom.settle(ctx.signal);
+          if (
+            next.stable &&
+            !next.observationFailed &&
+            performance.now() < deadline &&
+            !ctx.signal?.aborted
+          ) {
+            let active = true;
+            const staged: { publication?: SnapshotPublication } = {};
+            const retry = await beforeWriteDeadline(
+              take(next, {
+                assertActive: () => {
+                  if (
+                    !active ||
+                    ctx.signal?.aborted ||
+                    performance.now() >= deadline
+                  )
+                    throw new Error('Write observation deadline reached');
+                },
+                prepared: (publication) => {
+                  if (active) staged.publication = publication;
+                  else publication.discard();
+                },
+              }).catch(() => undefined),
+              deadline,
+              ctx.signal,
+            );
+            active = false;
+            if (
+              retry &&
+              staged.publication &&
+              !ctx.signal?.aborted &&
+              performance.now() < deadline
+            ) {
+              // Accept once, after the bounded capture. Even if the final
+              // proof fails, this observation is the diagnostic we return;
+              // only it may drain diagnostics and publish its witnesses.
+              staged.publication.accept();
+              // Recapture must not throw away the native dialog/download
+              // evidence already drained by the first observation.
+              const dialogs = [
+                ...(observation.snapshot.dialogs ?? []),
+                ...(retry.snapshot.dialogs ?? []),
+              ];
+              const downloads = [
+                ...(observation.snapshot.downloads ?? []),
+                ...(retry.snapshot.downloads ?? []),
+              ];
+              if (dialogs.length) retry.snapshot.dialogs = dialogs.slice(-10);
+              if (downloads.length)
+                retry.snapshot.downloads = downloads.slice(-10);
+              observation = retry;
+              proven = await provesWriteObservation(observation, next);
+            } else staged.publication?.discard();
+          }
+        }
+      }
+      writeUnconfirmed ||= !proven;
+      // The probe remains alive through both snapshot and proof. Cleanup
+      // uses that probe's existing deadline/signal, even after a re-arm.
+      await dom.stop();
+      return observation.snapshot;
+    };
+    const captureWriteSnapshot = (
+      page: Page,
+      pageId: string,
+      settled: DomSettleResult,
+    ) =>
+      writeNetwork && writeDom
+        ? captureTrackedSnapshot(page, pageId, settled, writeNetwork, writeDom)
+        : captureSettledSnapshot(ctx, page, pageId, settled);
+    const finalizeWriteResult = (
+      result: ToolResult,
+      snapshot: BrowserSnapshot,
+    ) => {
+      const finalized = this.finalizeResult(result, toolCall, snapshot);
+      if (
+        result.status === 'succeeded' &&
+        writeNetwork &&
+        (writeUnconfirmed ||
+          ctx.signal?.aborted ||
+          !writeNetwork.isConfirmed(networkCheckpoint) ||
+          !writeReplies?.isConfirmed())
+      )
+        ctx.onWritePhase?.('unconfirmed');
+      return finalized;
+    };
+
     try {
       // 4. Dispatch Tool Execution
       switch (toolCall.name) {
@@ -527,7 +727,7 @@ export class ToolExecutor {
                 ctx.page,
                 ctx.pageId,
                 settled,
-                responseStatus,
+                { lastResponseStatus: responseStatus },
               );
               return this.finalizeResult(
                 {
@@ -554,7 +754,7 @@ export class ToolExecutor {
             ctx.page,
             ctx.pageId,
             settled,
-            responseStatus,
+            { lastResponseStatus: responseStatus },
           );
 
           // Check action repetition loop
@@ -641,14 +841,12 @@ export class ToolExecutor {
             );
           }
 
-          // Track the click's own mutating request *before* dispatch so its
-          // response is not missed, then wait a bounded moment for the app to
-          // render the result (toast/alert/inline error) into the returned
-          // observation. A click with no such request returns after a short
-          // grace period.
-          const settle = ctx.waiter.beginNetworkSettle(targetPage);
-          const domSettle = await ctx.waiter.beginDomSettle(targetPage);
-          let settled: { stable: boolean; waitedMs: number };
+          // Non-tracked clicks keep their original first-response wait.
+          const networkSettle = ctx.onWritePhase
+            ? undefined
+            : ctx.waiter.beginNetworkSettle(targetPage);
+          const domSettle = await beginActionDomSettle(targetPage);
+          let settled: DomSettleResult;
           try {
             try {
               // Detect inert repeats before dispatch. Previously the third
@@ -668,20 +866,22 @@ export class ToolExecutor {
                   toolCall.args,
                   resolved.frame,
                 ),
-                () => resolved.elementHandle.click({ timeout: 15000 }),
+                () => {
+                  beginWriteDispatch(targetPage);
+                  return resolved.elementHandle.click({ timeout: 15000 });
+                },
               );
             } finally {
               await resolved.elementHandle.dispose().catch(() => undefined);
             }
-            if (!ctx.signal?.aborted) await settle.settle(ctx.signal);
-            settled = await domSettle.settle(ctx.signal);
+            if (!ctx.signal?.aborted) await networkSettle?.settle(ctx.signal);
+            settled = await settleWrite(domSettle);
           } finally {
-            settle.stop();
-            await domSettle.stop();
+            networkSettle?.stop();
+            if (!writeDom) await domSettle.stop();
           }
 
-          const snapshot = await captureSettledSnapshot(
-            ctx,
+          const snapshot = await captureWriteSnapshot(
             targetPage,
             target.pageId,
             settled,
@@ -690,7 +890,7 @@ export class ToolExecutor {
           const fingerprint = ctx.waiter.computeFingerprint(snapshot);
           ctx.waiter.recordAction('click', target.nodeId, fingerprint);
 
-          return this.finalizeResult(
+          return finalizeWriteResult(
             {
               requestId,
               actionId,
@@ -704,7 +904,6 @@ export class ToolExecutor {
                 : null,
               evidenceRefs: [],
             },
-            toolCall,
             snapshot,
           );
         }
@@ -852,29 +1051,29 @@ export class ToolExecutor {
             );
           }
 
-          const domSettle = await ctx.waiter.beginDomSettle(targetPage);
-          let settled: { stable: boolean; waitedMs: number };
+          const domSettle = await beginActionDomSettle(targetPage);
+          let settled: DomSettleResult;
           try {
             if (ctx.signal?.aborted)
               throw new Error(STABLE_REASON_CODES.USER_CANCELLED);
+            beginWriteDispatch(targetPage);
             await resolved.elementHandle.fill(text, { timeout: 15000 });
-            settled = await domSettle.settle(ctx.signal);
+            settled = await settleWrite(domSettle);
           } finally {
             await resolved.elementHandle.dispose().catch(() => undefined);
-            await domSettle.stop();
+            if (!writeDom) await domSettle.stop();
           }
           // Typing changes form state the page fingerprint cannot see; it
           // must break a run of identical clicks, not count as one.
           ctx.waiter.recordStateChange('type_text', target.nodeId);
 
-          const snapshot = await captureSettledSnapshot(
-            ctx,
+          const snapshot = await captureWriteSnapshot(
             targetPage,
             target.pageId,
             settled,
           );
 
-          return this.finalizeResult(
+          return finalizeWriteResult(
             {
               requestId,
               actionId,
@@ -884,7 +1083,6 @@ export class ToolExecutor {
               reasonCode: null,
               evidenceRefs: [],
             },
-            toolCall,
             snapshot,
           );
         }
@@ -951,14 +1149,13 @@ export class ToolExecutor {
             );
           }
 
-          const domSettle = await ctx.waiter.beginDomSettle(targetPage);
-          let observation: { stable: boolean; waitedMs: number } | undefined;
+          const domSettle = await beginActionDomSettle(targetPage);
+          let observation: DomSettleResult | undefined;
           const settle = async () =>
-            (observation ??= await domSettle.settle(ctx.signal));
+            (observation ??= await settleWrite(domSettle));
           let captured: BrowserSnapshot | undefined;
           const capture = async () =>
-            (captured ??= await captureSettledSnapshot(
-              ctx,
+            (captured ??= await captureWriteSnapshot(
               targetPage,
               target.pageId,
               await settle(),
@@ -986,6 +1183,7 @@ export class ToolExecutor {
             });
             if (native) {
               // Preserve the existing Playwright string (value or label) semantics.
+              beginWriteDispatch(targetPage);
               await resolved.elementHandle.selectOption(value, {
                 timeout: 15000,
               });
@@ -999,6 +1197,9 @@ export class ToolExecutor {
                   signal: ctx.signal,
                   settleAfterClick: settle,
                   captureSelection: capture,
+                  ...(ctx.onWritePhase
+                    ? { onWriteDispatch: () => beginWriteDispatch(targetPage) }
+                    : {}),
                   authorizeClick: async (elementHandle, live) => {
                     const urls = [targetPage.url(), frame.url()];
                     if (
@@ -1047,12 +1248,12 @@ export class ToolExecutor {
             snapshot = await capture();
           } finally {
             await resolved.elementHandle.dispose().catch(() => undefined);
-            await domSettle.stop();
+            if (!writeDom) await domSettle.stop();
           }
           if (outcome.status === 'succeeded' && !ctx.signal?.aborted)
             ctx.waiter.recordStateChange('select_option', target.nodeId);
 
-          return this.finalizeResult(
+          return finalizeWriteResult(
             {
               requestId,
               actionId,
@@ -1071,7 +1272,6 @@ export class ToolExecutor {
                   : outcome.reasonCode,
               evidenceRefs: [],
             },
-            toolCall,
             snapshot,
           );
         }
@@ -1097,8 +1297,8 @@ export class ToolExecutor {
 
           // Watch the page before the key: a blur-triggered validation message
           // appears as a structure change right after Tab or Enter.
-          const domSettle = await ctx.waiter.beginDomSettle(targetPage);
-          let settled: { stable: boolean; waitedMs: number };
+          const domSettle = await beginActionDomSettle(targetPage);
+          let settled: DomSettleResult;
           try {
             if (target) {
               const resolved = await resolveTarget(
@@ -1208,7 +1408,12 @@ export class ToolExecutor {
                     toolCall.args,
                     resolved.frame,
                   ),
-                  () => resolved.elementHandle.press(key, { timeout: 15000 }),
+                  () => {
+                    beginWriteDispatch(targetPage);
+                    return resolved.elementHandle.press(key, {
+                      timeout: 15000,
+                    });
+                  },
                 );
               } finally {
                 await resolved.elementHandle.dispose().catch(() => undefined);
@@ -1218,25 +1423,27 @@ export class ToolExecutor {
                 ctx,
                 targetPage,
                 interactionDialogAnswer(ctx.policy, targetPage, toolCall.args),
-                () => targetPage.keyboard.press(key),
+                () => {
+                  beginWriteDispatch(targetPage);
+                  return targetPage.keyboard.press(key);
+                },
               );
             }
-            settled = await domSettle.settle(ctx.signal);
+            settled = await settleWrite(domSettle);
           } finally {
-            await domSettle.stop();
+            if (!writeDom) await domSettle.stop();
           }
           // A key press can change form state (submit, tab, clear) without
           // changing the page fingerprint; it breaks a run of identical clicks.
           ctx.waiter.recordStateChange('press', target?.nodeId ?? `key:${key}`);
 
-          const snapshot = await captureSettledSnapshot(
-            ctx,
+          const snapshot = await captureWriteSnapshot(
             targetPage,
             target?.pageId || ctx.pageId,
             settled,
           );
 
-          return this.finalizeResult(
+          return finalizeWriteResult(
             {
               requestId,
               actionId,
@@ -1246,7 +1453,6 @@ export class ToolExecutor {
               reasonCode: null,
               evidenceRefs: [],
             },
-            toolCall,
             snapshot,
           );
         }
@@ -1713,6 +1919,10 @@ export class ToolExecutor {
         toolCall,
         snapshot,
       );
+    } finally {
+      if (writeDom) await writeDom.stop();
+      writeNetwork?.stop();
+      writeReplies?.stop();
     }
   }
 }

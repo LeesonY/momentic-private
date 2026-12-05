@@ -512,6 +512,7 @@ export async function selectCustomOption(
     ) => Promise<StableReasonCode | null>;
     settleAfterClick: () => Promise<{ stable: boolean }>;
     captureSelection: () => Promise<unknown>;
+    onWriteDispatch?: () => void;
     signal?: AbortSignal | undefined;
   },
 ): Promise<SelectResult> {
@@ -568,6 +569,7 @@ export async function selectCustomOption(
       );
       try {
         checkCancelled();
+        options.onWriteDispatch?.();
         const clickError = await element.click({ timeout }).then(
           () => null,
           (error: unknown) => ({ error }),

@@ -5,6 +5,9 @@ import {
   ExportService,
   validateEvidenceReferences,
   resolveCleanupStatus,
+  projectReportCases,
+  readReportSession,
+  REPORT_WARNING_LIMIT,
 } from '@localqa/report';
 import { parseContract, getApiValidator } from '@localqa/contracts';
 import type {
@@ -83,6 +86,31 @@ function modelFailureWarnings(
   ];
 }
 
+type CaseRow = {
+  project_id: string;
+  run_id: string;
+  definition: unknown;
+  verdict: unknown | null;
+  outcome: CaseRecord['outcome'];
+};
+
+const CASE_RECORDS = `SELECT c.document AS definition,
+       c.project_id, c.run_id, v.document AS verdict,
+       COALESCE(v.document->>'status', CASE WHEN EXISTS (
+         SELECT 1 FROM case_attempts ca
+         WHERE ca.project_id=c.project_id AND ca.case_id=c.id
+           AND ca.status IN ('running','completed','interrupted','cancelled')
+       ) THEN 'inconclusive' ELSE 'not_run' END) AS outcome
+  FROM run_cases c LEFT JOIN final_valid_verdicts v
+    ON v.project_id=c.project_id AND v.case_id=c.id`;
+
+const parseCaseRecord = (row: CaseRow): CaseRecord =>
+  parseContract('CaseRecord', {
+    definition: row.definition,
+    verdict: row.verdict ?? null,
+    outcome: row.outcome,
+  });
+
 export function registerExecutionRoutes(router: Router): void {
   // GET /api/v1/runs/{runId}/cases
   router.get('/api/v1/runs/{runId}/cases', async (ctx: RequestContext) => {
@@ -99,37 +127,14 @@ export function registerExecutionRoutes(router: Router): void {
       if (!runRow) throw new StorageError('NOT_FOUND');
       const projectId = runRow.project_id;
 
-      const rows = await client.query<{
-        definition: unknown;
-        verdict: unknown | null;
-        outcome: CaseRecord['outcome'];
-      }>(
-        `SELECT c.document AS definition,
-                v.document AS verdict,
-                COALESCE(v.document->>'status',
-                  CASE WHEN EXISTS (
-                    SELECT 1 FROM case_attempts ca
-                    WHERE ca.project_id = c.project_id AND ca.case_id = c.id
-                      AND ca.status IN ('running', 'completed', 'interrupted', 'cancelled')
-                  ) THEN 'inconclusive'
-                  ELSE 'not_run'
-                  END
-                ) AS outcome
-         FROM run_cases c
-         LEFT JOIN final_valid_verdicts v
-           ON v.project_id = c.project_id AND v.case_id = c.id
-         WHERE c.project_id = $1 AND c.run_id = $2
-         ORDER BY c.id`,
+      const rows = await client.query<CaseRow>(
+        `${CASE_RECORDS} WHERE c.project_id=$1 AND c.run_id=$2 ORDER BY c.id`,
         [projectId, runId],
       );
-
-      return rows.rows.map((r) =>
-        parseContract('CaseRecord', {
-          definition: r.definition,
-          outcome: r.outcome,
-          verdict: r.verdict ?? null,
-        }),
-      );
+      const run = await runDTO(client, projectId, runId);
+      return (
+        await projectReportCases(client, run, rows.rows.map(parseCaseRecord))
+      ).cases;
     });
 
     const { limit, offset } = parsePagination(ctx.query);
@@ -144,42 +149,18 @@ export function registerExecutionRoutes(router: Router): void {
     await requireAuth(ctx);
     const caseId = ctx.params.caseId!;
 
-    const caseRecord = await ctx.api.db.actor(ctx.actor!, async (client) => {
+    const record = await ctx.api.db.actor(ctx.actor!, async (client) => {
       const row = (
-        await client.query<{
-          definition: unknown;
-          verdict: unknown | null;
-          outcome: CaseRecord['outcome'];
-        }>(
-          `SELECT c.document AS definition,
-                  v.document AS verdict,
-                  COALESCE(v.document->>'status',
-                    CASE WHEN EXISTS (
-                      SELECT 1 FROM case_attempts ca
-                      WHERE ca.project_id = c.project_id AND ca.case_id = c.id
-                        AND ca.status IN ('running', 'completed', 'interrupted', 'cancelled')
-                    ) THEN 'inconclusive'
-                    ELSE 'not_run'
-                    END
-                  ) AS outcome
-           FROM run_cases c
-           LEFT JOIN final_valid_verdicts v
-             ON v.project_id = c.project_id AND v.case_id = c.id
-           WHERE c.id = $1`,
-          [caseId],
-        )
+        await client.query<CaseRow>(`${CASE_RECORDS} WHERE c.id=$1`, [caseId])
       ).rows[0];
-
       if (!row) throw new StorageError('NOT_FOUND');
-      return parseContract('CaseRecord', {
-        definition: row.definition,
-        outcome: row.outcome,
-        verdict: row.verdict ?? null,
-      });
+      const run = await runDTO(client, row.project_id, row.run_id);
+      return (await projectReportCases(client, run, [parseCaseRecord(row)]))
+        .cases[0]!;
     });
 
     ctx.res.statusCode = 200;
-    return caseRecord;
+    return parseContract('CaseRecord', record);
   });
 
   // GET /api/v1/cases/{caseId}/attempts
@@ -945,43 +926,18 @@ export function registerExecutionRoutes(router: Router): void {
       const projectId = runRow.project_id;
 
       const run = await runDTO(client, projectId, runId);
-      const summary = await ctx.api.runRepo.summary(
-        ctx.actor!,
-        projectId,
-        runId,
-      );
 
       // Cases
-      const caseRows = await client.query<{
-        definition: unknown;
-        verdict: unknown | null;
-        outcome: CaseRecord['outcome'];
-      }>(
-        `SELECT c.document AS definition,
-                v.document AS verdict,
-                COALESCE(v.document->>'status',
-                  CASE WHEN EXISTS (
-                    SELECT 1 FROM case_attempts ca
-                    WHERE ca.project_id = c.project_id AND ca.case_id = c.id
-                      AND ca.status IN ('running', 'completed', 'interrupted', 'cancelled')
-                  ) THEN 'inconclusive'
-                  ELSE 'not_run'
-                  END
-                ) AS outcome
-         FROM run_cases c
-         LEFT JOIN final_valid_verdicts v
-           ON v.project_id = c.project_id AND v.case_id = c.id
-         WHERE c.project_id = $1 AND c.run_id = $2
-         ORDER BY c.id`,
+      const caseRows = await client.query<CaseRow>(
+        `${CASE_RECORDS} WHERE c.project_id=$1 AND c.run_id=$2 ORDER BY c.id`,
         [projectId, runId],
       );
-      const cases: CaseRecord[] = caseRows.rows.map((r) =>
-        parseContract('CaseRecord', {
-          definition: r.definition,
-          outcome: r.outcome,
-          verdict: r.verdict ?? null,
-        }),
+      const projected = await projectReportCases(
+        client,
+        run,
+        caseRows.rows.map(parseCaseRecord),
       );
+      const { summary } = projected;
 
       // Findings
       const findingRows = await client.query<{ document: unknown }>(
@@ -1083,15 +1039,11 @@ export function registerExecutionRoutes(router: Router): void {
         }),
       );
 
-      const sessionRow = (
-        await client.query<{ document: unknown }>(
-          'SELECT document FROM run_sessions WHERE project_id=$1 AND run_id=$2',
-          [projectId, runId],
-        )
-      ).rows[0];
-      const session = sessionRow
-        ? parseContract('SessionReport', sessionRow.document)
-        : null;
+      const { session, sourceWarnings } = await readReportSession(
+        client,
+        run,
+        projected,
+      );
       const cleanupRows = (
         await client.query<{ status: string | null }>(
           "SELECT result->>'cleanupStatus' AS status FROM jobs WHERE project_id=$1 AND run_id=$2 AND role='finalizer'",
@@ -1111,9 +1063,9 @@ export function registerExecutionRoutes(router: Router): void {
         schemaVersion: 1,
         example: false,
         generatedAt: new Date().toISOString(),
-        run,
+        run: projected.run,
         summary,
-        cases,
+        cases: projected.cases,
         findings,
         reproductions,
         artifacts,
@@ -1123,11 +1075,14 @@ export function registerExecutionRoutes(router: Router): void {
         coverageGaps: distinctGaps([
           ...(session?.coverageGaps ?? []),
           ...(session?.plannerGaps ?? []),
+          ...sourceWarnings,
         ]),
         cleanupStatus: businessCleanupUnverified
           ? 'manual_required'
           : resolvedCleanup,
         warnings: [
+          ...projected.warnings,
+          ...sourceWarnings,
           ...(businessCleanupUnverified
             ? [
                 '本次允许业务操作，尚无独立的测试数据清理证据，请核对并清理测试数据。',
@@ -1136,7 +1091,7 @@ export function registerExecutionRoutes(router: Router): void {
           ...(run.terminationReason === 'model_failure'
             ? modelFailureWarnings(usageRows.rows.map((row) => row.diagnostic))
             : []),
-        ],
+        ].slice(0, REPORT_WARNING_LIMIT),
       });
     });
 
@@ -1164,17 +1119,9 @@ export function registerExecutionRoutes(router: Router): void {
       const built = await new ReportBuilder().build(client, projectId, runId, {
         artifactStore: store,
       });
-      // The export carries what the report page shows: the session's summary,
-      // assumptions, retests and gaps, and why the models failed.
-      const sessionRow = (
-        await client.query<{ document: unknown }>(
-          'SELECT document FROM run_sessions WHERE project_id=$1 AND run_id=$2',
-          [projectId, runId],
-        )
-      ).rows[0];
-      const session = sessionRow
-        ? parseContract('SessionReport', sessionRow.document)
-        : null;
+      // The builder already includes the projected session; add diagnostics
+      // and combine its coverage gaps with the planner's notes.
+      const { session } = built;
       const diagnostics =
         built.run.terminationReason === 'model_failure'
           ? (
@@ -1186,7 +1133,6 @@ export function registerExecutionRoutes(router: Router): void {
           : [];
       const report = parseContract('Report', {
         ...built,
-        ...(session ? { session } : {}),
         coverageGaps: distinctGaps([
           ...(session?.coverageGaps ?? []),
           ...(session?.plannerGaps ?? []),
@@ -1194,7 +1140,7 @@ export function registerExecutionRoutes(router: Router): void {
         ]),
         warnings: [
           ...new Set([...built.warnings, ...modelFailureWarnings(diagnostics)]),
-        ],
+        ].slice(0, REPORT_WARNING_LIMIT),
       });
       const refs = await validateEvidenceReferences(
         projectId,

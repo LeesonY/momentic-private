@@ -277,7 +277,19 @@ test('Element portal only uses the newly opened popup, treats the label literall
   popup.append(el('div', { style: { opacity: '0' } }, option(el, label)));
   popup.append(found);
   body.append(el('div', { classes: 'el-select-dropdown' }, option(el, label)));
-  assert.deepEqual(await select(trigger, label), { status: 'succeeded' });
+  const dispatched = [];
+  assert.deepEqual(
+    await select(trigger, label, {
+      onWriteDispatch() {
+        // Authorize the exact surface before advancing the write phase, but
+        // advance it before Playwright gets a chance to send the click.
+        assert.equal(clicks.length, dispatched.length);
+        dispatched.push(grants.at(-1));
+      },
+    }),
+    { status: 'succeeded' },
+  );
+  assert.deepEqual(dispatched, [trigger, found]);
   assert.deepEqual(clicks, [trigger, found]);
   assert.deepEqual(grants, [trigger, found]);
 });
@@ -407,10 +419,14 @@ for (const [name, rows, code] of [
     noWait(t);
     const { el, trigger, popup, select, clicks } = elementFixture();
     rows(el).forEach((row) => popup.append(row));
-    const result = await select(trigger, '默认');
+    let dispatches = 0;
+    const result = await select(trigger, '默认', {
+      onWriteDispatch: () => dispatches++,
+    });
     assert.equal(result.reasonCode, code);
     assert.match(result.reason, /[\u4e00-\u9fff]/);
     assert.deepEqual(clicks, [trigger]);
+    assert.equal(dispatches, 1, 'only the opener crossed the write boundary');
   });
 }
 
@@ -672,16 +688,40 @@ test('replacing the unique option after policy inspection does not retarget the 
   assert.deepEqual(clicks, [trigger]);
 });
 
+test('an attempted custom option click can time out without another dispatch', async () => {
+  const { el, trigger, popup, select, clicks, grants } = elementFixture();
+  const item = option(el, '启用', {
+    onClick: () => {
+      throw new Error('Timeout after option activation');
+    },
+  });
+  popup.append(item);
+  const dispatched = [];
+  await assert.rejects(
+    select(trigger, '启用', {
+      onWriteDispatch: () => dispatched.push(grants.at(-1)),
+    }),
+    /Timeout after option activation/,
+  );
+  assert.deepEqual(dispatched, [trigger, item]);
+  assert.deepEqual(clicks, [trigger, item]);
+});
+
 test('abort between the two clicks leaves the option untouched', async () => {
   const { el, trigger, popup, select, clicks } = elementFixture();
   const controller = new AbortController();
   trigger.onClick = () => controller.abort();
   popup.append(option(el, '启用'));
+  let dispatches = 0;
   await assert.rejects(
-    select(trigger, '启用', { signal: controller.signal }),
+    select(trigger, '启用', {
+      signal: controller.signal,
+      onWriteDispatch: () => dispatches++,
+    }),
     /USER_CANCELLED/,
   );
   assert.deepEqual(clicks, [trigger]);
+  assert.equal(dispatches, 1);
 });
 
 test('declared duplicate ARIA IDs do not permit a fallback to a different dropdown', () => {

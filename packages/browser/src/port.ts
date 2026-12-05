@@ -8,6 +8,21 @@ import type {
 } from '@localqa/contracts';
 import type { BrowserSessionOptions, SessionRecording } from './types.js';
 
+export type BrowserWritePhase = 'pre_dispatch' | 'dispatching' | 'unconfirmed';
+
+export interface BrowserExecuteToolOptions {
+  signal?: AbortSignal;
+  /**
+   * Internal opt-in for an authorization classified as a business write.
+   * Never enable it for an ordinary, unclassified interaction. The synchronous
+   * signal is not part of a ToolResult.
+   * Emitted at entry, before each possible write command, and on a successful
+   * result whose completion could not be confirmed, respectively. Once a
+   * command is attempted, a failure or cancellation does not prove no write.
+   */
+  onWritePhase?: (phase: BrowserWritePhase) => void;
+}
+
 /**
  * BrowserSession represents an isolated browser context dedicated to a specific task.
  * Lifecycle, state, and authentication are strictly scoped to this session.
@@ -24,7 +39,7 @@ export interface BrowserSession {
    */
   executeTool(
     toolCall: ToolCall,
-    options?: { signal?: AbortSignal },
+    options?: BrowserExecuteToolOptions,
   ): Promise<ToolResult>;
 
   /**

@@ -13,7 +13,23 @@ import {
 import { cleanDecisionNote } from './decision-note.js';
 import { reproductionRecordingIn } from './reproduction-recording-store.js';
 import { settledStep } from './step-settlement.js';
-import { actionDenied, evaluateTargetGrant } from './action-grant.js';
+import {
+  businessWriteLabel,
+  caseWriteHoldNote,
+  readCaseWriteHolds,
+  readFindingWriteHolds,
+  writeReconciliationNote,
+  resolveFindingGroups,
+  WRITE_HOLD_POLL_MS,
+  WRITE_HOLD_WAIT_MS,
+  type CaseWriteHold,
+} from './write-safety.js';
+import {
+  actionDenied,
+  classifyBusinessWrite,
+  evaluateTargetGrant,
+  type BusinessWriteKind,
+} from './action-grant.js';
 import { createRegressionPlan } from './regression-plan.js';
 import { AuthStateService, type AuthStateRef } from './auth-state-service.js';
 import { AuthOtpService, expirePrivateOtpInput } from './auth-otp.js';
@@ -196,6 +212,8 @@ export interface ActionGrant {
   step: Step;
   reservation: Reservation;
   call: ToolCall;
+  /** Set by the server from the owned observation, never by tool arguments. */
+  businessWriteKind?: BusinessWriteKind;
 }
 export interface CoordinatorOptions {
   db: Database;
@@ -2006,6 +2024,7 @@ export class Coordinator {
               this.protectedOrigins,
               sessionInteractions,
             );
+      let businessWriteKind: BusinessWriteKind | null = null;
       if (sessionInteractions && 'target' in call.args && call.args.target) {
         const target = call.args.target;
         const owned = (
@@ -2035,6 +2054,8 @@ export class Coordinator {
             decision.node,
             decision.enterButton,
           );
+        if (run.effectiveConfig.actionPolicy === 'approved_workflows')
+          businessWriteKind = classifyBusinessWrite(call, owned);
         if (decision.releasedSensitive) {
           const value = inputValueOf(call);
           if (value !== null && value.length > 0) {
@@ -2135,6 +2156,8 @@ export class Coordinator {
             hashPayload({ status: 'succeeded', snapshot: owned, evidence: [] })
           )
             throw new StorageError('VERSION_CONFLICT');
+          if (run.effectiveConfig.actionPolicy === 'approved_workflows')
+            businessWriteKind = classifyBusinessWrite(call, owned);
         }
       } else if (regressionSource) throw new StorageError('VALIDATION_ERROR');
       if (job.case_id) {
@@ -2157,6 +2180,31 @@ export class Coordinator {
         if (caseActions >= run.effectiveConfig.budget.maxActionsPerCase)
           throw actionDenied('CASE_ACTION_LIMIT');
       }
+      // Already queued or leased work must recheck before a business write.
+      // The lease validation holds the run lock; the check and intent insert
+      // serialize competing grants for this case. Siblings and ordinary
+      // observations/interactions do not wait on another case's writes.
+      if (businessWriteKind) {
+        // Every classified business write needs a concrete case owner. The
+        // explorer can still navigate, inspect, filter and prepare a plan.
+        if (!job.case_id)
+          throw new StorageError(
+            'BUSINESS_WRITE_REQUIRES_CASE',
+            '探索任务没有关联具体用例，不能执行已分类的业务写操作；请先规划用例。',
+          );
+        const hold = await this.readJobWriteHold(client, run, job, 'admission');
+        if (hold?.unknown)
+          throw new StorageError(
+            'ACTION_OUTCOME_UNKNOWN',
+            caseWriteHoldNote(hold),
+          );
+        if (hold?.pending)
+          throw new StorageError(
+            'ACTION_WRITE_PENDING',
+            caseWriteHoldNote(hold),
+          );
+        await this.assertDedicatedRetestWriteBound(client, run, job.case_id);
+      }
       const reservation = await this.reserve(client, scope, proof, 'action', {
         actions: 1,
       });
@@ -2169,7 +2217,7 @@ export class Coordinator {
             ? { ...call, args: { ...call.args, promptText: '[provided]' } }
             : call;
       await client.query(
-        'INSERT INTO action_intents(id,project_id,run_id,task_id,fencing_token,context_version,reservation_id,tool_call) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',
+        'INSERT INTO action_intents(id,project_id,run_id,task_id,fencing_token,context_version,reservation_id,tool_call,business_write_kind) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
         [
           id,
           scope.projectId,
@@ -2179,6 +2227,7 @@ export class Coordinator {
           proof.contextVersion,
           reservation.id,
           redacted,
+          businessWriteKind,
         ],
       );
       const seq = (
@@ -2212,7 +2261,9 @@ export class Coordinator {
         ...(verifiedSource ? { regressionSource: verifiedSource } : {}),
         summary: 'Action intent persisted before execution',
         thought,
-        targetDescription: call.name,
+        targetDescription: businessWriteKind
+          ? `${call.name} · ${businessWriteLabel(businessWriteKind)}`
+          : call.name,
         evidenceRefs: [],
         createdAt: new Date().toISOString(),
         finishedAt: null,
@@ -2229,8 +2280,68 @@ export class Coordinator {
           ? { ...reservation, regressionSource: verifiedSource }
           : reservation,
         call,
+        ...(businessWriteKind ? { businessWriteKind } : {}),
       };
     });
+  }
+  private async assertDedicatedRetestWriteBound(
+    client: PoolClient,
+    run: Run,
+    caseId: string,
+  ): Promise<void> {
+    const named = run.effectiveConfig.retestFindingIds;
+    if (run.effectiveConfig.taskIntent !== 'reproduce' || !named?.length)
+      return;
+    const link = (
+      await client.query<{ finding_id: string | null }>(
+        `SELECT document->>'retestOf' AS finding_id FROM run_cases
+         WHERE project_id=$1 AND run_id=$2 AND id=$3`,
+        [run.projectId, run.id, caseId],
+      )
+    ).rows[0]?.finding_id?.toLowerCase();
+    // An explicit link is needed even before any prior write is held. A Save
+    // granted to an unlinked retest would be invisible to future exact peers.
+    if (link) {
+      const groups = await resolveFindingGroups(client, run.projectId, named);
+      if ([...groups.values()].some((group) => group.memberIds.includes(link)))
+        return;
+    }
+    throw new StorageError(
+      'BUSINESS_WRITE_REQUIRES_RETEST_LINK',
+      '专项复测用例没有关联到点名的缺陷，不能执行已分类的业务写操作。',
+    );
+  }
+
+  // A reproduction replays a Finding, not just its primary case. Merged
+  // sightings can contribute another case with a write that has not settled.
+  private async readJobWriteHold(
+    client: PoolClient,
+    run: Run,
+    job: JobRow,
+    scope: 'admission' | 'decision',
+    linkedRetest = false,
+  ): Promise<CaseWriteHold | undefined> {
+    if (!job.case_id) return undefined;
+    // The requested-Finding fallback for an unlinked case is an authorization
+    // constraint, not evidence that an independent technical check did a write.
+    const own =
+      run.effectiveConfig.actionPolicy === 'approved_workflows' || linkedRetest
+        ? (await readCaseWriteHolds(client, run, [job.case_id], scope)).get(
+            job.case_id.toLowerCase(),
+          )
+        : undefined;
+    if (
+      own?.unknown ||
+      job.role !== 'reproducer' ||
+      job.document.summary !== 'reproduce'
+    )
+      return own;
+    const id = job.result?.['findingId'];
+    if (typeof id !== 'string') return own;
+    const source = (await readFindingWriteHolds(client, run, [id], scope)).get(
+      id.toLowerCase(),
+    );
+    return source?.unknown ? source : (own ?? source);
   }
   async recordAction(
     scope: WorkerScope,
@@ -2240,8 +2351,9 @@ export class Coordinator {
     snapshot: BrowserSnapshot | null,
     evidence: string[] = [],
     reasonCode?: string | null,
+    notDispatched?: true,
   ): Promise<void> {
-    await this.tx((client) =>
+    return this.tx((client) =>
       this.recordActionIn(
         client,
         scope,
@@ -2252,6 +2364,7 @@ export class Coordinator {
         evidence,
         undefined,
         reasonCode,
+        notDispatched,
       ),
     );
   }
@@ -2326,14 +2439,9 @@ export class Coordinator {
     evidence: string[],
     transportFingerprint?: string,
     reasonCode?: string | null,
+    notDispatched?: true,
   ): Promise<void> {
     const { job, run } = await this.validateLease(client, scope, proof);
-    const hash = hashPayload({
-      status,
-      snapshot,
-      evidence,
-      ...(transportFingerprint === undefined ? {} : { transportFingerprint }),
-    });
     const intent = (
       await client.query(
         'SELECT * FROM action_intents WHERE id=$1 AND project_id=$2 AND task_id=$3 FOR UPDATE',
@@ -2344,6 +2452,26 @@ export class Coordinator {
       throw new StorageError('LEASE_EXPIRED');
     if (intent.auth_session_id !== null && intent.auth_session_id !== undefined)
       throw new StorageError('POLICY_DENIED');
+    // No backfill: old intents without the grant-time classification and
+    // failed non-write interactions are not business-write uncertainty.
+    const write = intent.business_write_kind != null;
+    const couldBeAmbiguous =
+      write && (status === 'failed' || status === 'cancelled');
+    // Only the in-process browser boundary can attest pre-dispatch. HTTP
+    // results and older callers have no such evidence and fail closed.
+    const provenUndispatched =
+      couldBeAmbiguous &&
+      transportFingerprint === undefined &&
+      notDispatched === true;
+    const outcome =
+      couldBeAmbiguous && !provenUndispatched ? 'unknown' : status;
+    const hash = hashPayload({
+      status,
+      snapshot,
+      evidence,
+      ...(transportFingerprint === undefined ? {} : { transportFingerprint }),
+      ...(provenUndispatched ? { notDispatched: true } : {}),
+    });
     const recorded = (
       await client.query(
         'SELECT document FROM steps WHERE id=$1 AND action_id=$2',
@@ -2385,9 +2513,11 @@ export class Coordinator {
       throw new StorageError('NOT_FOUND');
     await client.query(
       'UPDATE action_intents SET outcome=$2,result_hash=$3 WHERE id=$1',
-      [grant.id, status, hash],
+      [grant.id, outcome, hash],
     );
-    const step = settledStep(current, status, evidence, reasonCode);
+    const step = settledStep(current, outcome, evidence, reasonCode);
+    if (write && outcome === 'unknown')
+      step.summary = '写操作结果未知，需人工核对。';
     await client.query('UPDATE steps SET document=$2 WHERE id=$1', [
       step.id,
       step,
@@ -2398,7 +2528,7 @@ export class Coordinator {
       proof,
       intent.reservation_id,
       { actions: 1 },
-      status === 'unknown' ? 'unknown' : 'reported',
+      outcome === 'unknown' ? 'unknown' : 'reported',
     );
     await appendEvent(client, scope.projectId, run.id, 'step.recorded', step);
   }
@@ -2639,16 +2769,48 @@ export class Coordinator {
     scope: WorkerScope,
     proof: LeaseProof,
     result: Record<string, unknown>,
-    results?: CriterionResult[],
+    submittedResults?: CriterionResult[],
     reason?: string,
   ): Promise<void> {
-    // Hash the submitted payload, not the server-normalized diagnostics.
+    // Hash the submitted payload, not the server-normalized diagnostics, and
+    // retain the same idempotency value throughout a related-write wait.
     const resultHash = hashPayload({
       result,
-      results: results ?? null,
+      results: submittedResults ?? null,
       reason: reason ?? null,
     });
-    await this.tx(async (client) => {
+    const deadline = performance.now() + WRITE_HOLD_WAIT_MS;
+    for (;;) {
+      // A related task may still settle its write. Every poll revalidates the
+      // lease and commits/releases the run lock before the bounded delay.
+      // No browser command or model report is re-issued during this wait.
+      const waiting = await this.finishIn(
+        scope,
+        proof,
+        result,
+        submittedResults,
+        reason,
+        resultHash,
+        deadline,
+      );
+      if (waiting !== 'write_pending') return;
+      const remaining = deadline - performance.now();
+      if (remaining > 0)
+        await new Promise((resolve) =>
+          setTimeout(resolve, Math.min(WRITE_HOLD_POLL_MS, remaining)),
+        );
+    }
+  }
+  private async finishIn(
+    scope: WorkerScope,
+    proof: LeaseProof,
+    result: Record<string, unknown>,
+    submittedResults: CriterionResult[] | undefined,
+    reason: string | undefined,
+    resultHash: string,
+    writeWaitDeadline: number,
+  ): Promise<'write_pending' | void> {
+    return this.tx(async (client) => {
       const existing = (
         await client.query<JobRow>(
           'SELECT j.* FROM jobs j JOIN task_leases l ON l.task_id=j.id AND l.fencing_token=j.fencing_token WHERE j.id=$1 AND j.project_id=$2 AND l.token_hash=$3 AND l.worker_id=$4 AND j.fencing_token=$5 FOR UPDATE OF j',
@@ -2679,6 +2841,39 @@ export class Coordinator {
       );
       if (job.document.summary === 'auth')
         throw new StorageError('POLICY_DENIED');
+      if (
+        result['stage'] !== job.result?.['stage'] ||
+        (job.case_id && !submittedResults)
+      )
+        throw new StorageError('VALIDATION_ERROR');
+      const definition = job.case_id
+        ? parseContract(
+            'CaseDefinition',
+            (
+              await client.query(
+                'SELECT document FROM run_cases WHERE id=$1 AND project_id=$2',
+                [job.case_id, scope.projectId],
+              )
+            ).rows[0].document,
+          )
+        : undefined;
+      const writeHold = definition
+        ? await this.readJobWriteHold(
+            client,
+            run,
+            job,
+            'decision',
+            !!definition.retestOf,
+          )
+        : undefined;
+      if (
+        !writeHold?.unknown &&
+        writeHold?.pending &&
+        writeHold.pending.taskId !== job.id &&
+        !isRunStopping(run.terminationReason) &&
+        performance.now() < writeWaitDeadline
+      )
+        return 'write_pending';
       const supplied = result['failure'] as { detail?: unknown } | undefined;
       result = { ...result };
       delete result['failure'];
@@ -2705,8 +2900,6 @@ export class Coordinator {
             : {}),
         };
       }
-      if (result['stage'] !== job.result?.['stage'])
-        throw new StorageError('VALIDATION_ERROR');
       if (await this.sessions.read(client, run)) {
         if (result['stage'] === 'plan') {
           const failureCode = result['plannerFailureCode'];
@@ -2722,20 +2915,54 @@ export class Coordinator {
             typeof providerStatus === 'number' ? providerStatus : undefined,
           );
         }
-        if (result['stage'] === 'finalize')
-          await this.sessions.conclude(client, run, result['conclusion']);
+        if (result['stage'] === 'finalize') {
+          const waiting = await this.sessions.conclude(
+            client,
+            run,
+            result['conclusion'],
+            isRunStopping(run.terminationReason)
+              ? undefined
+              : writeWaitDeadline,
+          );
+          if (waiting === 'write_pending') return waiting;
+        }
       }
-      if (job.case_id) {
-        if (!results) throw new StorageError('VALIDATION_ERROR');
-        const definition = parseContract(
-          'CaseDefinition',
-          (
-            await client.query(
-              'SELECT document FROM run_cases WHERE id=$1 AND project_id=$2',
-              [job.case_id, scope.projectId],
-            )
-          ).rows[0].document,
-        );
+      if (job.case_id && definition) {
+        if (!submittedResults) throw new StorageError('VALIDATION_ERROR');
+        // A current case's conclusion may depend on an actual linked source
+        // or another case of the same Finding. Do not use the broader grant
+        // fallback for an independent read-only technical smoke.
+        const writeReason = writeHold?.unknown
+          ? 'ACTION_OUTCOME_UNKNOWN'
+          : writeHold?.pending
+            ? 'ACTION_WRITE_PENDING'
+            : null;
+        const writeGap = writeHold?.unknown
+          ? writeReconciliationNote(writeHold.unknown)
+          : writeHold?.pending
+            ? taskFailure('ACTION_WRITE_PENDING').detail
+            : null;
+        const results: CriterionResult[] = writeGap
+          ? definition.criteria.map(({ id }) => ({
+              criterionId: id,
+              result: 'not_evaluated',
+              reason: writeGap,
+              evidenceRefs: [],
+            }))
+          : submittedResults;
+        if (writeGap && writeReason) {
+          reason = writeReason;
+          result['failure'] = { code: reason, detail: writeGap };
+          if (result['oracle'] === 'agent_report')
+            result['agentReport'] = {
+              status: 'blocked',
+              summary: writeGap,
+              verified: [],
+              gaps: [writeGap],
+              criteria: [],
+              bug: null,
+            };
+        }
         const attempt = (
           await client.query(
             "SELECT * FROM case_attempts WHERE task_id=$1 AND project_id=$2 AND status='running' ORDER BY attempt_number DESC LIMIT 1 FOR UPDATE",
@@ -2798,17 +3025,23 @@ export class Coordinator {
             ? (report?.bug ?? null)
             : null;
         const status =
-          reportedStatus === 'issue_found' && !hasFailedCriterion && !agentIssue
+          writeReason === 'ACTION_WRITE_PENDING'
             ? 'inconclusive'
-            : reportedStatus === 'passed' && unmetCriteria.length > 0
-              ? 'inconclusive'
-              : (reportedStatus ??
-                verdictStatus(
-                  definition,
-                  results,
-                  ownedEvidence,
-                  reason === 'WORKER_INTERRUPTED' ? undefined : reason,
-                ));
+            : writeReason === 'ACTION_OUTCOME_UNKNOWN'
+              ? 'blocked'
+              : reportedStatus === 'issue_found' &&
+                  !hasFailedCriterion &&
+                  !agentIssue
+                ? 'inconclusive'
+                : reportedStatus === 'passed' && unmetCriteria.length > 0
+                  ? 'inconclusive'
+                  : (reportedStatus ??
+                    verdictStatus(
+                      definition,
+                      results,
+                      ownedEvidence,
+                      reason === 'WORKER_INTERRUPTED' ? undefined : reason,
+                    ));
         const criterionState = (criterion: { id: string }) => {
           const judged = results.find(
             (entry) => entry.criterionId === criterion.id,
@@ -2822,7 +3055,7 @@ export class Coordinator {
           return judged.result;
         };
         const statusCorrection =
-          reportedStatus && status !== reportedStatus
+          !writeGap && reportedStatus && status !== reportedStatus
             ? reportedStatus === 'issue_found'
               ? '报告把用例标记为 issue_found，但没有任何验收标准判为 failed，也没有报告具体缺陷；按 inconclusive 记录，具体观察见 summary/gaps。'
               : `报告把用例标记为 passed，但${[
@@ -2875,19 +3108,22 @@ export class Coordinator {
           caseId: job.case_id,
           attemptId: attempt.id,
           status,
-          reasonCode: reported
-            ? status === reported.status
-              ? reported.reasonCode
-              : status === 'inconclusive'
-                ? 'AGENT_INCONCLUSIVE'
-                : 'AGENT_BLOCKED'
-            : (reason ??
-              (status === 'passed'
-                ? 'OBSERVED'
-                : status === 'issue_found'
-                  ? 'CRITERION_FAILED'
-                  : 'INSUFFICIENT_EVIDENCE')),
+          reasonCode:
+            writeReason ??
+            (reported
+              ? status === reported.status
+                ? reported.reasonCode
+                : status === 'inconclusive'
+                  ? 'AGENT_INCONCLUSIVE'
+                  : 'AGENT_BLOCKED'
+              : (reason ??
+                (status === 'passed'
+                  ? 'OBSERVED'
+                  : status === 'issue_found'
+                    ? 'CRITERION_FAILED'
+                    : 'INSUFFICIENT_EVIDENCE'))),
           summary:
+            writeGap ??
             reported?.summary ??
             reason ??
             'Fixed criteria evaluated against owned observations',
@@ -2896,10 +3132,12 @@ export class Coordinator {
             // The platform correction goes first so a report with 30 gaps of
             // its own cannot push the explanation out of the list.
             ...(statusCorrection ? [statusCorrection] : []),
-            ...(reported?.gaps ??
-              (status === 'passed' || status === 'issue_found'
-                ? []
-                : [reason ?? 'Criteria not fully evaluated'])),
+            ...(writeGap
+              ? [writeGap]
+              : (reported?.gaps ??
+                (status === 'passed' || status === 'issue_found'
+                  ? []
+                  : [reason ?? 'Criteria not fully evaluated']))),
           ].slice(0, 30),
           ...(reported ? { verified: reported.verified } : {}),
           createdAt: new Date().toISOString(),
@@ -4031,6 +4269,7 @@ export class Coordinator {
     jobs: JobRow[],
     reviewedTaskIds?: readonly string[],
     retryFindingId?: string,
+    pendingWriteFindingIds?: Set<string>,
   ): Promise<number> {
     const findings = (
       await client.query<{
@@ -4059,8 +4298,30 @@ export class Coordinator {
                 j.role === 'reproducer' && j.result?.['findingId'] === f.id,
             )),
     );
+    const holds = await readCaseWriteHolds(
+      client,
+      run,
+      run.effectiveConfig.actionPolicy === 'approved_workflows'
+        ? candidates.map((f) => f.case_id)
+        : [],
+      'decision',
+    );
+    const findingHolds = await readFindingWriteHolds(
+      client,
+      run,
+      candidates.map((f) => f.id),
+    );
     let created = 0;
     for (const f of candidates) {
+      // Initial, retry and automatic finalization reproductions share this
+      // admission check. In each path, held work never reserves its budget.
+      const own = holds.get(f.case_id.toLowerCase());
+      const related = findingHolds.get(f.id.toLowerCase());
+      if (own?.unknown || related?.unknown) continue;
+      if (own?.pending || related?.pending) {
+        pendingWriteFindingIds?.add(f.id);
+        continue;
+      }
       const budget = (
         await client.query(
           'SELECT * FROM run_budgets WHERE run_id=$1 FOR UPDATE',

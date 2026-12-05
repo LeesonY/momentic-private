@@ -10,6 +10,11 @@ import type { SessionRecorder } from './recorder.js';
 export const ANT_SELECT_TRIGGER =
   '.ant-select div.ant-select-selector,.ant-select div.ant-select-selection';
 
+export interface SnapshotPublication {
+  accept(): void;
+  discard(): void;
+}
+
 export interface SnapshotOptions {
   pageId?: string;
   stateVersion?: number;
@@ -21,6 +26,15 @@ export interface SnapshotOptions {
    * this observation (the settle cap was reached). Absent means stable.
    */
   settled?: boolean | undefined;
+  /** Internal notice if the page closed or had to fall back on a title/DOM read. */
+  onIncomplete?: () => void;
+  /** A write-only recapture can be abandoned while its RPCs are pending.
+   * Stage destructive diagnostic drains and witness publication until the
+   * bounded caller accepts this exact observation. */
+  prepare?: {
+    assertActive(): void;
+    prepared(publication: SnapshotPublication): void;
+  };
 }
 
 type DomWitness = {
@@ -53,6 +67,16 @@ async function disposeWitnesses(witnesses: Map<string, DomWitness>) {
       await registry?.dispose().catch(() => undefined);
     }),
   );
+}
+
+// Best-effort release for a speculative write observation or its eviction.
+// None of these unbounded RPCs may hold up the action or the next session call.
+function discardWitnesses(witnesses: Map<string, DomWitness>) {
+  for (const { handle, registry } of witnesses.values()) {
+    void handle.evaluate((w) => w.stop()).catch(() => undefined);
+    void handle.dispose().catch(() => undefined);
+    void registry?.dispose().catch(() => undefined);
+  }
 }
 
 export async function snapshotFrameUnchanged(
@@ -455,22 +479,37 @@ export async function captureBrowserSnapshot(
   page: Page,
   options: SnapshotOptions = {},
 ): Promise<BrowserSnapshot> {
+  const prepare = options.prepare;
+  prepare?.assertActive();
   const snapshotId = randomUUID();
   const pageId = options.pageId || randomUUID();
   const stateVersion = options.stateVersion ?? 1;
   const rawUrl = page.url();
   const displayUrl = sanitizeUrl(rawUrl).slice(0, 8192);
-  const title = (await page.title().catch(() => '')).slice(0, 500);
+  const title = await page.title().catch(() => null);
+  prepare?.assertActive();
   const viewportSize = page.viewportSize() || { width: 1280, height: 720 };
 
   const frameIds: string[] = ['main'];
   const allNodes: SnapshotNode[] = [];
   const domWitnesses = new Map<string, DomWitness>();
+  const assertActive = prepare
+    ? () => {
+        try {
+          prepare.assertActive();
+        } catch (error) {
+          discardWitnesses(domWitnesses);
+          throw error;
+        }
+      }
+    : undefined;
   let isTruncated = false;
+  let capturedMainFrame = false;
 
   const frames = page.frames();
 
   for (let i = 0; i < frames.length; i++) {
+    assertActive?.();
     const frame = frames[i]!;
     const isMain = frame === page.mainFrame();
     const frameId = isMain
@@ -490,15 +529,24 @@ export async function captureBrowserSnapshot(
       // Evaluate within frame context
       let frameExtract: Awaited<ReturnType<typeof extractNodesFromFrame>>;
       try {
-        frameExtract = await extractNodesFromFrame(frame, frameId);
+        prepare?.assertActive();
+        frameExtract = await extractNodesFromFrame(
+          frame,
+          frameId,
+          prepare?.assertActive,
+        );
       } catch (error) {
-        await disposeWitnesses(new Map([[frameId, witness]]));
+        const witnesses = new Map([[frameId, witness]]);
+        if (prepare) discardWitnesses(witnesses);
+        else await disposeWitnesses(witnesses);
         throw error;
       }
       domWitnesses.set(frameId, {
         ...witness,
         registry: frameExtract.registry,
       });
+      prepare?.assertActive();
+      if (isMain) capturedMainFrame = true;
       if (frameExtract.truncated) isTruncated = true;
       // Record which button a plain Enter in each text control would activate.
       // The witness runs the same rule live, so the grant and the executor
@@ -507,6 +555,7 @@ export async function captureBrowserSnapshot(
         witness,
         frameExtract.registry,
       ).catch(() => null);
+      prepare?.assertActive();
       const frameNodes = enterButtons
         ? frameExtract.nodes.map((node) => {
             const enterButtonNodeId = enterButtons[node.nodeId];
@@ -521,6 +570,7 @@ export async function captureBrowserSnapshot(
         allNodes.push(node);
       }
     } catch {
+      assertActive?.();
       // Inaccessible frame (cross-origin or detached)
       if (!isMain && !frameIds.includes(frameId)) {
         frameIds.push(frameId);
@@ -557,9 +607,14 @@ export async function captureBrowserSnapshot(
       delete node.enterButtonNodeId;
   }
 
-  // Native dialogs and browser downloads since the previous observation.
-  const dialogs = options.recorder?.takeDialogs(page) ?? [];
-  const downloads = (await options.recorder?.takeDownloads(page)) ?? [];
+  assertActive?.();
+  // The regular path drains observations exactly as before. A speculative
+  // write retry may still expire during summaries, validation or its last
+  // promise continuation, so it cannot consume either queue here.
+  const dialogs = prepare ? [] : (options.recorder?.takeDialogs(page) ?? []);
+  const downloads = prepare
+    ? []
+    : ((await options.recorder?.takeDownloads(page)) ?? []);
 
   // Retrieve summaries from recorder
   const summaries = options.recorder
@@ -570,13 +625,14 @@ export async function captureBrowserSnapshot(
         truncated: false,
         redacted: true,
       };
+  assertActive?.();
 
   const snapshot: BrowserSnapshot = {
     snapshotId,
     pageId,
     frameIds: frameIds.slice(0, 100),
     displayUrl,
-    title,
+    title: title?.slice(0, 500) ?? '',
     responseStatus: options.lastResponseStatus ?? null,
     capturedAt: new Date().toISOString(),
     stateVersion,
@@ -602,7 +658,8 @@ export async function captureBrowserSnapshot(
   // Validate output against contracts schema
   const validation = validateContract('BrowserSnapshot', snapshot);
   if (!validation.success) {
-    await disposeWitnesses(domWitnesses);
+    if (prepare) discardWitnesses(domWitnesses);
+    else await disposeWitnesses(domWitnesses);
     const errorDetails = validation.errors
       .map((e) => `${e.instancePath} ${e.message}`)
       .join(', ');
@@ -611,21 +668,66 @@ export async function captureBrowserSnapshot(
     );
   }
 
-  let registered = pageWitnesses.get(page);
-  if (!registered) {
-    registered = new Map();
-    pageWitnesses.set(page, registered);
-  }
-  registered.set(snapshotId, domWitnesses);
-  // Bound retained observers/JS handles; evicted snapshots fail closed.
-  while (registered.size > MAX_SNAPSHOT_WITNESSES_PER_PAGE) {
+  assertActive?.();
+  const register = () => {
+    let registered = pageWitnesses.get(page);
+    if (!registered) {
+      registered = new Map();
+      pageWitnesses.set(page, registered);
+    }
+    registered.set(snapshotId, domWitnesses);
+    return registered;
+  };
+  const evictOldest = (registered: ReturnType<typeof register>) => {
     const oldestId = registered.keys().next().value;
-    if (!oldestId) break;
+    if (!oldestId) return undefined;
     const oldest = registered.get(oldestId);
     registered.delete(oldestId);
-    if (oldest) await disposeWitnesses(oldest);
+    return oldest;
+  };
+  if (prepare) {
+    let settled = false;
+    prepare.prepared({
+      accept: () => {
+        if (settled) return;
+        settled = true;
+        // The bounded caller has chosen this snapshot (even if it is only
+        // diagnostic evidence). Do not perform these destructive effects on
+        // an abandoned candidate or let eviction delay its publication.
+        const lateDialogs = options.recorder?.takeDialogs(page) ?? [];
+        const queuedDownloads =
+          options.recorder?.takeQueuedDownloads(page) ?? [];
+        if (lateDialogs.length) snapshot.dialogs = lateDialogs;
+        if (queuedDownloads.length) snapshot.downloads = queuedDownloads;
+        const registered = register();
+        while (registered.size > MAX_SNAPSHOT_WITNESSES_PER_PAGE) {
+          const oldest = evictOldest(registered);
+          if (!oldest) break;
+          discardWitnesses(oldest);
+        }
+      },
+      discard: () => {
+        if (settled) return;
+        settled = true;
+        discardWitnesses(domWitnesses);
+      },
+    });
+  } else {
+    const registered = register();
+    // Bound retained observers/JS handles; evicted snapshots fail closed.
+    while (registered.size > MAX_SNAPSHOT_WITNESSES_PER_PAGE) {
+      const oldest = evictOldest(registered);
+      if (!oldest) break;
+      await disposeWitnesses(oldest);
+    }
   }
 
+  // A valid fallback snapshot is still not a complete post-action observation.
+  if (
+    options.onIncomplete &&
+    (title === null || !capturedMainFrame || page.isClosed())
+  )
+    options.onIncomplete();
   return snapshot;
 }
 
@@ -642,6 +744,7 @@ export async function captureBrowserSnapshot(
 async function extractNodesFromFrame(
   frame: Frame,
   frameId: string,
+  assertActive?: () => void,
 ): Promise<{
   nodes: SnapshotNode[];
   truncated: boolean;
@@ -724,7 +827,8 @@ async function extractNodesFromFrame(
     const MAX_SCAN = 5000;
     const VALUE_LIMIT = 200;
     const TEXT_LIMIT = 2000;
-    // Types whose value is not user-visible content: never read them.
+    // Never read live values for these types. Input button captions use the
+    // displayed attribute below instead.
     const UNREAD_VALUE_TYPES = new Set([
       'checkbox',
       'radio',
@@ -866,6 +970,7 @@ async function extractNodesFromFrame(
       bounds: { left: number; top: number; width: number; height: number };
       isSensitive: boolean;
       inputType?: string;
+      isDangerousMutation?: boolean;
       value?: string;
       relatedNodeId?: string;
       placeholder?: string;
@@ -875,6 +980,25 @@ async function extractNodesFromFrame(
     }> = [];
     const byNodeId = new Map<string, Element>();
     const nodeIdByElement = new Map<Element, string>();
+    // A default button type alone says nothing about submission. Use the DOM
+    // form owner (including form= association), and honor the submitter's
+    // override. POST is the only mutating native HTML form method; missing,
+    // invalid and GET methods, and method=dialog, are not POST submissions.
+    const isPostSubmit = (el: Element): boolean => {
+      if (!(el instanceof HTMLButtonElement || el instanceof HTMLInputElement))
+        return false;
+      if (
+        el.type !== 'submit' &&
+        !(el instanceof HTMLInputElement && el.type === 'image')
+      )
+        return false;
+      const form = el.form;
+      if (!form || el.matches(':disabled')) return false;
+      const method =
+        el.getAttribute('formmethod') ??
+        Element.prototype.getAttribute.call(form, 'method');
+      return method?.toLowerCase() === 'post';
+    };
     // id referenced by a control through ARIA -> that control.
     const referenceOwner = new Map<string, Element>();
 
@@ -998,6 +1122,22 @@ async function extractNodesFromFrame(
               .trim()
               .slice(0, VALUE_LIMIT);
       } else if (
+        isVisible &&
+        !isSensitive &&
+        el instanceof HTMLInputElement &&
+        ['button', 'submit', 'reset'].includes(inputType) &&
+        checkVisibility(el) &&
+        !el.closest(PRIVATE_CONTROL)
+      ) {
+        // The value attribute on these inputs is a rendered caption. Keep
+        // it out of name/text so existing browser policy labels don't change.
+        value =
+          el
+            .getAttribute('value')
+            ?.replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, VALUE_LIMIT) || undefined;
+      } else if (
         el instanceof HTMLTextAreaElement ||
         (el instanceof HTMLInputElement && !UNREAD_VALUE_TYPES.has(inputType))
       ) {
@@ -1049,6 +1189,9 @@ async function extractNodesFromFrame(
           : el instanceof HTMLButtonElement
             ? { inputType: el.type }
             : {}),
+        ...(isVisible && isEnabled && isPostSubmit(el)
+          ? { isDangerousMutation: true }
+          : {}),
         name: name.slice(0, 1000),
         text: text.slice(0, TEXT_LIMIT),
         ...(value !== undefined ? { value } : {}),
@@ -1229,6 +1372,7 @@ async function extractNodesFromFrame(
       bounds: { left: number; top: number; width: number; height: number };
       isSensitive: boolean;
       inputType?: string;
+      isDangerousMutation?: boolean;
       value?: string;
       relatedNodeId?: string;
       placeholder?: string;
@@ -1239,12 +1383,15 @@ async function extractNodesFromFrame(
     truncated: boolean;
   };
   try {
+    assertActive?.();
     rawNodes = await handle.evaluate((value) => ({
       results: value.results,
       truncated: value.truncated,
     }));
+    assertActive?.();
   } catch (error) {
-    await handle.dispose().catch(() => undefined);
+    const cleanup = handle.dispose().catch(() => undefined);
+    if (!assertActive) await cleanup;
     throw error;
   }
 
@@ -1255,6 +1402,7 @@ async function extractNodesFromFrame(
       frameId: rn.frameId,
       role: rn.role,
       ...(rn.inputType ? { inputType: rn.inputType } : {}),
+      ...(rn.isDangerousMutation ? { isDangerousMutation: true } : {}),
       ...(rn.isSensitive ? { sensitive: true } : {}),
       name: sanitizeText(rn.name),
       text: sanitizeText(rn.text),

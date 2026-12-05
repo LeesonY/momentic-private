@@ -2,6 +2,18 @@ import type { JSHandle, Page, Response, Request } from 'playwright';
 import { createHash } from 'node:crypto';
 import type { BrowserSnapshot, NodeTarget } from '@localqa/contracts';
 import { STABLE_REASON_CODES } from './types.js';
+import {
+  beginWriteDomSettle,
+  watchWriteNetwork,
+  type WriteDomOptions,
+  type WriteDomSettle,
+  type WriteNetworkWatch,
+} from './write-observation.js';
+export type {
+  DomSettleResult,
+  WriteDomSettle,
+  WriteNetworkWatch,
+} from './write-observation.js';
 
 export interface WaitOptions {
   timeoutMs?: number | undefined;
@@ -182,6 +194,21 @@ export class WaitAndRecoveryManager {
         }
       },
     };
+  }
+
+  /** Opt-in write-only observation. The legacy network and DOM waits are unchanged. */
+  public watchWriteNetwork(
+    page: Page,
+    options?: Parameters<typeof watchWriteNetwork>[1],
+  ): WriteNetworkWatch {
+    return watchWriteNetwork(page, options);
+  }
+
+  public beginWriteDomSettle(
+    page: Page,
+    options: WriteDomOptions,
+  ): Promise<WriteDomSettle> {
+    return beginWriteDomSettle(page, options);
   }
 
   /**

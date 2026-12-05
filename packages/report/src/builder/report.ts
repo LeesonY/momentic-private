@@ -8,10 +8,20 @@ import type {
   Artifact,
   ModelUsage,
   CaseDefinition,
+  SessionReport,
+  SessionRetest,
 } from '@localqa/contracts';
 import { parseContract } from '@localqa/contracts';
-import { runDTO } from '@localqa/storage';
-import { calculateSummary, type CaseOutcome } from './summary.js';
+import { summarize } from '@localqa/domain';
+import {
+  readCaseWriteHolds,
+  readFindingSourceWriteHolds,
+  resolveFindingGroups,
+  runDTO,
+  writeReconciliationNote,
+  type CaseWriteHold,
+  type ReconciliationAction,
+} from '@localqa/storage';
 import { validateEvidenceReferences } from '../validation/references.js';
 import { assessReplayDegradation } from '../replay/degrade.js';
 import type { ArtifactStorageBackend } from '../artifacts/types.js';
@@ -69,6 +79,244 @@ export function resolveCleanupStatus(
   return { status, unrecognized };
 }
 
+// Report.warnings has a wire limit; keep reconciliation notices first.
+export const REPORT_WARNING_LIMIT = 1000;
+
+function sourceWriteNote(
+  action: ReconciliationAction,
+  caseId?: string,
+): string {
+  return action.sourceCaseId &&
+    action.sourceCaseId.toLowerCase() !== caseId?.toLowerCase()
+    ? ` 来源用例 ${action.sourceCaseId}${action.sourceRunId ? `（运行 ${action.sourceRunId}）` : ''}。`
+    : '';
+}
+
+function reportHoldNote(hold: CaseWriteHold, caseId?: string): string {
+  if (hold.unknown)
+    return `${writeReconciliationNote(hold.unknown)}${sourceWriteNote(hold.unknown, caseId)}`;
+  if (hold.pending)
+    return `相关写操作尚在结算，不能确认本案或复测结论。${sourceWriteNote(hold.pending, caseId)}`;
+  return '';
+}
+
+/** This is the current read model, not an edit to a stored verdict/Attempt.
+ * Report scope includes only this case and its exact persisted retest source,
+ * never admission-only requested targets or later retest peers. */
+export async function projectReportCases(
+  client: PoolClient,
+  run: Report['run'],
+  storedCases: readonly CaseRecord[],
+) {
+  const holds = await readCaseWriteHolds(
+    client,
+    run,
+    storedCases
+      .filter(
+        ({ definition }) =>
+          run.effectiveConfig.actionPolicy === 'approved_workflows' ||
+          Boolean(definition.retestOf),
+      )
+      .map(({ definition }) => definition.id),
+    'report',
+  );
+  const unknownWarnings: string[] = [];
+  const pendingWarnings: string[] = [];
+  const cases = storedCases.map((record): CaseRecord => {
+    const { definition, verdict } = record;
+    const hold = holds.get(definition.id.toLowerCase());
+    if (!hold) return record;
+    const note = reportHoldNote(hold, definition.id);
+    const title = definition.title
+      .replace(/https?:\/\/\S+/gi, '[地址已省略]')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 200);
+    const action = hold.unknown ?? hold.pending;
+    const step = action?.stepId ? ` 步骤 ID：${action.stepId}。` : '';
+    (hold.unknown ? unknownWarnings : pendingWarnings).push(
+      `用例「${title}」（${definition.id}）：${note}${step}`,
+    );
+    if (record.outcome !== 'passed' && record.outcome !== 'issue_found')
+      return record;
+    // Preserve the actual historical evidence. Do not present either a
+    // pass or a confirmed issue/recurrence from a held case as current.
+    return {
+      ...record,
+      outcome: 'inconclusive',
+      verdict:
+        verdict?.status === 'passed' || verdict?.status === 'issue_found'
+          ? {
+              ...verdict,
+              status: 'inconclusive',
+              reasonCode: hold.unknown
+                ? 'ACTION_OUTCOME_UNKNOWN'
+                : 'ACTION_WRITE_PENDING',
+              summary: [...`${note} 先前判定（历史记录）：${verdict.summary}`]
+                .slice(0, 4000)
+                .join(''),
+              criterionResults: verdict.criterionResults.map((criterion) =>
+                criterion.result === 'passed' || criterion.result === 'failed'
+                  ? {
+                      ...criterion,
+                      result: 'unknown',
+                      reason: [
+                        ...`${note} 先前验收（历史${criterion.result === 'passed' ? '通过' : '失败'}）：${criterion.reason}`,
+                      ]
+                        .slice(0, 2000)
+                        .join(''),
+                    }
+                  : criterion,
+              ),
+              ...(verdict.verified !== undefined ? { verified: [] } : {}),
+            }
+          : verdict,
+    };
+  });
+  const summary = summarize(cases.map(({ outcome }) => outcome));
+  return {
+    run: run.stats
+      ? {
+          ...run,
+          stats: {
+            ...run.stats,
+            cases: summary.planned,
+            passed: summary.passed,
+            issues: summary.issueFound,
+            blocked: summary.blocked,
+          },
+        }
+      : run,
+    cases,
+    summary,
+    warnings: [...unknownWarnings, ...pendingWarnings],
+    holds,
+  };
+}
+
+type RetestResult = Pick<SessionRetest, 'outcome' | 'recurrenceFindingId'>;
+
+export function isConclusiveRetest(outcome: unknown): boolean {
+  return outcome === 'fixed' || outcome === 'recurred';
+}
+
+/** Neither a pending nor an unknown write confirms a fix or recurrence.
+ * Only the live retest projection changes; the stored history is untouched. */
+export function projectRetestResult(
+  result: RetestResult,
+  hold: CaseWriteHold | undefined,
+): RetestResult {
+  return (hold?.unknown || hold?.pending) && isConclusiveRetest(result.outcome)
+    ? { outcome: 'inconclusive', recurrenceFindingId: null }
+    : result;
+}
+
+/** An explicitly requested source may be held before any linked case was
+ * created. Describe that Finding separately, not as a failed technical smoke
+ * case, and do not retroactively project holds from other retest runs. */
+async function readUnlinkedRequestedFindingHolds(
+  client: PoolClient,
+  run: Report['run'],
+  cases: readonly CaseRecord[],
+) {
+  const warnings: string[] = [];
+  const byMember = new Map<string, CaseWriteHold>();
+  if (run.effectiveConfig.taskIntent !== 'reproduce')
+    return { warnings, byMember };
+  const linked = new Set(
+    cases.flatMap(({ definition }) =>
+      definition.retestOf ? [definition.retestOf.toLowerCase()] : [],
+    ),
+  );
+  const requested = (run.effectiveConfig.retestFindingIds ?? []).filter(
+    (id) => !linked.has(id.toLowerCase()),
+  );
+  if (!requested.length) return { warnings, byMember };
+  const groups = await resolveFindingGroups(client, run.projectId, requested);
+  const unlinked = new Map(
+    [...groups.values()]
+      .filter(
+        (group) => !group.memberIds.some((id) => linked.has(id.toLowerCase())),
+      )
+      .map((group) => [group.findingId, group]),
+  );
+  const holds = await readFindingSourceWriteHolds(client, run, [
+    ...unlinked.keys(),
+  ]);
+  for (const [findingId, hold] of holds) {
+    const group = unlinked.get(findingId);
+    if (!group) continue;
+    for (const id of group.memberIds) byMember.set(id.toLowerCase(), hold);
+    const action = hold.unknown ?? hold.pending;
+    const step = action?.stepId ? ` 步骤 ID：${action.stepId}。` : '';
+    warnings.push(
+      `点名复测问题（${findingId}）尚无关联用例；来源问题：${reportHoldNote(hold)}${step}`,
+    );
+  }
+  return { warnings, byMember };
+}
+
+export async function readReportSession(
+  client: PoolClient,
+  run: Report['run'],
+  projected: Awaited<ReturnType<typeof projectReportCases>>,
+): Promise<{ session: SessionReport | null; sourceWarnings: string[] }> {
+  const requested = await readUnlinkedRequestedFindingHolds(
+    client,
+    run,
+    projected.cases,
+  );
+  const row = (
+    await client.query<{ document: unknown }>(
+      'SELECT document FROM run_sessions WHERE project_id=$1 AND run_id=$2',
+      [run.projectId, run.id],
+    )
+  ).rows[0];
+  const sourceWarnings = requested.warnings;
+  if (!row) return { session: null, sourceWarnings };
+  const session = parseContract('SessionReport', row.document);
+  if (!projected.holds.size && !requested.byMember.size)
+    return { session, sourceWarnings };
+
+  const retests = session.retests?.map((retest) => ({
+    ...retest,
+    ...projectRetestResult(
+      retest,
+      (retest.caseId
+        ? projected.holds.get(retest.caseId.toLowerCase())
+        : undefined) ?? requested.byMember.get(retest.findingId.toLowerCase()),
+    ),
+  }));
+  const counts = projected.summary;
+  const holds = [...projected.holds.values(), ...requested.byMember.values()];
+  const writeStates = [
+    ...(holds.some((hold) => hold.pending) ? ['尚未结算'] : []),
+    ...(holds.some((hold) => hold.unknown) ? ['结果未知、需人工核对'] : []),
+  ].join('或');
+  // The stored model overview may predate the hold and assert a successful
+  // save or fix. Use a deterministic current overview while a hold exists;
+  // keep the original in the session document for history. No pending note
+  // is persisted and the original conclusion is available after settlement.
+  const summary = [
+    `当前计划 ${counts.planned} 条用例，通过 ${counts.passed} 条，发现问题 ${counts.issueFound} 条，受阻 ${counts.blocked} 条，无结论 ${counts.inconclusive} 条，未执行 ${counts.notRun} 条。`,
+    `存在${writeStates}的关联写操作；涉及这些写操作的先前通过或复测结论不能作为当前确认，问题及复现证据仍保留为历史记录。`,
+    ...(sourceWarnings.length
+      ? [
+          '点名复测的来源问题有未完成的写操作核对，见单独的问题告警；无关联的技术检查按其自身结果统计。',
+        ]
+      : []),
+    ...(retests?.length
+      ? [
+          `当前复测：已修复 ${retests.filter((r) => r.outcome === 'fixed').length} 项，又出现 ${retests.filter((r) => r.outcome === 'recurred').length} 项，无结论或待定 ${retests.filter((r) => r.outcome === 'inconclusive' || r.outcome === 'pending').length} 项，未复测 ${retests.filter((r) => r.outcome === 'not_run').length} 项。`,
+        ]
+      : []),
+  ].join('\n');
+  return {
+    sourceWarnings,
+    session: { ...session, summary, ...(retests ? { retests } : {}) },
+  };
+}
+
 export interface ReportBuildOptions {
   artifactStore?: ArtifactStorageBackend;
   example?: boolean;
@@ -104,7 +352,15 @@ export class ReportBuilder {
         [projectId, runId],
       )
     ).rows;
-    const attemptedCaseIds = new Set(attemptsRows.map((a) => a.case_id));
+    const attemptedCaseIds = new Set(
+      attemptsRows
+        .filter((a) =>
+          ['running', 'completed', 'interrupted', 'cancelled'].includes(
+            a.status,
+          ),
+        )
+        .map((a) => a.case_id),
+    );
 
     // 4. Fetch final valid verdicts
     const verdictsRows = (
@@ -250,33 +506,25 @@ export class ReportBuilder {
     );
 
     // 10. Build case records and determine outcomes
-    const cases: CaseRecord[] = [];
-    const outcomes: CaseOutcome[] = [];
+    const storedCases: CaseRecord[] = casesRows.map(({ id, document }) => {
+      const verdict = verdictByCaseId.get(id) ?? null;
+      return {
+        definition: document,
+        outcome:
+          verdict?.status ??
+          (attemptedCaseIds.has(id) ? 'inconclusive' : 'not_run'),
+        verdict,
+      };
+    });
 
-    for (const caseRow of casesRows) {
-      const caseId = caseRow.id;
-      const definition = caseRow.document;
-      const verdict = verdictByCaseId.get(caseId);
-
-      let outcome: CaseOutcome;
-      if (verdict) {
-        outcome = verdict.status;
-      } else if (attemptedCaseIds.has(caseId)) {
-        outcome = 'inconclusive';
-      } else {
-        outcome = 'not_run';
-      }
-
-      outcomes.push(outcome);
-      cases.push({
-        definition,
-        outcome,
-        verdict: verdict ?? null,
-      });
-    }
-
-    // 11. Calculate summary from database facts
-    const summary = calculateSummary(outcomes);
+    // 11. Project holds even when a lost lease left no verdict.
+    const projected = await projectReportCases(client, run, storedCases);
+    const { cases, summary } = projected;
+    const { session, sourceWarnings } = await readReportSession(
+      client,
+      run,
+      projected,
+    );
 
     // 12. Validate evidence references and check missing files
     const allVerdicts = Array.from(verdictByCaseId.values());
@@ -299,6 +547,8 @@ export class ReportBuilder {
 
     // 14. Aggregate warnings
     const warnings: string[] = [
+      ...projected.warnings,
+      ...sourceWarnings,
       ...refCheck.warnings,
       ...replayAssessment.warnings,
     ];
@@ -311,7 +561,7 @@ export class ReportBuilder {
     }
 
     // 15. Coverage gaps calculation
-    const coverageGaps: string[] = [];
+    const coverageGaps: string[] = [...sourceWarnings];
     if (summary.notRun > 0) {
       const notRunTitles = cases
         .filter((c) => c.outcome === 'not_run')
@@ -374,16 +624,17 @@ export class ReportBuilder {
       schemaVersion: 1,
       example: options?.example ?? false,
       generatedAt: new Date().toISOString(),
-      run,
+      run: projected.run,
       summary,
       cases,
       findings,
       reproductions,
       artifacts,
       modelUsage,
+      ...(session ? { session } : {}),
       coverageGaps,
       cleanupStatus,
-      warnings,
+      warnings: warnings.slice(0, REPORT_WARNING_LIMIT),
     };
 
     return parseContract('Report', reportData);

@@ -208,8 +208,15 @@ function captureResult(ids, scratch) {
   });
 }
 
-/** One executor job with fake runtime, fake browser and fake model. */
-async function runExecutor({ proposedCalls, executeTool }) {
+/** One or no-case explorer/executor job with a fake runtime, browser and model. */
+async function runExecutor({
+  proposedCalls,
+  executeTool,
+  actionPolicy = 'non_submitting',
+  writeKind,
+  role = 'executor',
+  grantDenial,
+}) {
   const ids = {
     project: randomUUID(),
     run: randomUUID(),
@@ -221,12 +228,14 @@ async function runExecutor({ proposedCalls, executeTool }) {
   const finishes = [];
   const modelPayloads = [];
   const toolCalls = [];
+  const toolOptions = [];
+  const stops = [];
   let round = 0;
   let seq = 0;
   const runtime = {
     async claim() {
       return {
-        task: { id: ids.task, role: 'executor' },
+        task: { id: ids.task, role },
         fencingToken: 1,
         leaseToken: 'fake',
         contextVersion: 1,
@@ -234,9 +243,9 @@ async function runExecutor({ proposedCalls, executeTool }) {
     },
     async work() {
       return {
-        stage: 'execute',
-        task: { id: ids.task, role: 'executor' },
-        definition,
+        stage: role === 'explorer' ? 'explore' : 'execute',
+        task: { id: ids.task, role },
+        ...(role === 'explorer' ? {} : { definition }),
         targetUrl: 'http://fixture.local/login',
         contextId: ids.context,
         run: {
@@ -245,7 +254,7 @@ async function runExecutor({ proposedCalls, executeTool }) {
           executionMode: 'smoke',
           effectiveConfig: {
             authProfileVersion: null,
-            actionPolicy: 'non_submitting',
+            actionPolicy,
             allowedOrigins: ['http://fixture.local'],
             budget: { maxActionsPerCase: 8, maxPages: 2, maxDepth: 1 },
           },
@@ -286,15 +295,34 @@ async function runExecutor({ proposedCalls, executeTool }) {
         };
       return { requestResult: 'ok', data: { done: true, toolCalls: [] } };
     },
-    async grant() {
-      return { step: { id: randomUUID(), seq: ++seq } };
+    async grant(_proof, call) {
+      if (call.name === 'click' && grantDenial)
+        throw Object.assign(new Error(grantDenial), { code: grantDenial });
+      return {
+        step: { id: randomUUID(), seq: ++seq },
+        // Normal grants omit this field when unclassified. Also model an
+        // adapter that returns the nullable stored kind on every grant.
+        ...(writeKind !== undefined &&
+        (writeKind === null || ['click', 'press'].includes(call.name))
+          ? { businessWriteKind: writeKind }
+          : {}),
+      };
     },
-    async record(_proof, _grant, status, recorded, evidence, reasonCode) {
+    async record(
+      _proof,
+      _grant,
+      status,
+      recorded,
+      evidence,
+      reasonCode,
+      notDispatched,
+    ) {
       records.push({
         status,
         reasonCode: reasonCode ?? null,
         snapshot: recorded ?? null,
         evidence: evidence ?? [],
+        ...(notDispatched ? { notDispatched } : {}),
       });
     },
     async upload(_proof, input) {
@@ -303,8 +331,8 @@ async function runExecutor({ proposedCalls, executeTool }) {
     async finish(_proof, result) {
       finishes.push(result);
     },
-    async stop() {
-      throw new Error('unexpected run termination');
+    async stop(_proof, reason, failure) {
+      stops.push({ reason, failure });
     },
     async heartbeat() {
       return { contextVersion: 1, cancellationRequested: false };
@@ -318,11 +346,12 @@ async function runExecutor({ proposedCalls, executeTool }) {
         getPageById() {
           return undefined;
         },
-        executeTool: (call) => {
+        executeTool: (call, options) => {
           toolCalls.push(call.name);
+          toolOptions.push(options);
           return call.name === 'capture'
             ? captureResult(ids, scratch)
-            : executeTool(call);
+            : executeTool(call, options);
         },
         async close() {},
       };
@@ -336,11 +365,325 @@ async function runExecutor({ proposedCalls, executeTool }) {
       heartbeatMs: 10000,
     });
     assert.equal(await worker.once(), true);
-    return { records, finishes, modelPayloads, toolCalls };
+    return { records, finishes, modelPayloads, toolCalls, toolOptions, stops };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
 }
+
+const uncertainWriteScenarios = [
+  {
+    label: 'click after browser/page closure',
+    name: 'click',
+    code: 'BROWSER_UNAVAILABLE',
+  },
+  {
+    label: 'Enter on a form times out after dispatch',
+    name: 'press',
+    code: 'ACTION_TIMEOUT',
+  },
+  {
+    label: 'Save click is cancelled after dispatch',
+    name: 'click',
+    code: 'USER_CANCELLED',
+    cancelled: true,
+  },
+  {
+    label: 'the port throws after attempting Save',
+    name: 'click',
+    code: 'BROWSER_FAILED',
+    throws: true,
+  },
+  {
+    label: 'browser wait expires but returns a success envelope',
+    name: 'click',
+    code: 'ACTION_OUTCOME_UNKNOWN',
+    unconfirmed: true,
+  },
+  {
+    label: 'unsettled snapshot despite success envelope',
+    name: 'click',
+    code: 'ACTION_OUTCOME_UNKNOWN',
+    unstable: true,
+  },
+  {
+    label: 'unknown dispatch phase on a legacy port',
+    name: 'click',
+    code: 'BROWSER_UNAVAILABLE',
+    legacy: true,
+  },
+];
+for (const scenario of uncertainWriteScenarios) {
+  test(`approved workflow persists unknown: ${scenario.label}`, async () => {
+    const entry = snapshot([account, password]);
+    const target = clickOn(entry).args.target;
+    const call =
+      scenario.name === 'press'
+        ? { name: 'press', args: { target, key: 'Enter' } }
+        : clickOn(entry);
+    const result = await runExecutor({
+      actionPolicy: 'approved_workflows',
+      writeKind: 'save',
+      proposedCalls: [call, call],
+      executeTool(action, options) {
+        if (action.name === 'navigate') return success(entry);
+        if (!scenario.legacy) {
+          options.onWritePhase?.('pre_dispatch');
+          options.onWritePhase?.('dispatching');
+        }
+        if (scenario.throws) throw new Error('browser disconnected');
+        if (scenario.unconfirmed) {
+          options.onWritePhase?.('unconfirmed');
+          return success(snapshot([account]));
+        }
+        if (scenario.unstable)
+          return success({ ...snapshot([account]), settled: false });
+        return {
+          status: scenario.cancelled ? 'cancelled' : 'failed',
+          reasonCode: scenario.code,
+          data: null,
+        };
+      },
+    });
+    assert.equal(typeof result.toolOptions[1]?.onWritePhase, 'function');
+    assert.ok(result.toolOptions[1]?.signal instanceof AbortSignal);
+    assert.equal(Object.hasOwn(result.toolOptions[0], 'onWritePhase'), false);
+    assert.deepEqual(result.records[1], {
+      status: 'unknown',
+      reasonCode: scenario.code,
+      snapshot: null,
+      evidence: [],
+    });
+    assert.deepEqual(
+      result.toolCalls,
+      ['navigate', scenario.name],
+      'do not replay or accept new writes',
+    );
+    assert.equal(
+      result.modelPayloads.length,
+      1,
+      'do not offer another execution decision',
+    );
+    if (scenario.cancelled) {
+      assert.equal(result.finishes.length, 0);
+      assert.equal(result.stops[0]?.failure.code, 'CANCELLED');
+    } else {
+      assert.equal(result.stops.length, 0);
+      assert.equal(result.finishes[0]?.failure.code, 'ACTION_OUTCOME_UNKNOWN');
+      assert.match(
+        result.finishes[0].agentReport.summary,
+        /写操作结果未知，需人工核对/,
+      );
+    }
+  });
+}
+
+test('a proven pre-dispatch refusal and a read-only browser failure stay ordinary failures', async () => {
+  const entry = snapshot([account]);
+  for (const actionPolicy of ['approved_workflows', 'non_submitting']) {
+    const result = await runExecutor({
+      actionPolicy,
+      ...(actionPolicy === 'approved_workflows' ? { writeKind: 'save' } : {}),
+      proposedCalls: [clickOn(entry)],
+      executeTool(call, options) {
+        if (call.name !== 'click') return success(entry);
+        options.onWritePhase?.('pre_dispatch');
+        return { status: 'failed', reasonCode: 'TARGET_NOT_FOUND', data: null };
+      },
+    });
+    assert.equal(
+      Object.hasOwn(result.toolOptions[1], 'onWritePhase'),
+      actionPolicy === 'approved_workflows',
+    );
+    assert.equal(result.records[1].status, 'failed');
+    assert.equal(
+      result.records[1].notDispatched,
+      actionPolicy === 'approved_workflows' ? true : undefined,
+    );
+    assert.equal(
+      result.finishes[0]?.agentReport.status,
+      'passed',
+      'the existing bounded loop may continue from a real refusal',
+    );
+  }
+});
+
+for (const writeKind of [undefined, null]) {
+  test(`ordinary actions omit the settlement callback with ${writeKind === null ? 'a null' : 'no'} write kind on the grant`, async () => {
+    const entry = snapshot([account]);
+    const { target } = clickOn(entry).args;
+    for (const call of [
+      clickOn(entry),
+      { name: 'press', args: { target, key: 'Tab' } },
+      { name: 'press', args: { target, key: 'Enter' } },
+      { name: 'type_text', args: { target, text: 'test data' } },
+      { name: 'select_option', args: { target, value: 'filter' } },
+      { name: 'scroll', args: { pageId, direction: 'down', pixels: 120 } },
+    ]) {
+      const result = await runExecutor({
+        actionPolicy: 'approved_workflows',
+        writeKind,
+        proposedCalls: [call],
+        executeTool(action) {
+          if (action.name !== call.name) return success(entry);
+          return { status: 'failed', reasonCode: 'ACTION_TIMEOUT', data: null };
+        },
+      });
+      assert.deepEqual(result.toolCalls, [
+        'navigate',
+        call.name,
+        'capture',
+        'observe',
+      ]);
+      for (const options of result.toolOptions) {
+        assert.deepEqual(Object.keys(options), ['signal'], call.name);
+        assert.ok(options.signal instanceof AbortSignal);
+      }
+      assert.deepEqual(result.records[1], {
+        status: 'failed',
+        reasonCode: 'ACTION_TIMEOUT',
+        snapshot: null,
+        evidence: [],
+      });
+      assert.equal(result.stops.length, 0);
+      assert.equal(
+        result.finishes[0]?.agentReport.status,
+        'passed',
+        'a normal failed interaction can be addressed on a later observation',
+      );
+    }
+  });
+}
+
+test('ordinary thrown browser errors retain the legacy failed receipt, including an absent code', async () => {
+  const entry = snapshot([account]);
+  for (const code of [undefined, 'BROWSER_UNAVAILABLE']) {
+    const result = await runExecutor({
+      actionPolicy: 'approved_workflows',
+      proposedCalls: [clickOn(entry)],
+      executeTool(action) {
+        if (action.name !== 'click') return success(entry);
+        throw Object.assign(new Error('browser disconnected'), { code });
+      },
+    });
+    assert.equal(Object.hasOwn(result.toolOptions[1], 'onWritePhase'), false);
+    assert.deepEqual(result.records[1], {
+      status: 'failed',
+      reasonCode: code ?? null,
+      snapshot: null,
+      evidence: [],
+    });
+  }
+});
+
+test('a case-less explorer gets a clear non-executed denial and explains it in its report', async () => {
+  const entry = snapshot([account]);
+  const result = await runExecutor({
+    role: 'explorer',
+    actionPolicy: 'approved_workflows',
+    grantDenial: 'BUSINESS_WRITE_REQUIRES_CASE',
+    proposedCalls: [clickOn(entry)],
+    executeTool: () => success(entry),
+  });
+  assert.ok(
+    !result.toolCalls.includes('click'),
+    'permission refused before driver call',
+  );
+  assert.equal(result.stops.length, 0);
+  assert.equal(result.finishes[0].stage, 'explore');
+  assert.ok(
+    result.finishes[0].warnings.some((line) =>
+      /探索任务.*没有关联具体用例/.test(line),
+    ),
+  );
+  assert.match(
+    JSON.stringify(result.modelPayloads),
+    /BUSINESS_WRITE_REQUIRES_CASE/,
+  );
+});
+
+test('only a classified grant requests pre-dispatch phase evidence on cancellation', async () => {
+  const entry = snapshot([account]);
+  for (const writeKind of ['save', undefined, null]) {
+    const result = await runExecutor({
+      actionPolicy: 'approved_workflows',
+      writeKind,
+      proposedCalls: [clickOn(entry)],
+      executeTool(action, options) {
+        if (action.name === 'navigate') return success(entry);
+        options.onWritePhase?.('pre_dispatch');
+        return {
+          status: 'cancelled',
+          reasonCode: 'USER_CANCELLED',
+          data: null,
+        };
+      },
+    });
+    assert.deepEqual(result.toolCalls, ['navigate', 'click']);
+    assert.equal(
+      Object.hasOwn(result.toolOptions[1], 'onWritePhase'),
+      writeKind === 'save',
+    );
+    assert.deepEqual(result.records[1], {
+      status: 'cancelled',
+      reasonCode: 'USER_CANCELLED',
+      snapshot: null,
+      evidence: [],
+      ...(writeKind === 'save' ? { notDispatched: true } : {}),
+    });
+    assert.equal(result.finishes.length, 0);
+    assert.equal(result.stops[0]?.failure.code, 'CANCELLED');
+  }
+});
+
+test('confirmed Save uses the grant callback, while a legacy unclassified unsettled snapshot stays usable', async () => {
+  const save = node(account.nodeId, {
+    role: 'button',
+    name: 'Save',
+    text: 'Save',
+  });
+  const entry = snapshot([save]);
+  for (const writeKind of ['save', undefined, null]) {
+    const classified = writeKind === 'save';
+    const after = {
+      ...snapshot([save]),
+      ...(!classified ? { settled: false } : {}),
+    };
+    const result = await runExecutor({
+      actionPolicy: 'approved_workflows',
+      writeKind,
+      proposedCalls: [clickOn(entry)],
+      executeTool(action, options) {
+        if (action.name === 'navigate') return success(entry);
+        if (action.name === 'click') {
+          options.onWritePhase?.('pre_dispatch');
+          options.onWritePhase?.('dispatching');
+        }
+        return success(after);
+      },
+    });
+    assert.deepEqual(result.toolCalls, [
+      'navigate',
+      'click',
+      'capture',
+      'observe',
+    ]);
+    assert.deepEqual(
+      result.toolOptions.map((options) =>
+        Object.hasOwn(options, 'onWritePhase'),
+      ),
+      [false, classified, false, false],
+    );
+    assert.deepEqual(result.records[1], {
+      status: 'succeeded',
+      reasonCode: null,
+      snapshot: after,
+      evidence: [],
+    });
+    assert.equal(result.stops.length, 0);
+    assert.equal(result.finishes[0]?.agentReport.status, 'passed');
+  }
+});
 
 test('the report reads a fresh observation and says what changed after the last action', async () => {
   // Before the click both hints are on screen; the click's own observation still

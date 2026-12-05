@@ -2,6 +2,8 @@ import type { PoolClient } from 'pg';
 import type { CaseRecord, Run } from '@localqa/contracts';
 import type { Coordinator, JobRow } from './core.js';
 import { sessionEntryUrl } from './session-planning.js';
+import { repeatedCaseBlocker } from './session-retry-blockers.js';
+import { readCaseWriteHolds, writeReconciliationNote } from './write-safety.js';
 
 export const CASE_RETRY_LIMIT = 3;
 export type CaseRetryState = Record<
@@ -43,8 +45,9 @@ export async function retrySessionCases(
   run: Run,
   cases: readonly CaseRecord[],
   requestedIds: readonly string[],
-): Promise<{ caseIds: string[]; notes: string[] }> {
+): Promise<{ caseIds: string[]; notes: string[]; pendingCaseIds?: string[] }> {
   const caseIds: string[] = [];
+  const pendingCaseIds: string[] = [];
   const notes: string[] = [];
   if (!requestedIds.length) return { caseIds, notes };
   if (run.effectiveConfig.taskIntent === 'plan')
@@ -69,6 +72,20 @@ export async function retrySessionCases(
       )
     ).rows.map((row) => row.id),
   );
+  // The scoped decision query follows only the actual persisted relation,
+  // not the admission fallback for an unlinked case in a dedicated retest.
+  const writeHolds = await readCaseWriteHolds(
+    client,
+    run,
+    run.effectiveConfig.actionPolicy === 'approved_workflows'
+      ? [...owned]
+      : cases.flatMap(({ definition }) =>
+          definition.retestOf && owned.has(definition.id)
+            ? [definition.id]
+            : [],
+        ),
+    'decision',
+  );
   const jobs = (
     await client.query<JobRow & { attempt: number }>(
       `SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2
@@ -84,26 +101,50 @@ export async function retrySessionCases(
     }
     seen.add(caseId);
     const record = cases.find((c) => c.definition.id === caseId);
+    if (!owned.has(caseId) || !record || record.definition.runId !== run.id) {
+      notes.push(`用例重跑已忽略（${caseId}）：用例不属于本运行或不存在。`);
+      continue;
+    }
+    const writeHold = writeHolds.get(caseId);
+    if (writeHold?.unknown) {
+      notes.push(
+        `用例重跑已忽略（${caseId}）：${writeReconciliationNote(writeHold.unknown)}`,
+      );
+      continue;
+    }
     const caseJobs = jobs.filter((job) => job.case_id === caseId);
     const executors = caseJobs.filter((job) => job.role === 'executor');
     const retries = Math.max(
       0,
       executors.filter((job) => job.document.summary === 'execute').length - 1,
     );
-    const invalid =
-      !owned.has(caseId) || !record || record.definition.runId !== run.id
-        ? '用例不属于本运行或不存在'
-        : caseJobs.some((job) =>
-              ['queued', 'running', 'waiting'].includes(job.status),
-            )
-          ? '仍有排队、运行或等待中的任务'
-          : !['blocked', 'inconclusive'].includes(record.outcome)
-            ? `最近一次结论为 ${record.outcome}，不是受阻`
-            : retries >= CASE_RETRY_LIMIT
-              ? `已达到 ${CASE_RETRY_LIMIT} 次重跑上限`
-              : null;
-    if (invalid || !record) {
+    const invalid = caseJobs.some((job) =>
+      ['queued', 'running', 'waiting'].includes(job.status),
+    )
+      ? '仍有排队、运行或等待中的任务'
+      : !['blocked', 'inconclusive'].includes(record.outcome)
+        ? `最近一次结论为 ${record.outcome}，不是受阻`
+        : retries >= CASE_RETRY_LIMIT
+          ? `已达到 ${CASE_RETRY_LIMIT} 次重跑上限`
+          : null;
+    if (invalid) {
       notes.push(`用例重跑已忽略（${caseId}）：${invalid}。`);
+      continue;
+    }
+    if (retries > 0) {
+      const repeated = await repeatedCaseBlocker(client, run, record);
+      if (repeated) {
+        const points = repeated.criterionIds.slice(0, 4).join('、');
+        notes.push(
+          `用例重跑已忽略（${caseId}）：${repeated.code} 在同一验收项（${points}）重复受阻，且没有新增进展；只拆出不依赖该受阻点的未验证检查，否则保留覆盖缺口。`,
+        );
+        continue;
+      }
+    }
+    // A retry that would otherwise be legal can wait for an unsettled write.
+    // Do not persist a warning or consume an attempt/budget while waiting.
+    if (writeHold?.pending) {
+      pendingCaseIds.push(caseId);
       continue;
     }
     const attempt = Math.max(1, ...executors.map((job) => job.attempt)) + 1;
@@ -126,5 +167,9 @@ export async function retrySessionCases(
       `用例已重跑：${record.definition.title}（${caseId}），执行任务第 ${attempt} 次，重跑 ${retries + 1}/${CASE_RETRY_LIMIT}。`,
     );
   }
-  return { caseIds, notes };
+  return {
+    caseIds,
+    notes,
+    ...(pendingCaseIds.length ? { pendingCaseIds } : {}),
+  };
 }

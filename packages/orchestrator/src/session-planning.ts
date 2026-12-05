@@ -7,6 +7,7 @@ import {
 import { displayUrl, validateTarget, DomainError } from '@localqa/domain';
 import { hashPayload } from '@localqa/storage';
 import type { RetestTarget } from './session-retests.js';
+import { writeReconciliationNote, type CaseWriteHold } from './write-safety.js';
 
 export type SessionSource = {
   kind: Criterion['sourceKind'];
@@ -24,6 +25,7 @@ export interface PlanningContext {
   protectedOrigins: readonly string[];
   remainingCases: number;
   remainingPages: number;
+  maxActionsPerCase?: number;
   sources: readonly SessionSource[];
   existingCases: readonly (CandidateCase & { entryUrl?: string })[];
   exploredUrls: readonly string[];
@@ -38,9 +40,185 @@ export interface PlanningContext {
   retestFindings?: readonly RetestTarget[];
   /** Earlier findings this session already has a retest case for. */
   claimedRetests?: readonly string[];
+  /** Canonical same-run merge relations, resolved by the server before review. */
+  retestFindingAliases?: Readonly<Record<string, string>>;
+  /** Current admission holds, including explicit IDs not offered by the planner. */
+  retestWriteHolds?: Readonly<Record<string, CaseWriteHold>>;
+  /** Only explicit reproduce sessions apply an omitted-link admission guard. */
+  dedicatedRetestFindingIds?: readonly string[];
 }
 const normalize = (text: string) =>
   text.trim().replace(/\s+/g, ' ').toLowerCase();
+
+const CASE_SCOPE_LINE = /^【范围[：:]([^【】]*)】$/u;
+const STACKED_CASE_SCOPE_LINE =
+  /^【范围[：:][^【】]*】(?:[\s、，,；;。|｜]*【范围[：:][^【】]*】)+$/u;
+const CASE_SCOPE_LIST_SEPARATOR = /[、，,；;|｜]/u;
+const OBSERVATION_ONLY_MARKER = '【仅首末观察】';
+const OBSERVATION_ONLY_STEP =
+  '只用结案观察的当前页面证据核对验收条件，缺证据时保留未验证；不额外调用浏览器工具，操作阶段直接返回 done=true。';
+// CaseDefinition.outline includes the platform's prepended Navigate item.
+const MAX_PLANNED_OUTLINE_ITEMS = 29;
+// Worker charges the initial navigation/observation and the final observation.
+const CASE_OBSERVATION_ACTIONS = 2;
+// Cold SPA entries can spend one extra observation before the executor starts.
+// At cap 2 that refresh leaves no headroom to grant the report capture.
+const OBSERVATION_ONLY_ALLOWANCE = CASE_OBSERVATION_ACTIONS + 1;
+
+const firstOutlineLine = (step: string) =>
+  /^[^\r\n]*(?:\r\n?|\n|$)/u.exec(step)?.[0] ?? '';
+function caseScopeHeader(line: string): 'single' | 'invalid' | undefined {
+  const text = line.trim();
+  const label = CASE_SCOPE_LINE.exec(text)?.[1];
+  if (label !== undefined)
+    return label.trim() && !CASE_SCOPE_LIST_SEPARATOR.test(label)
+      ? 'single'
+      : 'invalid';
+  if (STACKED_CASE_SCOPE_LINE.test(text)) return 'invalid';
+}
+
+const CASE_ACTION_SEPARATOR = /[\r\n。；;]/u;
+const CASE_QUOTE_END: Readonly<Record<string, string>> = {
+  '“': '”',
+  '‘': '’',
+  '「': '」',
+  '『': '』',
+  '"': '"',
+  "'": "'",
+  '`': '`',
+};
+
+function* caseActionSegments(outline: readonly string[]): Iterable<string> {
+  for (const rawStep of outline) {
+    const leading = firstOutlineLine(rawStep);
+    // A leading "input the following text:" declaration makes the remainder
+    // a value, not extra actions. Count the declaration (and any actions
+    // before it), but never alter the actual string sent to the executor.
+    const step =
+      /(?:输入|填写|粘贴)(?:以下|下面|如下)(?:原文|文本|文字|内容)[：:]\s*$/u.test(
+        leading,
+      )
+        ? leading
+        : rawStep;
+    let start = 0;
+    for (let index = 0; index < step.length; index++) {
+      const char = step.charAt(index);
+      const next = step.charAt(index + 1);
+      if (char === '\\' && (next === '\\' || CASE_QUOTE_END[next])) {
+        index++;
+        continue;
+      }
+      const close = CASE_QUOTE_END[char];
+      // An apostrophe after an English word is not a literal opener. Skip
+      // only closed literals so a stray quote cannot hide later actions.
+      if (close && (char !== "'" || !/\w/u.test(step.charAt(index - 1)))) {
+        let end = index + 1;
+        while (end < step.length && step.charAt(end) !== close)
+          end += step.charAt(end) === '\\' ? 2 : 1;
+        if (end < step.length) {
+          index = end;
+          continue;
+        }
+      }
+      if (CASE_ACTION_SEPARATOR.test(char)) {
+        const part = step.slice(start, index).trim();
+        if (part) yield part;
+        start = index + 1;
+      }
+    }
+    const part = step.slice(start).trim();
+    if (part) yield part;
+  }
+}
+
+function soleOutlineStep(outline: readonly string[]): string | undefined {
+  const steps = outline.map((step) => step.trim()).filter(Boolean);
+  return steps.length === 1 ? steps[0] : undefined;
+}
+
+/** Estimate an outline after scope removal, without the platform Navigate item. */
+export function estimateCaseActions(outline: readonly string[]): number {
+  const onlyStep = soleOutlineStep(outline);
+  if (
+    onlyStep === OBSERVATION_ONLY_MARKER ||
+    onlyStep === OBSERVATION_ONLY_STEP
+  )
+    return OBSERVATION_ONLY_ALLOWANCE;
+  return CASE_OBSERVATION_ACTIONS + [...caseActionSegments(outline)].length;
+}
+
+/** Exact navigation-only frozen outlines have an explicit step floor. Do not
+ * use the general estimate as a lower bound for retries: prose may include
+ * branches, optional actions, or expectations rather than tool calls. */
+export function minimumNavigationCaseActions(
+  outline: readonly string[],
+): number | null {
+  if (!outline.length) return null;
+  const targets = new Set<string>();
+  for (const step of outline) {
+    const target = /^Navigate (https?:\/\/[^?#\s]+)$/u.exec(step)?.[1];
+    if (!target) return null;
+    try {
+      const url = new URL(target);
+      if (url.username || url.password || targets.has(url.href)) return null;
+      targets.add(url.href);
+    } catch {
+      return null;
+    }
+  }
+  // The first stored Navigate is the platform entry, not an extra action.
+  return CASE_OBSERVATION_ACTIONS + outline.length - 1;
+}
+
+/** Review explicit scope and action estimates, not a semantic parser for prose. */
+function reviewCaseOutline(
+  proposed: readonly string[],
+  maxActions?: number,
+): { outline: string[] } | { issue: string } {
+  const first = proposed[0] ?? '';
+  const leadingLine = firstOutlineLine(first);
+  const scope = caseScopeHeader(leadingLine);
+  const outline = [...proposed];
+  if (scope === 'single') {
+    const body = first.slice(leadingLine.length);
+    if (body.trim()) outline[0] = body;
+    else outline.shift();
+  }
+  // Only an item's leading line can declare scope. Once the step body starts,
+  // a scope-shaped line can be literal input and is left as written.
+  if (
+    scope === 'invalid' ||
+    outline.some((step) => caseScopeHeader(firstOutlineLine(step.trimStart())))
+  )
+    return {
+      issue: '范围声明无效或包含多个目标页面/模块；仅在大纲开头声明一个范围',
+    };
+
+  const observationOnly = soleOutlineStep(outline) === OBSERVATION_ONLY_MARKER;
+  if (
+    !observationOnly &&
+    outline.some((step) => step.includes(OBSERVATION_ONLY_MARKER)) &&
+    [...caseActionSegments(outline)].includes(OBSERVATION_ONLY_MARKER)
+  )
+    return { issue: '【仅首末观察】必须是唯一的步骤，不可与其他操作混用' };
+
+  const estimated = estimateCaseActions(outline);
+  if (!observationOnly && estimated === CASE_OBSERVATION_ACTIONS)
+    return { issue: '缺少可执行步骤；请给出单一目标的实际浏览器动作' };
+  if (observationOnly && maxActions !== undefined && estimated > maxActions)
+    return {
+      issue: `【仅首末观察】需为入口、冷页面补观察和结案观察留 ${estimated} 步，超过单用例动作上限 ${maxActions}`,
+    };
+  if (maxActions !== undefined && estimated > maxActions)
+    return {
+      issue: `按大纲估算 ${estimated} 步（含首末观察），超过单用例动作上限 ${maxActions}；请拆成独立小用例，名额不足时记录覆盖缺口`,
+    };
+  if (observationOnly) return { outline: [OBSERVATION_ONLY_STEP] };
+  if (outline.length > MAX_PLANNED_OUTLINE_ITEMS)
+    return { issue: '步骤过长，加入入口后超出用例契约上限；请拆成独立小用例' };
+  return { outline };
+}
+
 export function sessionEntryUrl(
   c: CandidateCase & { entryUrl?: string },
   fallback: string,
@@ -64,14 +242,17 @@ export function sessionCaseFingerprint(
   c: CandidateCase & { entryUrl?: string },
   fallback: string,
 ): string {
-  const navigation = c.outline[0]?.startsWith('Navigate ')
-    ? c.outline[0].slice(9)
-    : null;
+  // Stored definitions carry the platform entry in outline[0]; reviewed
+  // proposals pass entryUrl separately and may start with a real Navigate.
+  const prependedNavigation =
+    c.entryUrl === undefined && c.outline[0]?.startsWith('Navigate ');
   return hashPayload({
     entry: sessionEntryUrl(c, fallback),
     requiresLogin: c.requiresLogin !== false,
     preconditions: c.preconditions.map(normalize),
-    outline: (navigation ? c.outline.slice(1) : c.outline).map(normalize),
+    outline: (prependedNavigation ? c.outline.slice(1) : c.outline).map(
+      normalize,
+    ),
     criteria: c.criteria.map(({ id: _id, ...criterion }) => ({
       ...criterion,
       description: normalize(criterion.description),
@@ -94,6 +275,8 @@ export interface AcceptedSessionDecision {
   platformNotes?: string[];
   duplicateFindings?: NonNullable<SessionDecision['duplicateFindings']>;
   retryCaseIds?: string[];
+  /** Exact admission subjects deferred solely for an unsettled write. */
+  pendingRetestIds?: string[];
   title?: string;
   /** Sensible defaults the planner chose instead of asking. */
   assumptions?: string[];
@@ -225,7 +408,10 @@ export function reviewSessionProposal(
     context.existingCases.map((c) => entryTitleKey(c, context.targetUrl)),
   );
   const cases: PlannedSessionCase[] = [];
-  const claimed = new Set(context.claimedRetests ?? []);
+  const canonical = (id: string) =>
+    context.retestFindingAliases?.[id.toLowerCase()] ?? id.toLowerCase();
+  const claimed = new Set((context.claimedRetests ?? []).map(canonical));
+  const pendingRetestIds = new Set<string>();
   for (const candidate of proposal.cases) {
     const entryUrl = displayUrl(
       validateTarget(
@@ -234,6 +420,18 @@ export function reviewSessionProposal(
         context.protectedOrigins,
       ).toString(),
     );
+    const outlineReview = reviewCaseOutline(
+      candidate.outline,
+      context.maxActionsPerCase,
+    );
+    if ('issue' in outlineReview) {
+      const title =
+        candidate.title.length > 80
+          ? `${candidate.title.slice(0, 80)}…`
+          : candidate.title;
+      coverageGaps.push(`用例未派发「${title}」：${outlineReview.issue}。`);
+      continue;
+    }
     const ids = new Set<string>();
     // Acceptance criteria are the session agent's to write, as in Mo. A
     // citation that does not check out marks the criterion as inferred
@@ -294,7 +492,7 @@ export function reviewSessionProposal(
         title: candidate.title,
         summary: candidate.summary,
         preconditions: candidate.preconditions,
-        outline: candidate.outline,
+        outline: outlineReview.outline,
         criteria,
         ...(candidate.requiresLogin !== undefined
           ? { requiresLogin: candidate.requiresLogin }
@@ -302,6 +500,52 @@ export function reviewSessionProposal(
       }),
       entryUrl,
     };
+    // Resolve and check explicit relationships *before* the proposal can
+    // claim a Finding, a title/fingerprint, or a case slot. In particular, a
+    // second candidate for the same held Finding must not become an ordinary
+    // unlinked case just because another proposal mentioned that Finding.
+    const retestOf = candidate.retestOf
+      ? canonical(candidate.retestOf)
+      : undefined;
+    const target = retestOf
+      ? context.retestFindings?.find(
+          (t) => canonical(t.finding.id) === retestOf,
+        )
+      : undefined;
+    const alreadyClaimed = !!retestOf && claimed.has(retestOf);
+    const holdIds = [
+      ...new Set([
+        ...(retestOf ? [retestOf] : []),
+        ...(!target && !alreadyClaimed
+          ? (context.dedicatedRetestFindingIds ?? []).map(canonical)
+          : []),
+      ]),
+    ].filter((id) => context.retestWriteHolds?.[id]);
+    if (holdIds.length) {
+      if (retestOf && !target && !alreadyClaimed)
+        coverageGaps.push(
+          `用例未派发「${candidate.title}」：显式复测关联（${retestOf}）不在待复测列表。`,
+        );
+      const unknowns = holdIds.flatMap((id) => {
+        const unknown = context.retestWriteHolds?.[id]?.unknown;
+        return unknown ? [{ id, unknown }] : [];
+      });
+      for (const { id, unknown } of unknowns)
+        coverageGaps.push(
+          `用例未派发「${candidate.title}」：${target ? '复测缺陷' : '显式或点名复测来源'}（${id}），${writeReconciliationNote(unknown)}`,
+        );
+      if (!unknowns.length && !alreadyClaimed)
+        for (const id of holdIds) pendingRetestIds.add(id);
+      continue;
+    }
+    if (alreadyClaimed) {
+      coverageGaps.push(`重复复测已跳过（${retestOf}）：已经有复测用例。`);
+      continue;
+    }
+    if (retestOf && !target)
+      coverageGaps.push(
+        `复测关联已忽略（${retestOf}）：不是待复测的已修复问题。`,
+      );
     const fingerprint = sessionCaseFingerprint(c, context.targetUrl);
     const titleKey = entryTitleKey(c, context.targetUrl);
     if (seen.has(fingerprint) || seenTitles.has(titleKey)) {
@@ -316,21 +560,7 @@ export function reviewSessionProposal(
     }
     seen.add(fingerprint);
     seenTitles.add(titleKey);
-    // A retest link is kept only for a problem offered for re-checking and
-    // not already re-checked; the case itself runs either way.
-    const retestOf = candidate.retestOf?.toLowerCase();
-    const target = retestOf
-      ? context.retestFindings?.find((t) => t.finding.id === retestOf)
-      : undefined;
-    if (retestOf && !target)
-      coverageGaps.push(
-        `复测关联已忽略（${retestOf}）：不是待复测的已修复问题。`,
-      );
-    else if (retestOf && claimed.has(retestOf))
-      coverageGaps.push(
-        `复测关联已忽略：「${target!.finding.title.slice(0, 80)}」已经有复测用例。`,
-      );
-    if (retestOf && target && !claimed.has(retestOf)) {
+    if (retestOf && target) {
       claimed.add(retestOf);
       cases.push({ ...c, retestOf });
     } else cases.push(c);
@@ -441,6 +671,9 @@ export function reviewSessionProposal(
     platformNotes: [...new Set(coverageGaps)].slice(0, 100),
     duplicateFindings: proposal.duplicateFindings ?? [],
     assumptions: proposal.assumptions ?? [],
+    ...(pendingRetestIds.size
+      ? { pendingRetestIds: [...pendingRetestIds] }
+      : {}),
     retryCaseIds:
       proposal.action === 'dispatch' ? (proposal.retryCaseIds ?? []) : [],
     ...(typeof proposal.title === 'string' && proposal.title.trim()

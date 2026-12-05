@@ -7,6 +7,7 @@ import {
   BrowserSessionImpl,
   type BrowserPort,
   type BrowserSession,
+  type BrowserWritePhase,
   type SessionRecording,
 } from '@localqa/browser';
 import {
@@ -165,6 +166,12 @@ function denialGuidance(reasonCode: string, rejectedCall?: unknown): string {
     return '本用例的动作上限已用完，平台不会再执行动作。用已经观察到的证据逐条给出验收结论：有证据的照实判 passed/failed，证据确实不够的才写 unknown；没覆盖的部分写进 gaps。不要重复被拒的动作。';
   if (reasonCode === 'EXPLORE_PAGE_LIMIT')
     return '探索的页面数或深度已达上限，平台不会再导航。用已经探索到的页面结束探索（done=true），在报告里说明没覆盖的区域；不要重复导航。';
+  if (reasonCode === 'ACTION_WRITE_PENDING')
+    return '关联用例或缺陷的业务写操作尚未结算，本次动作没有执行。不要重复写入；只读核对已有状态，或结束本次观察等待前序结果。';
+  if (reasonCode === 'BUSINESS_WRITE_REQUIRES_CASE')
+    return '探索任务没有关联具体用例，不能执行保存、提交等已分类业务写。这个动作没有执行；请只读探索，在规划中提出具体用例后再测试，不要换工具重复写。';
+  if (reasonCode === 'BUSINESS_WRITE_REQUIRES_RETEST_LINK')
+    return '该专项复测用例没有关联到点名的缺陷，保存或提交未执行。不要换工具规避；只读核对，并说明需先安排带正确缺陷关联的复测用例。';
   if (reasonCode === 'POLICY_DENIED')
     return '这个动作被当前运行策略拒绝，没有执行。不要重复它；只使用工具列表里的工具，需要时先 observe 再用最新快照重试。';
   if (reasonCode === 'REPEATED_ACTION_LIMIT')
@@ -213,6 +220,14 @@ class ModelTaskFailure extends DomainError {
 
 /** Why an agent's work stopped, in words for the user and the session agent. */
 function blockedDetail(code: string): string {
+  if (
+    [
+      'ACTION_OUTCOME_UNKNOWN',
+      'ACTION_WRITE_PENDING',
+      'BUSINESS_WRITE_REQUIRES_CASE',
+    ].includes(code)
+  )
+    return taskFailure(code).detail;
   if (code === 'AUTH_FAILED')
     return '登录状态失效或被拒绝（页面回到了登录页，或返回 401/403），没能继续。';
   if (
@@ -1545,48 +1560,90 @@ export class Worker {
           // whether the browser action later succeeds or fails. A capture is
           // read-only evidence and does not spend the case allowance.
           if (actual.name !== 'capture') actionsUsed += 1;
+          // The grant classified the authorized target. Tool name alone
+          // cannot distinguish saving from opening a menu or searching.
+          const write = grant.businessWriteKind != null;
           if (signal.aborted) {
-            await this.runtime
-              .record(proof, grant, 'cancelled', null, [], 'CANCELLED')
-              .catch(() => {});
-            throw new DomainError('CANCELLED');
-          }
-          let result;
-          try {
-            result = await session!.executeTool(actual, { signal });
-          } catch (error) {
             await this.runtime
               .record(
                 proof,
                 grant,
-                'failed',
+                'cancelled',
                 null,
                 [],
-                (error as { code?: unknown } | null)?.code as
-                  string | null | undefined,
+                'CANCELLED',
+                write ? true : undefined,
               )
               .catch(() => {});
-            throw error;
+            throw new DomainError('CANCELLED');
           }
-          if (result.status !== 'succeeded') {
-            await this.runtime.record(
+          const dispatch: { phase?: BrowserWritePhase } = {};
+          const onWritePhase = (phase: NonNullable<typeof dispatch.phase>) => {
+            if (
+              dispatch.phase === 'unconfirmed' ||
+              (phase === 'pre_dispatch' && dispatch.phase !== undefined)
+            )
+              return;
+            dispatch.phase = phase;
+          };
+          const writeOutcomeUnknown = () =>
+            write && dispatch.phase !== 'pre_dispatch';
+          const recordNonSuccess = (
+            status: 'failed' | 'cancelled',
+            code?: string | null,
+          ) =>
+            this.runtime.record(
               proof,
               grant,
-              result.status === 'cancelled' ? 'cancelled' : 'failed',
+              writeOutcomeUnknown() ? 'unknown' : status,
               null,
               [],
+              code,
+              write && dispatch.phase === 'pre_dispatch' ? true : undefined,
+            );
+          let result;
+          try {
+            result = await session!.executeTool(actual, {
+              signal,
+              ...(write ? { onWritePhase } : {}),
+            });
+          } catch (error) {
+            const errorCode = (error as { code?: unknown } | null)?.code;
+            await recordNonSuccess(
+              write && signal.aborted ? 'cancelled' : 'failed',
+              typeof errorCode === 'string'
+                ? errorCode
+                : !write
+                  ? undefined
+                  : signal.aborted
+                    ? 'CANCELLED'
+                    : 'BROWSER_FAILED',
+            ).catch(() => {});
+            if (write && signal.aborted) throw new DomainError('CANCELLED');
+            if (writeOutcomeUnknown())
+              throw new DomainError('ACTION_OUTCOME_UNKNOWN');
+            throw error;
+          }
+          if (
+            result.status !== 'succeeded' ||
+            dispatch.phase === 'unconfirmed'
+          ) {
+            const cancelled =
+              result.status === 'cancelled' || (write && signal.aborted);
+            const code =
               result.reasonCode ??
-                (result.status === 'cancelled'
-                  ? 'CANCELLED'
-                  : 'BROWSER_FAILED'),
-            );
-            if (result.status === 'cancelled')
-              throw new DomainError('CANCELLED');
-            // A completed, failed browser action belongs to this child job.
-            // Escalating it as setup_failure cancels unrelated active tasks.
-            throw new ScopedBrowserActionFailure(
-              result.reasonCode ?? 'BROWSER_FAILED',
-            );
+              (cancelled
+                ? 'CANCELLED'
+                : dispatch.phase === 'unconfirmed'
+                  ? 'ACTION_OUTCOME_UNKNOWN'
+                  : 'BROWSER_FAILED');
+            await recordNonSuccess(cancelled ? 'cancelled' : 'failed', code);
+            if (cancelled) throw new DomainError('CANCELLED');
+            // Do not offer a model another turn to repeat a write that may
+            // have happened. The case reports the hold; the ledger enforces it.
+            if (writeOutcomeUnknown())
+              throw new DomainError('ACTION_OUTCOME_UNKNOWN');
+            throw new ScopedBrowserActionFailure(code);
           }
           try {
             if (signal.aborted) throw new DomainError('CANCELLED');
@@ -1618,6 +1675,8 @@ export class Worker {
               return artifact;
             }
             snapshot = parseContract('BrowserSnapshot', result.data);
+            if (write && snapshot.settled === false)
+              throw new DomainError('ACTION_OUTCOME_UNKNOWN');
             if (snapshot.snapshotId) knownEvidenceIds.add(snapshot.snapshotId);
             if (work.authStateId && approvedLoginPage) {
               // Many applications redirect to a 200 login page when a
@@ -1683,6 +1742,7 @@ export class Worker {
           } catch (error) {
             // A completed browser call with unusable evidence has an uncertain
             // outcome; charge it conservatively and close its pending Step.
+            const errorCode = (error as { code?: unknown } | null)?.code;
             await this.runtime
               .record(
                 proof,
@@ -1690,10 +1750,11 @@ export class Worker {
                 'unknown',
                 null,
                 [],
-                (error as { code?: unknown } | null)?.code as
-                  string | null | undefined,
+                typeof errorCode === 'string' ? errorCode : undefined,
               )
               .catch(() => {});
+            if (write && !signal.aborted)
+              throw new DomainError('ACTION_OUTCOME_UNKNOWN');
             throw error;
           }
         };
@@ -2458,6 +2519,9 @@ export class Worker {
               ? {
                   modelActionDenialReasons,
                   warnings: [
+                    ...(modelActionDenialReasons['BUSINESS_WRITE_REQUIRES_CASE']
+                      ? [taskFailure('BUSINESS_WRITE_REQUIRES_CASE').detail]
+                      : []),
                     'Proposed model actions were denied by active run policy',
                   ],
                 }

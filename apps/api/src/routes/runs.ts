@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { PoolClient } from 'pg';
 import { parseContract } from '@localqa/contracts';
 import type {
   Run,
@@ -14,6 +15,9 @@ import {
   runDTOs,
   authorize,
   audit,
+  caseWriteHoldNote,
+  readFindingWriteHolds,
+  resolveFindingGroups,
 } from '@localqa/storage';
 import {
   SESSION_DEFAULT_LIMITS,
@@ -60,6 +64,25 @@ export async function defaultActionPolicy(
     }
   });
   return mayWrite ? 'approved_workflows' : 'non_submitting';
+}
+
+/** Only explicitly dedicated retests have a Finding-level admission gate.
+ * Unknown takes precedence over a transient pending write. The ledger query
+ * includes earlier, explicitly linked retest cases, not an entire prior run. */
+export async function assertRetestAdmission(
+  client: PoolClient,
+  run: Pick<Run, 'projectId' | 'effectiveConfig'>,
+  findingIds: readonly string[],
+): Promise<void> {
+  const holds = [
+    ...(await readFindingWriteHolds(client, run, findingIds)).values(),
+  ];
+  const hold = holds.find((entry) => entry.unknown) ?? holds[0];
+  if (hold)
+    throw new StorageError(
+      hold.unknown ? 'ACTION_OUTCOME_UNKNOWN' : 'ACTION_WRITE_PENDING',
+      caseWriteHoldNote(hold),
+    );
 }
 
 /** Trusted dispatch reuses exactly the ordinary API admission path. Caller must authenticate independently. */
@@ -189,30 +212,12 @@ export async function startTrustedSmokeRun(
     },
   );
 
-  // Findings to re-check must be visible problems of this project, reported
-  // by other runs. They are frozen on the run for the planner.
-  const retestFindingIds = [...new Set(input.retestFindingIds ?? [])];
-  if (retestFindingIds.length)
-    await ctx.api.db.actor(ctx.actor!, async (client) => {
-      const found = (
-        await client.query<{ id: string }>(
-          'SELECT id FROM findings WHERE project_id=$1 AND id = ANY($2::uuid[])',
-          [projectId, retestFindingIds],
-        )
-      ).rows.length;
-      if (found !== retestFindingIds.length)
-        throw new StorageError(
-          'VALIDATION_ERROR',
-          '要复测的问题不存在或不属于这个项目',
-        );
-    });
-
   // A Mo-style session: each agent signs in itself and the manager re-reviews
   // many rounds, so sessions start from the wider session defaults. Callers may
   // still override any limit explicitly; regression runs keep DEFAULT_LIMITS.
   const budget = resolveSessionBudget(input.budget);
 
-  const runConfig: RunConfig = parseContract('RunConfig', {
+  const baseConfig: RunConfig = parseContract('RunConfig', {
     allowedOrigins,
     actionPolicy,
     taskIntent: input.taskIntent ?? 'flow',
@@ -243,12 +248,51 @@ export async function startTrustedSmokeRun(
     models: modelBindings,
     knowledgeVersionIds,
     budget,
+  });
+
+  // Freeze only visible, same-project Finding groups, using the retained ID
+  // even when the user named an old same-run duplicate or uppercase UUID.
+  // For a mixed flow these are offered targets: a held one must not reject
+  // unrelated work at run admission. The planner/authorization still guards
+  // the explicitly linked cases.
+  const requested = input.retestFindingIds ?? [];
+  const retestFindingIds = requested.length
+    ? await ctx.api.db.actor(ctx.actor!, async (client) => {
+        const groups = await resolveFindingGroups(client, projectId, requested);
+        const canonicalIds = [
+          ...new Set(
+            requested.map((id) => {
+              const group = groups.get(id.toLowerCase());
+              if (!group)
+                throw new StorageError(
+                  'VALIDATION_ERROR',
+                  '要复测的问题不存在、不属于这个项目或合并关联无效',
+                );
+              return group.findingId;
+            }),
+          ),
+        ];
+        if (baseConfig.taskIntent === 'reproduce')
+          await assertRetestAdmission(
+            client,
+            { projectId, effectiveConfig: baseConfig },
+            canonicalIds,
+          );
+        return canonicalIds;
+      })
+    : [];
+  const runConfig = parseContract('RunConfig', {
+    ...baseConfig,
     ...(retestFindingIds.length ? { retestFindingIds } : {}),
   });
 
   const run = await ctx.api.coordinator.start(
     ctx.actor!,
-    { ...input, ...(authProfile ? { authProfileId: authProfile.id } : {}) },
+    {
+      ...input,
+      ...(input.retestFindingIds !== undefined ? { retestFindingIds } : {}),
+      ...(authProfile ? { authProfileId: authProfile.id } : {}),
+    },
     runConfig,
     idempotencyKey,
   );
@@ -301,6 +345,12 @@ export function registerRunRoutes(router: Router): void {
       actionPolicy: parent.run.effectiveConfig.actionPolicy,
       ...(parent.run.effectiveConfig.writeScope
         ? { writeScope: parent.run.effectiveConfig.writeScope }
+        : {}),
+      // Continuing a dedicated retest retains its frozen target group. Do
+      // not turn an ordinary previousRunId into a broad source/hold link.
+      ...(parent.run.effectiveConfig.taskIntent === 'reproduce' &&
+      parent.run.effectiveConfig.retestFindingIds?.length
+        ? { retestFindingIds: parent.run.effectiveConfig.retestFindingIds }
         : {}),
       budget: parent.run.effectiveConfig.budget,
     };

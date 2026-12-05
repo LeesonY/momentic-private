@@ -60,6 +60,13 @@ function finishFixture({
   role = 'executor',
   extraCriteria = 0,
   sourceKind = 'inferred',
+  unknownWrite = false,
+  findingWrite = false,
+  pendingCaseWrite = false,
+  pendingFindingWrite = false,
+  readOnly = false,
+  linkedRetest = false,
+  dedicated = false,
 } = {}) {
   const { projectId, runId, caseId, definition } = focusCase({
     extraCriteria,
@@ -73,13 +80,35 @@ function finishFixture({
   const currentContextId = randomUUID();
   const originalArtifactId = randomUUID();
   const findingId = randomUUID();
+  if (linkedRetest) definition.retestOf = findingId;
+  const relatedTaskId = randomUUID();
+  let caseHold = unknownWrite ? 'unknown' : pendingCaseWrite ? 'pending' : null;
+  let findingHold = findingWrite
+    ? 'unknown'
+    : pendingFindingWrite
+      ? 'pending'
+      : null;
   const run = {
     id: runId,
     projectId,
     targetUrl: 'http://192.168.114.114/login',
     executionMode: 'smoke',
     status: 'running',
-    effectiveConfig: { allowedOrigins: ['http://192.168.114.114'] },
+    effectiveConfig: {
+      actionPolicy:
+        !readOnly &&
+        (unknownWrite ||
+          findingWrite ||
+          pendingCaseWrite ||
+          pendingFindingWrite ||
+          dedicated)
+          ? 'approved_workflows'
+          : 'non_submitting',
+      ...(dedicated
+        ? { taskIntent: 'reproduce', retestFindingIds: [findingId] }
+        : {}),
+      allowedOrigins: ['http://192.168.114.114'],
+    },
   };
   const jobDocument = parseContract('Task', {
     id: taskId,
@@ -117,6 +146,8 @@ function finishFixture({
   const reproductionEvidence = [];
   const events = [];
   let leaseExpired = false;
+  let activeTransactions = 0;
+  let leaseValidations = 0;
 
   const findingDocument = parseContract('Finding', {
     id: findingId,
@@ -187,6 +218,35 @@ function finishFixture({
   const rows = (items = []) => ({ rows: items, rowCount: items.length });
   const client = {
     async query(sql, params = []) {
+      if (sql.includes('a.business_write_kind AS kind')) {
+        const source = Array.isArray(params[1]);
+        assert.deepEqual(
+          params.slice(0, source ? 2 : 3),
+          source ? [projectId, [findingId]] : [projectId, runId, [caseId]],
+        );
+        if (!source && dedicated && !linkedRetest)
+          assert.deepEqual(
+            params[3],
+            [],
+            'write-only named fallback must not enter the finish query',
+          );
+        const outcome = source ? findingHold : caseHold;
+        return rows(
+          outcome
+            ? [
+                {
+                  subject_id: source ? findingId : caseId,
+                  outcome,
+                  task_id: outcome === 'pending' ? relatedTaskId : taskId,
+                  step_id: randomUUID(),
+                  seq: source ? 5 : 3,
+                  tool_name: 'click',
+                  kind: 'save',
+                },
+              ]
+            : [],
+        );
+      }
       if (sql.includes('SELECT j.* FROM jobs j JOIN task_leases'))
         return rows([
           {
@@ -332,6 +392,7 @@ function finishFixture({
   const coordinator = new Coordinator({
     db: {
       actor: async (_actor, work) => {
+        activeTransactions++;
         try {
           return await work(client);
         } catch (error) {
@@ -339,13 +400,18 @@ function finishFixture({
           // an infrastructure error.
           if (error instanceof StorageError) throw error;
           throw new StorageError('SERVICE_UNAVAILABLE', error.message);
+        } finally {
+          activeTransactions--;
         }
       },
     },
     vault: {},
     serviceActor: { userId: randomUUID() },
   });
-  coordinator.validateLease = async () => ({ run, job });
+  coordinator.validateLease = async () => {
+    leaseValidations++;
+    return { run, job };
+  };
   coordinator.sessions.advance = async () => true;
 
   const report = ({ status, focusVisible, bug, long = false }) => ({
@@ -410,6 +476,13 @@ function finishFixture({
         resultsFor(modelReport),
       ),
     coordinator,
+    run,
+    activeTransactions: () => activeTransactions,
+    leaseValidations: () => leaseValidations,
+    setHold(outcome) {
+      if (role === 'reproducer') findingHold = outcome;
+      else caseHold = outcome;
+    },
   };
 }
 
@@ -482,6 +555,174 @@ test('an issue reported outside the criteria keeps issue_found and creates a fin
   assert.deepEqual(fixture.findingEvidence, [
     { findingId: finding.id, artifactId: fixture.artifactId },
   ]);
+});
+
+test('an authoritative uncertain write prevents an otherwise passing case verdict', async () => {
+  const f = finishFixture({ unknownWrite: true });
+  await f.finish(
+    f.report({ status: 'passed', focusVisible: 'passed', bug: null }),
+  );
+  const [verdict] = f.verdicts;
+  assert.equal(verdict.status, 'blocked');
+  assert.equal(verdict.reasonCode, 'ACTION_OUTCOME_UNKNOWN');
+  assert.match(verdict.summary, /写操作结果未知，需人工核对.*第 3 步.*保存/);
+  assert.deepEqual(verdict.gaps, [verdict.summary]);
+  assert.ok(
+    verdict.criterionResults.every((item) => item.result === 'not_evaluated'),
+  );
+  assert.equal(
+    f.events.find((event) => event.type === 'case.result').payload.outcome,
+    'blocked',
+  );
+  assert.equal(f.findings.length, 0);
+});
+
+test('a reproduction cannot report not-reproduced when a merged Finding case has an unknown write', async () => {
+  const f = finishFixture({ role: 'reproducer', findingWrite: true });
+  await f.finish(
+    f.report({ status: 'passed', focusVisible: 'passed', bug: null }),
+  );
+  assert.equal(f.verdicts[0].status, 'blocked');
+  assert.match(f.verdicts[0].summary, /写操作结果未知，需人工核对.*第 5 步/);
+  assert.equal(f.reproductions[0].outcome, 'blocked');
+  assert.equal(f.findingUpdates[0].status, 'blocked');
+});
+
+function finishClock(t) {
+  const epoch = 100_000;
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: epoch });
+  t.mock.method(performance, 'now', () => Date.now() - epoch);
+  return {
+    now: () => Date.now() - epoch,
+    async step(ms = 250) {
+      t.mock.timers.tick(ms);
+      await new Promise(setImmediate);
+    },
+  };
+}
+
+for (const role of ['executor', 'reproducer']) {
+  test(`${role} waits outside its transaction for related pending to settle`, async (t) => {
+    const clock = finishClock(t);
+    const f = finishFixture(
+      role === 'reproducer'
+        ? { role, pendingFindingWrite: true }
+        : { role, pendingCaseWrite: true },
+    );
+    const finishing = f.finish(
+      f.report({ status: 'passed', focusVisible: 'passed', bug: null }),
+    );
+    await new Promise(setImmediate);
+    assert.equal(f.verdicts.length, 0);
+    assert.equal(
+      f.activeTransactions(),
+      0,
+      'the related task can acquire its own transaction/run lock',
+    );
+    assert.equal(f.leaseValidations(), 1);
+    await clock.step();
+    assert.equal(f.verdicts.length, 0);
+    assert.equal(f.activeTransactions(), 0);
+    f.setHold(null);
+    await clock.step();
+    await finishing;
+    assert.equal(clock.now(), 500);
+    assert.equal(f.verdicts[0].status, 'passed');
+    assert.ok(
+      f.leaseValidations() >= 3,
+      'each poll revalidates the current fence',
+    );
+    if (role === 'reproducer') {
+      assert.equal(f.reproductions[0].outcome, 'not_reproduced');
+      assert.equal(f.findingUpdates[0].status, 'unconfirmed');
+    }
+  });
+
+  test(`${role} cannot publish a definite conclusion after the related pending wait expires`, async (t) => {
+    const clock = finishClock(t);
+    const f = finishFixture(
+      role === 'reproducer'
+        ? { role, pendingFindingWrite: true }
+        : { role, pendingCaseWrite: true },
+    );
+    const finishing = f.finish(
+      f.report({ status: 'passed', focusVisible: 'passed', bug: null }),
+    );
+    await new Promise(setImmediate);
+    for (let i = 0; i < 60; i++) {
+      assert.equal(
+        f.activeTransactions(),
+        0,
+        'no transaction held during the delay',
+      );
+      assert.equal(f.verdicts.length, 0, 'not published before the deadline');
+      await clock.step();
+    }
+    await finishing;
+    assert.equal(clock.now(), 15_000);
+    const [verdict] = f.verdicts;
+    assert.equal(verdict.status, 'inconclusive');
+    assert.equal(verdict.reasonCode, 'ACTION_WRITE_PENDING');
+    assert.match(verdict.summary, /尚未结算.*没有结论/);
+    assert.ok(!verdict.summary.includes('需人工核对'));
+    assert.ok(
+      verdict.criterionResults.every((item) => item.result === 'not_evaluated'),
+    );
+    assert.deepEqual(verdict.verified, []);
+    assert.equal(
+      f.events.find((event) => event.type === 'case.result').payload.outcome,
+      'inconclusive',
+    );
+    if (role === 'reproducer') {
+      assert.equal(f.reproductions[0].outcome, 'blocked');
+      assert.match(f.reproductions[0].summary, /ACTION_WRITE_PENDING/);
+      assert.equal(f.findingUpdates[0].status, 'blocked');
+    }
+  });
+}
+
+test('a read-only retest cannot publish a pass while its exact linked peer is pending', async (t) => {
+  const clock = finishClock(t);
+  const f = finishFixture({
+    readOnly: true,
+    linkedRetest: true,
+    pendingCaseWrite: true,
+  });
+  const finishing = f.finish(
+    f.report({ status: 'passed', focusVisible: 'passed', bug: null }),
+  );
+  await new Promise(setImmediate);
+  assert.equal(f.verdicts.length, 0);
+  await clock.step(15_000);
+  await finishing;
+  assert.equal(f.verdicts[0].status, 'inconclusive');
+  assert.equal(f.verdicts[0].reasonCode, 'ACTION_WRITE_PENDING');
+});
+
+test('an unlinked technical case in a dedicated retest keeps its actual passed result', async () => {
+  const f = finishFixture({ dedicated: true });
+  await f.finish(
+    f.report({ status: 'passed', focusVisible: 'passed', bug: null }),
+  );
+  assert.equal(f.verdicts[0].status, 'passed');
+  assert.equal(f.verdicts[0].reasonCode, 'AGENT_VERIFIED');
+});
+
+test('a pending source that becomes unknown ends the wait with the authoritative blocked result', async (t) => {
+  const clock = finishClock(t);
+  const f = finishFixture({ role: 'reproducer', pendingFindingWrite: true });
+  const finishing = f.finish(
+    f.report({ status: 'passed', focusVisible: 'passed', bug: null }),
+  );
+  await new Promise(setImmediate);
+  assert.equal(f.verdicts.length, 0);
+  f.setHold('unknown');
+  await clock.step();
+  await finishing;
+  assert.equal(clock.now(), 250);
+  assert.equal(f.verdicts[0].reasonCode, 'ACTION_OUTCOME_UNKNOWN');
+  assert.equal(f.verdicts[0].status, 'blocked');
+  assert.equal(f.reproductions[0].outcome, 'blocked');
 });
 
 test('passed with an unverified criterion is recorded inconclusive', async () => {
