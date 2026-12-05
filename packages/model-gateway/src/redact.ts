@@ -1,69 +1,39 @@
 /**
- * Outbound redaction for model context.
- *
- * Everything here runs BEFORE a request leaves the process: `redactMessages` is
- * applied to the message list that the adapter turns into the provider body, so
- * a value that this module removes never reaches the network.
- *
- * The previous implementation was a single regex over `key=value`, which missed
- * the most common real shape — a JSON field, where the value is quoted:
- * `{"password":"hunter2"}` did not match because the character after `:` is a
- * quote, and the value class excluded quotes. Passing page observations and tool
- * results through unchanged therefore leaked quoted secrets.
- *
- * Redaction is now layered, cheapest and most precise first:
- *
- *  1. structure: real JSON (whole text, or a balanced span inside free text) is
- *     walked key-by-key, so nested objects, arrays, escapes and numbers are all
- *     handled by a parser instead of a pattern;
- *  2. syntax: quoted/unquoted `key[:=]value` pairs cover JavaScript literals,
- *     query strings, headers and form bodies that are not valid JSON;
- *  3. tokens: Bearer/Basic credentials, JWTs and cookie headers;
- *  4. known values: an exact match of a registered secret is removed even if it
- *     appears with no key at all.
- *
- * Layer 4 is the only one that needs the real secret, and it is also the only
- * one that cannot be defeated by an unusual encoding of the surrounding syntax.
+ * Outbound redaction for model context. A text part can itself be a JSON
+ * document. Walk complete objects/arrays before re-encoding them; apply the
+ * text rules to individual decoded strings, never to their enclosing JSON.
+ * Free text is not a document: do not search it for parseable JSON islands.
  */
 import { createHash } from 'node:crypto';
 import type { ModelMessage, ModelPart } from '@localqa/contracts';
 
 export const REDACTED = '[redacted]';
 
-/** JSON values this module can walk. `JSON.parse` only ever produces these. */
-type Json =
-  | string
-  | number
-  | boolean
-  | null
-  | Json[]
-  | { [key: string]: Json };
+// Node >=24 supports the source of a JSON primitive and raw number tokens.
+// Keep full-width numeric IDs exact when re-encoding a neighboring field.
+interface RawJsonNumber {
+  readonly rawJSON: string;
+}
+const losslessJson = JSON as unknown as {
+  parse(
+    text: string,
+    reviver: (
+      key: string,
+      value: unknown,
+      context: { source?: string },
+    ) => unknown,
+  ): unknown;
+  rawJSON(text: string): RawJsonNumber;
+  isRawJSON(value: unknown): value is RawJsonNumber;
+};
 
-/** What replaces a sensitive field: a marker, or an emptied array. */
-type RedactionMarker = string | string[];
-
-/**
- * Field names whose values must never leave the process. Deliberately narrow:
- * over-redacting ordinary page text destroys the context the model needs, so
- * only names that denote an actual credential are listed. Each entry is matched
- * as a whole key (not a substring), so `sessionTimeoutMs` and `tokenCount` are
- * untouched while `sessionId` and `refreshToken` are redacted.
- */
 const SENSITIVE_KEY =
   /(?:pass(?:word|wd|phrase)?|pwd|secret|client[-_]?secret|secret[-_]?key|token|(?:access|refresh|id|session|bearer|api|auth|csrf|xsrf|verification|one[-_]?time)[-_]?token|api[-_]?key|apikey|access[-_]?key|private[-_]?key|kms[-_]?key|auth|authorization|credential(?:s)?|session(?:[-_]?id)?|cookie|set[-_]?cookie|(?:jsession|php)?sid|otp|one[-_]?time[-_]?(?:code|password)|verification[-_]?code|passcode|pin|cvv|cvc|card[-_]?number|ssn|csrf(?:[-_]?token)?|xsrf(?:[-_]?token)?|signature|salt|vault)/i;
-
-/** A key must be a complete identifier, never a prefix of a longer word. */
 const KEY_BOUNDARY_START = '(?<![A-Za-z0-9_])';
-
-/**
- * Whole-key sensitivity test used by the structural pass, where a JSON key name
- * is available in full.
- *
- * This cannot reuse the unanchored `SENSITIVE_KEY`: `max_tokens` contains the
- * substring `token`, so an unanchored test marks it sensitive and the probe
- * budget in the wire body would be replaced by the marker. Keys are therefore
- * normalised (case, `-`, `_` and spaces removed) and compared as complete names.
- */
+const LEGACY_KEY_SUFFIX = new RegExp(
+  `${KEY_BOUNDARY_START}${SENSITIVE_KEY.source}$`,
+  'i',
+);
 const SENSITIVE_KEY_NAMES = new Set([
   'password',
   'passwd',
@@ -112,260 +82,567 @@ const SENSITIVE_KEY_NAMES = new Set([
   'onetimepassword',
   'verificationcode',
 ]);
-/** Transport prefixes that wrap a sensitive name without changing its meaning. */
 const KEY_PREFIXES = ['x', 'set', 'csrf', 'xsrf', 'auth', 'bearer', 'proxy'];
-
-function normalizeKey(key: string): string {
-  return key.toLowerCase().replace(/[-_\s.]/g, '');
-}
+const KEY_SEPARATORS = /[-_\s.]/g;
 
 export function isSensitiveKey(key: string): boolean {
-  const normalized = normalizeKey(key);
-  if (SENSITIVE_KEY_NAMES.has(normalized)) return true;
-  for (const prefix of KEY_PREFIXES) {
-    if (!normalized.startsWith(prefix)) continue;
-    if (SENSITIVE_KEY_NAMES.has(normalized.slice(prefix.length))) return true;
+  // Match complete keys, not words such as tokenCount or max_tokens. The
+  // legacy text rule also recognized suffixes at word boundaries (db-password).
+  const normalized = key.toLowerCase().replace(KEY_SEPARATORS, '');
+  return (
+    SENSITIVE_KEY_NAMES.has(normalized) ||
+    KEY_PREFIXES.some(
+      (prefix) =>
+        normalized.startsWith(prefix) &&
+        SENSITIVE_KEY_NAMES.has(normalized.slice(prefix.length)),
+    ) ||
+    LEGACY_KEY_SUFFIX.test(key)
+  );
+}
+
+// Use the same normalized names, prefixes and separators in text (the
+// matchers are case-insensitive). The legacy branch keeps spellings such as
+// pass and legacy suffix matches. Neither branch inspects JSON structure.
+// A separator run is consumed whole, not split between two whitespace rules.
+const KEY_GAP = `${KEY_SEPARATORS.source}*(?!${KEY_SEPARATORS.source})`;
+const formatAliases = (names: Iterable<string>) =>
+  Array.from(names, (name) => [...name].join(KEY_GAP)).join('|');
+const NORMALIZED_TEXT_KEY = `(?:(?:${formatAliases(KEY_PREFIXES)})${KEY_GAP})?(?:${formatAliases(SENSITIVE_KEY_NAMES)})${KEY_GAP}`;
+const LEGACY_TEXT_KEY = `(?:(?:(?:${KEY_PREFIXES.join('|')})[-_.]?)?${SENSITIVE_KEY.source}|one time (?:code|password)|verification code)`;
+// A normalized quoted alias must occupy the entire quoted label. Bare
+// aliases cannot borrow the closing quote of a public key.
+const QUOTED_KEY = String.raw`(?<quote>\\?["'])${KEY_GAP}${NORMALIZED_TEXT_KEY}\k<quote>`;
+const BARE_KEY = `(?<![A-Za-z0-9_.-])[-_.]*${NORMALIZED_TEXT_KEY}`;
+const LEGACY_KEY = `${KEY_BOUNDARY_START}["']?(?:\\\\["'])?${LEGACY_TEXT_KEY}(?<legacyQuote>(?:\\\\["'])?["']?)`;
+// Take only a quoted key token, with at least one escape. Decode that token
+// for classification; the spelling and offsets used for masking stay raw.
+const ESCAPED_JSON_KEY = String.raw`(?<escapedKey>(?<!\\)"[^"\\\x00-\x1f]*\\.(?:[^"\\\x00-\x1f]|\\.)*")`;
+const TEXT_KEY = `(?:${QUOTED_KEY}|${LEGACY_KEY}|${BARE_KEY}|${ESCAPED_JSON_KEY})`;
+const KEY_LABEL = `${TEXT_KEY}\\s*[:=]`;
+// For lookahead, require a paired key quote and a separator outside it. A
+// quoted value containing a label-like prefix is still a value. A bare
+// label can carry a legacy namespace (e.g. db/password), but cannot run
+// across assignment, container or token delimiters.
+const ADJACENT_LABEL = new RegExp(
+  String.raw`(?:${ESCAPED_JSON_KEY}|(?<delimiter>\\?["'])(?<quoted>(?:(?!\k<delimiter>)[^\\\r\n])+)\k<delimiter>|(?<bare>[^\s"'\x60[\]{}()<>,;:=&]+))\s*[:=]`,
+  'y',
+);
+
+function isSensitiveEscapedKey(token: string): boolean {
+  try {
+    return isSensitiveKey(JSON.parse(token) as string);
+  } catch {
+    return false; // Not a valid JSON string token.
   }
+}
+
+const QUOTED_VALUE =
+  String.raw`"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|` +
+  '`(?:[^`\\\\]|\\\\.)*`';
+const ESCAPED_VALUE = String.raw`\\"(?:[^\\\n]|\\\\|\\(?!"))*\\"|\\'(?:[^\\\n]|\\\\|\\(?!'))*\\'`;
+const BARE_VALUE = String.raw`[^\s,;&)\]}<>]+`;
+const KEY_VALUE = new RegExp(
+  `(?<label>${KEY_LABEL})(?<gap>\\s*)(?!\\[redacted\\])(?<value>${QUOTED_VALUE}|${ESCAPED_VALUE}|${BARE_VALUE})`,
+  'gi',
+);
+const HEADER_VALUE = String.raw`(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\n"',}\];]*)`;
+const HEADERS = new RegExp(
+  `((?<![A-Za-z0-9_-])(?:(?:set-)?cookie|authorization)(?![A-Za-z0-9_-])\\s*[:=]\\s*)(${HEADER_VALUE})`,
+  'gi',
+);
+const BEARER = /\b(?:Bearer|Basic)\s+([A-Za-z0-9\-._~+/=]{8,})/gi;
+const JWT = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
+// Preserve the old URL bound for existing names. For new aliases, also
+// respect the legacy assignment rule's semicolon field boundary.
+const QUERY_SECRET = new RegExp(
+  `(?<legacy>[?&#]${LEGACY_TEXT_KEY}=)[^&#\\s"'<>]*|(?<normalized>[?&#][-_.]*${NORMALIZED_TEXT_KEY}=)[^&#;\\s"'<>]*`,
+  'gi',
+);
+const DATA_IMAGE = /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]{16,}/gi;
+const TRANSPORT_IMAGE = /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi;
+const REDACTED_IMAGE = 'data:image;base64,[redacted]';
+const MAX_JSON_DEPTH = 64;
+
+type Range = { start: number; end: number; replacement: string };
+interface TextPolicy {
+  known: ReadonlySet<string>;
+  maxKnownLength: number;
+  image: RegExp;
+}
+
+function secretForms(secret: string): string[] {
+  if (!secret || secret.length < 4) return [];
+  const forms = [secret];
+  const escaped = JSON.stringify(secret).slice(1, -1);
+  if (escaped !== secret) forms.push(escaped);
+  try {
+    const uri = encodeURIComponent(secret);
+    if (uri !== secret) forms.push(uri);
+  } catch (error) {
+    // Invalid UTF-16 has no URI representation. Retain the other matches.
+    if (!(error instanceof URIError)) throw error;
+  }
+  return forms;
+}
+
+/** Removes a concrete secret even when there is no key next to it. */
+export function hideSecret(text: string, secret: string): string {
+  for (const form of secretForms(secret))
+    if (form !== REDACTED) text = text.replaceAll(form, REDACTED);
+  return text;
+}
+
+function textPolicy(
+  knownSecrets: readonly string[],
+  image: RegExp,
+): TextPolicy {
+  const known = new Set(knownSecrets.flatMap(secretForms));
+  known.delete(REDACTED);
+  let maxKnownLength = 0;
+  for (const form of known)
+    maxKnownLength = Math.max(maxKnownLength, form.length);
+  return { known, maxKnownLength, image };
+}
+
+function knownRanges(text: string, policy: TextPolicy): Range[] {
+  const ranges: Range[] = [];
+  for (const form of policy.known) {
+    for (
+      let start = text.indexOf(form);
+      start >= 0;
+      start = text.indexOf(form, start + form.length)
+    )
+      ranges.push({ start, end: start + form.length, replacement: REDACTED });
+  }
+  return ranges;
+}
+
+function containsKnown(text: string, policy: TextPolicy): boolean {
+  for (const form of policy.known) if (text.includes(form)) return true;
   return false;
 }
 
-const QUOTED_VALUE = '"(?:[^"\\\\\\n]|\\\\.)*"|\'(?:[^\'\\\\\\n]|\\\\.)*\'|`(?:[^`\\\\]|\\\\.)*`';
-const BARE_VALUE = '[^\\s,;&)\\]}<>]+';
-// The marker itself must not be re-redacted. Otherwise the first pass yields
-// `Authorization: [redacted]` and this pass matches the bracketed value, adding
-// a second bracket.
-const NOT_REDACTED = '(?!\\[redacted\\])';
-
-/** `"password": "x"`, `password=x`, `password: 'x'`, `\"password\":\"x\"`. */
-const KEY_VALUE = new RegExp(
-  `(${KEY_BOUNDARY_START}["']?(?:\\\\["'])?)(${SENSITIVE_KEY.source})((?:\\\\["'])?["']?)(\\s*[:=]\\s*)(${NOT_REDACTED}(?:${QUOTED_VALUE}|${BARE_VALUE}))`,
-  'gi',
-);
-
-/**
- * Header-style values.
- *
- * A header spans to the end of its line, but model context is often a single
- * line of serialized JSON, where "end of line" is the end of the request. The
- * value class therefore stops at the first structural delimiter as well, and
- * consumes a complete quoted string when one is present. Without this bound a
- * body containing the word `authorization` anywhere would be truncated, which
- * destroys exactly the context the model needs.
- */
-const HEADER_VALUE =
-  '(?:"(?:[^"\\\\]|\\\\.)*"|\'(?:[^\'\\\\]|\\\\.)*\'|[^\\n"\',}\\];]*)';
-const COOKIE_HEADER = new RegExp(
-  `((?<![A-Za-z0-9_-])(?:set-)?cookie(?![A-Za-z0-9_-])\\s*[:=]\\s*)(${HEADER_VALUE})`,
-  'gi',
-);
-const AUTHORIZATION_HEADER = new RegExp(
-  `((?<![A-Za-z0-9_-])authorization(?![A-Za-z0-9_-])\\s*[:=]\\s*)(${HEADER_VALUE})`,
-  'gi',
-);
-
-const BEARER = /\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/=]{8,}/gi;
-
-/** JWTs are recognisable without any key: three base64url segments. */
-const JWT = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
-
-const QUERY_SECRET = new RegExp(
-  `([?&#](?:${SENSITIVE_KEY.source})=)[^&#\\s]*`,
-  'gi',
-);
-
-/** `data:image/...;base64,<payload>` is transport noise, not model context. */
-const DATA_IMAGE = /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]{16,}/gi;
-
-const MAX_STRUCTURED_SCAN = 512 * 1024;
-const MAX_SPAN_DEPTH = 32;
-
-export function redactText(text: string): string {
-  if (!text) return text;
-  let result = redactStructuredSpans(text);
-  result = result
-    .replace(AUTHORIZATION_HEADER, `$1${REDACTED}`)
-    .replace(COOKIE_HEADER, `$1${REDACTED}`)
-    .replace(BEARER, '$1 [redacted]')
-    .replace(JWT, REDACTED)
-    .replace(KEY_VALUE, (_match, prefix, key, quote, separator) => {
-      // Preserve the original quoting so surrounding syntax stays valid.
-      const hasQuote = quote.includes('"') || quote.includes("'");
-      return `${prefix}${key}${quote}${separator}${hasQuote ? `"${REDACTED}"` : REDACTED}`;
-    })
-    .replace(QUERY_SECRET, `$1${REDACTED}`)
-    .replace(DATA_IMAGE, 'data:image;base64,[redacted]');
-  return result;
-}
-
-/** Removes a concrete secret wherever it appears, regardless of surrounding syntax. */
-export function hideSecret(text: string, secret: string): string {
-  if (!secret || secret.length < 4) return text;
-  let result = text.split(secret).join(REDACTED);
-  // Escaped forms appear when a secret is embedded in a string literal.
-  const encoded = JSON.stringify(secret).slice(1, -1);
-  if (encoded !== secret) result = result.split(encoded).join(REDACTED);
-  const uriEncoded = encodeURIComponent(secret);
-  if (uriEncoded !== secret) result = result.split(uriEncoded).join(REDACTED);
-  return result;
-}
-
-/**
- * Structural pass: rewrite sensitive members of real JSON, whether the text is
- * a JSON document or free text that embeds one.
- */
-export function redactStructuredSpans(text: string): string {
-  if (text.length > MAX_STRUCTURED_SCAN) return redactWholeJson(text) ?? text;
-  const whole = redactWholeJson(text);
-  if (whole !== null) return whole;
-  return rewriteEmbeddedJson(text);
-}
-
-/** Returns null when the text is not JSON (or not a JSON object/array). */
-function parseJson(text: string): Json | null {
-  let parsed: Json;
-  try {
-    // SAFETY: JSON.parse can only produce the Json union; its single failure
-    // mode (SyntaxError) is caught here and reported as null.
-    parsed = JSON.parse(text) as Json;
-  } catch {
-    return null;
+function applyRanges(text: string, ranges: Range[]): string {
+  if (!ranges.length) return text;
+  ranges.sort((a, b) => a.start - b.start || b.end - a.end);
+  let safe = '';
+  let cursor = 0;
+  for (let i = 0; i < ranges.length;) {
+    const { start, replacement } = ranges[i++]!;
+    let end = ranges[i - 1]!.end;
+    while (i < ranges.length && ranges[i]!.start < end)
+      end = Math.max(end, ranges[i++]!.end);
+    safe += text.slice(cursor, start) + replacement;
+    cursor = end;
   }
-  if (parsed === null || typeof parsed !== 'object') return null;
-  return parsed;
+  return safe + text.slice(cursor);
 }
 
-function redactWholeJson(text: string): string | null {
-  const trimmed = text.trim();
-  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return null;
-  if (!trimmed.endsWith('}') && !trimmed.endsWith(']')) return null;
-  const parsed = parseJson(trimmed);
-  if (parsed === null) return null;
-  const { value, changed } = redactValue(parsed, 0);
-  if (!changed) return text;
-  return JSON.stringify(value);
-}
-
-/**
- * Finds balanced `{...}`/`[...]` spans in free text and rewrites the ones that
- * are valid JSON. Bounded by depth and by a single scan so a pathological input
- * cannot turn this into quadratic work.
- */
-function rewriteEmbeddedJson(text: string): string {
-  let out = '';
-  let index = 0;
-  while (index < text.length) {
-    const char = text.charAt(index);
-    if (char !== '{' && char !== '[') {
-      out += char;
-      index += 1;
-      continue;
-    }
-    const end = findBalancedEnd(text, index);
-    if (end < 0) {
-      out += char;
-      index += 1;
-      continue;
-    }
-    const candidate = text.slice(index, end);
-    const parsed = parseJson(candidate);
-    if (parsed === null) {
-      out += char;
-      index += 1;
-      continue;
-    }
-    // Only treat it as JSON when at least one key or value looks sensitive:
-    // rewriting every brace-shaped fragment would churn ordinary page text.
-    if (!mentionsSensitiveKey(candidate)) {
-      out += candidate;
-      index = end;
-      continue;
-    }
-    const { value, changed } = redactValue(parsed, 0);
-    out += changed ? JSON.stringify(value) : candidate;
-    index = end;
-  }
-  return out;
-}
-
-function findBalancedEnd(text: string, start: number): number {
-  const open = text.charAt(start);
-  const close = open === '{' ? '}' : ']';
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = start; i < text.length; i += 1) {
-    const char = text.charAt(i);
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (char === '\\') escaped = true;
-      else if (char === '"') inString = false;
-      continue;
-    }
-    if (char === '"') {
-      inString = true;
-      continue;
-    }
-    if (char === open) {
-      depth += 1;
-      if (depth > MAX_SPAN_DEPTH) return -1;
-      continue;
-    }
-    if (char === close) {
-      depth -= 1;
-      if (depth === 0) return i + 1;
+/** Bound an already identified credential value. Braces count as quoting
+ * here: mask the complete value, not its first token. No object parsing or
+ * search for independent JSON snippets in the surrounding prose. */
+function credentialValueEnd(text: string, start: number): number {
+  const closer: string[] = [];
+  let quote = '';
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'" || ch === '`') quote = ch;
+    else if (ch === '{' || ch === '[') closer.push(ch === '{' ? '}' : ']');
+    else if (ch === '}' || ch === ']') {
+      if (closer.pop() !== ch) return text.length;
+      if (!closer.length) return i + 1;
     }
   }
-  return -1;
+  return text.length;
 }
 
-function mentionsSensitiveKey(text: string): boolean {
-  // Cheap pre-filter over the raw text; the structural walk applies the exact
-  // whole-key test afterwards, so a false positive here only costs a parse.
-  return new RegExp(`["']?${SENSITIVE_KEY.source}["']?\\s*[:=]`, 'i').test(text);
+function redactProse(
+  text: string,
+  policy: TextPolicy,
+  ranges = knownRanges(text, policy),
+): string {
+  // Collect exact and syntactic hits on the original text. Mutating a known
+  // substring first can hide a label (e.g. "token" in "access_token") from
+  // the syntax pass; transforming first can break the original exact match.
+  const add = (start: number, end: number, replacement = REDACTED) => {
+    ranges.push({ start, end, replacement });
+  };
+  const assignments = new RegExp(KEY_VALUE);
+  const adjacent = new RegExp(ADJACENT_LABEL);
+  const nextBareLabel = new RegExp(KEY_LABEL, 'iy');
+  const labelEndAt = (start: number) => {
+    adjacent.lastIndex = start;
+    const groups = adjacent.exec(text)?.groups;
+    if (groups?.['escapedKey'] !== undefined)
+      return isSensitiveEscapedKey(groups['escapedKey'])
+        ? adjacent.lastIndex
+        : 0;
+    const key = groups?.['quoted'] ?? groups?.['bare'];
+    if (key !== undefined && isSensitiveKey(key)) return adjacent.lastIndex;
+    // Keep the existing bare rules for multi-word aliases; the legacy rule
+    // allows unpaired quotes, so don't use it to look inside a quoted value.
+    if (/^\\?["']/.test(text.slice(start, start + 2))) return 0;
+    nextBareLabel.lastIndex = start;
+    return nextBareLabel.test(text) ? nextBareLabel.lastIndex : 0;
+  };
+  const maskedThrough = new Map<number, number>();
+  for (
+    let match = assignments.exec(text);
+    match;
+    match = assignments.exec(text)
+  ) {
+    const {
+      label = '',
+      gap = '',
+      value = '',
+      quote,
+      legacyQuote,
+      escapedKey,
+    } = match.groups ?? {};
+    if (escapedKey !== undefined && !isSensitiveEscapedKey(escapedKey)) {
+      // A public or malformed key isn't a recognized assignment. In
+      // particular, don't skip an independent sensitive label after it.
+      assignments.lastIndex = match.index + 1;
+      continue;
+    }
+    const labelEnd = match.index + label.length;
+    const start = labelEnd + gap.length;
+    // A second label immediately after the separator means this field is
+    // empty, on the same line or across a line break. Consume neither the
+    // label nor its value as part of the empty field.
+    if (labelEndAt(start)) {
+      assignments.lastIndex = start;
+      continue;
+    }
+    const end = /^[{[]/.test(value)
+      ? credentialValueEnd(text, start)
+      : // The bare assignment can itself be inside a quoted sentence/field.
+        assignments.lastIndex - Number(/^[^"'\\]+["']$/.test(value));
+    if (end > assignments.lastIndex) assignments.lastIndex = end;
+    const closingQuote = escapedKey ? '"' : (quote ?? legacyQuote ?? '');
+    const replacement = closingQuote.includes('\\"')
+      ? `\\"${REDACTED}\\"`
+      : closingQuote
+        ? `"${REDACTED}"`
+        : REDACTED;
+    maskedThrough.set(labelEnd, end);
+    add(start, end, replacement);
+  }
+  const headers = new RegExp(HEADERS);
+  for (let match = headers.exec(text); match; match = headers.exec(text)) {
+    const start = match.index + match[1]!.length;
+    const value = match[2]!;
+    const valueIsBounded = /^(?:["']|\[redacted\])/u.test(value);
+    const opening = valueIsBounded ? undefined : /[[{]/u.exec(value)?.index;
+    const end =
+      opening === undefined
+        ? headers.lastIndex
+        : Math.max(
+            headers.lastIndex,
+            credentialValueEnd(text, start + opening),
+          );
+    const peer = labelEndAt(start);
+    // A cookie pair is a header value, not a separate label. For other
+    // adjacent labels, defer to the assignment only if its mask covers the
+    // existing header bound; retain that bound for opaque multi-word values.
+    if (peer && !(text[peer - 1] === '=' && /cookie\s*:/i.test(match[1]!))) {
+      const covered = maskedThrough.get(peer) ?? peer;
+      if (
+        covered >= end ||
+        !text.slice(covered, end).trim() ||
+        text.slice(peer, end).trim() === REDACTED
+      ) {
+        headers.lastIndex = start;
+        continue;
+      }
+    }
+    if (end > headers.lastIndex) headers.lastIndex = end;
+    add(start, end);
+  }
+  const query = new RegExp(QUERY_SECRET);
+  for (let match = query.exec(text); match; match = query.exec(text)) {
+    const start =
+      match.index +
+      (match.groups?.['legacy'] ?? match.groups?.['normalized'] ?? '').length;
+    // An otherwise malformed query can put a bracketed value immediately
+    // after an existing marker. Only follow delimiters at this parameter's
+    // value boundary, not brackets elsewhere in the URL or prose.
+    let end = start;
+    while (text[end] === '[' || text[end] === '{')
+      end = credentialValueEnd(text, end);
+    query.lastIndex = Math.max(query.lastIndex, end);
+    add(start, query.lastIndex);
+  }
+  for (const match of text.matchAll(BEARER)) {
+    const end = match.index + match[0].length;
+    add(end - match[1]!.length, end);
+  }
+  for (const match of text.matchAll(JWT))
+    add(match.index, match.index + match[0].length);
+  for (const match of text.matchAll(policy.image))
+    add(match.index, match.index + match[0].length, REDACTED_IMAGE);
+  return applyRanges(text, ranges);
+}
+
+// Used only after parsing a COMPLETE document. JSON.parse alone can't detect
+// duplicate keys (the earlier values have already vanished). Check the raw
+// document's keys and exact container ranges before any re-serialization.
+const JSON_TOKEN = /"(?:[^"\\]|\\.)*"|[[\]{}:,]|[^\s"[\]{}:,]+/g;
+function inspectJson(
+  text: string,
+  value: unknown,
+  policy: TextPolicy,
+  exact: Range[],
+) {
+  const tokens = text.matchAll(JSON_TOKEN);
+  const next = () => tokens.next().value!;
+  const known = new WeakSet<object>();
+  const safeRanges: Array<{ start: number; end: number }> = [];
+  let duplicate = false;
+  let knownCoversSensitiveKey = false;
+  const recordScalar = (token: RegExpMatchArray, decoded: string) => {
+    if (!exact.length || !containsKnown(decoded, policy)) return;
+    safeRanges.push({
+      start: token.index!,
+      end: token.index! + token[0].length,
+    });
+  };
+  function visit(
+    node: unknown,
+    first: RegExpMatchArray,
+    depth: number,
+  ): boolean {
+    const object = first[0] === '{';
+    if (!object && first[0] !== '[') {
+      if (policy.known.size)
+        recordScalar(
+          first,
+          first[0].startsWith('"')
+            ? (JSON.parse(first[0]) as string)
+            : first[0],
+        );
+      return true;
+    }
+    if (depth >= MAX_JSON_DEPTH) return false;
+    const fields = object ? new Set<string>() : undefined;
+    const closer = object ? '}' : ']';
+    let token = next();
+    for (let index = 0; token[0] !== closer; index++) {
+      let child: unknown;
+      if (fields) {
+        const key = JSON.parse(token[0]) as string;
+        duplicate ||= fields.has(key);
+        fields.add(key);
+        if (exact.length) {
+          if (!knownCoversSensitiveKey && isSensitiveKey(key)) {
+            const keyStart = token.index!;
+            knownCoversSensitiveKey = exact.some(
+              ({ start, end }) =>
+                start < keyStart + token[0].length && end > keyStart,
+            );
+          }
+          recordScalar(token, key);
+        }
+        child =
+          node && typeof node === 'object'
+            ? (node as Record<string, unknown>)[key]
+            : undefined;
+        next(); // colon
+        token = next();
+      } else if (Array.isArray(node)) child = node[index];
+      if (!visit(child, token, depth + 1)) return false;
+      token = next();
+      if (token[0] === ',') token = next();
+    }
+    const end = token.index! + 1;
+    const start = first.index!;
+    if (
+      node &&
+      typeof node === 'object' &&
+      end - start <= policy.maxKnownLength &&
+      policy.known.has(text.slice(start, end))
+    ) {
+      known.add(node);
+      safeRanges.push({ start, end });
+    }
+    return true;
+  }
+  const valid = visit(value, next(), 0);
+  // A verbatim match across syntax that is not an entire subtree cannot be
+  // safely spliced into the JSON. Fall back to masking this document/leaf.
+  safeRanges.sort((a, b) => a.start - b.start);
+  let cursor = 0;
+  let coveredUntil = 0;
+  const unsafeExact = exact
+    .sort((a, b) => a.start - b.start)
+    .some(({ start, end }) => {
+      while (safeRanges[cursor] && safeRanges[cursor]!.start <= start)
+        coveredUntil = Math.max(coveredUntil, safeRanges[cursor++]!.end);
+      return coveredUntil < end;
+    });
+  return {
+    known,
+    duplicate,
+    knownCoversSensitiveKey,
+    tooDeep: !valid,
+    unsafeExact,
+  };
+}
+
+function redactStructuredLeaf(value: unknown): string | string[] {
+  return Array.isArray(value) ? (value.length ? [REDACTED] : []) : REDACTED;
 }
 
 function redactValue(
-  value: Json,
+  value: unknown,
+  policy: TextPolicy,
   depth: number,
-): { value: Json; changed: boolean } {
-  if (depth > MAX_SPAN_DEPTH) return { value, changed: false };
+  known: WeakSet<object>,
+): unknown {
+  if (typeof value === 'string')
+    return redactTextAt(value, policy, depth, true);
+  if (value === null || typeof value !== 'object')
+    return policy.known.has(String(value)) ? REDACTED : value;
+  if (losslessJson.isRawJSON(value))
+    return containsKnown(value.rawJSON, policy) ? REDACTED : value;
+  if (known.has(value) || depth >= MAX_JSON_DEPTH)
+    return redactStructuredLeaf(value);
   if (Array.isArray(value)) {
-    let changed = false;
-    const next = value.map((item) => {
-      const result = redactValue(item, depth + 1);
-      if (result.changed) changed = true;
-      return result.value;
-    });
-    return { value: changed ? next : value, changed };
+    const safe = value.map((item: unknown) =>
+      redactValue(item, policy, depth + 1, known),
+    );
+    return safe.some((item, index) => item !== value[index]) ? safe : value;
   }
-  if (value && typeof value === 'object') {
-    let changed = false;
-    const next: { [key: string]: Json } = {};
-    for (const [key, member] of Object.entries(value)) {
-      if (isSensitiveKey(key)) {
-        changed = true;
-        next[key] = redactStructuredLeaf(member);
-        continue;
-      }
-      const result = redactValue(member, depth + 1);
-      if (result.changed) changed = true;
-      next[key] = result.value;
-    }
-    return { value: changed ? next : value, changed };
-  }
-  return { value, changed: false };
+  let changed = false;
+  const fields = Object.entries(value).map(([key, item]: [string, unknown]) => {
+    const safeKey = redactProse(key, policy);
+    const safe = isSensitiveKey(key)
+      ? redactStructuredLeaf(item)
+      : redactValue(item, policy, depth + 1, known);
+    if (safeKey !== key || safe !== item) changed = true;
+    return [safeKey, safe];
+  });
+  return changed ? Object.fromEntries(fields) : value;
 }
 
-/**
- * A sensitive field may hold a nested object (for example a form descriptor
- * that includes the value to type). Keep the shape but remove the payload, so
- * the model still understands that a credential exists without receiving it.
- */
-function redactStructuredLeaf(value: Json): RedactionMarker {
-  // Keep the shape (an empty array stays an array) so the model still sees that
-  // a credential field exists, without receiving the payload.
-  if (Array.isArray(value)) return value.length > 0 ? [REDACTED] : [];
-  return REDACTED;
+function redactDuplicateJson(
+  text: string,
+  policy: TextPolicy,
+  depth: number,
+  exact: Range[],
+  fallback: string,
+): string {
+  const safe = redactProse(text, policy, exact);
+  try {
+    JSON.parse(safe);
+  } catch {
+    return fallback;
+  }
+  // Keep the text-rule result (including duplicate keys), but never return
+  // opaque escaped values left over by that rule. Check every surviving
+  // token, not a JSON.parse object where earlier values disappear.
+  const tokens = [...safe.matchAll(JSON_TOKEN)].map(([token]) => token);
+  const marker = JSON.stringify(REDACTED);
+  for (const [index, token] of tokens.entries()) {
+    if (!token.startsWith('"')) {
+      if (containsKnown(token, policy)) return fallback;
+      continue;
+    }
+    const decoded = JSON.parse(token) as string;
+    if (tokens[index + 1] !== ':') {
+      if (redactTextAt(decoded, policy, depth + 1, true) !== decoded)
+        return fallback;
+      continue;
+    }
+    if (redactProse(decoded, policy) !== decoded) return fallback;
+    if (!isSensitiveKey(decoded)) continue;
+    const next = tokens[index + 2];
+    if (next === marker) continue;
+    if (
+      next === '[' &&
+      (tokens[index + 3] === ']' ||
+        (tokens[index + 3] === marker && tokens[index + 4] === ']'))
+    )
+      continue;
+    return fallback;
+  }
+  return safe;
+}
+
+function redactTextAt(
+  text: string,
+  policy: TextPolicy,
+  depth: number,
+  leaf = false,
+): string {
+  if (!text || text === REDACTED) return text;
+  const exact = knownRanges(text, policy);
+  const trimmed = text.trim();
+  if (leaf && policy.known.has(trimmed)) return REDACTED;
+  if (!(
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']'))
+  ))
+    return redactProse(text, policy, exact);
+  let value: unknown;
+  try {
+    value = losslessJson.parse(trimmed, (_key, node, context) =>
+      typeof node === 'number' && context.source !== undefined
+        ? losslessJson.rawJSON(context.source)
+        : node,
+    );
+  } catch (error) {
+    if (error instanceof RangeError) return JSON.stringify(REDACTED);
+    if (error instanceof SyntaxError) return redactProse(text, policy, exact);
+    throw error;
+  }
+  if (depth >= MAX_JSON_DEPTH)
+    return JSON.stringify(redactStructuredLeaf(value));
+  const { duplicate, knownCoversSensitiveKey, tooDeep, known, unsafeExact } =
+    inspectJson(text, value, policy, exact);
+  // A known match on the original sensitive key could hide the label from
+  // the fallback's safety check even though its value is still present.
+  if (tooDeep || (duplicate ? knownCoversSensitiveKey : unsafeExact))
+    return JSON.stringify(redactStructuredLeaf(value));
+  if (duplicate)
+    return redactDuplicateJson(
+      text,
+      policy,
+      depth,
+      exact,
+      JSON.stringify(redactStructuredLeaf(value)),
+    );
+  const safe = redactValue(value, policy, depth, known);
+  return safe === value ? text : JSON.stringify(safe);
+}
+
+export function redactText(
+  text: string,
+  knownSecrets: readonly string[] = [],
+): string {
+  return redactTextAt(text, textPolicy(knownSecrets, DATA_IMAGE), 0);
+}
+
+/** A separately redacted JSON copy of the adapter body (including toJSON). */
+export function redactRequestDiagnostic(
+  body: unknown,
+  knownSecrets: readonly string[],
+): string {
+  try {
+    const serialized = JSON.stringify(body);
+    if (serialized?.startsWith('{') || serialized?.startsWith('['))
+      return redactTextAt(
+        serialized,
+        textPolicy(knownSecrets, TRANSPORT_IMAGE),
+        0,
+      );
+  } catch {
+    // Diagnostics cannot publish a raw body or prevent the provider call.
+  }
+  return JSON.stringify(REDACTED);
 }
 
 function isText(part: ModelPart): part is { type: 'text'; text: string } {
@@ -392,7 +669,7 @@ export function redactMessages(
   knownSecrets: readonly string[] = [],
 ): RedactionResult {
   const approved = new Set(approvedImageIds);
-  const secrets = knownSecrets.filter((secret) => secret && secret.length >= 4);
+  const policy = textPolicy(knownSecrets, DATA_IMAGE);
   const droppedImageIds: string[] = [];
   let redactionCount = 0;
   const next: ModelMessage[] = [];
@@ -408,8 +685,7 @@ export function redactMessages(
         content.push(part);
         continue;
       }
-      let cleaned = redactText(part.text);
-      for (const secret of secrets) cleaned = hideSecret(cleaned, secret);
+      const cleaned = redactTextAt(part.text, policy, 0);
       if (cleaned !== part.text) redactionCount += 1;
       content.push({ type: 'text', text: cleaned });
     }
@@ -428,13 +704,10 @@ export function redactMessages(
   return { messages: next, droppedImageIds, redactionCount };
 }
 
-/**
- * Stable fingerprint of the redaction policy for audit records: an operator can
- * tell which policy version produced a stored diagnostic without storing text.
- */
+/** Stable fingerprint of the redaction policy for audit records. */
 export function redactionPolicyId(): string {
   return createHash('sha256')
-    .update(SENSITIVE_KEY.source)
+    .update(TEXT_KEY)
     .update(BEARER.source)
     .update(JWT.source)
     .digest('hex')

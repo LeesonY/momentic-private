@@ -4,7 +4,7 @@ import type {
   ProviderResponse,
   StructuredOutputMode,
 } from './adapter.js';
-import { hideSecret, redactText } from './redact.js';
+import { redactText } from './redact.js';
 import { probeProviderCapability } from './capability-probe.js';
 
 export const OPENAI_ADAPTER_VERSION = 'openai-compatible.2';
@@ -171,7 +171,7 @@ export function redactThenSample(
   overLimit = false,
 ): string {
   const retained = overLimit ? stripTrailingSecretPrefix(text, apiKey) : text;
-  return diagnosticSample(hideSecret(redactText(retained), apiKey));
+  return diagnosticSample(redactText(retained, [apiKey]));
 }
 
 function boundedText(text: string): { text: string; overLimit: boolean } {

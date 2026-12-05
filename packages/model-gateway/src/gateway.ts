@@ -33,6 +33,7 @@ import {
   hideSecret,
   messageText,
   redactMessages,
+  redactRequestDiagnostic,
   redactText,
 } from './redact.js';
 import { combineUsage, estimateTokens, type UsageAttempt } from './usage.js';
@@ -565,13 +566,6 @@ function transmittedImage(
   return urls.every((url) => serialized.includes(url));
 }
 
-function redactTransport(text: string): string {
-  return text.replace(
-    /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi,
-    'data:image;base64,[redacted]',
-  );
-}
-
 export function createGateway(options: {
   profiles: readonly GatewayProfile[];
   decryptKey: (profileId: string, ciphertext: string) => string;
@@ -1043,11 +1037,13 @@ export function createGateway(options: {
         });
       }
       if (visual) visualTransmitted = true;
-      const outboundText = hideSecret(
-        redactTransport(redactText(JSON.stringify(built.body))),
-        apiKey,
+      // Keep the safe diagnostic separate from the body serialized by send().
+      outbound.push(
+        redactRequestDiagnostic(built.body, [
+          apiKey,
+          ...(input.sensitiveValues ?? []),
+        ]),
       );
-      outbound.push(outboundText);
       providerCalls += 1;
       const controller = new AbortController();
       const timeout = input.timeoutMs - (Date.now() - started);
@@ -1123,16 +1119,21 @@ export function createGateway(options: {
       };
     };
 
-    const noteUsage = (response: ProviderResponse, requestText: string) => {
-      // Errors still have the complete body in raw. Redact that body before
-      // sampling. A pre-cut logSample cannot match a secret that crosses it.
-      // Over-limit leaves raw empty; its logSample was already redacted from
-      // the retained bound. Success logs that same redacted envelope sample.
-      const logged =
-        response.errorCode && response.raw
-          ? redactThenSample(response.raw, apiKey)
-          : (response.logSample ?? redactThenSample(response.raw, apiKey));
-      raws.push(hideSecret(redactText(logged), apiKey));
+    const noteUsage = (
+      response: ProviderResponse,
+      requestText: string,
+      rawEnvelope: string,
+    ) => {
+      // Redact a complete upstream error before sampling; a success adapter
+      // may explicitly supply a safe summary or opt out with an empty one.
+      // The raw envelope is the default, not a replacement for that choice.
+      const sample =
+        response.errorCode && rawEnvelope
+          ? redactThenSample(rawEnvelope, apiKey)
+          : response.logSample !== undefined
+            ? redactText(response.logSample, [apiKey])
+            : redactThenSample(rawEnvelope, apiKey);
+      raws.push(sample);
       reportedModelId = response.reportedModelId;
       if (response.usage) {
         attempts.push({
@@ -1187,8 +1188,13 @@ export function createGateway(options: {
         : { ...response, raw: unwrapProviderOutput(response.raw) };
     const sendWithUsage = async (current: readonly ModelMessage[]) => {
       const delays = (options.rateLimitRetry?.delaysMs ?? []).slice(0, 2);
-      let response = present(await sendOnce(current));
-      noteUsage(response, JSON.stringify(current));
+      const attempt = async () => {
+        const received = await sendOnce(current);
+        const response = present(received);
+        noteUsage(response, JSON.stringify(current), received.raw);
+        return response;
+      };
+      let response = await attempt();
       while (
         response.httpStatus === 429 &&
         response.errorCode === 'RATE_LIMITED' &&
@@ -1206,8 +1212,7 @@ export function createGateway(options: {
         await retryDelay(wait, undefined, {
           signal: options.rateLimitRetry?.signal,
         });
-        response = present(await sendOnce(current));
-        noteUsage(response, JSON.stringify(current));
+        response = await attempt();
       }
       return response;
     };
