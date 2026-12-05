@@ -2,17 +2,22 @@
  * Stable reason codes for tool execution, target resolution, and policy denials.
  *
  * 包含：
- * 1. 6 个保留在 ToolResult.reasonCode 的执行层专用原因码（承载编排层自愈处置语义）
+ * 1. 保留在 ToolResult.reasonCode 的执行层专用原因码（供编排层自愈和诊断）
  * 2. 收敛映射至 docs/03 §7 标准词表的原因码
  */
 export const STABLE_REASON_CODES = Object.freeze({
-  // 6 个保留的执行层专用原因码（供编排层/Agent 自愈决策）
+  // 执行层专用：保留在 ToolResult.reasonCode，不扩大 ActionDenial 合约
   TARGET_NOT_FOUND: 'TARGET_NOT_FOUND',
   TARGET_AMBIGUOUS: 'TARGET_AMBIGUOUS',
   TARGET_HIDDEN: 'TARGET_HIDDEN',
   TARGET_DISABLED: 'TARGET_DISABLED',
   ACTION_TIMEOUT: 'ACTION_TIMEOUT',
   REPEATED_ACTION_LIMIT: 'REPEATED_ACTION_LIMIT',
+  SELECT_TARGET_UNSUPPORTED: 'SELECT_TARGET_UNSUPPORTED',
+  OPTION_NOT_FOUND: 'OPTION_NOT_FOUND',
+  OPTION_AMBIGUOUS: 'OPTION_AMBIGUOUS',
+  OPTION_SCAN_LIMIT: 'OPTION_SCAN_LIMIT',
+  OPTION_NOT_APPLIED: 'OPTION_NOT_APPLIED',
 
   // 收敛映射至 docs/03 §7 标准词表的原因码
   POLICY_DENIED: 'POLICY_DENIED',

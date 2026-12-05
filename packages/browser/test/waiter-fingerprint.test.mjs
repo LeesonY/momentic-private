@@ -19,6 +19,39 @@ function snapshot(name, nodeId = 'main_node_1') {
   };
 }
 
+test('DOM settling disconnects its observer even when an action exits before settle()', async () => {
+  for (const settleFirst of [false, true]) {
+    const waiter = new WaitAndRecoveryManager();
+    let stopped = 0;
+    let disposed = 0;
+    const page = {
+      async evaluateHandle() {
+        const probe = {
+          state: () => ({ structural: 0, lastAt: 0, now: 0 }),
+          stop: () => {
+            stopped++;
+          },
+        };
+        return {
+          evaluate: async (fn) => fn(probe),
+          dispose: async () => {
+            disposed++;
+          },
+        };
+      },
+    };
+    const observation = await waiter.beginDomSettle(page, {
+      quietMs: 0,
+      maxMs: 0,
+    });
+    if (settleFirst) await observation.settle();
+    await observation.stop();
+    await observation.stop();
+    assert.equal(stopped, 1);
+    assert.equal(disposed, 1);
+  }
+});
+
 test('long wizard preserves changing semantic steps even if URL, count and node ID stay constant', () => {
   const waiter = new WaitAndRecoveryManager();
   const fingerprints = [];
@@ -49,20 +82,31 @@ test('initial navigation plus three same-page refreshes are permitted', () => {
   const fingerprint = waiter.computeFingerprint(snapshot('Login'));
   for (let i = 0; i < 4; i++)
     assert.doesNotThrow(() =>
-      waiter.recordAction('navigate', 'https://fixture.test/login', fingerprint),
+      waiter.recordAction(
+        'navigate',
+        'https://fixture.test/login',
+        fingerprint,
+      ),
     );
   // Navigation still has a bounded repetition guard; clicks keep their
   // original third-action refusal even after legitimate refreshes.
   for (let i = 4; i < 9; i++)
     waiter.recordAction('navigate', 'https://fixture.test/login', fingerprint);
-  assert.throws(() =>
-    waiter.recordAction('navigate', 'https://fixture.test/login', fingerprint),
+  assert.throws(
+    () =>
+      waiter.recordAction(
+        'navigate',
+        'https://fixture.test/login',
+        fingerprint,
+      ),
     /REPEATED_ACTION_LIMIT/,
   );
   waiter.recordAction('click', 'submit', fingerprint);
   waiter.recordAction('click', 'submit', fingerprint);
-  assert.throws(() => waiter.recordAction('click', 'submit', fingerprint),
-    /REPEATED_ACTION_LIMIT/);
+  assert.throws(
+    () => waiter.recordAction('click', 'submit', fingerprint),
+    /REPEATED_ACTION_LIMIT/,
+  );
 });
 
 test('a state-changing action between two clicks breaks the repeat run', () => {

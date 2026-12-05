@@ -6,6 +6,7 @@ import type {
 } from '@localqa/contracts';
 import { STABLE_REASON_CODES, type StableReasonCode } from './types.js';
 import {
+  ANT_SELECT_TRIGGER,
   isSameOriginOwnedFrame,
   snapshotFrameUnchanged,
   snapshotRegistryElement,
@@ -386,6 +387,15 @@ async function pinnedLocatorFor(
     if (index < 0) continue;
     const count = await locator.count().catch(() => 0);
     return count === 1 ? locator : locator.nth(index);
+  }
+  // The visible Ant surface inherits combobox semantics in the snapshot,
+  // while its actual DOM role/label is on an often transparent child input.
+  // Only admit this class locator when it contains the registry-pinned
+  // object; it is deliberately not a uniqueness fallback in bindUniqueTarget.
+  if (node.role === 'combobox') {
+    const locator = frame.locator(ANT_SELECT_TRIGGER);
+    const index = await indexIn(locator);
+    if (index >= 0) return locator.nth(index);
   }
   // Nothing describes a nameless element but the element itself: locate the
   // pinned object among elements of its tag. Only for such nodes, so a named

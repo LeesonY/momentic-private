@@ -25,8 +25,10 @@ import {
 } from './types.js';
 import { PolicyInterceptor, isButtonLikeNode } from './policy.js';
 import { resolveTarget } from './resolver.js';
+import { selectCustomOption } from './custom-select.js';
 import {
   captureBrowserSnapshot,
+  isSameOriginOwnedFrame,
   snapshotEnterButton,
   snapshotNodeElement,
 } from './snapshot.js';
@@ -99,7 +101,7 @@ type ResolvedTarget = Extract<
 /** Policy hints are read from the current DOM, never from the model. */
 async function inspectedTargetMetadata(
   resolved: Pick<ResolvedTarget, 'elementHandle' | 'node'>,
-  page: Page,
+  page: Pick<Page, 'url'>,
 ): Promise<ActionTargetMetadata> {
   const handle = resolved.elementHandle;
   const attr = (name: string): Promise<string | null> =>
@@ -950,35 +952,123 @@ export class ToolExecutor {
           }
 
           const domSettle = await ctx.waiter.beginDomSettle(targetPage);
-          let settled: { stable: boolean; waitedMs: number };
+          let observation: { stable: boolean; waitedMs: number } | undefined;
+          const settle = async () =>
+            (observation ??= await domSettle.settle(ctx.signal));
+          let captured: BrowserSnapshot | undefined;
+          const capture = async () =>
+            (captured ??= await captureSettledSnapshot(
+              ctx,
+              targetPage,
+              target.pageId,
+              await settle(),
+            ));
+          let outcome: Awaited<ReturnType<typeof selectCustomOption>> = {
+            status: 'succeeded',
+          };
+          let snapshot: BrowserSnapshot;
           try {
             if (ctx.signal?.aborted)
               throw new Error(STABLE_REASON_CODES.USER_CANCELLED);
-            await resolved.elementHandle.selectOption(value, {
-              timeout: 15000,
+            const native = await resolved.elementHandle.evaluate((element) => {
+              if (element.localName === 'select') return true;
+              // The driver's follow-label variant never retargets an
+              // interactive descendant or a contenteditable surface.
+              if (
+                (element as HTMLElement).isContentEditable ||
+                element.matches('input, textarea, a, [role="link"]') ||
+                element.closest(
+                  'button, [role="button"], [role="checkbox"], [role="radio"]',
+                )
+              )
+                return false;
+              return element.closest('label')?.control?.localName === 'select';
             });
-            settled = await domSettle.settle(ctx.signal);
+            if (native) {
+              // Preserve the existing Playwright string (value or label) semantics.
+              await resolved.elementHandle.selectOption(value, {
+                timeout: 15000,
+              });
+            } else {
+              const frame = resolved.frame;
+              const initialUrls = [targetPage.url(), frame.url()];
+              outcome = await selectCustomOption(
+                resolved.elementHandle,
+                value,
+                {
+                  signal: ctx.signal,
+                  settleAfterClick: settle,
+                  captureSelection: capture,
+                  authorizeClick: async (elementHandle, live) => {
+                    const urls = [targetPage.url(), frame.url()];
+                    if (
+                      frame.isDetached() ||
+                      !isSameOriginOwnedFrame(frame, targetPage.mainFrame()) ||
+                      urls.some((url, index) => url !== initialUrls[index])
+                    )
+                      return STABLE_REASON_CODES.VERSION_CONFLICT;
+                    const metadata = await inspectedTargetMetadata(
+                      {
+                        elementHandle,
+                        node: { ...resolved.node, ...live },
+                      },
+                      /^about:(?:blank|srcdoc)$/.test(frame.url())
+                        ? targetPage
+                        : frame,
+                    );
+                    for (const url of new Set(urls)) {
+                      if (!/^about:(?:blank|srcdoc)$/.test(url)) {
+                        const scope = ctx.policy.checkNavigationUrl(url);
+                        if (!scope.allowed)
+                          return (
+                            scope.reasonCode ??
+                            STABLE_REASON_CODES.TARGET_NOT_ALLOWED
+                          );
+                      }
+                      // Same policy as a regular click but with the actual DOM
+                      // surface, not the snapshot metadata of the initial node.
+                      const check = ctx.policy.checkAction(
+                        { name: 'click', args: { target } },
+                        metadata,
+                        url,
+                      );
+                      if (!check.allowed)
+                        return (
+                          check.reasonCode ?? STABLE_REASON_CODES.POLICY_DENIED
+                        );
+                    }
+                    return null;
+                  },
+                },
+              );
+            }
+            // Even a failed choice may have opened a popup. Return its fresh
+            // observation, including any drained dialogs or downloads.
+            snapshot = await capture();
           } finally {
             await resolved.elementHandle.dispose().catch(() => undefined);
             await domSettle.stop();
           }
-          ctx.waiter.recordStateChange('select_option', target.nodeId);
-
-          const snapshot = await captureSettledSnapshot(
-            ctx,
-            targetPage,
-            target.pageId,
-            settled,
-          );
+          if (outcome.status === 'succeeded' && !ctx.signal?.aborted)
+            ctx.waiter.recordStateChange('select_option', target.nodeId);
 
           return this.finalizeResult(
             {
               requestId,
               actionId,
-              status: 'succeeded',
-              // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
-              data: snapshot as unknown as JsonValue,
-              reasonCode: null,
+              status: ctx.signal?.aborted ? 'cancelled' : outcome.status,
+              data:
+                outcome.status === 'succeeded'
+                  ? (snapshot as unknown as JsonValue)
+                  : ({
+                      reason: outcome.reason,
+                      snapshot,
+                    } as unknown as JsonValue),
+              reasonCode: ctx.signal?.aborted
+                ? STABLE_REASON_CODES.USER_CANCELLED
+                : outcome.status === 'succeeded'
+                  ? null
+                  : outcome.reasonCode,
               evidenceRefs: [],
             },
             toolCall,

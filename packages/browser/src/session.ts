@@ -380,10 +380,25 @@ export class BrowserSessionImpl implements BrowserSession {
         this.currentSnapshot = snapshot;
         // The task continues in its login browser. Known auth values remain
         // private even if the application echoes them on a later page.
-        if (result.data === (snapshot as unknown as ToolResult['data']))
+        if (result.data === (snapshot as unknown as ToolResult['data'])) {
           result.data = this.redactAuthenticationSnapshot(
             snapshot,
           ) as unknown as ToolResult['data'];
+        } else if (
+          toolCall.name === 'select_option' &&
+          result.data &&
+          typeof result.data === 'object' &&
+          !Array.isArray(result.data) &&
+          result.data['snapshot'] ===
+            (snapshot as unknown as ToolResult['data'])
+        ) {
+          result.data = {
+            ...result.data,
+            snapshot: this.redactAuthenticationSnapshot(
+              snapshot,
+            ) as unknown as ToolResult['data'],
+          };
+        }
         this.stateVersion = snapshot.stateVersion;
         if (mutating)
           this.recorder.recordActionAudit({

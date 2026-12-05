@@ -5,6 +5,11 @@ import { validateContract } from '@localqa/contracts';
 import { sanitizeUrl, sanitizeText } from './redaction.js';
 import type { SessionRecorder } from './recorder.js';
 
+// Ant's searchable input can have opacity:0; this is the visible click surface.
+// The resolver uses it only to locate the exact element pinned by a snapshot.
+export const ANT_SELECT_TRIGGER =
+  '.ant-select div.ant-select-selector,.ant-select div.ant-select-selection';
+
 export interface SnapshotOptions {
   pageId?: string;
   stateVersion?: number;
@@ -642,7 +647,8 @@ async function extractNodesFromFrame(
   truncated: boolean;
   registry: JSHandle<{ byNodeId: Map<string, Element> }>;
 }> {
-  const handle = await frame.evaluateHandle((fId) => {
+  const args = { fId: frameId, ant: ANT_SELECT_TRIGGER };
+  const handle = await frame.evaluateHandle(({ fId, ant }) => {
     const selector = [
       'button',
       'a[href]',
@@ -665,11 +671,11 @@ async function extractNodesFromFrame(
       '[data-testid]',
       '[data-test]',
       '[tabindex]',
+      ant,
     ].join(',');
     // Controls whose own text already covers everything inside them. A text run
     // nested in one of these would only duplicate the control's text.
-    const CONTROL_TEXT_OWNER =
-      'button,a[href],select,textarea,input,option,optgroup,summary,canvas';
+    const CONTROL_TEXT_OWNER = `button,a[href],select,textarea,input,option,optgroup,summary,canvas,${ant}`;
     // Live regions that already become a control node carrying their text.
     const LIVE_REGION =
       '[role="alert"],[role="status"],[role="log"],[role="tooltip"]';
@@ -872,6 +878,8 @@ async function extractNodesFromFrame(
     // id referenced by a control through ARIA -> that control.
     const referenceOwner = new Map<string, Element>();
 
+    const PRIVATE_CONTROL =
+      '[data-sensitive="true"],[autocomplete="current-password"],[autocomplete="new-password"],input[type="password" i],input[type="hidden" i]';
     let counter = 0;
 
     for (const el of elements) {
@@ -882,16 +890,29 @@ async function extractNodesFromFrame(
         el instanceof HTMLInputElement ? el.type.toLowerCase() : '';
       const isPassword = inputType === 'password';
       const isHiddenInput = inputType === 'hidden';
+      const antSelect = el.matches(ant) ? el.closest('.ant-select') : null;
+      const antField = antSelect
+        ? el.querySelector<HTMLInputElement>(
+            'input[role="combobox"],input.ant-select-selection-search-input',
+          )
+        : null;
+      // Creating a synthetic wrapper node must not re-expose the text/value
+      // of a private selected label, placeholder, or other child control.
       const isSensitiveAttr =
         el.getAttribute('data-sensitive') === 'true' ||
         el.getAttribute('autocomplete') === 'current-password' ||
-        el.getAttribute('autocomplete') === 'new-password';
+        el.getAttribute('autocomplete') === 'new-password' ||
+        Boolean(
+          antSelect &&
+          (el.closest(PRIVATE_CONTROL) || el.querySelector(PRIVATE_CONTROL)),
+        );
       const isSensitive = isPassword || isHiddenInput || isSensitiveAttr;
 
       const rect = el.getBoundingClientRect();
       const style = window.getComputedStyle(el);
       const isVisible =
         !isHiddenInput &&
+        (!antSelect || checkVisibility(el)) &&
         style.display !== 'none' &&
         style.visibility !== 'hidden' &&
         style.opacity !== '0' &&
@@ -900,15 +921,26 @@ async function extractNodesFromFrame(
 
       const isEnabled =
         !(el as HTMLButtonElement).disabled &&
-        el.getAttribute('aria-disabled') !== 'true';
+        el.getAttribute('aria-disabled') !== 'true' &&
+        !antSelect?.matches('.ant-select-disabled,[aria-disabled="true"]') &&
+        !antField?.disabled;
 
       const role =
         el.getAttribute('role') ||
-        (tag === 'a' ? 'link' : tag === 'input' ? inputType || 'textbox' : tag);
+        (antSelect
+          ? 'combobox'
+          : tag === 'a'
+            ? 'link'
+            : tag === 'input'
+              ? inputType || 'textbox'
+              : tag);
 
       const testId =
         el.getAttribute('data-testid') || el.getAttribute('data-test') || '';
-      const ariaLabel = el.getAttribute('aria-label') || '';
+      const ariaLabel =
+        el.getAttribute('aria-label') ||
+        (!isSensitive && antField?.getAttribute('aria-label')) ||
+        '';
       const fieldLabels =
         el instanceof HTMLInputElement
           ? Array.from(el.labels ?? [])
@@ -917,13 +949,24 @@ async function extractNodesFromFrame(
               .trim()
           : '';
       const fieldName = el instanceof HTMLInputElement ? el.name : '';
-      const placeholder = (el as HTMLInputElement).placeholder || '';
+      const placeholder =
+        (el as HTMLInputElement).placeholder ||
+        (antSelect && !isSensitive
+          ? el
+              .querySelector('.ant-select-selection-placeholder')
+              ?.textContent?.trim()
+          : '') ||
+        '';
       const titleAttr = el.getAttribute('title') || '';
 
       // Text and Name calculation
       let text: string;
       if (!isSensitive) {
-        text = (el.textContent || '').trim().replace(/\s+/g, ' ');
+        text = (
+          (antSelect ? (el as HTMLElement).innerText : el.textContent) || ''
+        )
+          .trim()
+          .replace(/\s+/g, ' ');
       } else {
         text = '[redacted]';
       }
@@ -940,6 +983,20 @@ async function extractNodesFromFrame(
           .replace(/\s+/g, ' ')
           .trim()
           .slice(0, VALUE_LIMIT);
+      } else if (antSelect && !antSelect.matches('.ant-select-multiple')) {
+        const label = Array.from(
+          el.querySelectorAll<HTMLElement>(
+            '.ant-select-selection-item,.ant-select-selection-selected-value',
+          ),
+        ).find(checkVisibility);
+        value = isSensitiveAttr
+          ? label
+            ? '[redacted]'
+            : ''
+          : (label?.innerText ?? '')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, VALUE_LIMIT);
       } else if (
         el instanceof HTMLTextAreaElement ||
         (el instanceof HTMLInputElement && !UNREAD_VALUE_TYPES.has(inputType))
@@ -1158,7 +1215,7 @@ async function extractNodesFromFrame(
         scanned >= MAX_SCAN || elements.length >= MAX_CONTROLS || textClipped,
       byNodeId,
     };
-  }, frameId);
+  }, args);
 
   let rawNodes: {
     results: Array<{

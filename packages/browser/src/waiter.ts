@@ -288,6 +288,12 @@ export class WaitAndRecoveryManager {
       };
     }
     let stopped = false;
+    let disconnected = false;
+    const disconnect = async () => {
+      if (disconnected) return;
+      disconnected = true;
+      await installed.evaluate((probe) => probe.stop()).catch(() => {});
+    };
     return {
       settle: async (signal?: AbortSignal) => {
         // Measured from here, not from `beginDomSettle`: an action installs the
@@ -330,12 +336,14 @@ export class WaitAndRecoveryManager {
             await new Promise((resolve) => setTimeout(resolve, pollMs));
           }
         } finally {
-          await installed.evaluate((probe) => probe.stop()).catch(() => {});
+          await disconnect();
         }
       },
       stop: async () => {
         if (stopped) return;
         stopped = true;
+        // A denied, timed-out or detached action may skip settle().
+        await disconnect();
         await installed.dispose().catch(() => {});
       },
     };
