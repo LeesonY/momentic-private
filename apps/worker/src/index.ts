@@ -129,7 +129,18 @@ const SIGNED_OUT_TASK_INSTRUCTION =
  * reasonCode made the executor repeat the same denied action (VERSION_CONFLICT
  * ten times in one case) instead of re-observing or switching tools.
  */
-function denialGuidance(reasonCode: string): string {
+function isEnterKeyPress(call: unknown): boolean {
+  if (!call || typeof call !== 'object') return false;
+  const candidate = call as { name?: unknown; args?: unknown };
+  return (
+    candidate.name === 'press' &&
+    !!candidate.args &&
+    typeof candidate.args === 'object' &&
+    (candidate.args as { key?: unknown }).key === 'Enter'
+  );
+}
+
+function denialGuidance(reasonCode: string, rejectedCall?: unknown): string {
   if (reasonCode === 'VERSION_CONFLICT' || reasonCode === 'TARGET_NOT_FOUND')
     return '快照已过期：页面在你引用的快照之后发生了变化，这个动作没有执行。不要重复提交同一个目标；平台已重新观察，请只使用最新观察里的 nodeId 重试。';
   if (reasonCode === 'TARGET_AMBIGUOUS')
@@ -142,8 +153,13 @@ function denialGuidance(reasonCode: string): string {
     return '敏感输入未放行：只有平台交付的未登录用例或未登录探索可填明显虚构的值，已保存凭据仍会被拒。聚焦点击和 Tab、Shift+Tab、Escape、方向键不是输入；Enter 按等效按钮判断。不要重试字符输入，也不要使用真实账号密码。';
   if (reasonCode === 'SAVED_CREDENTIAL_INPUT')
     return '输入的值与已保存凭据相同，已被拒绝。请改用明显虚构的测试值，不要使用真实账号密码。';
-  if (reasonCode === 'OUT_OF_SCOPE_MUTATION')
-    return '非提交策略下，回车只在它等效的按钮可点时放行；按钮是保存、提交、删除这类，或者找不到等效按钮时不放行。提交类按钮同样不会执行。不要重复被拒的动作。在筛选/搜索框里按回车被拒时，改为点击旁边的「查询」「搜索」按钮或放大镜图标来执行查询。';
+  if (reasonCode === 'OUT_OF_SCOPE_MUTATION') {
+    const general =
+      '非提交策略下，回车只在它等效的按钮可点时放行；按钮是保存、提交、删除这类，或者找不到等效按钮时不放行。提交类按钮同样不会执行。不要重复被拒的动作。';
+    return isEnterKeyPress(rejectedCall)
+      ? `${general} 在筛选/搜索框里按回车被拒时，改为点击旁边的「查询」「搜索」按钮或放大镜图标来执行查询。`
+      : general;
+  }
   if (reasonCode === 'CASE_ACTION_LIMIT')
     return '本用例的动作上限已用完，平台不会再执行动作。用已经观察到的证据逐条给出验收结论：有证据的照实判 passed/failed，证据确实不够的才写 unknown；没覆盖的部分写进 gaps。不要重复被拒的动作。';
   if (reasonCode === 'EXPLORE_PAGE_LIMIT')
@@ -516,7 +532,21 @@ function agentReportMessages(
     actual: work.finding.actual,
     reproSteps: work.finding.reproSteps,
   };
-  const entries = trail.slice(-30);
+  const selectedEntries = new Set<number>();
+  trail.forEach((entry, index) => {
+    if (entry.dialogs?.length) selectedEntries.add(index);
+  });
+  let ordinaryEntriesRemaining = Math.max(0, 30 - selectedEntries.size);
+  for (
+    let index = trail.length - 1;
+    index >= 0 && ordinaryEntriesRemaining > 0;
+    index--
+  ) {
+    if (trail[index]!.dialogs?.length) continue;
+    selectedEntries.add(index);
+    ordinaryEntriesRemaining--;
+  }
+  const entries = trail.filter((_entry, index) => selectedEntries.has(index));
   const actions: ReportAction[] = entries.map(({ dialogs, ...entry }) => {
     const line = dialogLine(dialogs);
     return { ...entry, ...(line ? { dialogs: line } : {}) };
@@ -564,12 +594,10 @@ function agentReportMessages(
     (entry) =>
       entry.phase === 'final_observation' && entry.dialogs !== undefined,
   );
-  const finalDialogSummary =
-    finalDialogIndex >= 0 ? briefDialogs(finalDialogIndex) : null;
 
-  // Reserve the envelope, all criterion IDs, action anchors, and at least a
-  // summary of each final dialog before spending length on optional evidence.
-  // Keep reproduction step indices even when the step text needs shortening.
+  // Reserve the envelope, all criterion IDs, action anchors, and a summary of
+  // every dialog before spending length on optional evidence. Keep reproduction
+  // step indices even when the step text needs shortening.
   const buildCompact = (
     scale: number,
   ): typeof base & { inputTruncated: true } => {
@@ -606,19 +634,20 @@ function agentReportMessages(
           }
         : {}),
       actions: actions.map(
-        ({ seq, phase, action, target, executed, reasonCode }, index) => ({
-          ...(seq === undefined ? {} : { seq }),
-          ...(phase === undefined ? {} : { phase }),
-          action: clipReportField(action, 36),
-          ...(target === undefined ? {} : { target: shorten(target, 96) }),
-          executed,
-          ...(reasonCode === undefined
-            ? {}
-            : { reasonCode: shorten(reasonCode, 88) }),
-          ...(index === finalDialogIndex && finalDialogSummary
-            ? { dialogs: finalDialogSummary }
-            : {}),
-        }),
+        ({ seq, phase, action, target, executed, reasonCode }, index) => {
+          const dialogSummary = briefDialogs(index);
+          return {
+            ...(seq === undefined ? {} : { seq }),
+            ...(phase === undefined ? {} : { phase }),
+            action: clipReportField(action, 36),
+            ...(target === undefined ? {} : { target: shorten(target, 96) }),
+            executed,
+            ...(reasonCode === undefined
+              ? {}
+              : { reasonCode: shorten(reasonCode, 88) }),
+            ...(dialogSummary ? { dialogs: dialogSummary } : {}),
+          };
+        },
       ),
       finalObservation: {
         ...finalObservation,
@@ -2146,7 +2175,7 @@ export class Worker {
                 {
                   type: 'text',
                   text: [
-                    denialGuidance(reasonCode),
+                    denialGuidance(reasonCode, call),
                     countActionDenial(call, before, reasonCode),
                   ]
                     .filter(Boolean)

@@ -877,6 +877,94 @@ test('a full final dialog batch keeps the last event and reply statuses when abb
   assert.match(summary, /这批最后一条关键提示」→ 已确定/);
 });
 
+test('report keeps entry, recovery, and final dialogs before recent ordinary actions across a long trail', async () => {
+  const filler = '合成步骤内容'.repeat(110);
+  const outline = Array.from(
+    { length: 30 },
+    (_, index) => `${index}: ${filler}`,
+  );
+  const frozen = parseContract('CaseDefinition', {
+    ...definition,
+    outline,
+    preconditions: Array.from({ length: 20 }, () => filler),
+    criteria: Array.from({ length: 20 }, (_, index) => ({
+      ...definition.criteria[0],
+      id: `trail_criterion_${index}`,
+      description: filler,
+    })),
+  });
+  const trail = [
+    {
+      action: 'navigate',
+      phase: 'initial_observation',
+      executed: true,
+      seq: 1,
+      dialogs: [{ ...actionAlert, message: '入口阶段弹窗证据' }],
+    },
+  ];
+  for (let index = 0; index < 40; index++)
+    trail.push({
+      action: 'click',
+      executed: true,
+      target: `普通动作 ${index}`,
+      seq: index + 2,
+    });
+  trail.push({
+    action: 'observe',
+    phase: 'recovery_observation',
+    executed: true,
+    seq: 42,
+    dialogs: [{ ...lateConfirm, message: '恢复阶段弹窗证据' }],
+  });
+  for (let index = 40; index < 45; index++)
+    trail.push({
+      action: 'click',
+      executed: true,
+      target: `普通动作 ${index}`,
+      seq: index + 3,
+    });
+  trail.push({
+    action: 'observe',
+    phase: 'final_observation',
+    executed: true,
+    seq: 48,
+    dialogs: [{ ...actionAlert, message: '结案阶段弹窗证据' }],
+  });
+
+  let packed;
+  const worker = reportWorker((request) => {
+    packed = JSON.parse(request.messages[1].content[0].text);
+    return { requestResult: 'ok', data: sampleReport };
+  });
+  await worker.agentReport(
+    {},
+    'executor',
+    { definition: frozen, finding: findingWithSteps(outline) },
+    snapshot([account]),
+    trail,
+    new AbortController().signal,
+  );
+
+  assert.equal(packed.inputTruncated, true, 'exercise the compact report path');
+  assert.equal(packed.actions.length, 30);
+  const dialogActions = packed.actions.filter((action) => action.dialogs);
+  assert.deepEqual(
+    dialogActions.map(({ phase, seq }) => [phase, seq]),
+    [
+      ['initial_observation', 1],
+      ['recovery_observation', 42],
+      ['final_observation', 48],
+    ],
+  );
+  assert.match(dialogActions[0].dialogs, /入口阶段弹窗证据/);
+  assert.match(dialogActions[1].dialogs, /恢复阶段弹窗证据/);
+  assert.match(dialogActions[2].dialogs, /结案阶段弹窗证据/);
+  const ordinary = packed.actions.filter((action) => !action.dialogs);
+  assert.equal(ordinary.length, 27);
+  assert.equal(ordinary[0].target, '普通动作 18');
+  assert.equal(ordinary.at(-1).target, '普通动作 44');
+});
+
 for (const contextWindowTokens of [undefined, 16_000]) {
   test(`redaction growth still leaves report evidence on the gateway wire (${contextWindowTokens ?? 'default'} window)`, async () => {
     const final = snapshot(

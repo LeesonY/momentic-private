@@ -155,18 +155,36 @@ const text = (payload) =>
 test('second refusal of the same target/reason tells the agent the count and to stop retrying', async () => {
   const { modelPayloads, records } = await runExplorer({
     decisions: ({ first }) => {
-      const action = { done: false, toolCalls: [{ name: 'type_text', args: {
-        target: { snapshotId: first.snapshotId, pageId: first.pageId, nodeId: 'main_node_0' },
-        text: 'WrongPwd_123',
-      } }] };
+      const action = {
+        done: false,
+        toolCalls: [
+          {
+            name: 'type_text',
+            args: {
+              target: {
+                snapshotId: first.snapshotId,
+                pageId: first.pageId,
+                nodeId: 'main_node_0',
+              },
+              text: 'WrongPwd_123',
+            },
+          },
+        ],
+      };
       return [action, action, action, { done: true, toolCalls: [] }];
     },
     grant: (call) => {
-      if (call.name === 'type_text') throw Object.assign(new Error('SENSITIVE_INPUT_FORBIDDEN'),
-        { code: 'SENSITIVE_INPUT_FORBIDDEN' });
+      if (call.name === 'type_text')
+        throw Object.assign(new Error('SENSITIVE_INPUT_FORBIDDEN'), {
+          code: 'SENSITIVE_INPUT_FORBIDDEN',
+        });
       return { step: { id: randomUUID() } };
     },
-    executeTool: (_call, { first }) => ({ status: 'succeeded', reasonCode: null, data: first }),
+    executeTool: (_call, { first }) => ({
+      status: 'succeeded',
+      reasonCode: null,
+      data: first,
+    }),
   });
   assert.doesNotMatch(text(modelPayloads[1]), /第 2 次被拒/);
   assert.match(text(modelPayloads[2]), /第 2 次被拒/);
@@ -179,15 +197,28 @@ test('second refusal of the same target/reason tells the agent the count and to 
 test('only the first step from a multi-tool decision receives its optional annotation', async () => {
   const result = await runExplorer({
     decisions: () => [
-      { done: false, note: '检查页面状态和提示。', toolCalls: [
-        { name: 'observe', args: {} }, { name: 'observe', args: {} },
-      ] },
+      {
+        done: false,
+        note: '检查页面状态和提示。',
+        toolCalls: [
+          { name: 'observe', args: {} },
+          { name: 'observe', args: {} },
+        ],
+      },
       { done: false, toolCalls: [{ name: 'observe', args: {} }] },
       { done: true, toolCalls: [] },
     ],
-    executeTool: (_call, { first }) => ({ status: 'succeeded', reasonCode: null, data: first, evidenceRefs: [] }),
+    executeTool: (_call, { first }) => ({
+      status: 'succeeded',
+      reasonCode: null,
+      data: first,
+      evidenceRefs: [],
+    }),
   });
-  assert.deepEqual(result.grants.map(({ note }) => note), [undefined, '检查页面状态和提示。', undefined, undefined]);
+  assert.deepEqual(
+    result.grants.map(({ note }) => note),
+    [undefined, '检查页面状态和提示。', undefined, undefined],
+  );
 });
 
 test('a version conflict refreshes the observation and tells the model why', async () => {
@@ -476,4 +507,46 @@ test('an out-of-scope refusal is explained and the case continues', async () => 
   ]);
   assert.equal(JSON.stringify(settled).includes('WrongUser_123'), false);
   assert.match(text(modelPayloads[1]), /回车只在它等效的按钮可点时放行/);
+  assert.match(
+    text(modelPayloads[1]),
+    /在筛选\/搜索框里按回车被拒时，改为点击旁边的「查询」「搜索」按钮或放大镜图标来执行查询/,
+  );
+});
+
+test('an out-of-scope click refusal omits the Enter-only search fallback', async () => {
+  const { modelPayloads } = await runExplorer({
+    decisions: ({ first }) => [
+      {
+        done: false,
+        toolCalls: [
+          {
+            name: 'click',
+            args: {
+              target: {
+                snapshotId: first.snapshotId,
+                pageId: first.pageId,
+                nodeId: 'main_node_0',
+              },
+            },
+          },
+        ],
+      },
+      { done: true, toolCalls: [] },
+    ],
+    grant: (call) => {
+      if (call.name === 'click')
+        throw Object.assign(new Error('denied'), {
+          code: 'OUT_OF_SCOPE_MUTATION',
+        });
+      return { step: { id: randomUUID() } };
+    },
+    executeTool: (_call, { first }) => ({
+      status: 'succeeded',
+      reasonCode: null,
+      data: first,
+    }),
+  });
+  const guidance = text(modelPayloads[1]);
+  assert.match(guidance, /OUT_OF_SCOPE_MUTATION/);
+  assert.doesNotMatch(guidance, /在筛选\/搜索框里按回车被拒时/);
 });
