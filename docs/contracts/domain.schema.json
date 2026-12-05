@@ -210,6 +210,15 @@
             "operator",
             "viewer"
           ]
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 320
         }
       },
       "required": [

@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
   "sourceHashes": {
-    "domain.schema.json": "c0866bbc803cecc6b8fddd4d06f6bbccb02df20e823c90b1d20105aaaa051adf",
+    "domain.schema.json": "af6e92f323465532852ea659cc9aa01aa1da5cac90e19a4c44204922e39aa65f",
     "events.schema.json": "454604427c7b866c3e22eb58dbf7f4ce76a2fc60f1b372048ac2aa86829024be",
-    "openapi.json": "8993a5413457b3e184fdbb98819dc139346ed4f4ce1bba67f92db563412b4d2d",
+    "openapi.json": "e5a79395ac85a703ff0003135195deb58e27d95101e4f7c9049501f350d3700a",
     "regression.schema.json": "3311ab392986b0253fc833e5eb97eecefd6f612b767ed308fd8edd75a086b39f",
     "report.schema.json": "5afb15b62080e96bfc2ac8d8749ecb5c0b1efc09798f1f7e116d40091d12c89b",
     "tools.schema.json": "dc91b9fbfcfa1d075e9b833bc42f91b0ceeaf964c990106c1382f2cbd86f17e0"

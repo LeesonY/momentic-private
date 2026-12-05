@@ -8,6 +8,7 @@ import { Section } from '../components/ui/Section.tsx';
 import { Alert } from '../components/ui/Alert.tsx';
 import { AppIcon } from '../components/ui/AppIcon.tsx';
 import { ApiKeysSection } from '../components/members/ApiKeysSection.tsx';
+import { projectMemberIdentity } from '../components/members/memberDisplay.ts';
 
 export const MembersOpsPage: React.FC = () => {
   const { currentProject, currentUser, replaceProject, setRoute } =
@@ -172,7 +173,10 @@ export const MembersOpsPage: React.FC = () => {
     try {
       const updated = await defaultApiClient.replaceMembers(currentProject.id, {
         expectedVersion: currentProject.version,
-        members: draftMembers as [Member, ...Member[]],
+        members: draftMembers.map(({ userId, role }) => ({ userId, role })) as [
+          Member,
+          ...Member[],
+        ],
       });
       if (updated.id !== currentProject.id)
         throw new Error('服务器返回的项目标识不匹配');
@@ -299,9 +303,10 @@ export const MembersOpsPage: React.FC = () => {
                 </thead>
                 <tbody>
                   {draftMembers.map((m) => {
-                    const displayName = users.find(
-                      (u) => u.id === m.userId,
-                    )?.displayName;
+                    const directoryUser = users.find(
+                      (user) => user.id === m.userId,
+                    );
+                    const identity = projectMemberIdentity(m, directoryUser);
                     const saved = members.some(
                       (member) => member.userId === m.userId,
                     );
@@ -310,9 +315,9 @@ export const MembersOpsPage: React.FC = () => {
                         <td>
                           <div className="row">
                             <span
-                              className={`cell-title ${displayName ? '' : 'mono'}`}
+                              className={`cell-title ${identity.primary === m.userId ? 'mono' : ''}`}
                             >
-                              {displayName || m.userId}
+                              {identity.primary}
                             </span>
                             {m.userId === currentUser?.id && (
                               <span className="badge badge-sm badge-primary">
@@ -320,8 +325,12 @@ export const MembersOpsPage: React.FC = () => {
                               </span>
                             )}
                           </div>
-                          {displayName && (
-                            <div className="cell-sub mono">{m.userId}</div>
+                          {identity.secondary && (
+                            <div
+                              className={`cell-sub ${identity.secondary === m.userId ? 'mono' : ''}`}
+                            >
+                              {identity.secondary}
+                            </div>
                           )}
                         </td>
                         <td>

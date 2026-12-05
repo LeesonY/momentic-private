@@ -11,6 +11,7 @@ import {
   sessionStatusMeta,
   sessionTitle,
 } from '../sessions/sessionMeta.ts';
+import { isSelectedRecentRun } from '../session/workbenchState.ts';
 
 type Filter = 'all' | 'active' | 'finished';
 
@@ -273,8 +274,11 @@ export const RecentRuns: React.FC<{ onNavigate: () => void }> = ({
         <ul>
           {visible.map((run) => {
             const meta = sessionStatusMeta[run.status];
-            const active =
-              currentRoute === 'workbench' && routeParams.runId === run.id;
+            const active = isSelectedRecentRun(
+              currentRoute,
+              routeParams.runId,
+              run.id,
+            );
             const finished = !isRunActive(run);
             return (
               <li key={run.id} className="lqa-recent-run-row">

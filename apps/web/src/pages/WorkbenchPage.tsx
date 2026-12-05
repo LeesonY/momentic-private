@@ -25,6 +25,11 @@ import {
 } from '../components/session/SessionPane.tsx';
 import { buildSessionFeed } from '../components/session/sessionFeed.ts';
 import {
+  isSelectedRecentRun,
+  selectedWorkbenchRunId,
+  workbenchComposerControls,
+} from '../components/session/workbenchState.ts';
+import {
   isRunActive,
   sessionStatusLabel,
   sessionStatusMeta,
@@ -33,9 +38,6 @@ import {
 
 export const WorkbenchPage: React.FC = () => {
   const { currentProject, routeParams, setRoute } = useApp();
-  const [selectedRunId, setSelectedRunId] = useState<string>(
-    routeParams.runId || '',
-  );
   const [runsLoaded, setRunsLoaded] = useState(false);
 
   // Load runs list
@@ -45,10 +47,12 @@ export const WorkbenchPage: React.FC = () => {
     async function load() {
       try {
         const res = await defaultApiClient.listRuns(projId);
-        if (!selectedRunId && res.items.length > 0) {
-          setSelectedRunId(res.items[0].id);
-          setRoute('workbench', { runId: res.items[0].id });
-        }
+        const resolvedRunId = selectedWorkbenchRunId(
+          routeParams.runId,
+          res.items[0]?.id,
+        );
+        if (!routeParams.runId && resolvedRunId)
+          setRoute('workbench', { runId: resolvedRunId });
       } catch (err) {
         console.warn('Failed to load runs:', err);
       } finally {
@@ -56,14 +60,9 @@ export const WorkbenchPage: React.FC = () => {
       }
     }
     load();
-  }, [currentProject]);
+  }, [currentProject?.id, routeParams.runId]);
 
-  // When routeParams change, sync selectedRunId
-  useEffect(() => {
-    if (routeParams.runId && routeParams.runId !== selectedRunId) {
-      setSelectedRunId(routeParams.runId);
-    }
-  }, [routeParams.runId]);
+  const selectedRunId = selectedWorkbenchRunId(routeParams.runId);
 
   return (
     <Page width="full" testId="workbench-page" className="mo-session-page">
@@ -309,6 +308,7 @@ const WorkbenchContent: React.FC = () => {
 
   const active = isRunActive(run);
   const awaitingClarification = activeInputRequest?.kind === 'clarification';
+  const composerControls = workbenchComposerControls(active, !!inputMsg.trim());
   const statusMeta = sessionStatusMeta[run.status];
   const verified = cases.filter(
     (record) => (record.verdict?.status ?? record.outcome) === 'passed',
@@ -507,7 +507,7 @@ const WorkbenchContent: React.FC = () => {
                     ? '会沿用本次的环境和操作范围'
                     : '会作为新一轮测试，沿用本次环境和操作范围'}
                 </span>
-                {active && !inputMsg.trim() ? (
+                {composerControls.showStop && (
                   <button
                     type="button"
                     className="mo-send-button is-stop"
@@ -519,7 +519,8 @@ const WorkbenchContent: React.FC = () => {
                   >
                     <span className="mo-stop-square" />
                   </button>
-                ) : (
+                )}
+                {composerControls.showSend && (
                   <button
                     type="submit"
                     className="mo-send-button"

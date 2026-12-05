@@ -4,9 +4,11 @@ import { ThemeToggle } from '../components/ui/ThemeToggle.tsx';
 import { AppIcon } from '../components/ui/AppIcon.tsx';
 import { Field } from '../components/ui/Field.tsx';
 import { Alert } from '../components/ui/Alert.tsx';
+import { loginSessionExpiredNotice } from '../components/session/workbenchState.ts';
 
 export const LoginPage: React.FC = () => {
-  const { login, isMock } = useApp();
+  const { login, isMock, routeParams } = useApp();
+  const expiredNotice = loginSessionExpiredNotice(routeParams);
   const [username, setUsername] = useState(
     isMock ? 'admin@localqa.fixture' : '',
   );
@@ -48,6 +50,15 @@ export const LoginPage: React.FC = () => {
           </div>
         </div>
 
+        {expiredNotice && (
+          <Alert
+            tone="warning"
+            testId="login-session-expired"
+            className="lqa-modal-alert"
+          >
+            {expiredNotice}
+          </Alert>
+        )}
         {error && (
           <Alert
             tone="danger"
@@ -67,7 +78,7 @@ export const LoginPage: React.FC = () => {
               autoComplete="username"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder="admin@localqa.fixture"
+              placeholder="name@example.com"
               data-testid="login-username-input"
             />
           </Field>

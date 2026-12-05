@@ -4,6 +4,7 @@ import { defaultApiClient } from '../../api/index.ts';
 import { useApp } from '../../state/AppContext.tsx';
 import { AppIcon, type AppIconName } from '../ui/AppIcon.tsx';
 import { sessionTitle } from '../sessions/sessionMeta.ts';
+import { isUnauthenticatedApiError } from '../session/workbenchState.ts';
 
 const POLL_INTERVAL_MS = 30_000;
 const RECENT_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -262,7 +263,7 @@ function boundStoredToasts(items: WatcherToast[]): {
 }
 
 export const SessionNotificationWatcher: React.FC = () => {
-  const { currentProject, currentUser, setRoute } = useApp();
+  const { currentProject, currentUser, setRoute, logout } = useApp();
   const currentScopeKey =
     currentProject?.id && currentUser?.id
       ? `${currentUser.id}:${currentProject.id}`
@@ -287,6 +288,8 @@ export const SessionNotificationWatcher: React.FC = () => {
 
   const setRouteRef = useRef(setRoute);
   setRouteRef.current = setRoute;
+  const logoutRef = useRef(logout);
+  logoutRef.current = logout;
 
   const toastsRef = useRef<WatcherToast[]>([]);
   const unreadToastIdsRef = useRef<Set<string>>(new Set());
@@ -593,6 +596,17 @@ export const SessionNotificationWatcher: React.FC = () => {
 
     let cancelled = false;
     let inFlight = false;
+    let expiredSession = false;
+    let timer: number | undefined;
+
+    const stopForExpiredSession = async () => {
+      if (expiredSession) return;
+      expiredSession = true;
+      cancelled = true;
+      if (timer !== undefined) window.clearInterval(timer);
+      await logoutRef.current();
+      setRouteRef.current('login', { sessionExpired: '1' });
+    };
 
     const getOrCreateScopeState = (): ScopeTrackingState => {
       let existing = scopeStateMapRef.current.get(scopeKey);
@@ -677,6 +691,15 @@ export const SessionNotificationWatcher: React.FC = () => {
             page: await defaultApiClient.listRunInputs(run.id),
           })),
         );
+        const expiredFromInputs = inputResults.some(
+          (result) =>
+            result.status === 'rejected' &&
+            isUnauthenticatedApiError(result.reason),
+        );
+        if (expiredFromInputs) {
+          await stopForExpiredSession();
+          return;
+        }
         if (cancelled || activeScopeKeyRef.current !== scopeKey) return;
 
         const fulfilledPendingIdsByRun = new Map<string, Set<string>>();
@@ -872,7 +895,11 @@ export const SessionNotificationWatcher: React.FC = () => {
             dispatchDesktopNotification(toast);
           }
         }
-      } catch {
+      } catch (error) {
+        if (isUnauthenticatedApiError(error)) {
+          await stopForExpiredSession();
+          return;
+        }
         // Ignore transient background polling errors
       } finally {
         inFlight = false;
@@ -880,13 +907,13 @@ export const SessionNotificationWatcher: React.FC = () => {
     };
 
     void pollOnce();
-    const timer = window.setInterval(() => {
+    timer = window.setInterval(() => {
       void pollOnce();
     }, POLL_INTERVAL_MS);
 
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timer !== undefined) window.clearInterval(timer);
     };
   }, [
     closeDesktopNotification,

@@ -1232,6 +1232,8 @@ export interface User {
 export interface Member {
   userId: string;
   role: "owner" | "operator" | "viewer";
+  displayName?: string;
+  email?: string;
 }
 export interface MemberPage {
   /**

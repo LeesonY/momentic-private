@@ -27,6 +27,8 @@ D["LoginResult"] = obj({"user": ref("User"), "expiresAt": DATE})
 D["Project"] = obj({"id": UUID, "name": text(120, minLength=1), "status": enum("active", "archived"), "version": VER, "createdAt": DATE})
 D["ProjectCreate"] = obj({"name": text(120, minLength=1)})
 D["Member"] = obj({"userId": UUID, "role": enum("owner", "operator", "viewer")})
+D["Member"]["properties"]["displayName"] = text(120)
+D["Member"]["properties"]["email"] = {"type": "string", "format": "email", "maxLength": 320}
 D["MemberUpdate"] = obj({"expectedVersion": VER, "members": arr(ref("Member"), 100, 1)})
 limits = {
     # Ceilings fit a whole release in one session (100+ cases, hours of agents).

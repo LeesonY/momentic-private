@@ -125,11 +125,12 @@ export function registerProjectRoutes(router: Router): void {
         const rows = await client.query<{
           userId: string;
           role: Member['role'];
+          displayName: string;
+          email: string;
         }>(
-          `SELECT pm.user_id AS "userId", pm.role
-           FROM project_members pm
-           WHERE pm.project_id = $1
-           ORDER BY pm.user_id`,
+          `SELECT user_id AS "userId", role, display_name AS "displayName", email
+           FROM project_member_directory($1)
+           ORDER BY user_id`,
           [projectId],
         );
 
@@ -137,6 +138,8 @@ export function registerProjectRoutes(router: Router): void {
           parseContract('Member', {
             userId: r.userId,
             role: r.role,
+            displayName: r.displayName,
+            email: r.email,
           }),
         );
       });

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { test } from 'node:test';
+import { isUnauthenticatedApiError } from '../src/components/session/workbenchState.ts';
 
 const require = createRequire(new URL('../package.json', import.meta.url));
 const { transformSync } = createRequire(require.resolve('vite'))('esbuild');
@@ -473,7 +474,10 @@ test('undo removes same-finding records when the earlier disposition breaks the 
   );
 });
 
-function watcherHarness({ runs, listRunInputs } = {}) {
+function watcherHarness({ runs, listRunInputs, listRuns, logout } = {}) {
+  let intervalsCleared = 0;
+  let logoutCalls = 0;
+  const routes = [];
   let intervalCallback;
   let storageReads = 0;
   let storageWrites = 0;
@@ -493,7 +497,9 @@ function watcherHarness({ runs, listRunInputs } = {}) {
       intervalCallback = callback;
       return 1;
     },
-    clearInterval() {},
+    clearInterval() {
+      intervalsCleared++;
+    },
   };
   const run = {
     id: 'watch-run-1',
@@ -509,7 +515,7 @@ function watcherHarness({ runs, listRunInputs } = {}) {
   };
   let inputPoll = 0;
   const api = {
-    listRuns: async () => ({ items: runs ?? [run] }),
+    listRuns: listRuns ?? (async () => ({ items: runs ?? [run] })),
     listRunInputs:
       listRunInputs ??
       (async () => ({
@@ -522,11 +528,18 @@ function watcherHarness({ runs, listRunInputs } = {}) {
       useApp: () => ({
         currentProject: { id: 'project-1' },
         currentUser: { id: 'user-1' },
-        setRoute() {},
+        setRoute(route, params) {
+          routes.push({ route, params });
+        },
+        logout: async () => {
+          logoutCalls++;
+          await logout?.();
+        },
       }),
     },
     '../ui/AppIcon.tsx': { AppIcon: 'AppIcon' },
     '../sessions/sessionMeta.ts': { sessionTitle: (item) => item.title },
+    '../session/workbenchState.ts': { isUnauthenticatedApiError },
   };
   const harness = loadComponent(
     '../src/components/layout/SessionNotificationWatcher.tsx',
@@ -546,8 +559,93 @@ function watcherHarness({ runs, listRunInputs } = {}) {
     poll,
     storageReads: () => storageReads,
     storageWrites: () => storageWrites,
+    logoutCalls: () => logoutCalls,
+    routes,
+    intervalsCleared: () => intervalsCleared,
   };
 }
+
+test('an unauthenticated notification poll logs out, points to login and stops future polling', async () => {
+  let runPolls = 0;
+  let inputPolls = 0;
+  const expired = Object.assign(new Error('Unauthorized'), {
+    status: 401,
+    code: 'UNAUTHENTICATED',
+  });
+  const harness = watcherHarness({
+    listRuns: async () => {
+      runPolls++;
+      return {
+        items: [
+          {
+            id: 'expired-session-run',
+            creatorId: 'user-1',
+            createdAt: new Date().toISOString(),
+            status: 'running',
+            title: '会话',
+          },
+        ],
+      };
+    },
+    listRunInputs: async () => {
+      inputPolls++;
+      throw expired;
+    },
+  });
+
+  harness.render();
+  for (let turn = 0; turn < 6 && harness.logoutCalls() === 0; turn++)
+    await nextTurn();
+
+  assert.equal(harness.logoutCalls(), 1);
+  assert.equal(harness.intervalsCleared(), 1);
+  assert.deepEqual(harness.routes.at(-1), {
+    route: 'login',
+    params: { sessionExpired: '1' },
+  });
+  const pollsAtExpiry = [runPolls, inputPolls];
+  await harness.poll();
+  assert.deepEqual([runPolls, inputPolls], pollsAtExpiry);
+});
+
+test('an unauthenticated run-list poll also logs out and does not repeat', async () => {
+  let runPolls = 0;
+  const expired = Object.assign(new Error('Unauthorized'), {
+    status: 401,
+    code: 'UNAUTHENTICATED',
+  });
+  const harness = watcherHarness({
+    listRuns: async () => {
+      runPolls++;
+      throw expired;
+    },
+  });
+  harness.render();
+  for (let turn = 0; turn < 6 && harness.logoutCalls() === 0; turn++)
+    await nextTurn();
+  assert.equal(runPolls, 1);
+  assert.equal(harness.logoutCalls(), 1);
+  assert.equal(harness.intervalsCleared(), 1);
+  assert.equal(isUnauthenticatedApiError(expired), true);
+  await harness.poll();
+  assert.equal(runPolls, 1);
+});
+
+test('transient notification polling errors remain silent and keep the polling interval alive', async () => {
+  let inputPolls = 0;
+  const harness = watcherHarness({
+    listRunInputs: async () => {
+      inputPolls++;
+      throw new Error('temporary network error');
+    },
+  });
+  harness.render();
+  for (let turn = 0; turn < 4; turn++) await nextTurn();
+  assert.equal(harness.logoutCalls(), 0);
+  assert.equal(harness.intervalsCleared(), 0);
+  await harness.poll();
+  assert.ok(inputPolls >= 2);
+});
 
 test('the notified-event ref keeps only its latest 500 keys', async () => {
   const createdAt = new Date(Date.now() + 60_000).toISOString();

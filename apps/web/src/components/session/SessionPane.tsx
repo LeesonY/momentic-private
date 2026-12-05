@@ -27,6 +27,7 @@ import {
 } from './findingLabels.ts';
 import { isRunActive } from '../sessions/sessionMeta.ts';
 import { latestTaskStepSignal } from './taskStepSignal.ts';
+import { plannerRetryMessage } from './workbenchState.ts';
 
 export type PaneDetail = { type: 'agent' | 'case'; id: string } | null;
 
@@ -110,6 +111,7 @@ const AgentList: React.FC<{
         ? 'waiting'
         : 'done';
   const agents = tasks.filter((task) => task.role !== 'coordinator');
+  const retryStatus = plannerRetryMessage(tasks);
   const needle = query.trim().toLowerCase();
   const visible = agents.filter(
     (task) =>
@@ -143,13 +145,26 @@ const AgentList: React.FC<{
           },
         ]}
       />
-      <p className="mo-pane-count">
-        显示 {visible.length} / {agents.length} 个代理
-      </p>
+      {retryStatus && (
+        <p
+          className="mo-pane-count"
+          role="status"
+          data-testid="planner-retry-status"
+        >
+          {retryStatus}
+        </p>
+      )}
+      {(!retryStatus || agents.length > 0) && (
+        <p className="mo-pane-count">
+          显示 {visible.length} / {agents.length} 个代理
+        </p>
+      )}
       {agents.length === 0 ? (
-        <div className="mo-pane-empty">
-          <p>还没有代理。</p>
-        </div>
+        retryStatus ? null : (
+          <div className="mo-pane-empty">
+            <p>还没有代理。</p>
+          </div>
+        )
       ) : (
         visible.map((task) => {
           const meta = taskStatusIcon(task);
