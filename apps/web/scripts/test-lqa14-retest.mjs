@@ -552,6 +552,7 @@ function createDetailHarness({
       '../ui/Section.tsx': { Section },
       '../ui/Alert.tsx': { Alert },
       '../ui/AppIcon.tsx': { AppIcon },
+      '../models/ProjectModelPicker.tsx': { ProjectModelPicker: () => null },
     },
     vmGlobals,
   );
@@ -1594,6 +1595,9 @@ test('6) manual refresh displays loading state, switching findingId guards again
       },
       '../ui/AppIcon.tsx': {
         AppIcon: ({ name }) => React.createElement('i', { 'data-icon': name }),
+      },
+      '../models/ProjectModelPicker.tsx': {
+        ProjectModelPicker: () => null,
       },
     },
     {

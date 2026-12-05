@@ -297,6 +297,9 @@ export function sessionFixture(extra = {}, options = {}) {
   const client = {
     async query(sql, params = []) {
       state.queries.push({ sql, params });
+      // The shared unit fixture has no PostgreSQL session, but heartbeat code
+      // scopes lock_timeout before issuing the fenced queries.
+      if (sql === "SET LOCAL lock_timeout = '3s'") return rows();
       // Earlier runs of the same project: a fixture finding with another runId.
       if (sql.includes('AND id=$2 AND run_id<>$3'))
         return rows(

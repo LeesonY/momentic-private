@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { test } from 'node:test';
+import { isUnauthenticatedApiError } from '../src/components/session/workbenchState.ts';
 
 const require = createRequire(new URL('../package.json', import.meta.url));
 const { transformSync } = createRequire(require.resolve('vite'))('esbuild');
@@ -363,6 +364,7 @@ function setupWatcherAndRunStore({
     '../sessions/sessionMeta.ts': {
       sessionTitle: (run) => run.title ?? run.id,
     },
+    '../session/workbenchState.ts': { isUnauthenticatedApiError },
   };
 
   const watcher = loadModuleComponent(

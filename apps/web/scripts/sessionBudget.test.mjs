@@ -107,6 +107,9 @@ const homeHarness = (contextOverrides = {}) => {
     '../components/layout/Page.tsx': { Page: 'Page' },
     '../components/ui/Popover.tsx': { Popover: 'Popover' },
     '../components/ui/Alert.tsx': { Alert: 'Alert' },
+    '../components/models/ProjectModelPicker.tsx': {
+      ProjectModelPicker: 'ProjectModelPicker',
+    },
     './sessionBudgetDefaults.ts': { SESSION_BUDGET_DEFAULTS },
   };
   return Object.assign(
