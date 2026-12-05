@@ -73,6 +73,7 @@ const files = [
   'apps/worker/test/recording.test.mjs',
   'apps/worker/test/stopped-recording-abort.test.mjs',
   'apps/worker/test/heartbeat-tolerance.test.mjs',
+  'apps/worker/test/event-loop-pressure.test.mjs',
   'apps/worker/test/session-tool-parity.test.mjs',
   'apps/worker/test/observation-window.test.mjs',
   'apps/worker/test/observation-text-diff.test.mjs',
