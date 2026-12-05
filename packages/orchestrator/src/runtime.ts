@@ -107,6 +107,9 @@ export class RuntimeClient {
       seconds,
     );
     return this.#coordinator.tx(async (client) => {
+      // This second heartbeat phase locks the run and may renew private auth
+      // state. Keep its lock waits bounded so the caller can retry in-lease.
+      await client.query("SET LOCAL lock_timeout = '3s'");
       const { run: previous, job } = await this.#coordinator.validateLease(
         client,
         this.#scope,

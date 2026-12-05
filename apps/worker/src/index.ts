@@ -452,6 +452,62 @@ function errorCodeOf(error: unknown): string {
     : 'UNKNOWN';
 }
 
+export const HEARTBEAT_SLOW_THRESHOLD_MS = 10_000;
+
+/** Timer interval drift beyond twice the configured cadence merits a log. */
+export function heartbeatLateDiagnostic(
+  taskId: string,
+  actualIntervalMs: number,
+  plannedIntervalMs: number,
+  heartbeatInFlight: boolean,
+): {
+  event: 'worker.heartbeat.late';
+  taskId: string;
+  actualIntervalMs: number;
+  plannedIntervalMs: number;
+  lateMs: number;
+  heartbeatInFlight: boolean;
+} | null {
+  if (
+    !Number.isFinite(actualIntervalMs) ||
+    !Number.isFinite(plannedIntervalMs) ||
+    plannedIntervalMs < 1 ||
+    actualIntervalMs <= plannedIntervalMs * 2
+  )
+    return null;
+  return {
+    event: 'worker.heartbeat.late',
+    taskId,
+    actualIntervalMs: Math.round(actualIntervalMs),
+    plannedIntervalMs: Math.round(plannedIntervalMs),
+    lateMs: Math.round(actualIntervalMs - plannedIntervalMs),
+    heartbeatInFlight,
+  };
+}
+
+export function heartbeatSlowDiagnostic(
+  taskId: string,
+  elapsedMs: number,
+  resultReceived: boolean,
+  pending = false,
+): {
+  event: 'worker.heartbeat.slow';
+  taskId: string;
+  elapsedMs: number;
+  resultReceived: boolean;
+  pending: boolean;
+} | null {
+  if (!Number.isFinite(elapsedMs) || elapsedMs < HEARTBEAT_SLOW_THRESHOLD_MS)
+    return null;
+  return {
+    event: 'worker.heartbeat.slow',
+    taskId,
+    elapsedMs: Math.round(elapsedMs),
+    resultReceived,
+    pending,
+  };
+}
+
 /**
  * Whether a failed heartbeat stops the task. A lost lease, a changed scope or
  * any other definitive answer stops it at once. A transient database failure
@@ -889,9 +945,32 @@ export class Worker {
     let beating = false;
     let heartbeatFlight: Promise<void> | null = null;
     let lastBeatAt = Date.now();
+    let lastSuccessfulHeartbeatAt: number | null = null;
+    let lastHeartbeatTickAt = lastBeatAt;
     const timer = setInterval(() => {
+      const tickAt = Date.now();
+      const actualIntervalMs = tickAt - lastHeartbeatTickAt;
+      lastHeartbeatTickAt = tickAt;
+      const late = heartbeatLateDiagnostic(
+        proof.taskId,
+        actualIntervalMs,
+        this.heartbeatMs,
+        beating,
+      );
+      if (late) console.warn(JSON.stringify(late));
       if (beating) return;
       beating = true;
+      const heartbeatStartedAt = Date.now();
+      let heartbeatResultReceived = false;
+      const slowTimer = setTimeout(() => {
+        const slow = heartbeatSlowDiagnostic(
+          proof.taskId,
+          Date.now() - heartbeatStartedAt,
+          false,
+          true,
+        );
+        if (slow) console.warn(JSON.stringify(slow));
+      }, HEARTBEAT_SLOW_THRESHOLD_MS);
       // A transient database blip (pool acquisition timeout while claim flights
       // contend for connections) must not fail a running task on the first try:
       // renewing an existing lease is idempotent, so it is safe to retry.
@@ -900,7 +979,9 @@ export class Worker {
         { attempts: 3, delaysMs: [250, 500] },
       )
         .then((result) => {
+          heartbeatResultReceived = true;
           lastBeatAt = Date.now();
+          lastSuccessfulHeartbeatAt = lastBeatAt;
           if (
             result.cancelRequested ||
             result.contextVersion !== proof.contextVersion
@@ -928,6 +1009,13 @@ export class Worker {
           if (stops) controller.abort('LEASE_OR_BUDGET_STOP');
         })
         .finally(() => {
+          clearTimeout(slowTimer);
+          const slow = heartbeatSlowDiagnostic(
+            proof.taskId,
+            Date.now() - heartbeatStartedAt,
+            heartbeatResultReceived,
+          );
+          if (slow) console.warn(JSON.stringify(slow));
           beating = false;
         });
     }, this.heartbeatMs);
@@ -2818,6 +2906,9 @@ export class Worker {
           taskId: proof.taskId,
           code,
           reason,
+          lastSuccessfulHeartbeatAt: lastSuccessfulHeartbeatAt
+            ? new Date(lastSuccessfulHeartbeatAt).toISOString()
+            : null,
         }),
       );
       await this.runtime

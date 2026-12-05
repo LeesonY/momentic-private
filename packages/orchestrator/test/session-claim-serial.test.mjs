@@ -41,6 +41,7 @@ function claimFixture({
   const query = fixture.client.query.bind(fixture.client);
 
   fixture.client.query = async (sql, params = []) => {
+    if (sql.startsWith("SET LOCAL lock_timeout = '3s'")) return { rows: [] };
     if (
       sql.includes(
         'SELECT j.*,r.context_version,r.status run_status FROM jobs j',

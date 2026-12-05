@@ -4,7 +4,8 @@
 //
 // Deliberately excluded (need real resources; run them separately):
 // - PostgreSQL/Docker: apps/api/test/{api,g3d-*,g3e-*,t10-*,t11-*},
-//   packages/storage/test, packages/orchestrator/test/slot-fairness,
+//   packages/storage/test except lease-recovery-diagnostics.test.mjs,
+//   packages/orchestrator/test/slot-fairness,
 //   apps/worker/test/{integration,t10-b5-fakebrowser,*.integration}
 // - Chromium: packages/browser/test/{browser,trusted-auth-primitives,*chromium*},
 //   apps/worker/test/{auth-adapters,auth-import-browser,auth-import-task},
@@ -21,6 +22,7 @@ const files = [
   'packages/model-gateway/test/optional-fields.test.mjs',
   'apps/worker/test/model-failure-code.test.mjs',
   'packages/orchestrator/test/session-capacity.test.mjs',
+  'packages/storage/test/lease-recovery-diagnostics.test.mjs',
   'packages/orchestrator/test/cross-run-findings.test.mjs',
   'apps/api/test/project-findings.test.mjs',
   'apps/api/test/project-members-display.test.mjs',

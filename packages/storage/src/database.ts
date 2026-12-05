@@ -38,6 +38,9 @@ const TRANSIENT_SQL_STATES = [
   '57P01',
   '57P02',
   '57P03',
+  // PostgreSQL lock_timeout (including heartbeat-scoped lock waits) is a
+  // transient overload/contended-lock failure safe for bounded idempotent retry.
+  '55P03',
 ];
 const TRANSIENT_SYSCALL_CODES = [
   'ECONNREFUSED',

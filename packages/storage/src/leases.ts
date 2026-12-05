@@ -477,6 +477,9 @@ export class LeaseRepository {
   ): Promise<HeartbeatResult> {
     duration(seconds);
     return this.#withRunSignals(scope, async (client, readRunSignals) => {
+      // Heartbeat is safe to retry under the worker's bounded retry policy;
+      // do not let row locks hold its pooled connection past the lease window.
+      await client.query("SET LOCAL lock_timeout = '3s'");
       const job = await currentLease(client, scope, proof, true);
       const cancelRequested =
         !['queued', 'running'].includes(job.run_status) ||
@@ -678,6 +681,17 @@ export class LeaseRepository {
         run.termination_reason !== 'budget_limit' &&
         !isLocalRecoveryStop(run.termination_reason) &&
         ['queued', 'running'].includes(run.status);
+      // Lease rows retain only their expiry, not the time of the last renewal.
+      // Keep that distinction explicit so logs don't imply a fabricated time.
+      console.warn(
+        JSON.stringify({
+          event: 'worker.lease.expired',
+          taskId: job.id,
+          lease_until: job.lease_until?.toISOString() ?? null,
+          last_successful_heartbeat_at: null,
+          recovery: canRetry ? 'requeued' : 'interrupted',
+        }),
+      );
       if (job.document.role === 'reproducer') {
         await client.query(
           `UPDATE jobs SET result=COALESCE(result,'{}'::jsonb)||$2::jsonb WHERE id=$1`,
