@@ -42,18 +42,27 @@ const finding = (overrides) => ({
   ...overrides,
 });
 
-test('inputRequestDeadlineLabel renders same-day deadlines as a bare time', () => {
-  const now = new Date('2026-10-17T08:00:00+08:00');
-  const label = inputRequestDeadlineLabel('2026-10-17T14:05:00+08:00', now);
-  assert.match(label, /14:05/);
-  assert.ok(!label.includes('10月'), 'same day must not repeat the date');
+test('inputRequestDeadlineLabel renders same-day deadlines as a bare local time', () => {
+  const deadline = new Date('2026-10-17T14:05:00+08:00');
+  const localTime = deadline.toLocaleTimeString('zh-CN', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  const label = inputRequestDeadlineLabel(deadline.toISOString(), deadline);
+  assert.equal(label, localTime);
+  assert.ok(!/\d+月/.test(label), 'same day must not repeat the date');
 });
 
-test('inputRequestDeadlineLabel renders a future day with month and day', () => {
-  const now = new Date('2026-10-16T08:00:00+08:00');
-  const label = inputRequestDeadlineLabel('2026-10-17T14:05:00+08:00', now);
-  assert.match(label, /10月17日/);
-  assert.match(label, /14:05/);
+test('inputRequestDeadlineLabel renders a future day using the same local calendar and time zone', () => {
+  const deadline = new Date('2026-10-17T14:05:00+08:00');
+  const now = new Date(deadline.getTime() - 48 * 60 * 60 * 1000);
+  const localTime = deadline.toLocaleTimeString('zh-CN', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  const expectedDate = `${deadline.getMonth() + 1}月${deadline.getDate()}日`;
+  const label = inputRequestDeadlineLabel(deadline.toISOString(), now);
+  assert.equal(label, `${expectedDate} ${localTime}`);
 });
 
 test('inputRequestDeadlineLabel never fabricates a duration', () => {

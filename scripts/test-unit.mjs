@@ -86,6 +86,7 @@ const files = [
   'apps/web/scripts/locatorMaintenanceDraft.test.mjs',
   'apps/web/scripts/testTaskStepSignal.mjs',
   'apps/web/scripts/sessionMoFollowups.test.mjs',
+  'apps/web/scripts/generatedClientCheck.test.mjs',
   'apps/web/scripts/stepReason.test.mjs',
   'apps/web/scripts/projectAdmin.test.mjs',
   'apps/web/scripts/recording.test.mjs',
