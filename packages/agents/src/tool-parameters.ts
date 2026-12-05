@@ -1,6 +1,6 @@
 import type { ToolName } from '@localqa/contracts';
 import documents from '../../contracts/src/generated/schemas.json' with { type: 'json' };
-import { toolsForRole, type AgentRole } from './prompts.js';
+import { toolsForRole, type AgentRole, type ToolProfile } from './prompts.js';
 
 type Json = Record<string, unknown>;
 
@@ -128,11 +128,14 @@ export function parametersForTool(name: ToolName): Record<string, unknown> {
   return parameters;
 }
 
-export function toolSchemasForRole(role: AgentRole): {
+export function toolSchemasForRole(
+  role: AgentRole,
+  profile: ToolProfile = 'default',
+): {
   name: ToolName;
   parameters: Record<string, unknown>;
 }[] {
-  return toolsForRole(role).map((name) => ({
+  return toolsForRole(role, profile).map((name) => ({
     name,
     parameters: parametersForTool(name),
   }));

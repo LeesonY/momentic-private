@@ -14,6 +14,7 @@ import {
   DECISION_SCHEMA,
   toolSchemasForRole,
   type AgentRole,
+  type ToolProfile,
 } from '@localqa/agents';
 import type { Criterion, ModelRequest, RoleModels } from '@localqa/contracts';
 import {
@@ -48,7 +49,7 @@ export interface ModelOptions {
 export type DecisionPayload = Pick<
   CallInput,
   'purpose' | 'messages' | 'outputSchema' | 'maxOutputTokens'
->;
+> & { toolProfile?: ToolProfile };
 
 /**
  * Worst-case output reserved for one call, per purpose. The model profile's
@@ -116,9 +117,10 @@ export function modelCallTimeoutMs(
 }
 export function roleToolSchemas(
   role: AgentRoleName,
+  profile: ToolProfile = 'default',
 ): { name: string; parameters: Record<string, unknown> }[] {
   if (role === 'assertion') return [];
-  return toolSchemasForRole(role as AgentRole);
+  return toolSchemasForRole(role as AgentRole, profile);
 }
 
 const ALLOWED: Record<string, readonly AgentRoleName[]> = {
@@ -607,20 +609,30 @@ export class BoundModel {
       'messages',
       'outputSchema',
       'maxOutputTokens',
+      'toolProfile',
     ]);
     if (Object.keys(payload).some((key) => !allowed.has(key)))
       throw new StorageError('VALIDATION_ERROR');
+    const { toolProfile: selectedToolProfile, ...modelPayload } = payload;
+    const toolProfile = selectedToolProfile ?? 'default';
+    if (
+      toolProfile !== 'default' &&
+      (toolProfile !== 'regression_ai_action' ||
+        payload.purpose !== 'decide' ||
+        (role !== 'executor' && role !== 'reproducer'))
+    )
+      throw new StorageError('VALIDATION_ERROR');
     const bound = await this.loadFrozen(
       proof,
-      payload.purpose,
+      modelPayload.purpose,
       role,
       criterionId,
       undefined,
-      payload.messages,
+      modelPayload.messages,
     );
     if (
       !validateContract('ModelRequest', {
-        ...payload,
+        ...modelPayload,
         taskId: proof.taskId,
         profileId: bound.profile.id,
         contextVersion: proof.contextVersion,
@@ -628,7 +640,7 @@ export class BoundModel {
     )
       throw new StorageError('VALIDATION_ERROR');
     if (
-      payload.purpose !==
+      modelPayload.purpose !==
       (role === 'assertion'
         ? 'assert'
         : role === 'planner'
@@ -655,16 +667,18 @@ export class BoundModel {
       ),
     });
     const prompt =
-      role === 'assertion' ? renderAssertionPrompt() : renderPrompt(role);
+      role === 'assertion'
+        ? renderAssertionPrompt()
+        : renderPrompt(role, toolProfile);
     const input: CallInput = {
-      ...payload,
+      ...modelPayload,
       taskId: proof.taskId,
       profileId: bound.profile.id,
       contextVersion: proof.contextVersion,
       role,
       promptVersion: prompt.version,
       approvedImageIds: bound.images.map((image) => image.id),
-      toolSchemas: roleToolSchemas(role),
+      toolSchemas: roleToolSchemas(role, toolProfile),
       // Longer planning/summaries share one bounded deadline across retries.
       // Lease heartbeats, cancellation and run budgets remain authoritative.
       timeoutMs: modelCallTimeoutMs(

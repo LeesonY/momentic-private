@@ -16,7 +16,9 @@ import { toolMetadata, type ToolName } from '@localqa/contracts';
 // mo.14: native dialogs (dialogs, onDialog/promptText) and hover.
 // mo.15: the session state reaches the planner as sessionState (it was
 // redacted as "session" before).
-export const PROMPT_VERSION = 'mo.16';
+// mo.17: regression ai_action no longer advertises hover, which its frozen
+// authorization and replay sequence cannot grant.
+export const PROMPT_VERSION = 'mo.17';
 
 export const SESSION_AGENT_PROMPT = [
   '你是测试会话的主 AI，像 Mo 一样工作：弄清用户要测什么，规划覆盖范围，写用例并派执行代理去跑，读它们的报告，去掉重复，再决定补测、提问还是收尾。只输出 SessionDecision JSON。rationale、title、question、options、coverageGaps、assumptions 和用例的标题、步骤、验收标准一律用简体中文。',
@@ -79,6 +81,8 @@ const DUTY: Record<AgentRole, string> = {
  * Advertising them made the model call tools that were always denied and then
  * report the denied work as an observation gap.
  */
+export type ToolProfile = 'default' | 'regression_ai_action';
+
 const SESSION_BROWSER_TOOLS: readonly ToolName[] = [
   'observe',
   'navigate',
@@ -92,12 +96,21 @@ const SESSION_BROWSER_TOOLS: readonly ToolName[] = [
   'wait_for',
 ];
 
-export function toolsForRole(role: AgentRole): ToolName[] {
+export function toolsForRole(
+  role: AgentRole,
+  profile: ToolProfile = 'default',
+): ToolName[] {
   if (role === 'planner' || role === 'finalizer') return [];
   return (Object.keys(toolMetadata) as ToolName[])
     .filter((name) => {
       const meta = toolMetadata[name];
       if (!meta || !meta.roles.includes(role)) return false;
+      if (
+        profile === 'regression_ai_action' &&
+        (role === 'executor' || role === 'reproducer') &&
+        name === 'hover'
+      )
+        return false;
       if (role === 'explorer' || role === 'executor' || role === 'reproducer')
         return SESSION_BROWSER_TOOLS.includes(name);
       return true;
@@ -105,13 +118,16 @@ export function toolsForRole(role: AgentRole): ToolName[] {
     .sort();
 }
 
-export function renderPrompt(role: AgentRole): {
+export function renderPrompt(
+  role: AgentRole,
+  profile: ToolProfile = 'default',
+): {
   version: string;
   role: AgentRole;
   allowedTools: readonly ToolName[];
   text: string;
 } {
-  const allowedTools = toolsForRole(role);
+  const allowedTools = toolsForRole(role, profile);
   const text = [
     `promptVersion=${PROMPT_VERSION}`,
     `role=${role}`,
@@ -121,7 +137,11 @@ export function renderPrompt(role: AgentRole): {
       ? [
           '每次决策都必须在 note 写一句中文，说明这一步要做什么、依据哪个观察：用户会在活动的每一步旁边看到它，漏写会让操作记录只剩动作没有理由。控制在 80 字以内（超过 300 字会被截断），不要写账号、口令、验证码、token 等敏感值——命中已保存凭据的整条 note 会被丢弃。note 必填，但它不能代替工具参数：动作和参数只认 toolCalls。',
           '页面弹出浏览器原生弹窗（alert 提示框、confirm 确认框、prompt 输入框）时，平台当场处理，并在操作后观察的 dialogs 里写明弹窗类型、文字和处理结果：提示框直接点确定，里面的文字就是页面给出的提示（例如「保存成功」），判断有没有提示时要算上它；确认框和输入框默认点取消。提示框不需要任何参数。只有预计会弹出确认框或输入框、并且需要点确定时，才在触发它的 click 或 press 上带 onDialog=accept（输入框再带 promptText 作为输入内容）；这只在允许提交的写入范围内生效，只读会话或范围外操作照常执行、但弹窗一律点取消，dialogs 的 reason 会写明。确认框被默认取消后，若测试确实需要确认且在写入范围内，可以带 onDialog=accept 再操作一次；只读会话里确认后才能看到的结果写进覆盖缺口，不要当成缺陷。',
-          '鼠标悬停才展开的菜单或提示，用 hover 指向触发它的元素，再从新观察里操作子项；点击展不开时先试 hover，不要反复点击。',
+          ...(profile === 'default'
+            ? [
+                '鼠标悬停才展开的菜单或提示，用 hover 指向触发它的元素，再从新观察里操作子项；点击展不开时先试 hover，不要反复点击。',
+              ]
+            : []),
         ]
       : []),
     '所有给用户看的文字（标题、摘要、实际/期望结果、gaps、note、问题与回答）一律用简体中文；页面上原文是英文等其他语言时可以原样引用，但句子本身用中文。',

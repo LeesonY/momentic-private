@@ -6,7 +6,7 @@ export {
   renderPrompt,
   toolsForRole,
 } from './prompts.js';
-export type { AgentRole } from './prompts.js';
+export type { AgentRole, ToolProfile } from './prompts.js';
 export { reviewPlan } from './plan.js';
 export type { PlanReview } from './plan.js';
 export { createPolicyDispatcher } from './dispatcher.js';

@@ -141,14 +141,14 @@ test('browser role prompts explain onDialog, promptText, and hover, while non-br
   assert.equal(renderPrompt('assertion').text.includes('hover'), false);
 });
 
-test('prompt version is mo.16 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.16');
+test('prompt version is mo.17 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.17');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.16', `${role} version is mo.16`);
-    assert.match(rendered.text, /^promptVersion=mo\.16$/m);
+    assert.equal(rendered.version, 'mo.17', `${role} version is mo.17`);
+    assert.match(rendered.text, /^promptVersion=mo\.17$/m);
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.16');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.16$/m);
+  assert.equal(assertionPrompt.version, 'mo.17');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.17$/m);
 });

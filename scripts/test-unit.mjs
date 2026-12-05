@@ -71,6 +71,7 @@ const files = [
   'apps/worker/test/observation-text-diff.test.mjs',
   'apps/worker/test/final-observation.test.mjs',
   'apps/worker/test/agent-prompts.test.mjs',
+  'apps/worker/test/regression-ai-prompt.test.mjs',
   'apps/worker/test/explore-sign-in.test.mjs',
   'apps/web/scripts/phaseTermination.test.mjs',
   'apps/web/scripts/runEventHistory.test.mjs',

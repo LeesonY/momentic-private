@@ -47,6 +47,7 @@ import {
   renderAssertionPrompt,
   SESSION_AGENT_PROMPT,
   type AgentRole,
+  type ToolProfile,
 } from '@localqa/agents';
 import type { AgentRoleName } from '@localqa/orchestrator';
 import { estimateTokens, redactMessages } from '@localqa/model-gateway';
@@ -1840,6 +1841,7 @@ export class Worker {
                       messages,
                       actionSignal,
                       true,
+                      'regression_ai_action',
                     ),
                   observation: () => snapshot,
                   evidence: () => Array.from(knownEvidenceIds),
@@ -3042,12 +3044,15 @@ export class Worker {
     messages: ModelMessage[],
     signal: AbortSignal,
     returnFailureRecord = false,
+    toolProfile?: ToolProfile,
   ) {
     if (signal.aborted) throw new DomainError('CANCELLED');
     if (returnFailureRecord && role !== 'executor' && role !== 'reproducer')
       throw new DomainError('VALIDATION_ERROR');
     const prompt =
-      role === 'assertion' ? renderAssertionPrompt() : renderPrompt(role);
+      role === 'assertion'
+        ? renderAssertionPrompt()
+        : renderPrompt(role, toolProfile);
     const interactionNote = ['explorer', 'executor', 'reproducer'].includes(
       role,
     )
@@ -3066,6 +3071,7 @@ export class Worker {
           ...messages,
         ],
         outputSchema: DECISION_SCHEMA as unknown as Record<string, unknown>,
+        ...(toolProfile ? { toolProfile } : {}),
         // No caller cap: the bound model profile's output limit applies.
       },
       undefined,
