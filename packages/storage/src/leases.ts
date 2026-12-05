@@ -199,6 +199,29 @@ function duration(seconds: number): void {
   if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 45)
     throw new StorageError('VALIDATION_ERROR');
 }
+/**
+ * The run-level admission gates of claimTask over the aliases j (jobs) and
+ * r (runs): stop reasons, the local-recovery window, the active-time budget
+ * and expired pending input. Callers that pick a project before claiming use
+ * the same text, so a project is never chosen for work claimTask refuses.
+ */
+export function claimGateSql(readRunSignals: boolean): string {
+  const recoveryCandidate = readRunSignals
+    ? `OR (COALESCE(r.termination_reason,'') IN (${localRecoveryStopSql}) AND
+          j.role='executor' AND j.document->>'summary'='recover'
+          AND ${recoveryDeadlineSql('r.project_id', 'r.id')} > clock_timestamp())`
+    : '';
+  return `(COALESCE(r.termination_reason,'') NOT IN ('budget_limit',${localRecoveryStopSql})
+         ${recoveryCandidate})
+       AND NOT ${budgetClosedSql('r.project_id', 'r.id')}
+       ${
+         readRunSignals
+           ? `AND (COALESCE(r.termination_reason,'') IN (${localRecoveryStopSql}) OR
+         NOT ${expiredPendingInputSql('r.project_id', 'r.id')})`
+           : ''
+       }`;
+}
+
 export async function claimTask(
   client: PoolClient,
   scope: WorkerScope,
@@ -210,11 +233,6 @@ export async function claimTask(
   // input_requests/run_events are intentionally not readable by localqa_worker.
   // The deployed Coordinator and the service-actor repository use both gates.
   // The low-level worker primitive cannot issue stop-recovery leases unaudited.
-  const recoveryCandidate = readRunSignals
-    ? `OR (COALESCE(r.termination_reason,'') IN (${localRecoveryStopSql}) AND
-          j.role='executor' AND j.document->>'summary'='recover'
-          AND ${recoveryDeadlineSql('r.project_id', 'r.id')} > clock_timestamp())`
-    : '';
   // The run lock serializes the final admission decision with stop and budget
   // changes. The candidate scan skips other workers' locked task rows.
   const row = (
@@ -222,15 +240,7 @@ export async function claimTask(
       `SELECT j.*,r.context_version,r.status run_status FROM jobs j JOIN runs r ON r.id=j.run_id
        JOIN projects p ON p.id=j.project_id AND p.deleted_at IS NULL
        WHERE j.project_id=$1 AND j.status='queued' AND j.available_at<=clock_timestamp() AND r.status IN ('queued','running')
-       AND (COALESCE(r.termination_reason,'') NOT IN ('budget_limit',${localRecoveryStopSql})
-         ${recoveryCandidate})
-       AND NOT ${budgetClosedSql('r.project_id', 'r.id')}
-       ${
-         readRunSignals
-           ? `AND (COALESCE(r.termination_reason,'') IN (${localRecoveryStopSql}) OR
-         NOT ${expiredPendingInputSql('r.project_id', 'r.id')})`
-           : ''
-       }
+       AND ${claimGateSql(readRunSignals)}
        -- Do not promote this run across other runs' FIFO positions. Merely
        -- withhold its queued executors/explorers until its reproducer claims.
        -- This is also the exclusive-account waiting queue: blocked account

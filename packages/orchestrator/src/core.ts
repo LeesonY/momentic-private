@@ -794,6 +794,7 @@ export class Coordinator {
     scope: WorkerScope,
     proof: LeaseProof,
     allowStopping = false,
+    allowBudgetLimitedFinish = false,
   ): Promise<{ job: JobRow; run: Run }> {
     const job = (
       await client.query<JobRow>(
@@ -820,7 +821,15 @@ export class Coordinator {
     if (job.role === 'reproducer' && graceEligibleRun(run))
       run = await this.checkTimeBudget(client, run);
     if (isRunStopping(run.terminationReason)) {
-      if (!(await this.stoppedTaskMayFinish(client, run, job)))
+      const budgetLimitedFinish =
+        allowBudgetLimitedFinish &&
+        run.terminationReason === 'budget_limit' &&
+        ((job.role === 'executor' && job.document.summary === 'recover') ||
+          (job.role === 'finalizer' && job.document.summary === 'finalize'));
+      if (
+        !budgetLimitedFinish &&
+        !(await this.stoppedTaskMayFinish(client, run, job))
+      )
         throw new StorageError(
           run.terminationReason === 'budget_limit' && !isLocalRecovery(job)
             ? 'BUDGET_EXCEEDED'
@@ -2659,7 +2668,15 @@ export class Coordinator {
           throw new StorageError('IDEMPOTENCY_CONFLICT');
         return;
       }
-      const { job, run } = await this.validateLease(client, scope, proof);
+      // A budget stop denies new work, but must not discard a result from a
+      // lease that was already running when the tick tried to cancel it.
+      const { job, run } = await this.validateLease(
+        client,
+        scope,
+        proof,
+        false,
+        true,
+      );
       if (job.document.summary === 'auth')
         throw new StorageError('POLICY_DENIED');
       const supplied = result['failure'] as { detail?: unknown } | undefined;

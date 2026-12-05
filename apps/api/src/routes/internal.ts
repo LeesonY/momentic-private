@@ -7,6 +7,7 @@ import {
 import type { Artifact } from '@localqa/contracts';
 import {
   StorageError,
+  claimGateSql,
   type LeaseProof,
   type WorkerScope,
 } from '@localqa/storage';
@@ -109,12 +110,16 @@ export function registerInternalRoutes(router: Router): void {
 
     if (!projectId) {
       projectId = await ctx.api.db.actor(ctx.api.adminActor, async (client) => {
+        // The same run gates as claimTask, so an earlier project whose only
+        // queued work claimTask would refuse cannot hide later claimable work.
         const row = (
           await client.query<{ project_id: string }>(
             `SELECT DISTINCT j.project_id
              FROM jobs j
              JOIN runs r ON r.id = j.run_id
+             JOIN projects p ON p.id = j.project_id AND p.deleted_at IS NULL
              WHERE j.status = 'queued' AND j.available_at <= clock_timestamp() AND r.status IN ('queued', 'running')
+               AND ${claimGateSql(true)}
              ORDER BY j.project_id
              LIMIT 1`,
           )
