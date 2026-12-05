@@ -639,7 +639,7 @@ test('bottom session notifications stack newest last above the queue action bar'
   ];
   const harness = watcherHarness({
     listRunInputs: async () => ({
-      items: inputPoll++ === 0 ? [] : [inputs[inputPoll - 2]],
+      items: inputPoll++ === 0 ? [] : inputs.slice(0, inputPoll - 1),
     }),
   });
 

@@ -11,6 +11,13 @@ const NOTIFIED_EVENTS_STORAGE_KEY = 'lqa_notified_events_v1';
 const MAX_STORED_EVENT_KEYS = 500;
 const MAX_VISIBLE_TOASTS = 6;
 
+export const INPUT_REQUEST_RESOLVED_EVENT = 'lqa:input-request-resolved';
+
+export interface InputRequestResolvedDetail {
+  runId?: string;
+  inputRequestId?: string;
+}
+
 const TERMINAL_RUN_STATUSES = new Set<Run['status']>([
   'completed',
   'failed',
@@ -28,6 +35,8 @@ interface WatcherToast {
   id: string;
   runId: string;
   kind: 'finished' | 'question';
+  inputRequestId?: string;
+  scopeKey?: string;
   tone: 'success' | 'danger' | 'warning' | 'ai';
   icon: AppIconName;
   title: string;
@@ -121,7 +130,11 @@ function playGentleBeep(): void {
   }
 }
 
-function buildRunFinishedToast(run: Run, eventKey: string): WatcherToast {
+function buildRunFinishedToast(
+  run: Run,
+  eventKey: string,
+  scopeKey?: string,
+): WatcherToast {
   const name = sessionTitle(run);
   if (run.status === 'completed') {
     const partial = run.completion === 'partial';
@@ -129,6 +142,7 @@ function buildRunFinishedToast(run: Run, eventKey: string): WatcherToast {
       id: eventKey,
       runId: run.id,
       kind: 'finished',
+      scopeKey,
       tone: partial ? 'warning' : 'success',
       icon: 'check-circle',
       title: partial ? '会话部分完成' : '会话已完成',
@@ -140,6 +154,7 @@ function buildRunFinishedToast(run: Run, eventKey: string): WatcherToast {
       id: eventKey,
       runId: run.id,
       kind: 'finished',
+      scopeKey,
       tone: 'warning',
       icon: 'x-circle',
       title: '会话已停止',
@@ -150,6 +165,7 @@ function buildRunFinishedToast(run: Run, eventKey: string): WatcherToast {
     id: eventKey,
     runId: run.id,
     kind: 'finished',
+    scopeKey,
     tone: 'danger',
     icon: 'x-circle',
     title: '会话未完成',
@@ -161,6 +177,7 @@ function buildQuestionToast(
   run: Run,
   input: InputRequest,
   eventKey: string,
+  scopeKey?: string,
 ): WatcherToast {
   const name = sessionTitle(run);
   const promptSnippet =
@@ -169,6 +186,8 @@ function buildQuestionToast(
     id: eventKey,
     runId: run.id,
     kind: 'question',
+    inputRequestId: input.id,
+    scopeKey,
     tone: 'ai',
     icon: 'alert-circle',
     title: '主 AI 有待回答提问',
@@ -212,17 +231,100 @@ export const SessionNotificationWatcher: React.FC = () => {
   const setRouteRef = useRef(setRoute);
   setRouteRef.current = setRoute;
 
+  const toastsRef = useRef<WatcherToast[]>([]);
+  const unreadToastIdsRef = useRef<Set<string>>(new Set());
   const unreadCountRef = useRef(0);
   const notifiedEventsRef = useRef<Set<string> | null>(null);
+  const resolvedInputIdsRef = useRef<Set<string>>(new Set());
+  const desktopNotificationsRef = useRef<Map<string, Notification>>(new Map());
   const scopeStateMapRef = useRef<Map<string, ScopeTrackingState>>(new Map());
   const activeScopeKeyRef = useRef<string | null>(null);
 
+  const closeDesktopNotification = useCallback((toastId: string) => {
+    const existing = desktopNotificationsRef.current.get(toastId);
+    if (!existing) return;
+    desktopNotificationsRef.current.delete(toastId);
+    try {
+      existing.close?.();
+    } catch {
+      // Ignore notification close errors
+    }
+  }, []);
+
+  const syncUnreadBadge = useCallback(() => {
+    const nextCount = unreadToastIdsRef.current.size;
+    unreadCountRef.current = nextCount;
+    applyTitleBadge(nextCount);
+  }, []);
+
   const clearUnreadBadge = useCallback(() => {
+    unreadToastIdsRef.current.clear();
     if (unreadCountRef.current !== 0) {
       unreadCountRef.current = 0;
     }
     applyTitleBadge(0);
   }, []);
+
+  const reconcileToasts = useCallback(
+    (
+      shouldRemove?: (toast: WatcherToast) => boolean,
+      addedToasts: WatcherToast[] = [],
+    ): WatcherToast[] => {
+      const prevToasts = toastsRef.current;
+      const keptToasts: WatcherToast[] = [];
+      const removedIds: string[] = [];
+
+      for (const item of prevToasts) {
+        if (shouldRemove?.(item)) {
+          removedIds.push(item.id);
+          unreadToastIdsRef.current.delete(item.id);
+        } else {
+          keptToasts.push(item);
+        }
+      }
+
+      for (const id of removedIds) {
+        closeDesktopNotification(id);
+      }
+
+      const existingIds = new Set(keptToasts.map((item) => item.id));
+      const uniqueNew: WatcherToast[] = [];
+      for (const item of addedToasts) {
+        if (!existingIds.has(item.id)) {
+          existingIds.add(item.id);
+          uniqueNew.push(item);
+        }
+      }
+
+      if (removedIds.length === 0 && uniqueNew.length === 0) {
+        return [];
+      }
+
+      const nextToasts = [...uniqueNew, ...keptToasts].slice(
+        0,
+        MAX_VISIBLE_TOASTS,
+      );
+      const visibleIds = new Set(nextToasts.map((item) => item.id));
+
+      for (const item of uniqueNew) {
+        if (visibleIds.has(item.id)) {
+          unreadToastIdsRef.current.add(item.id);
+        }
+      }
+      for (const id of Array.from(unreadToastIdsRef.current)) {
+        if (!visibleIds.has(id)) {
+          unreadToastIdsRef.current.delete(id);
+        }
+      }
+
+      toastsRef.current = nextToasts;
+      setToasts(nextToasts);
+      syncUnreadBadge();
+
+      return uniqueNew;
+    },
+    [closeDesktopNotification, syncUnreadBadge],
+  );
 
   // Restore document.title when user returns to page and clean up on unmount
   useEffect(() => {
@@ -247,26 +349,75 @@ export const SessionNotificationWatcher: React.FC = () => {
     };
   }, [clearUnreadBadge]);
 
+  // Immediately clear resolved question toast & sync title badge when answered on this page
+  useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      typeof window.addEventListener !== 'function'
+    ) {
+      return;
+    }
+
+    const handleInputResolved = (event: Event) => {
+      const detail = (event as CustomEvent<InputRequestResolvedDetail>).detail;
+      const resolvedInputId =
+        typeof detail?.inputRequestId === 'string' && detail.inputRequestId
+          ? detail.inputRequestId
+          : undefined;
+      const resolvedRunId =
+        typeof detail?.runId === 'string' && detail.runId
+          ? detail.runId
+          : undefined;
+      if (!resolvedInputId && !resolvedRunId) return;
+
+      if (resolvedInputId) {
+        rememberNotifiedEvent(resolvedInputIdsRef.current, resolvedInputId);
+        const notifiedSet =
+          notifiedEventsRef.current ??
+          (notifiedEventsRef.current = readNotifiedEvents());
+        if (
+          rememberNotifiedEvent(notifiedSet, `input_pending:${resolvedInputId}`)
+        ) {
+          writeNotifiedEvents(notifiedSet);
+        }
+      }
+
+      reconcileToasts((item) => {
+        if (item.kind !== 'question') return false;
+        if (resolvedRunId && item.runId !== resolvedRunId) return false;
+        if (resolvedInputId) {
+          return (
+            item.inputRequestId === resolvedInputId ||
+            item.id === `input_pending:${resolvedInputId}`
+          );
+        }
+        return true;
+      });
+    };
+
+    window.addEventListener(INPUT_REQUEST_RESOLVED_EVENT, handleInputResolved);
+    return () => {
+      window.removeEventListener?.(
+        INPUT_REQUEST_RESOLVED_EVENT,
+        handleInputResolved,
+      );
+    };
+  }, [reconcileToasts]);
+
   const dismissToast = useCallback(
     (toastId: string) => {
-      setToasts((prev) => {
-        const next = prev.filter((item) => item.id !== toastId);
-        if (next.length === 0) {
-          clearUnreadBadge();
-        }
-        return next;
-      });
+      reconcileToasts((item) => item.id === toastId);
     },
-    [clearUnreadBadge],
+    [reconcileToasts],
   );
 
   const handleOpenToastRun = useCallback(
     (toast: WatcherToast) => {
+      reconcileToasts((item) => item.id === toast.id);
       clearUnreadBadge();
-      setToasts((prev) => prev.filter((item) => item.id !== toast.id));
       setRouteRef.current('workbench', { runId: toast.runId });
     },
-    [clearUnreadBadge],
+    [clearUnreadBadge, reconcileToasts],
   );
 
   const dispatchDesktopNotification = useCallback(
@@ -284,10 +435,16 @@ export const SessionNotificationWatcher: React.FC = () => {
           body: toast.body,
           tag: toast.id,
         });
+        desktopNotificationsRef.current.set(toast.id, notification);
+        notification.onclose = () => {
+          if (desktopNotificationsRef.current.get(toast.id) === notification) {
+            desktopNotificationsRef.current.delete(toast.id);
+          }
+        };
         notification.onclick = () => {
           window.focus();
+          reconcileToasts((item) => item.id === toast.id);
           clearUnreadBadge();
-          setToasts((prev) => prev.filter((item) => item.id !== toast.id));
           setRouteRef.current('workbench', { runId: toast.runId });
           notification.close();
         };
@@ -295,19 +452,26 @@ export const SessionNotificationWatcher: React.FC = () => {
         // Ignore environments where Notification constructor is unsupported
       }
     },
-    [clearUnreadBadge],
+    [clearUnreadBadge, reconcileToasts],
   );
 
   useEffect(() => {
     const projectId = currentProject?.id;
     const userId = currentUser?.id;
-    if (!projectId || !userId) {
-      activeScopeKeyRef.current = null;
+    const nextScopeKey = projectId && userId ? `${userId}:${projectId}` : null;
+    activeScopeKeyRef.current = nextScopeKey;
+
+    if (toastsRef.current.length > 0) {
+      reconcileToasts(
+        (item) => item.kind === 'question' && item.scopeKey !== nextScopeKey,
+      );
+    }
+
+    if (!projectId || !userId || !nextScopeKey) {
       return;
     }
 
-    const scopeKey = `${userId}:${projectId}`;
-    activeScopeKeyRef.current = scopeKey;
+    const scopeKey = nextScopeKey;
 
     let cancelled = false;
     let inFlight = false;
@@ -339,6 +503,10 @@ export const SessionNotificationWatcher: React.FC = () => {
         });
         if (cancelled || activeScopeKeyRef.current !== scopeKey) return;
 
+        const runById = new Map<string, Run>(
+          page.items.map((run) => [run.id, run]),
+        );
+
         const now = Date.now();
         const recentOwnRuns = page.items.filter((run) => {
           if (run.creatorId !== userId) return false;
@@ -361,13 +529,86 @@ export const SessionNotificationWatcher: React.FC = () => {
           (notifiedEventsRef.current = readNotifiedEvents());
         let storageMutated = false;
 
+        const inputPollTargets: Array<{ run: Run; checkOnly: boolean }> = [];
+        const scheduledInputRunIds = new Set<string>();
+        for (const run of activeRuns) {
+          if (run.status === 'cancelling') continue;
+          scheduledInputRunIds.add(run.id);
+          inputPollTargets.push({ run, checkOnly: false });
+        }
+        for (const toast of toastsRef.current) {
+          if (toast.kind !== 'question') continue;
+          if (toast.scopeKey && toast.scopeKey !== scopeKey) continue;
+          if (scheduledInputRunIds.has(toast.runId)) continue;
+          const latestRun = runById.get(toast.runId);
+          if (
+            !latestRun ||
+            TERMINAL_RUN_STATUSES.has(latestRun.status) ||
+            latestRun.status === 'cancelling'
+          ) {
+            continue;
+          }
+          scheduledInputRunIds.add(toast.runId);
+          inputPollTargets.push({ run: latestRun, checkOnly: true });
+        }
+
         const inputResults = await Promise.allSettled(
-          activeRuns.map(async (run) => ({
+          inputPollTargets.map(async ({ run, checkOnly }) => ({
             run,
+            checkOnly,
             page: await defaultApiClient.listRunInputs(run.id),
           })),
         );
         if (cancelled || activeScopeKeyRef.current !== scopeKey) return;
+
+        const fulfilledPendingIdsByRun = new Map<string, Set<string>>();
+        for (const result of inputResults) {
+          if (result.status !== 'fulfilled') continue;
+          const { run, page: inputPage } = result.value;
+          const pendingIds = new Set(
+            inputPage.items
+              .filter(
+                (input) =>
+                  input.status === 'pending' &&
+                  !resolvedInputIdsRef.current.has(input.id),
+              )
+              .map((input) => input.id),
+          );
+          fulfilledPendingIdsByRun.set(run.id, pendingIds);
+        }
+
+        const shouldRemoveResolvedQuestion = (item: WatcherToast): boolean => {
+          if (item.kind !== 'question') return false;
+          if (item.scopeKey && item.scopeKey !== scopeKey) return false;
+
+          const targetInputId =
+            item.inputRequestId ??
+            (item.id.startsWith('input_pending:')
+              ? item.id.slice('input_pending:'.length)
+              : undefined);
+          if (targetInputId && resolvedInputIdsRef.current.has(targetInputId)) {
+            return true;
+          }
+
+          const latestRun = runById.get(item.runId);
+          if (!latestRun) {
+            return true;
+          }
+          if (
+            TERMINAL_RUN_STATUSES.has(latestRun.status) ||
+            latestRun.status === 'cancelling'
+          ) {
+            return true;
+          }
+
+          const pendingIds = fulfilledPendingIdsByRun.get(item.runId);
+          if (pendingIds !== undefined) {
+            if (!targetInputId || !pendingIds.has(targetInputId)) {
+              return true;
+            }
+          }
+          return false;
+        };
 
         if (!scopeState.baselineDone) {
           // Baseline snapshot: record all existing finished runs & pending inputs WITHOUT alerting
@@ -383,7 +624,9 @@ export const SessionNotificationWatcher: React.FC = () => {
           }
 
           for (const result of inputResults) {
-            if (result.status !== 'fulfilled') continue;
+            if (result.status !== 'fulfilled' || result.value.checkOnly) {
+              continue;
+            }
             const { run, page: inputPage } = result.value;
             scopeState.inputBaselinedRunIds.add(run.id);
             for (const input of inputPage.items) {
@@ -400,6 +643,9 @@ export const SessionNotificationWatcher: React.FC = () => {
           scopeState.baselineAt = now;
           if (storageMutated) {
             writeNotifiedEvents(notifiedSet);
+          }
+          if (toastsRef.current.length > 0) {
+            reconcileToasts(shouldRemoveResolvedQuestion);
           }
           return;
         }
@@ -424,7 +670,7 @@ export const SessionNotificationWatcher: React.FC = () => {
             rememberNotifiedEvent(notifiedSet, eventKey)
           ) {
             storageMutated = true;
-            firedToasts.push(buildRunFinishedToast(run, eventKey));
+            firedToasts.push(buildRunFinishedToast(run, eventKey, scopeKey));
           }
         }
 
@@ -433,7 +679,9 @@ export const SessionNotificationWatcher: React.FC = () => {
         }
 
         for (const result of inputResults) {
-          if (result.status !== 'fulfilled') continue;
+          if (result.status !== 'fulfilled' || result.value.checkOnly) {
+            continue;
+          }
           const { run, page: inputPage } = result.value;
           const createdMs = Date.parse(run.createdAt);
           const existedAtBaseline =
@@ -459,9 +707,17 @@ export const SessionNotificationWatcher: React.FC = () => {
           for (const input of inputPage.items) {
             if (input.status !== 'pending') continue;
             const inputKey = `input_pending:${input.id}`;
+            if (resolvedInputIdsRef.current.has(input.id)) {
+              if (rememberNotifiedEvent(notifiedSet, inputKey)) {
+                storageMutated = true;
+              }
+              continue;
+            }
             if (rememberNotifiedEvent(notifiedSet, inputKey)) {
               storageMutated = true;
-              firedToasts.push(buildQuestionToast(run, input, inputKey));
+              firedToasts.push(
+                buildQuestionToast(run, input, inputKey, scopeKey),
+              );
             }
           }
         }
@@ -470,23 +726,17 @@ export const SessionNotificationWatcher: React.FC = () => {
           writeNotifiedEvents(notifiedSet);
         }
 
-        if (firedToasts.length > 0) {
-          setToasts((prev) => {
-            const existingIds = new Set(prev.map((item) => item.id));
-            const uniqueNew = firedToasts.filter(
-              (item) => !existingIds.has(item.id),
-            );
-            return [...uniqueNew, ...prev].slice(0, MAX_VISIBLE_TOASTS);
-          });
+        const newlyAdded = reconcileToasts(
+          shouldRemoveResolvedQuestion,
+          firedToasts,
+        );
 
-          unreadCountRef.current += firedToasts.length;
-          applyTitleBadge(unreadCountRef.current);
-
+        if (newlyAdded.length > 0) {
           if (soundEnabledRef.current) {
             playGentleBeep();
           }
 
-          for (const toast of firedToasts) {
+          for (const toast of newlyAdded) {
             dispatchDesktopNotification(toast);
           }
         }
@@ -506,7 +756,12 @@ export const SessionNotificationWatcher: React.FC = () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [currentProject?.id, currentUser?.id, dispatchDesktopNotification]);
+  }, [
+    currentProject?.id,
+    currentUser?.id,
+    dispatchDesktopNotification,
+    reconcileToasts,
+  ]);
 
   const canRequestDesktopPermission =
     typeof window !== 'undefined' &&

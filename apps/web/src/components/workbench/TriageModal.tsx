@@ -24,6 +24,9 @@ type TriageDisposition =
 const WORKS_AS_INTENDED_HINT =
   '提交后会生成一条待批准的知识草稿；批准后，之后的测试不会再把这个行为当问题报告。';
 
+const TRIAGE_COMMIT_NOTICE =
+  '确认提交后会写入权威审计日志并更新问题状态。如判错，可再次审查改回；在审核队列中提交的判定可按 Z 撤销。';
+
 export const TriageModal: React.FC<TriageModalProps> = ({
   finding,
   isOpen,
@@ -259,8 +262,8 @@ export const TriageModal: React.FC<TriageModalProps> = ({
               {WORKS_AS_INTENDED_HINT}
             </Alert>
           )}
-          <Alert tone="warning">
-            人工审查提交后不可撤回：确认后会写入权威审计日志并推进缺陷状态。
+          <Alert tone="warning" testId="triage-commit-notice">
+            {TRIAGE_COMMIT_NOTICE}
           </Alert>
         </div>
       )}

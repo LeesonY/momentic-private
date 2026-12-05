@@ -17,6 +17,39 @@ export const FINDING_RETEST_OUTCOME_LABELS: Record<
   not_run: '没复测',
 };
 
+export const RETEST_POLL_INTERVAL_MS = 10_000;
+export const RETEST_POLL_MAX_INTERVAL_MS = 60_000;
+
+const TERMINAL_RUN_STATUSES = new Set(['completed', 'cancelled', 'failed']);
+
+export function isTerminalRunStatus(
+  status: string | null | undefined,
+): boolean {
+  return Boolean(status && TERMINAL_RUN_STATUSES.has(status));
+}
+
+export function computeRetestPollDelayMs(
+  baseIntervalMs: number,
+  consecutiveErrors: number,
+): number {
+  if (consecutiveErrors <= 0) return baseIntervalMs;
+  const maxDelay = Math.max(baseIntervalMs, RETEST_POLL_MAX_INTERVAL_MS);
+  const backedOff = baseIntervalMs * 2 ** Math.min(consecutiveErrors, 30);
+  return Math.min(maxDelay, backedOff);
+}
+
+function isDocumentHidden(): boolean {
+  if (typeof document === 'undefined') return false;
+  if (document.hidden === true) return true;
+  if (
+    typeof document.visibilityState === 'string' &&
+    document.visibilityState !== 'visible'
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function outcomeBadgeClass(outcome: FindingRetestRecord['outcome']): string {
   switch (outcome) {
     case 'fixed':
@@ -53,6 +86,14 @@ function sortRetestsNewestFirst(
     .map((entry) => entry.item);
 }
 
+export interface UseFindingRetestOptions {
+  pollIntervalMs?: number;
+  onRetestSettled?: (
+    settled: FindingRetestRecord[],
+    allRetests: FindingRetestRecord[],
+  ) => void;
+}
+
 export interface UseFindingRetestResult {
   retesting: boolean;
   retestNoticeRun: Run | null;
@@ -67,7 +108,9 @@ export interface UseFindingRetestResult {
 
 export function useFindingRetest(
   findingId: string | null,
+  options?: UseFindingRetestOptions,
 ): UseFindingRetestResult {
+  const pollIntervalMs = options?.pollIntervalMs ?? RETEST_POLL_INTERVAL_MS;
   const [retesting, setRetesting] = useState(false);
   const [retestNoticeRun, setRetestNoticeRun] = useState<Run | null>(null);
   const [retestError, setRetestError] = useState<string | null>(null);
@@ -75,46 +118,260 @@ export function useFindingRetest(
   const [loadingRetests, setLoadingRetests] = useState(false);
   const [retestsError, setRetestsError] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
   const activeFindingIdRef = useRef<string | null>(findingId);
   activeFindingIdRef.current = findingId;
   const retestingRef = useRef(false);
   const fetchSeqRef = useRef(0);
-
-  const loadRetests = useCallback(async (targetId: string) => {
-    const seq = ++fetchSeqRef.current;
-    setLoadingRetests(true);
-    setRetestsError(null);
-    try {
-      const page = await defaultApiClient.listFindingRetests(targetId);
-      if (
-        activeFindingIdRef.current === targetId &&
-        seq === fetchSeqRef.current
-      ) {
-        setRetests(sortRetestsNewestFirst(page.items));
-      }
-    } catch (err) {
-      if (
-        activeFindingIdRef.current === targetId &&
-        seq === fetchSeqRef.current
-      ) {
-        setRetestsError(
-          err instanceof Error && err.message
-            ? err.message
-            : '读取复测记录失败，请稍后重试',
-        );
-      }
-    } finally {
-      if (
-        activeFindingIdRef.current === targetId &&
-        seq === fetchSeqRef.current
-      ) {
-        setLoadingRetests(false);
-      }
-    }
-  }, []);
+  const inFlightRef = useRef(false);
+  const silentPollInFlightRef = useRef(false);
+  const retestNoticeRunRef = useRef<Run | null>(null);
+  const activeRunIdsRef = useRef<Set<string>>(new Set());
+  const finalizedRunIdsRef = useRef<Set<string>>(new Set());
+  const consecutiveErrorsRef = useRef(0);
+  const onRetestSettledRef = useRef(options?.onRetestSettled);
+  onRetestSettledRef.current = options?.onRetestSettled;
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      fetchSeqRef.current += 1;
+      inFlightRef.current = false;
+      silentPollInFlightRef.current = false;
+      retestingRef.current = false;
+    };
+  }, []);
+
+  const loadRetests = useCallback(
+    async (
+      targetId: string,
+      loadOpts?: { silent?: boolean },
+    ): Promise<boolean> => {
+      const silent = Boolean(loadOpts?.silent);
+      const seq = ++fetchSeqRef.current;
+      inFlightRef.current = true;
+      if (!silent) {
+        setLoadingRetests(true);
+        setRetestsError(null);
+      }
+      try {
+        const page = await defaultApiClient.listFindingRetests(targetId);
+        if (
+          !mountedRef.current ||
+          activeFindingIdRef.current !== targetId ||
+          seq !== fetchSeqRef.current
+        ) {
+          return false;
+        }
+        consecutiveErrorsRef.current = 0;
+        let sorted = sortRetestsNewestFirst(page.items);
+
+        const noticeRun = retestNoticeRunRef.current;
+        if (noticeRun && !isTerminalRunStatus(noticeRun.status)) {
+          const matched = sorted.find((item) => item.runId === noticeRun.id);
+          const needsRunSync =
+            !matched ||
+            isTerminalRunStatus(matched.runStatus) ||
+            Boolean(
+              matched.runStatus && matched.runStatus !== noticeRun.status,
+            ) ||
+            Boolean(matched.runTitle && matched.runTitle !== noticeRun.title);
+          if (needsRunSync) {
+            const fetchedRun =
+              typeof defaultApiClient.getRun === 'function'
+                ? await defaultApiClient.getRun(noticeRun.id).catch(() => null)
+                : null;
+            if (
+              !mountedRef.current ||
+              activeFindingIdRef.current !== targetId ||
+              seq !== fetchSeqRef.current
+            ) {
+              return false;
+            }
+            if (retestNoticeRunRef.current?.id === noticeRun.id) {
+              if (fetchedRun) {
+                retestNoticeRunRef.current = fetchedRun;
+                setRetestNoticeRun(fetchedRun);
+              } else if (matched) {
+                const derivedStatus: Run['status'] =
+                  (matched.runStatus as Run['status']) || noticeRun.status;
+                const nextTitle = matched.runTitle || noticeRun.title;
+                if (
+                  derivedStatus !== noticeRun.status ||
+                  nextTitle !== noticeRun.title
+                ) {
+                  const patchedRun: Run = {
+                    ...noticeRun,
+                    status: derivedStatus,
+                    ...(nextTitle !== undefined ? { title: nextTitle } : {}),
+                  };
+                  retestNoticeRunRef.current = patchedRun;
+                  setRetestNoticeRun(patchedRun);
+                }
+              }
+            }
+          }
+        }
+
+        const latestNoticeRun = retestNoticeRunRef.current;
+        const justTerminatedIds: string[] = [];
+
+        for (const item of sorted) {
+          const noticeTerminated = Boolean(
+            latestNoticeRun &&
+            latestNoticeRun.id === item.runId &&
+            isTerminalRunStatus(latestNoticeRun.status),
+          );
+          const itemTerminated =
+            isTerminalRunStatus(item.runStatus) || noticeTerminated;
+
+          if (!itemTerminated) {
+            if (item.runStatus && !finalizedRunIdsRef.current.has(item.runId)) {
+              activeRunIdsRef.current.add(item.runId);
+            }
+          } else if (activeRunIdsRef.current.has(item.runId)) {
+            activeRunIdsRef.current.delete(item.runId);
+            finalizedRunIdsRef.current.add(item.runId);
+            justTerminatedIds.push(item.runId);
+          }
+        }
+
+        if (
+          latestNoticeRun &&
+          !finalizedRunIdsRef.current.has(latestNoticeRun.id) &&
+          !sorted.some((item) => item.runId === latestNoticeRun.id)
+        ) {
+          if (!isTerminalRunStatus(latestNoticeRun.status)) {
+            activeRunIdsRef.current.add(latestNoticeRun.id);
+          } else if (activeRunIdsRef.current.has(latestNoticeRun.id)) {
+            activeRunIdsRef.current.delete(latestNoticeRun.id);
+            finalizedRunIdsRef.current.add(latestNoticeRun.id);
+            justTerminatedIds.push(latestNoticeRun.id);
+          }
+        }
+
+        // Perform one final settle pull when previously non-terminal retest
+        // session(s) enter a terminal status, ensuring final persisted outcomes
+        // are captured before stopping polling.
+        if (justTerminatedIds.length > 0) {
+          const settlePage = await defaultApiClient
+            .listFindingRetests(targetId)
+            .catch(() => null);
+          if (
+            !mountedRef.current ||
+            activeFindingIdRef.current !== targetId ||
+            seq !== fetchSeqRef.current
+          ) {
+            return false;
+          }
+          if (settlePage) {
+            sorted = sortRetestsNewestFirst(settlePage.items);
+            for (const item of sorted) {
+              const noticeTerminated = Boolean(
+                retestNoticeRunRef.current &&
+                retestNoticeRunRef.current.id === item.runId &&
+                isTerminalRunStatus(retestNoticeRunRef.current.status),
+              );
+              const itemTerminated =
+                isTerminalRunStatus(item.runStatus) || noticeTerminated;
+              if (!itemTerminated) {
+                if (
+                  item.runStatus &&
+                  !finalizedRunIdsRef.current.has(item.runId)
+                ) {
+                  activeRunIdsRef.current.add(item.runId);
+                }
+              } else if (activeRunIdsRef.current.has(item.runId)) {
+                activeRunIdsRef.current.delete(item.runId);
+                finalizedRunIdsRef.current.add(item.runId);
+                justTerminatedIds.push(item.runId);
+              }
+            }
+          }
+
+          const currentNotice = retestNoticeRunRef.current;
+          if (currentNotice) {
+            if (!isTerminalRunStatus(currentNotice.status)) {
+              const matchedFinal = sorted.find(
+                (item) => item.runId === currentNotice.id,
+              );
+              if (matchedFinal && isTerminalRunStatus(matchedFinal.runStatus)) {
+                const patchedRun: Run = {
+                  ...currentNotice,
+                  status: matchedFinal.runStatus as Run['status'],
+                  ...(matchedFinal.runTitle
+                    ? { title: matchedFinal.runTitle }
+                    : {}),
+                };
+                retestNoticeRunRef.current = patchedRun;
+                setRetestNoticeRun(patchedRun);
+              }
+            } else {
+              sorted = sorted.map((item) =>
+                item.runId === currentNotice.id &&
+                !isTerminalRunStatus(item.runStatus)
+                  ? { ...item, runStatus: currentNotice.status }
+                  : item,
+              );
+            }
+          }
+        }
+
+        setRetests(sorted);
+        setRetestsError(null);
+
+        if (justTerminatedIds.length > 0) {
+          const terminatedSet = new Set(justTerminatedIds);
+          const settledItems = sorted.filter((item) =>
+            terminatedSet.has(item.runId),
+          );
+          if (settledItems.length > 0) {
+            onRetestSettledRef.current?.(settledItems, sorted);
+          }
+        }
+        return true;
+      } catch (err) {
+        if (
+          mountedRef.current &&
+          activeFindingIdRef.current === targetId &&
+          seq === fetchSeqRef.current
+        ) {
+          if (silent) {
+            consecutiveErrorsRef.current += 1;
+          } else {
+            setRetestsError(
+              err instanceof Error && err.message
+                ? err.message
+                : '读取复测记录失败，请稍后重试',
+            );
+          }
+        }
+        return false;
+      } finally {
+        if (
+          activeFindingIdRef.current === targetId &&
+          seq === fetchSeqRef.current
+        ) {
+          inFlightRef.current = false;
+          if (mountedRef.current) {
+            setLoadingRetests(false);
+          }
+        }
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    fetchSeqRef.current += 1;
+    inFlightRef.current = false;
+    silentPollInFlightRef.current = false;
     retestingRef.current = false;
+    retestNoticeRunRef.current = null;
+    activeRunIdsRef.current = new Set();
+    finalizedRunIdsRef.current = new Set();
+    consecutiveErrorsRef.current = 0;
     setRetesting(false);
     setRetestNoticeRun(null);
     setRetestError(null);
@@ -126,12 +383,170 @@ export function useFindingRetest(
       return;
     }
 
-    void loadRetests(findingId);
+    void loadRetests(findingId, { silent: false });
   }, [findingId, loadRetests]);
+
+  const hasActiveRetestInList = retests.some(
+    (item) =>
+      Boolean(item.runStatus) &&
+      !isTerminalRunStatus(item.runStatus) &&
+      !finalizedRunIdsRef.current.has(item.runId),
+  );
+  const hasActiveNoticeRun = Boolean(
+    retestNoticeRun &&
+    !isTerminalRunStatus(retestNoticeRun.status) &&
+    !finalizedRunIdsRef.current.has(retestNoticeRun.id) &&
+    !retests.some(
+      (item) =>
+        item.runId === retestNoticeRun.id &&
+        isTerminalRunStatus(item.runStatus),
+    ),
+  );
+  const shouldPollRetests = Boolean(
+    findingId &&
+    pollIntervalMs > 0 &&
+    (hasActiveRetestInList || hasActiveNoticeRun),
+  );
+
+  useEffect(() => {
+    if (!findingId || !shouldPollRetests) return;
+
+    let disposed = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+
+    const setTimer =
+      typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+        ? window.setTimeout.bind(window)
+        : setTimeout;
+    const clearTimer =
+      typeof window !== 'undefined' && typeof window.clearTimeout === 'function'
+        ? window.clearTimeout.bind(window)
+        : clearTimeout;
+
+    const cancelScheduledTimer = () => {
+      if (timerId !== null) {
+        clearTimer(timerId);
+        timerId = null;
+      }
+    };
+
+    const scheduleNext = () => {
+      cancelScheduledTimer();
+      if (
+        disposed ||
+        !mountedRef.current ||
+        activeFindingIdRef.current !== findingId ||
+        activeRunIdsRef.current.size === 0 ||
+        isDocumentHidden()
+      ) {
+        return;
+      }
+      const delay = computeRetestPollDelayMs(
+        pollIntervalMs,
+        consecutiveErrorsRef.current,
+      );
+      timerId = setTimer(() => {
+        timerId = null;
+        void runSilentPoll();
+      }, delay);
+    };
+
+    const runSilentPoll = async () => {
+      if (
+        disposed ||
+        !mountedRef.current ||
+        activeFindingIdRef.current !== findingId
+      ) {
+        return;
+      }
+      if (isDocumentHidden()) {
+        cancelScheduledTimer();
+        return;
+      }
+      if (inFlightRef.current) {
+        if (!silentPollInFlightRef.current && timerId === null) {
+          scheduleNext();
+        }
+        return;
+      }
+      cancelScheduledTimer();
+      silentPollInFlightRef.current = true;
+      try {
+        await loadRetests(findingId, { silent: true });
+      } finally {
+        if (activeFindingIdRef.current === findingId) {
+          silentPollInFlightRef.current = false;
+        }
+      }
+      if (
+        !disposed &&
+        mountedRef.current &&
+        activeFindingIdRef.current === findingId &&
+        activeRunIdsRef.current.size > 0 &&
+        !isDocumentHidden()
+      ) {
+        scheduleNext();
+      }
+    };
+
+    if (!isDocumentHidden()) {
+      scheduleNext();
+    }
+
+    const handleVisibilityChange = () => {
+      if (isDocumentHidden()) {
+        cancelScheduledTimer();
+        return;
+      }
+      if (activeRunIdsRef.current.size > 0) {
+        void runSilentPoll();
+      }
+    };
+
+    const handleWindowFocus = () => {
+      if (isDocumentHidden()) return;
+      if (activeRunIdsRef.current.size > 0) {
+        void runSilentPoll();
+      }
+    };
+
+    if (
+      typeof document !== 'undefined' &&
+      typeof document.addEventListener === 'function'
+    ) {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.addEventListener === 'function'
+    ) {
+      window.addEventListener('focus', handleWindowFocus);
+    }
+
+    return () => {
+      disposed = true;
+      cancelScheduledTimer();
+      if (
+        typeof document !== 'undefined' &&
+        typeof document.removeEventListener === 'function'
+      ) {
+        document.removeEventListener(
+          'visibilitychange',
+          handleVisibilityChange,
+        );
+      }
+      if (
+        typeof window !== 'undefined' &&
+        typeof window.removeEventListener === 'function'
+      ) {
+        window.removeEventListener('focus', handleWindowFocus);
+      }
+    };
+  }, [findingId, shouldPollRetests, pollIntervalMs, loadRetests]);
 
   const refreshRetests = useCallback(async () => {
     if (!activeFindingIdRef.current) return;
-    await loadRetests(activeFindingIdRef.current);
+    await loadRetests(activeFindingIdRef.current, { silent: false });
   }, [loadRetests]);
 
   const triggerRetest = useCallback(async (): Promise<Run | null> => {
@@ -139,19 +554,24 @@ export function useFindingRetest(
     if (!targetId || retestingRef.current) return null;
 
     retestingRef.current = true;
+    retestNoticeRunRef.current = null;
     setRetesting(true);
     setRetestError(null);
     setRetestNoticeRun(null);
 
     try {
       const newRun = await defaultApiClient.retestFinding(targetId);
-      if (activeFindingIdRef.current === targetId) {
+      if (mountedRef.current && activeFindingIdRef.current === targetId) {
+        retestNoticeRunRef.current = newRun;
+        if (!isTerminalRunStatus(newRun.status)) {
+          activeRunIdsRef.current.add(newRun.id);
+        }
         setRetestNoticeRun(newRun);
-        await loadRetests(targetId);
+        await loadRetests(targetId, { silent: true });
       }
       return newRun;
     } catch (err) {
-      if (activeFindingIdRef.current === targetId) {
+      if (mountedRef.current && activeFindingIdRef.current === targetId) {
         setRetestError(
           err instanceof Error && err.message
             ? err.message
@@ -160,16 +580,15 @@ export function useFindingRetest(
       }
       return null;
     } finally {
-      if (activeFindingIdRef.current === targetId) {
-        retestingRef.current = false;
+      retestingRef.current = false;
+      if (mountedRef.current && activeFindingIdRef.current === targetId) {
         setRetesting(false);
-      } else {
-        retestingRef.current = false;
       }
     }
   }, [loadRetests]);
 
   const clearRetestFeedback = useCallback(() => {
+    retestNoticeRunRef.current = null;
     setRetestNoticeRun(null);
     setRetestError(null);
   }, []);
@@ -190,21 +609,104 @@ export function useFindingRetest(
 export interface FindingRetestNoticeProps {
   retestNoticeRun: Run | null;
   retestError: string | null;
+  retests?: FindingRetestRecord[];
 }
 
 export const FindingRetestNotice: React.FC<FindingRetestNoticeProps> = ({
   retestNoticeRun,
   retestError,
+  retests,
 }) => {
   const { setRoute } = useApp();
 
   if (!retestNoticeRun && !retestError) return null;
 
+  const matchedRetest =
+    retestNoticeRun && retests
+      ? (retests.find((item) => item.runId === retestNoticeRun.id) ?? null)
+      : null;
+  const effectiveRunStatus =
+    matchedRetest?.runStatus && isTerminalRunStatus(matchedRetest.runStatus)
+      ? matchedRetest.runStatus
+      : retestNoticeRun?.status;
+  const isSettled = isTerminalRunStatus(effectiveRunStatus);
+  const settledOutcome =
+    isSettled && matchedRetest && matchedRetest.outcome !== 'pending'
+      ? matchedRetest.outcome
+      : null;
+  const sessionTitle = retestNoticeRun
+    ? retestNoticeRun.title || matchedRetest?.runTitle || retestNoticeRun.id
+    : '';
+
+  const resolveNoticeTone = ():
+    'info' | 'success' | 'warning' | 'danger' | 'neutral' => {
+    if (!retestNoticeRun || !isSettled) return 'success';
+    if (settledOutcome === 'fixed') return 'success';
+    if (settledOutcome === 'recurred' || settledOutcome === 'inconclusive') {
+      return 'warning';
+    }
+    if (effectiveRunStatus === 'failed') return 'danger';
+    if (effectiveRunStatus === 'cancelled' || settledOutcome === 'not_run') {
+      return 'neutral';
+    }
+    return 'success';
+  };
+
+  const renderNoticeMessage = () => {
+    if (!retestNoticeRun) return null;
+    if (!isSettled) {
+      return (
+        <>
+          已开始复测（新会话：
+          <code>{sessionTitle}</code>）
+        </>
+      );
+    }
+    if (
+      effectiveRunStatus === 'cancelled' &&
+      (!settledOutcome || settledOutcome === 'not_run')
+    ) {
+      return (
+        <>
+          复测已取消（会话：
+          <code>{sessionTitle}</code>）
+        </>
+      );
+    }
+    if (
+      effectiveRunStatus === 'failed' &&
+      (!settledOutcome || settledOutcome === 'not_run')
+    ) {
+      return (
+        <>
+          复测会话执行失败（会话：
+          <code>{sessionTitle}</code>）
+        </>
+      );
+    }
+    if (settledOutcome) {
+      const outcomeLabel =
+        FINDING_RETEST_OUTCOME_LABELS[settledOutcome] ?? settledOutcome;
+      return (
+        <>
+          复测已完成：{outcomeLabel}（会话：
+          <code>{sessionTitle}</code>）
+        </>
+      );
+    }
+    return (
+      <>
+        复测已完成（会话：
+        <code>{sessionTitle}</code>）
+      </>
+    );
+  };
+
   return (
     <>
       {retestNoticeRun && (
         <Alert
-          tone="success"
+          tone={resolveNoticeTone()}
           role="status"
           testId="finding-retest-notice"
           action={
@@ -216,13 +718,12 @@ export const FindingRetestNotice: React.FC<FindingRetestNoticeProps> = ({
               }
               data-testid="btn-open-retest-session"
             >
-              前往新会话
+              {isSettled ? '查看复测会话' : '前往新会话'}
               <AppIcon name="arrow-right" size={12} />
             </button>
           }
         >
-          已开始复测（新会话：
-          <code>{retestNoticeRun.title || retestNoticeRun.id}</code>）
+          {renderNoticeMessage()}
         </Alert>
       )}
       {retestError && (

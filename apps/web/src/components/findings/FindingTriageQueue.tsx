@@ -38,7 +38,11 @@ import {
 import { relativeTime } from '../sessions/sessionMeta.ts';
 
 type QueueDisposition =
-  'accepted' | 'works_as_intended' | 'cannot_reproduce' | 'closed';
+  | 'accepted'
+  | 'works_as_intended'
+  | 'cannot_reproduce'
+  | 'duplicate'
+  | 'closed';
 
 interface DispositionMeta {
   keyHint: string;
@@ -66,6 +70,12 @@ const DISPOSITION_META: Record<QueueDisposition, DispositionMeta> = {
     defaultReason: '复现不出来',
     buttonClass: 'btn-secondary',
   },
+  duplicate: {
+    keyHint: 'D',
+    label: '标为重复',
+    defaultReason: '重复问题',
+    buttonClass: 'btn-secondary',
+  },
   closed: {
     keyHint: 'X',
     label: '已修复关闭',
@@ -73,6 +83,12 @@ const DISPOSITION_META: Record<QueueDisposition, DispositionMeta> = {
     buttonClass: 'btn-secondary',
   },
 };
+
+export function formatDuplicateReason(
+  target: Pick<Finding, 'id' | 'title'>,
+): string {
+  return `与「${target.title}」(#${target.id}) 重复`;
+}
 
 const MAX_UNDO_STACK = 10;
 const MAX_EVIDENCE_THUMBS = 8;
@@ -90,7 +106,10 @@ interface EvidenceThumb {
   url: string;
 }
 
-const SHORTCUT_ITEMS: ReadonlyArray<{ keys: string; description: string }> = [
+export const SHORTCUT_ITEMS: ReadonlyArray<{
+  keys: string;
+  description: string;
+}> = [
   { keys: 'J / K', description: '切换到下一条 / 上一条问题' },
   { keys: 'A', description: '确认问题（默认理由「审核确认」）' },
   {
@@ -98,6 +117,10 @@ const SHORTCUT_ITEMS: ReadonlyArray<{ keys: string; description: string }> = [
     description: '判定为符合预期（默认理由「设计如此」，自动生成知识草稿）',
   },
   { keys: 'C', description: '判定为无法复现（默认理由「复现不出来」）' },
+  {
+    keys: 'D',
+    description: '标为重复问题（可选填重复说明写入理由，默认理由「重复问题」）',
+  },
   { keys: 'X', description: '判定为已修复关闭（默认理由「已修复」）' },
   { keys: 'R', description: '对当前问题发起单条重测' },
   { keys: 'Z', description: '撤销上一次判定（最多保留最近 10 次）' },
@@ -164,7 +187,7 @@ export const FindingTriageQueue: React.FC<FindingTriageQueueProps> = ({
   onRefreshList,
   onFindingMutated,
 }) => {
-  const { setRoute } = useApp();
+  const { currentProject, setRoute } = useApp();
 
   const [selectedId, setSelectedId] = useState<string | null>(
     () => page.items[0]?.finding.id ?? null,
@@ -176,6 +199,10 @@ export const FindingTriageQueue: React.FC<FindingTriageQueueProps> = ({
   // Bottom reason bar state
   const [pendingDisposition, setPendingDisposition] =
     useState<QueueDisposition | null>(null);
+  const [duplicateTargetId, setDuplicateTargetId] = useState('');
+  const [projectCandidateRows, setProjectCandidateRows] = useState<
+    ProjectFindingRow[]
+  >([]);
   const [reasonText, setReasonText] = useState('');
   const [reasonError, setReasonError] = useState<string | null>(null);
   const [triageSubmitting, setTriageSubmitting] = useState(false);
@@ -278,10 +305,63 @@ export const FindingTriageQueue: React.FC<FindingTriageQueueProps> = ({
   // Reset pending reason bar if active finding changes
   useEffect(() => {
     setPendingDisposition(null);
+    setDuplicateTargetId('');
     setReasonText('');
     setReasonError(null);
     setEnlargedThumb(null);
   }, [currentFinding?.id]);
+
+  // Clear cached project-wide duplicate candidates when project changes
+  useEffect(() => {
+    setProjectCandidateRows([]);
+  }, [currentProject?.id]);
+
+  // Load project-wide findings when marking duplicate to assist filling reason text
+  useEffect(() => {
+    if (
+      pendingDisposition !== 'duplicate' ||
+      !currentProject?.id ||
+      typeof defaultApiClient.listProjectFindings !== 'function'
+    ) {
+      return;
+    }
+    let cancelled = false;
+    defaultApiClient
+      .listProjectFindings(currentProject.id, { state: 'all', limit: 100 })
+      .then((res) => {
+        if (!cancelled && res?.items) {
+          setProjectCandidateRows(res.items);
+        }
+      })
+      .catch(() => {
+        // Silently fall back to current queue items.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingDisposition, currentProject?.id]);
+
+  const duplicateCandidates = useMemo(() => {
+    if (!currentFinding) return [];
+    const seen = new Set<string>([currentFinding.id]);
+    const list: Finding[] = [];
+    for (const row of effectiveItems) {
+      if (!seen.has(row.finding.id)) {
+        seen.add(row.finding.id);
+        list.push(row.finding);
+      }
+    }
+    for (const row of projectCandidateRows) {
+      if (
+        !seen.has(row.finding.id) &&
+        row.finding.triageDisposition !== 'duplicate'
+      ) {
+        seen.add(row.finding.id);
+        list.push(row.finding);
+      }
+    }
+    return list;
+  }, [currentFinding, effectiveItems, projectCandidateRows]);
 
   // Focus & select reason input when reason bar opens
   useEffect(() => {
@@ -356,6 +436,7 @@ export const FindingTriageQueue: React.FC<FindingTriageQueueProps> = ({
 
   const cancelReasonBar = useCallback(() => {
     setPendingDisposition(null);
+    setDuplicateTargetId('');
     setReasonText('');
     setReasonError(null);
     if (
@@ -380,6 +461,7 @@ export const FindingTriageQueue: React.FC<FindingTriageQueueProps> = ({
       setActionError(null);
       setUndoWarning(null);
       setReasonError(null);
+      setDuplicateTargetId('');
       setPendingDisposition(disposition);
       setReasonText(DISPOSITION_META[disposition].defaultReason);
       if (reasonInputRef.current) {
@@ -388,6 +470,25 @@ export const FindingTriageQueue: React.FC<FindingTriageQueueProps> = ({
       }
     },
     [currentFinding],
+  );
+
+  const handleSelectDuplicateTarget = useCallback(
+    (targetId: string) => {
+      setDuplicateTargetId(targetId);
+      setReasonError(null);
+      if (!targetId) {
+        setReasonText(DISPOSITION_META.duplicate.defaultReason);
+        return;
+      }
+      const target = duplicateCandidates.find((item) => item.id === targetId);
+      if (target) {
+        setReasonText(formatDuplicateReason(target));
+      }
+      if (reasonInputRef.current) {
+        reasonInputRef.current.focus();
+      }
+    },
+    [duplicateCandidates],
   );
 
   const selectNext = useCallback(() => {
@@ -520,6 +621,7 @@ export const FindingTriageQueue: React.FC<FindingTriageQueueProps> = ({
         reasonInputRef.current.blur();
       }
       setPendingDisposition(null);
+      setDuplicateTargetId('');
       setReasonText('');
       onFindingMutated(updated);
 
@@ -761,6 +863,9 @@ export const FindingTriageQueue: React.FC<FindingTriageQueueProps> = ({
       } else if (key === 'c') {
         event.preventDefault();
         h.openReasonBar('cannot_reproduce');
+      } else if (key === 'd') {
+        event.preventDefault();
+        h.openReasonBar('duplicate');
       } else if (key === 'x') {
         event.preventDefault();
         h.openReasonBar('closed');
@@ -817,6 +922,9 @@ export const FindingTriageQueue: React.FC<FindingTriageQueueProps> = ({
           </span>
           <span>
             <kbd>C</kbd> 无法复现
+          </span>
+          <span>
+            <kbd>D</kbd> 标为重复
           </span>
           <span>
             <kbd>X</kbd> 已修复关闭
@@ -990,7 +1098,11 @@ export const FindingTriageQueue: React.FC<FindingTriageQueueProps> = ({
           <EmptyState
             icon="bug"
             title={`没有${reviewStateLabel[state]}的问题`}
-            description="当前分类下的问题已全部处理完毕，可切换上方标签查看其他状态的问题。"
+            description={
+              state === 'needs_review'
+                ? '当前待审核的问题已全部处理完毕，可切换上方标签查看其他状态的问题。'
+                : '当前筛选分类下暂无问题，可切换上方标签查看其他状态的问题。'
+            }
           />
         </div>
       ) : (
@@ -1237,7 +1349,7 @@ export const FindingTriageQueue: React.FC<FindingTriageQueueProps> = ({
                   </div>
                 )}
 
-                {/* Quick Triage Buttons + Duplicate Hint */}
+                {/* Quick Triage Buttons */}
                 <div
                   style={{
                     paddingTop: 'var(--space-2)',
@@ -1267,20 +1379,6 @@ export const FindingTriageQueue: React.FC<FindingTriageQueueProps> = ({
                       </button>
                     ))}
                   </div>
-                  <span
-                    className="muted text-xs"
-                    data-testid="queue-duplicate-hint"
-                  >
-                    标记重复需选择目标问题，请{' '}
-                    <button
-                      type="button"
-                      className="btn btn-link text-xs"
-                      onClick={() => openFullDetail(currentFinding)}
-                      data-testid="btn-queue-duplicate-go-detail"
-                    >
-                      前往详情页操作
-                    </button>
-                  </span>
                 </div>
               </div>
 
@@ -1433,6 +1531,70 @@ export const FindingTriageQueue: React.FC<FindingTriageQueueProps> = ({
                   }}
                   data-testid="queue-reason-bar"
                 >
+                  {pendingDisposition === 'duplicate' && (
+                    <div className="stack stack-xs" style={{ marginBottom: 8 }}>
+                      <Alert
+                        tone="warning"
+                        role="status"
+                        testId="queue-duplicate-hide-hint"
+                      >
+                        标为重复后，这条问题会从各个列表中隐藏。
+                      </Alert>
+                      <div
+                        className="row row-wrap"
+                        style={{ gap: 'var(--space-2)' }}
+                        data-testid="queue-duplicate-target-picker"
+                      >
+                        <label
+                          htmlFor="queue-duplicate-target-select"
+                          className="muted text-xs"
+                        >
+                          重复说明（可选，写入理由）：
+                        </label>
+                        {duplicateCandidates.length > 0 ? (
+                          <select
+                            id="queue-duplicate-target-select"
+                            className="form-select"
+                            style={{ flex: '1 1 260px', minWidth: 200 }}
+                            value={duplicateTargetId}
+                            onChange={(e) =>
+                              handleSelectDuplicateTarget(e.target.value)
+                            }
+                            onKeyDown={(e) => {
+                              if (
+                                e.key === 'Escape' &&
+                                !e.nativeEvent.isComposing
+                              ) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                cancelReasonBar();
+                              }
+                            }}
+                            disabled={triageSubmitting}
+                            aria-label="重复说明（可选，写入理由）"
+                            data-testid="queue-duplicate-target-select"
+                          >
+                            <option value="">
+                              选择同项目问题以自动填入重复理由（仅写入理由文本）…
+                            </option>
+                            {duplicateCandidates.map((cand) => (
+                              <option key={cand.id} value={cand.id}>
+                                {cand.title} (#{cand.id}) ·{' '}
+                                {triageLabel[cand.triageDisposition]}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span
+                            className="muted text-xs"
+                            data-testid="queue-duplicate-no-candidates"
+                          >
+                            当前列表暂无其他问题可选，请直接输入重复说明（写入理由）后提交
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
                   <div
                     className="row row-wrap"
                     style={{ gap: 'var(--space-2)' }}

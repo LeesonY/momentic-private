@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useApp } from '../state/AppContext.tsx';
 import { defaultApiClient } from '../api/index.ts';
 import type { Finding, ZentaoBugPreview } from '@localqa/contracts';
@@ -59,6 +59,96 @@ export const FindingDetailPage: React.FC = () => {
   const [zentaoDraftError, setZentaoDraftError] = useState<string | null>(null);
   const [zentaoNeedsConfig, setZentaoNeedsConfig] = useState(false);
 
+  const mountedRef = useRef(true);
+  const activeRouteFindingIdRef = useRef(findingId);
+  activeRouteFindingIdRef.current = findingId;
+  const currentFindingRef = useRef<Finding | null>(null);
+  currentFindingRef.current = finding;
+  const findingLoadSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      findingLoadSeqRef.current += 1;
+    };
+  }, []);
+
+  const loadLinkedFindings = useCallback(
+    async (f: Finding, isCurrent: () => boolean) => {
+      // The earlier run's finding this one repeats, for the banner link.
+      const earlierInfo = earlierLink(f);
+      if (earlierInfo) {
+        const original = await defaultApiClient
+          .getFinding(earlierInfo.findingId)
+          .catch(() => null);
+        if (isCurrent()) {
+          setEarlier(original?.id === earlierInfo.findingId ? original : null);
+        }
+      } else if (isCurrent()) {
+        setEarlier(null);
+      }
+
+      // Newer backends point a merged finding at the retained one; load
+      // it for the banner link when it is a different record.
+      const targetId = findingDuplicateOf(f);
+      if (targetId && targetId !== f.id) {
+        const target = await defaultApiClient
+          .getFinding(targetId)
+          .catch(() => null);
+        if (isCurrent()) {
+          setRetainedTarget(target?.id === targetId ? target : null);
+        }
+      } else if (isCurrent()) {
+        setRetainedTarget(null);
+      }
+    },
+    [],
+  );
+
+  const refreshFindingSilently = useCallback(
+    async (targetId: string) => {
+      const routeSnapshot = activeRouteFindingIdRef.current;
+      const isCurrent = () =>
+        mountedRef.current &&
+        activeRouteFindingIdRef.current === routeSnapshot &&
+        activeRouteFindingIdRef.current === targetId;
+      try {
+        const refreshed = await defaultApiClient.getFinding(targetId);
+        if (!isCurrent()) return;
+        const latest = currentFindingRef.current;
+        if (
+          latest &&
+          (latest.id !== targetId || refreshed.version < latest.version)
+        ) {
+          return;
+        }
+        setFinding((prev) => {
+          if (
+            prev &&
+            (prev.id !== targetId || refreshed.version < prev.version)
+          ) {
+            return prev;
+          }
+          currentFindingRef.current = refreshed;
+          return refreshed;
+        });
+        await loadLinkedFindings(refreshed, isCurrent);
+      } catch {
+        // Keep current finding visible on transient background refresh error
+      }
+    },
+    [loadLinkedFindings],
+  );
+
+  const handleRetestSettled = useCallback(() => {
+    const currentId =
+      currentFindingRef.current?.id ?? activeRouteFindingIdRef.current;
+    if (currentId) {
+      void refreshFindingSilently(currentId);
+    }
+  }, [refreshFindingSilently]);
+
   const {
     retesting,
     retestNoticeRun,
@@ -68,11 +158,21 @@ export const FindingDetailPage: React.FC = () => {
     retestsError,
     triggerRetest,
     refreshRetests,
-  } = useFindingRetest(finding?.id ?? null);
+  } = useFindingRetest(finding?.id ?? null, {
+    onRetestSettled: handleRetestSettled,
+  });
 
   useEffect(() => {
+    const seq = ++findingLoadSeqRef.current;
+    const isCurrent = () =>
+      mountedRef.current &&
+      activeRouteFindingIdRef.current === findingId &&
+      findingLoadSeqRef.current === seq;
+
     async function load() {
       setLoading(true);
+      currentFindingRef.current = null;
+      setFinding(null);
       setRetainedTarget(null);
       setEarlier(null);
       setZentaoPreview(null);
@@ -81,32 +181,22 @@ export const FindingDetailPage: React.FC = () => {
       setZentaoNeedsConfig(false);
       try {
         const f = await defaultApiClient.getFinding(findingId);
+        if (!isCurrent()) return;
+        currentFindingRef.current = f;
         setFinding(f);
-        // The earlier run's finding this one repeats, for the banner link.
-        const link = earlierLink(f);
-        if (link) {
-          const original = await defaultApiClient
-            .getFinding(link.findingId)
-            .catch(() => null);
-          if (original?.id === link.findingId) setEarlier(original);
-        }
-        // Newer backends point a merged finding at the retained one; load
-        // it for the banner link when it is a different record.
-        const targetId = findingDuplicateOf(f);
-        if (targetId && targetId !== f.id) {
-          const target = await defaultApiClient
-            .getFinding(targetId)
-            .catch(() => null);
-          if (target?.id === targetId) setRetainedTarget(target);
-        }
+        await loadLinkedFindings(f, isCurrent);
       } catch (err) {
-        console.warn('Failed to load finding:', err);
+        if (isCurrent()) {
+          console.warn('Failed to load finding:', err);
+        }
       } finally {
-        setLoading(false);
+        if (isCurrent()) {
+          setLoading(false);
+        }
       }
     }
-    load();
-  }, [findingId]);
+    void load();
+  }, [findingId, loadLinkedFindings]);
 
   const back =
     routeParams.from === 'findings'
@@ -143,8 +233,21 @@ export const FindingDetailPage: React.FC = () => {
         const refreshed = await defaultApiClient
           .getFinding(finding.id)
           .catch(() => null);
-        if (refreshed) {
-          setFinding(refreshed);
+        if (
+          refreshed &&
+          mountedRef.current &&
+          activeRouteFindingIdRef.current === finding.id
+        ) {
+          setFinding((prev) => {
+            if (
+              prev &&
+              (prev.id !== finding.id || refreshed.version < prev.version)
+            ) {
+              return prev;
+            }
+            currentFindingRef.current = refreshed;
+            return refreshed;
+          });
           if (refreshed.externalIssue) {
             alreadySubmitted = true;
           }
@@ -166,6 +269,7 @@ export const FindingDetailPage: React.FC = () => {
   };
 
   const handleZentaoSubmitted = async (updated: Finding) => {
+    currentFindingRef.current = updated;
     setFinding(updated);
     setZentaoPreview(null);
     setZentaoDraftError(null);
@@ -173,8 +277,21 @@ export const FindingDetailPage: React.FC = () => {
     const refreshed = await defaultApiClient
       .getFinding(updated.id)
       .catch(() => null);
-    if (refreshed) {
-      setFinding(refreshed);
+    if (
+      refreshed &&
+      mountedRef.current &&
+      activeRouteFindingIdRef.current === updated.id
+    ) {
+      setFinding((prev) => {
+        if (
+          prev &&
+          (prev.id !== updated.id || refreshed.version < prev.version)
+        ) {
+          return prev;
+        }
+        currentFindingRef.current = refreshed;
+        return refreshed;
+      });
     }
   };
 
@@ -296,6 +413,7 @@ export const FindingDetailPage: React.FC = () => {
       <FindingRetestNotice
         retestNoticeRun={retestNoticeRun}
         retestError={retestError}
+        retests={retests}
       />
 
       {zentaoDraftError && (
@@ -540,7 +658,10 @@ export const FindingDetailPage: React.FC = () => {
         finding={finding}
         isOpen={isTriageOpen}
         onClose={() => setIsTriageOpen(false)}
-        onSuccess={(updated) => setFinding(updated)}
+        onSuccess={(updated) => {
+          currentFindingRef.current = updated;
+          setFinding(updated);
+        }}
       />
 
       {zentaoPreview && (

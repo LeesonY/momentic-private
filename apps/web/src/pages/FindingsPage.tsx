@@ -35,10 +35,89 @@ const EMPTY_FINDING_PAGE: ProjectFindingPage = {
   },
 };
 
-function isConflictError(err: unknown): boolean {
+const ZENTAO_NOT_CONFIGURED_MESSAGE_RE =
+  /还没有启用禅道|未启用禅道|禅道未启用|禅道未配置|没有配全|未配全|未配置禅道/;
+const HAS_CHINESE_RE = /[\u4e00-\u9fff]/;
+
+export function isZentaoNotConfiguredError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
-  const candidate = err as { status?: unknown; code?: unknown };
-  return candidate.status === 409 || candidate.code === 'CONFLICT';
+  const candidate = err as {
+    status?: unknown;
+    code?: unknown;
+    message?: unknown;
+  };
+  const message =
+    typeof candidate.message === 'string' ? candidate.message.trim() : '';
+  if (candidate.status === 409 && candidate.code === 'VALIDATION_ERROR') {
+    return true;
+  }
+  return ZENTAO_NOT_CONFIGURED_MESSAGE_RE.test(message);
+}
+
+export function formatZentaoSyncError(err: unknown): string {
+  if (!err || typeof err !== 'object') {
+    return '同步禅道状态失败，请稍后重试';
+  }
+  const candidate = err as {
+    status?: unknown;
+    code?: unknown;
+    message?: unknown;
+  };
+  const code = typeof candidate.code === 'string' ? candidate.code.trim() : '';
+  const rawMessage =
+    typeof candidate.message === 'string' ? candidate.message.trim() : '';
+  const status =
+    typeof candidate.status === 'number' ? candidate.status : undefined;
+
+  if (isZentaoNotConfiguredError(err)) {
+    return HAS_CHINESE_RE.test(rawMessage)
+      ? rawMessage
+      : '当前项目未启用禅道，或禅道地址、账号、密码、产品没有配全。';
+  }
+
+  if (HAS_CHINESE_RE.test(rawMessage)) {
+    return rawMessage;
+  }
+
+  if (
+    code === 'VERSION_CONFLICT' ||
+    code === 'CONFLICT' ||
+    code === 'IDEMPOTENCY_CONFLICT' ||
+    rawMessage === 'VERSION_CONFLICT' ||
+    rawMessage === 'CONFLICT' ||
+    status === 409
+  ) {
+    return '同步禅道状态时发生版本冲突，请重试';
+  }
+
+  if (code === 'UNAUTHENTICATED' || status === 401) {
+    return '登录状态已失效，请重新登录后重试';
+  }
+  if (code === 'FORBIDDEN' || status === 403) {
+    return '禅道认证失败或当前账号无权限同步禅道状态，请检查配置后重试';
+  }
+  if (code === 'NOT_FOUND' || status === 404) {
+    return '未找到当前项目或禅道同步接口，请刷新后重试';
+  }
+  if (code === 'RATE_LIMITED' || status === 429) {
+    return '同步请求过于频繁，请稍后重试';
+  }
+  if (
+    code === 'SERVICE_UNAVAILABLE' ||
+    status === 502 ||
+    status === 503 ||
+    status === 504
+  ) {
+    return '禅道服务暂时不可用，请稍后重试';
+  }
+  if (
+    err instanceof TypeError ||
+    /failed to fetch|network|timeout|abort|load failed/i.test(rawMessage)
+  ) {
+    return '网络连接异常，同步禅道状态失败，请稍后重试';
+  }
+
+  return '同步禅道状态失败，请稍后重试';
 }
 
 const zentaoPillTone = (status: string | null | undefined): string => {
@@ -64,6 +143,8 @@ export const FindingsPage: React.FC = () => {
   const [syncNotice, setSyncNotice] = useState('');
   const projectId = currentProject?.id;
 
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
   const stateRef = useRef<ReviewState>(state);
   stateRef.current = state;
   const fetchSeqRef = useRef(0);
@@ -71,7 +152,6 @@ export const FindingsPage: React.FC = () => {
   const switchToQueueMode = () => {
     if (viewMode === 'queue') return;
     setViewMode('queue');
-    setState('needs_review');
   };
 
   const refreshList =
@@ -169,42 +249,40 @@ export const FindingsPage: React.FC = () => {
   }, [projectId]);
 
   const handleSyncZentao = async () => {
-    if (!projectId || syncing) return;
+    const targetProjectId = projectId;
+    if (!targetProjectId || syncing) return;
     setSyncing(true);
     setSyncNotice('');
     setError('');
     try {
-      const res = await defaultApiClient.syncZentaoIssues(projectId);
+      const res = await defaultApiClient.syncZentaoIssues(targetProjectId);
+      if (projectIdRef.current !== targetProjectId) return;
       setSyncNotice(
         res.failed > 0
           ? `检查 ${res.checked} 条，更新 ${res.updated} 条（失败 ${res.failed} 条）`
           : `检查 ${res.checked} 条，更新 ${res.updated} 条`,
       );
       const seq = ++fetchSeqRef.current;
-      const next = await defaultApiClient.listProjectFindings(projectId, {
+      const next = await defaultApiClient.listProjectFindings(targetProjectId, {
         state: stateRef.current,
         limit: 100,
       });
-      if (seq === fetchSeqRef.current) {
+      if (
+        projectIdRef.current === targetProjectId &&
+        seq === fetchSeqRef.current
+      ) {
         setPage(next);
       }
     } catch (err) {
-      if (isConflictError(err)) {
+      if (projectIdRef.current !== targetProjectId) return;
+      if (isZentaoNotConfiguredError(err)) {
         setZentaoEnabled(false);
-        setError(
-          err instanceof Error && err.message
-            ? err.message
-            : '当前项目未启用禅道集成',
-        );
-      } else {
-        setError(
-          err instanceof Error && err.message
-            ? err.message
-            : '同步禅道状态失败，请稍后重试',
-        );
       }
+      setError(formatZentaoSyncError(err));
     } finally {
-      setSyncing(false);
+      if (projectIdRef.current === targetProjectId) {
+        setSyncing(false);
+      }
     }
   };
 
@@ -326,7 +404,7 @@ export const FindingsPage: React.FC = () => {
             </Alert>
           )}
           {error && (
-            <Alert tone="danger" role="alert">
+            <Alert tone="danger" role="alert" testId="findings-error-alert">
               {error}
             </Alert>
           )}

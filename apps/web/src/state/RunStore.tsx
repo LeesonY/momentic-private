@@ -282,8 +282,26 @@ export function RunStoreProvider({
           break;
         }
         case 'input.resolved': {
+          const resolvedPayload = event.payload as
+            Partial<InputRequest> | undefined;
+          const resolvedInputId =
+            resolvedPayload?.id ?? activeInputRequestRef.current?.id;
           setActiveInputRequest(null);
           setRun((prev) => (prev ? { ...prev, status: 'running' } : null));
+          if (
+            typeof window !== 'undefined' &&
+            typeof window.dispatchEvent === 'function' &&
+            typeof CustomEvent === 'function'
+          ) {
+            window.dispatchEvent(
+              new CustomEvent('lqa:input-request-resolved', {
+                detail: {
+                  runId,
+                  inputRequestId: resolvedInputId,
+                },
+              }),
+            );
+          }
           break;
         }
         case 'session.updated': {
@@ -410,6 +428,21 @@ export function RunStoreProvider({
         throw new Error('INVALID_INPUT_RESPONSE_STATUS');
       }
 
+      if (
+        typeof window !== 'undefined' &&
+        typeof window.dispatchEvent === 'function' &&
+        typeof CustomEvent === 'function'
+      ) {
+        window.dispatchEvent(
+          new CustomEvent('lqa:input-request-resolved', {
+            detail: {
+              runId: targetRunId,
+              inputRequestId: capturedRequestId,
+            },
+          }),
+        );
+      }
+
       // 5. Late response guard: only clear activeInputRequest if still on the same run and request version
       if (
         runIdRef.current === targetRunId &&
@@ -417,7 +450,9 @@ export function RunStoreProvider({
         activeInputRequestRef.current?.version === capturedVersion
       ) {
         setActiveInputRequest(null);
-        await loadSnapshot();
+        if (typeof loadSnapshot === 'function') {
+          await loadSnapshot();
+        }
       }
       // Note: Do NOT arbitrarily set run.status to 'running'; run status is managed strictly by server SSE / read polling.
     } finally {
