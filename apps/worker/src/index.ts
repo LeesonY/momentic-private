@@ -52,6 +52,7 @@ import type { AgentRoleName } from '@localqa/orchestrator';
 import { estimateTokens, redactMessages } from '@localqa/model-gateway';
 import {
   StorageError,
+  isTransientDatabaseError,
   withTransientRetry,
   hashPayload,
   type LeaseProof,
@@ -399,6 +400,30 @@ const SESSION_SUMMARY_PROMPT = [
   'findings 里 knownFindingId 非空的是之前运行已报告过、这次又出现的已知问题，recurrenceOf 非空的是之前已关闭或无法复现、这次再次出现的问题；overview 里把它们和新发现的问题分开说。session.assumptions 是主 AI 测试时自己采用的假设，overview 里简要提一句有哪些假设，请用户核对。session.retests 是对之前已修复问题的复测（fixed 修复有效、recurred 再次出现、inconclusive 没有结论、pending 还没出结果），overview 里单独用一句话说明复测结果。',
 ].join('\n');
 
+/** A stable, constant code for a failure; never its message. */
+function errorCodeOf(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && /^[A-Z0-9_]{1,64}$/.test(code)
+    ? code
+    : 'UNKNOWN';
+}
+
+/**
+ * Whether a failed heartbeat stops the task. A lost lease, a changed scope or
+ * any other definitive answer stops it at once. A transient database failure
+ * (the pool briefly exhausted, a connection reset) is retried on the next
+ * tick while the lease still has half its life left: one slow second must not
+ * throw away a case that has run for minutes.
+ */
+export function heartbeatFailureStops(
+  error: unknown,
+  silentMs: number,
+  leaseSeconds: number,
+): boolean {
+  if (!isTransientDatabaseError(error)) return true;
+  return silentMs >= (leaseSeconds * 1000) / 2;
+}
+
 export function reportPrompt(reproducing: boolean): string {
   return [
     'role=agent_report',
@@ -742,6 +767,7 @@ export class Worker {
     };
     let beating = false;
     let heartbeatFlight: Promise<void> | null = null;
+    let lastBeatAt = Date.now();
     const timer = setInterval(() => {
       if (beating) return;
       beating = true;
@@ -753,13 +779,33 @@ export class Worker {
         { attempts: 3, delaysMs: [250, 500] },
       )
         .then((result) => {
+          lastBeatAt = Date.now();
           if (
             result.cancelRequested ||
             result.contextVersion !== proof.contextVersion
           )
             controller.abort('CANCEL_OR_CONTEXT_CHANGED');
         })
-        .catch(() => controller.abort('LEASE_OR_BUDGET_STOP'))
+        .catch((error: unknown) => {
+          const silentMs = Date.now() - lastBeatAt;
+          const stops = heartbeatFailureStops(
+            error,
+            silentMs,
+            this.leaseSeconds,
+          );
+          // Constant codes only, so a lost lease can be explained afterwards.
+          console.warn(
+            JSON.stringify({
+              event: 'worker.heartbeat.failed',
+              taskId: proof.taskId,
+              code: errorCodeOf(error),
+              transient: isTransientDatabaseError(error),
+              silentMs,
+              stops,
+            }),
+          );
+          if (stops) controller.abort('LEASE_OR_BUDGET_STOP');
+        })
         .finally(() => {
           beating = false;
         });
