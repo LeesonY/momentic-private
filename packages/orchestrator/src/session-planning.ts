@@ -27,8 +27,12 @@ export interface PlanningContext {
   sources: readonly SessionSource[];
   existingCases: readonly (CandidateCase & { entryUrl?: string })[];
   exploredUrls: readonly string[];
-  /** Explored without signing in: the same URL may still be explored signed in. */
+  /** Signed-out exploration is a separate observation state. */
   signedOutExploredUrls?: readonly string[];
+  /** URLs present in the projected plan context when the response is reviewed. */
+  attachedObservationUrls?: readonly string[];
+  /** Running/queued explores reserve budget but are not yet explored. */
+  pendingExploreTargets?: readonly { url: string; signedOut: boolean }[];
   imageInput?: boolean;
   /** Earlier problems marked fixed that a case may re-check (retestOf). */
   retestFindings?: readonly RetestTarget[];
@@ -335,6 +339,21 @@ export function reviewSessionProposal(
   const signedOutExplored = new Set(
     (context.signedOutExploredUrls ?? []).map(displayUrl),
   );
+  const attachedObservations = new Set(
+    (context.attachedObservationUrls ?? []).map(displayUrl),
+  );
+  const pendingSignedIn = new Set(
+    (context.pendingExploreTargets ?? [])
+      .filter((target) => !target.signedOut)
+      .map((target) => displayUrl(target.url)),
+  );
+  const pendingSignedOut = new Set(
+    (context.pendingExploreTargets ?? [])
+      .filter((target) => target.signedOut)
+      .map((target) => displayUrl(target.url)),
+  );
+  const noteUrl = (url: string) =>
+    url.length > 300 ? `${url.slice(0, 300)}…` : url;
   const exploreTargets: string[] = [];
   for (const target of proposal.exploreTargets) {
     const url = displayUrl(
@@ -344,12 +363,21 @@ export function reviewSessionProposal(
         context.protectedOrigins,
       ).toString(),
     );
-    if (exploreTargets.includes(url)) continue;
-    if (explored.has(url)) {
-      // Said so, or the planner keeps asking for the same page.
-      // Bounded: a coverage gap holds at most 2000 characters.
+    if (exploreTargets.includes(url)) {
+      coverageGaps.push(`本轮重复提出探索，已合并：${noteUrl(url)}`);
+      continue;
+    }
+    if (pendingSignedIn.has(url)) {
       coverageGaps.push(
-        `已探索过，不会重复探索：${url.length > 300 ? `${url.slice(0, 300)}…` : url}（它的页面观察在 observations 里，请直接据此写用例）`,
+        `探索任务仍在进行，尚未取得有效观察，本轮不重复派发：${noteUrl(url)}`,
+      );
+      continue;
+    }
+    if (explored.has(url)) {
+      coverageGaps.push(
+        attachedObservations.has(url)
+          ? `之前已探索：${noteUrl(url)}（当前规划上下文投影含同地址观察；仍以本轮模型实际输入和登录态为准）`
+          : `之前探索过，但本轮规划上下文投影未附观察：${noteUrl(url)}（不能据历史判定；已跳过重复派发，需注明覆盖缺口）`,
       );
       continue;
     }
@@ -373,8 +401,24 @@ export function reviewSessionProposal(
         context.protectedOrigins,
       ).toString(),
     );
-    if (signedOutExplored.has(url) || signedOutExploreTargets.includes(url))
+    if (signedOutExploreTargets.includes(url)) {
+      coverageGaps.push(`本轮重复提出未登录探索，已合并：${noteUrl(url)}`);
       continue;
+    }
+    if (pendingSignedOut.has(url)) {
+      coverageGaps.push(
+        `未登录探索任务仍在进行，尚未取得有效观察，本轮不重复派发：${noteUrl(url)}`,
+      );
+      continue;
+    }
+    if (signedOutExplored.has(url)) {
+      coverageGaps.push(
+        attachedObservations.has(url)
+          ? `之前未登录探索过：${noteUrl(url)}（当前规划上下文投影含同地址观察；仍需核对登录态和页面内容）`
+          : `之前未登录探索过，但本轮规划上下文投影未附观察：${noteUrl(url)}（不能据历史判定；已跳过重复派发，需注明覆盖缺口）`,
+      );
+      continue;
+    }
     if (
       exploreTargets.length + signedOutExploreTargets.length >=
       context.remainingPages

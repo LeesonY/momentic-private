@@ -9,7 +9,7 @@ import {
   type Finding,
 } from '@localqa/contracts';
 import { sanitizeText } from '@localqa/browser';
-import { DomainError, smokeCase } from '@localqa/domain';
+import { DomainError, displayUrl, smokeCase } from '@localqa/domain';
 import { appendEvent, hashPayload, StorageError } from '@localqa/storage';
 import type { Coordinator, JobRow } from './core.js';
 import {
@@ -18,7 +18,7 @@ import {
   type SessionSource,
 } from './session-planning.js';
 import { mergeSessionFindings } from './session-findings.js';
-import { planningNodes } from './session-schemas.js';
+import { planningNodes, sessionModelContext } from './session-schemas.js';
 import {
   RETEST_LIMIT,
   closeRetests,
@@ -93,6 +93,142 @@ export function distinctGaps(gaps: readonly string[]): string[] {
   }
   return [...seen.values()];
 }
+
+interface ObservedExplorations {
+  exploredUrls: string[];
+  signedOutExploredUrls: string[];
+  byTask: Map<string, string[]>;
+}
+
+async function observedExplorationUrls(
+  client: PoolClient,
+  run: Run,
+  jobs: readonly JobRow[],
+): Promise<ObservedExplorations> {
+  const explorers = jobs.filter(
+    (job) =>
+      job.role === 'explorer' &&
+      !['queued', 'running', 'waiting'].includes(job.status),
+  );
+  if (!explorers.length)
+    return {
+      exploredUrls: [],
+      signedOutExploredUrls: [],
+      byTask: new Map(),
+    };
+  const byId = new Map(explorers.map((job) => [job.id, job]));
+  const rows = (
+    // Every tick advances the session: read the two fields, not the snapshot.
+    await client.query<{
+      task_id: string;
+      display_url: string | null;
+      redacted: boolean | null;
+    }>(
+      `SELECT task_id,document->>'displayUrl' AS display_url,
+              (document->>'redacted')::boolean AS redacted
+       FROM page_snapshots
+       WHERE project_id=$1 AND run_id=$2 AND task_id=ANY($3::uuid[])
+       ORDER BY task_id,document->>'capturedAt',id`,
+      [run.projectId, run.id, explorers.map((job) => job.id)],
+    )
+  ).rows;
+  const signedIn = new Set<string>();
+  const signedOut = new Set<string>();
+  const byTask = new Map<string, Set<string>>();
+  for (const { task_id: taskId, display_url: shown, redacted } of rows) {
+    if (!byId.has(taskId) || redacted !== true || typeof shown !== 'string')
+      continue;
+    try {
+      const url = displayUrl(shown);
+      const job = byId.get(taskId)!;
+      (job.result?.['signedOut'] === true ? signedOut : signedIn).add(url);
+      const urls = byTask.get(taskId) ?? new Set<string>();
+      urls.add(url);
+      byTask.set(taskId, urls);
+    } catch {
+      // A malformed snapshot URL cannot prove that a page was observed.
+    }
+  }
+  // A target that redirected (to a login page, a trailing slash, a default
+  // tab) was still explored once its task saved a valid snapshot; without its
+  // entry URL the planner would dispatch the same target again and again.
+  for (const taskId of byTask.keys()) {
+    const job = byId.get(taskId)!;
+    const entry = job.result?.['entryUrl'];
+    if (typeof entry !== 'string') continue;
+    try {
+      (job.result?.['signedOut'] === true ? signedOut : signedIn).add(
+        displayUrl(entry),
+      );
+    } catch {
+      // An unreadable entry URL adds nothing.
+    }
+  }
+  return {
+    exploredUrls: [...signedIn],
+    signedOutExploredUrls: [...signedOut],
+    byTask: new Map([...byTask].map(([taskId, urls]) => [taskId, [...urls]])),
+  };
+}
+
+function retainVerifiedOrder(
+  previous: readonly string[],
+  observed: readonly string[],
+): string[] {
+  const remaining = new Set(observed);
+  const retained = previous.filter((url) => {
+    if (!remaining.has(url)) return false;
+    remaining.delete(url);
+    return true;
+  });
+  return [...retained, ...[...remaining].sort()];
+}
+
+function reconcileExploredUrls(
+  session: SessionReport,
+  observed: Pick<
+    ObservedExplorations,
+    'exploredUrls' | 'signedOutExploredUrls'
+  >,
+): SessionReport {
+  const previousExplored = session.exploredUrls ?? [];
+  const previousSignedOut = session.signedOutExploredUrls ?? [];
+  const exploredUrls = retainVerifiedOrder(
+    previousExplored,
+    observed.exploredUrls,
+  );
+  const signedOutExploredUrls = retainVerifiedOrder(
+    previousSignedOut,
+    observed.signedOutExploredUrls,
+  );
+  if (
+    JSON.stringify(exploredUrls) === JSON.stringify(previousExplored) &&
+    JSON.stringify(signedOutExploredUrls) ===
+      JSON.stringify(previousSignedOut) &&
+    (session.signedOutExploredUrls !== undefined ||
+      !signedOutExploredUrls.length)
+  )
+    return session;
+  return {
+    ...session,
+    exploredUrls,
+    ...(session.signedOutExploredUrls !== undefined ||
+    signedOutExploredUrls.length
+      ? { signedOutExploredUrls }
+      : {}),
+  };
+}
+
+function observationUrlsInPlanContext(context: SessionContext): string[] {
+  const observations = sessionModelContext(context, 'plan')['observations'];
+  if (!Array.isArray(observations)) return [];
+  return observations.flatMap((observation) => {
+    if (!observation || typeof observation !== 'object') return [];
+    const url = (observation as Record<string, unknown>)['displayUrl'];
+    return typeof url === 'string' ? [url] : [];
+  });
+}
+
 export interface SessionContext {
   session: SessionReport;
   targetUrl: string;
@@ -135,6 +271,8 @@ export interface SessionContext {
     caseId: string | null;
     summary: string;
   }>;
+  /** In-flight explorers reserve budget but do not count as explored. */
+  pendingExploreTargets: Array<{ url: string; signedOut: boolean }>;
   concurrency: number;
   remainingCases: number;
   remainingPages: number;
@@ -237,8 +375,16 @@ export class SessionAgent {
     );
   }
   async context(client: PoolClient, run: Run): Promise<SessionContext | null> {
-    const session = await this.read(client, run);
+    let session = await this.read(client, run);
     if (!session) return null;
+    const explorerJobs = (
+      await client.query<JobRow>(
+        "SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2 AND role='explorer'",
+        [run.projectId, run.id],
+      )
+    ).rows;
+    const observed = await observedExplorationUrls(client, run, explorerJobs);
+    session = reconcileExploredUrls(session, observed);
     const sources: SessionSource[] = session.objective.trim()
       ? [
           {
@@ -432,18 +578,41 @@ export class SessionAgent {
         )
           .filter((target) => !claimed.has(target.finding.id))
           .slice(0, Math.max(0, Math.min(RETEST_LIMIT, 50 - claimed.size)));
-    const activeTasks = (
+    const activeJobRows = (
       await client.query<JobRow>(
         "SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2 AND role IN ('explorer','executor','reproducer') AND status IN ('queued','running','waiting') ORDER BY available_at,id",
         [run.projectId, run.id],
       )
-    ).rows.map((job) => ({
+    ).rows;
+    const activeTasks = activeJobRows.map((job) => ({
       id: job.id,
       role: job.role,
       status: job.status,
       caseId: job.case_id,
       summary: clean(job.document.summary).slice(0, 200),
     }));
+    const pendingExploreTargets = activeJobRows.flatMap((job) => {
+      const url = job.result?.['entryUrl'];
+      return job.role === 'explorer' &&
+        job.document.summary === 'explore' &&
+        typeof url === 'string'
+        ? [{ url, signedOut: job.result?.['signedOut'] === true }]
+        : [];
+    });
+    const exploredIn = new Set(session.exploredUrls.map(displayUrl));
+    const exploredOut = new Set(
+      (session.signedOutExploredUrls ?? []).map(displayUrl),
+    );
+    const pendingExploreKeys = new Set<string>();
+    for (const target of pendingExploreTargets) {
+      try {
+        const url = displayUrl(target.url);
+        if (!(target.signedOut ? exploredOut : exploredIn).has(url))
+          pendingExploreKeys.add(`${target.signedOut ? 'out' : 'in'}:${url}`);
+      } catch {
+        // Invalid task input does not consume a page slot.
+      }
+    }
     const binding = run.effectiveConfig.models.assertion;
     const profile = (
       await client.query<{ document: unknown }>(
@@ -513,6 +682,7 @@ export class SessionAgent {
       ...(knownFindings.length ? { knownFindings } : {}),
       ...(retestFindings.length ? { retestFindings } : {}),
       activeTasks,
+      pendingExploreTargets,
       concurrency: run.effectiveConfig.budget.concurrency,
       remainingCases: Math.max(
         0,
@@ -522,7 +692,8 @@ export class SessionAgent {
         0,
         run.effectiveConfig.budget.maxPages -
           session.exploredUrls.length -
-          (session.signedOutExploredUrls?.length ?? 0),
+          (session.signedOutExploredUrls?.length ?? 0) -
+          pendingExploreKeys.size,
       ),
       maxActionsPerCase: run.effectiveConfig.budget.maxActionsPerCase,
       actionPolicy: run.effectiveConfig.actionPolicy,
@@ -650,6 +821,7 @@ export class SessionAgent {
           existingCases: context.cases.map((c) => c.definition),
           exploredUrls: context.session.exploredUrls,
           signedOutExploredUrls: context.session.signedOutExploredUrls ?? [],
+          attachedObservationUrls: observationUrlsInPlanContext(context),
           imageInput: context.assertionCapabilities.imageInput,
           claimedRetests: (context.session.retests ?? []).map(
             (r) => r.findingId,
@@ -881,25 +1053,8 @@ export class SessionAgent {
         ? { title: clean(accepted.title).slice(0, 60) }
         : {}),
       caseIds: [...new Set([...context.session.caseIds, ...caseIds])],
-      exploredUrls: [
-        ...new Set([
-          ...context.session.exploredUrls,
-          ...accepted.exploreTargets,
-        ]),
-      ],
-      // Signed-out observations are tracked apart: the same URL may still be
-      // explored signed in (that is the whole point of the split).
-      ...(context.session.signedOutExploredUrls?.length ||
-      accepted.signedOutExploreTargets.length
-        ? {
-            signedOutExploredUrls: [
-              ...new Set([
-                ...(context.session.signedOutExploredUrls ?? []),
-                ...accepted.signedOutExploreTargets,
-              ]),
-            ],
-          }
-        : {}),
+      // Exploration history is updated only from completed results containing
+      // valid PageGraph snapshots in advance(), never from accepted dispatches.
       coverageGaps: distinctGaps(gaps).slice(-100),
       ...(invalidPlan
         ? {}
@@ -1003,6 +1158,12 @@ export class SessionAgent {
   ): Promise<boolean> {
     let session = await this.read(client, run);
     if (!session) return false;
+    const observed = await observedExplorationUrls(client, run, jobs);
+    const verifiedSession = reconcileExploredUrls(session, observed);
+    if (verifiedSession !== session) {
+      session = verifiedSession;
+      await this.write(client, run, session);
+    }
     const latestMessage =
       (
         await client.query<{ id: string }>(
@@ -1033,11 +1194,9 @@ export class SessionAgent {
       .filter((job) => !pending(job))
       .map((job) => job.id);
     const reviewed = new Set(session.reviewedTaskIds ?? []);
-    // An exploration that could not run (for example the platform could not
-    // sign in) reports warnings instead of a result. Surface them as coverage
-    // gaps, which the main AI reads, so it can ask the user or explore
-    // elsewhere instead of assuming the page was seen.
-    const exploreWarnings = [
+    // Only completed explorer results backed by persisted, redacted snapshots
+    // count as explored. A dispatch or warning alone never marks an address.
+    const exploreNotes = [
       ...new Set(
         children
           .filter(
@@ -1045,30 +1204,47 @@ export class SessionAgent {
               job.role === 'explorer' && !pending(job) && !reviewed.has(job.id),
           )
           .flatMap((job) => {
-            const warnings = Array.isArray(job.result?.['warnings'])
-              ? (job.result['warnings'] as unknown[])
-              : [];
+            const hasObservation =
+              (observed.byTask.get(job.id)?.length ?? 0) > 0;
             const url =
               typeof job.result?.['entryUrl'] === 'string'
                 ? clean(job.result['entryUrl']).slice(0, 200)
                 : '目标页面';
-            return warnings
-              .filter(
-                (warning): warning is string =>
-                  typeof warning === 'string' && warning.trim().length > 0,
-              )
-              .map(
+            const warnings = Array.isArray(job.result?.['warnings'])
+              ? (job.result['warnings'] as unknown[]).filter(
+                  (warning): warning is string =>
+                    typeof warning === 'string' && warning.trim().length > 0,
+                )
+              : [];
+            const failure = job.result?.['failure'];
+            const failureDetail =
+              failure &&
+              typeof failure === 'object' &&
+              typeof (failure as { detail?: unknown }).detail === 'string'
+                ? [(failure as { detail: string }).detail]
+                : [];
+            const reasons = warnings.length ? warnings : failureDetail;
+            if (hasObservation)
+              return reasons.map(
                 (warning) =>
-                  `探索 ${url} 受阻：${clean(warning).slice(0, 300)}`,
+                  `探索 ${url} 已取得有效观察，但后续探索受阻：${clean(warning).slice(0, 300)}`,
               );
+            if (reasons.length)
+              return reasons.map(
+                (warning) =>
+                  `探索 ${url} 受阻，未取得有效观察：${clean(warning).slice(0, 300)}`,
+              );
+            return [
+              `探索 ${url} 未取得有效观察（任务结果未包含有效页面快照）。`,
+            ];
           }),
       ),
     ];
-    if (exploreWarnings.length)
+    if (exploreNotes.length)
       session = {
         ...session,
         coverageGaps: [
-          ...new Set([...session.coverageGaps, ...exploreWarnings]),
+          ...new Set([...session.coverageGaps, ...exploreNotes]),
         ].slice(-100),
       };
     const hasNewResult = completed.some((id) => !reviewed.has(id));

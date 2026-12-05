@@ -42,19 +42,54 @@ test('a signed-out explore target is accepted next to the signed-in ones', () =>
   ]);
 });
 
-test('the two lists dedupe against their own history, not each other', () => {
-  // /login was already seen signed out: asking again is skipped...
+test('the two lists dedupe against their own verified history, and signed-out skips explain observation availability', () => {
+  // /login was already seen signed out: asking again is skipped with an
+  // explicit note instead of silently disappearing.
   const repeated = reviewSessionProposal(
     decision({ signedOutExploreTargets: ['https://fixture.test/login'] }),
     context({ signedOutExploredUrls: ['https://fixture.test/login'] }),
   );
   assert.deepEqual(repeated.signedOutExploreTargets, []);
-  // ...but asking for it signed in afterwards is a different observation.
+  assert.ok(
+    repeated.platformNotes.some((note) =>
+      note.includes('之前未登录探索过，但本轮规划上下文投影未附观察'),
+    ),
+  );
+  const attached = reviewSessionProposal(
+    decision({ signedOutExploreTargets: ['https://fixture.test/login'] }),
+    context({
+      signedOutExploredUrls: ['https://fixture.test/login'],
+      attachedObservationUrls: ['https://fixture.test/login'],
+    }),
+  );
+  assert.ok(
+    attached.platformNotes.some((note) =>
+      note.includes('当前规划上下文投影含同地址观察'),
+    ),
+  );
+  // ...but asking for /login signed in afterwards is a different observation.
   const signedIn = reviewSessionProposal(
     decision({ exploreTargets: ['https://fixture.test/login'] }),
     context({ signedOutExploredUrls: ['https://fixture.test/login'] }),
   );
   assert.deepEqual(signedIn.exploreTargets, ['https://fixture.test/login']);
+});
+
+test('a pending signed-out task is not considered explored but is not dispatched twice', () => {
+  const result = reviewSessionProposal(
+    decision({ signedOutExploreTargets: ['https://fixture.test/login'] }),
+    context({
+      pendingExploreTargets: [
+        { url: 'https://fixture.test/login', signedOut: true },
+      ],
+    }),
+  );
+  assert.deepEqual(result.signedOutExploreTargets, []);
+  assert.ok(
+    result.platformNotes.some((note) =>
+      note.includes('未登录探索任务仍在进行，尚未取得有效观察'),
+    ),
+  );
 });
 
 test('one URL can be explored both ways, and the page budget covers both lists', () => {
