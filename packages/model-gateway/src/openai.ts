@@ -3,9 +3,14 @@ import type {
   ProviderAdapter,
   ProviderResponse,
   StructuredOutputMode,
+  WireSchemaDiagnostic,
 } from './adapter.js';
 import { redactText } from './redact.js';
 import { probeProviderCapability } from './capability-probe.js';
+import {
+  OPENAI_INLINE_SCHEMA_MAX_BYTES,
+  prepareOpenAIWireSchema,
+} from './openai-wire-schema.js';
 
 export const OPENAI_ADAPTER_VERSION = 'openai-compatible.2';
 
@@ -80,8 +85,28 @@ function partToOpenAI(
 export function toOpenAIChatRequest(
   input: OpenAICallShape,
 ): Record<string, unknown> {
+  return buildOpenAIChatRequest(input).body;
+}
+
+function buildOpenAIChatRequest(input: OpenAICallShape) {
   const mode = input.responseFormat ?? 'json_schema';
   const imageUrls = input.imageUrls ?? {};
+  const wireSchemaDiagnostics: WireSchemaDiagnostic[] = [];
+  function toWireSchema(
+    root: Record<string, unknown>,
+    target: WireSchemaDiagnostic['target'],
+    toolIndex?: number,
+  ) {
+    const { schema, inlineSizeLimited } = prepareOpenAIWireSchema(root);
+    if (inlineSizeLimited)
+      wireSchemaDiagnostics.push({
+        code: 'SCHEMA_INLINE_SIZE_LIMIT',
+        target,
+        ...(toolIndex === undefined ? {} : { toolIndex }),
+        limitBytes: OPENAI_INLINE_SCHEMA_MAX_BYTES,
+      });
+    return schema;
+  }
   const body: Record<string, unknown> = {
     model: input.model,
     messages: input.messages.map((message) => ({
@@ -102,19 +127,26 @@ export function toOpenAIChatRequest(
         // requests were refused outright (HTTP 400/502 via apikey.casa); the
         // gateway validates every response against the schema itself.
         strict: false,
-        schema: input.outputSchema,
+        // Projection/inlining apply to the provider envelope only.
+        schema: toWireSchema(input.outputSchema, 'response_format'),
       },
     };
   } else if (mode === 'json_object') {
     body['response_format'] = { type: 'json_object' };
   }
   if (mode !== 'json_object' && input.tools.length > 0) {
-    body['tools'] = input.tools.map((tool) => ({
+    body['tools'] = input.tools.map((tool, index) => ({
       type: 'function',
-      function: { name: tool.name, parameters: tool.parameters },
+      function: {
+        name: tool.name,
+        parameters: toWireSchema(tool.parameters, 'tool_parameters', index),
+      },
     }));
   }
-  return body;
+  return {
+    body,
+    ...(wireSchemaDiagnostics.length ? { wireSchemaDiagnostics } : {}),
+  };
 }
 
 /** HTTPS is mandatory for external providers. HTTP requires an explicitly
@@ -265,7 +297,7 @@ export function createOpenAIAdapter(fetchImpl: typeof fetch): ProviderAdapter {
         endpoint: base.endsWith('/chat/completions')
           ? base
           : `${base}/chat/completions`,
-        body: toOpenAIChatRequest(input),
+        ...buildOpenAIChatRequest(input),
       };
     },
     async send(input, signal): Promise<ProviderResponse> {

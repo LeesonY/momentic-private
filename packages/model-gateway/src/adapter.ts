@@ -70,10 +70,23 @@ export interface NormalizedCall {
   imageUrls?: Readonly<Record<string, string>>;
 }
 
+/** Metadata for operators only; never part of the provider body. */
+export interface WireSchemaDiagnostic {
+  code: 'SCHEMA_INLINE_SIZE_LIMIT';
+  target: 'response_format' | 'tool_parameters';
+  /** Zero-based index, present only for tool_parameters. */
+  toolIndex?: number;
+  limitBytes: number;
+}
+
 export interface ProviderAdapter {
   readonly kind: 'stub' | 'openai_compatible' | 'anthropic_messages';
   readonly version: string;
-  build(input: NormalizedCall): { endpoint: string; body: unknown };
+  build(input: NormalizedCall): {
+    endpoint: string;
+    body: unknown;
+    wireSchemaDiagnostics?: readonly WireSchemaDiagnostic[];
+  };
   send(
     input: { model: string; endpoint: string; body: unknown; apiKey: string },
     signal: AbortSignal,

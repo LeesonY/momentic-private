@@ -1,0 +1,863 @@
+{
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "localqa_output",
+      "strict": false,
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["toolCalls", "done", "note"],
+        "properties": {
+          "note": { "type": ["string", "null"] },
+          "done": { "type": "boolean" },
+          "toolCalls": {
+            "type": "array",
+            "maxItems": 4,
+            "items": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": { "const": "observe" },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "pageId": { "type": "string", "format": "uuid" }
+                      },
+                      "required": [],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["name", "args"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": { "const": "navigate" },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "url": {
+                          "type": "string",
+                          "format": "uri",
+                          "maxLength": 8192,
+                          "pattern": "^https?://"
+                        }
+                      },
+                      "required": ["url"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["name", "args"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": { "const": "click" },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "target": {
+                          "type": "object",
+                          "properties": {
+                            "snapshotId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "pageId": { "type": "string", "format": "uuid" },
+                            "frameId": { "type": "string", "maxLength": 120 },
+                            "nodeId": { "type": "string", "maxLength": 120 }
+                          },
+                          "required": ["snapshotId", "pageId", "nodeId"],
+                          "additionalProperties": false
+                        },
+                        "onDialog": {
+                          "type": "string",
+                          "enum": ["accept", "dismiss"]
+                        },
+                        "promptText": { "type": "string", "maxLength": 500 }
+                      },
+                      "required": ["target"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["name", "args"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": { "const": "hover" },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "target": {
+                          "type": "object",
+                          "properties": {
+                            "snapshotId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "pageId": { "type": "string", "format": "uuid" },
+                            "frameId": { "type": "string", "maxLength": 120 },
+                            "nodeId": { "type": "string", "maxLength": 120 }
+                          },
+                          "required": ["snapshotId", "pageId", "nodeId"],
+                          "additionalProperties": false
+                        }
+                      },
+                      "required": ["target"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["name", "args"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": { "const": "type_text" },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "target": {
+                          "type": "object",
+                          "properties": {
+                            "snapshotId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "pageId": { "type": "string", "format": "uuid" },
+                            "frameId": { "type": "string", "maxLength": 120 },
+                            "nodeId": { "type": "string", "maxLength": 120 }
+                          },
+                          "required": ["snapshotId", "pageId", "nodeId"],
+                          "additionalProperties": false
+                        },
+                        "text": { "type": "string", "maxLength": 2000 }
+                      },
+                      "required": ["target", "text"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["name", "args"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": { "const": "select_option" },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "target": {
+                          "type": "object",
+                          "properties": {
+                            "snapshotId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "pageId": { "type": "string", "format": "uuid" },
+                            "frameId": { "type": "string", "maxLength": 120 },
+                            "nodeId": { "type": "string", "maxLength": 120 }
+                          },
+                          "required": ["snapshotId", "pageId", "nodeId"],
+                          "additionalProperties": false
+                        },
+                        "value": { "type": "string", "maxLength": 500 }
+                      },
+                      "required": ["target", "value"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["name", "args"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": { "const": "press" },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "target": {
+                          "type": "object",
+                          "properties": {
+                            "snapshotId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "pageId": { "type": "string", "format": "uuid" },
+                            "frameId": { "type": "string", "maxLength": 120 },
+                            "nodeId": { "type": "string", "maxLength": 120 }
+                          },
+                          "required": ["snapshotId", "pageId", "nodeId"],
+                          "additionalProperties": false
+                        },
+                        "key": {
+                          "type": "string",
+                          "enum": [
+                            "Enter",
+                            "Escape",
+                            "Tab",
+                            "Shift+Tab",
+                            "ArrowUp",
+                            "ArrowDown"
+                          ]
+                        },
+                        "onDialog": {
+                          "type": "string",
+                          "enum": ["accept", "dismiss"]
+                        },
+                        "promptText": { "type": "string", "maxLength": 500 }
+                      },
+                      "required": ["target", "key"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["name", "args"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": { "const": "scroll" },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "pageId": { "type": "string", "format": "uuid" },
+                        "direction": {
+                          "type": "string",
+                          "enum": ["up", "down"]
+                        },
+                        "pixels": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 2000
+                        }
+                      },
+                      "required": ["pageId", "direction", "pixels"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["name", "args"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": { "const": "wait_for" },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "pageId": { "type": "string", "format": "uuid" },
+                        "condition": {
+                          "type": "string",
+                          "enum": ["dom_ready", "navigation", "element_visible"]
+                        },
+                        "target": {
+                          "type": "object",
+                          "properties": {
+                            "snapshotId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "pageId": { "type": "string", "format": "uuid" },
+                            "frameId": { "type": "string", "maxLength": 120 },
+                            "nodeId": { "type": "string", "maxLength": 120 }
+                          },
+                          "required": ["snapshotId", "pageId", "nodeId"],
+                          "additionalProperties": false
+                        },
+                        "timeoutMs": {
+                          "type": "integer",
+                          "minimum": 100,
+                          "maximum": 15000
+                        }
+                      },
+                      "required": ["pageId", "condition", "timeoutMs"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["name", "args"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": { "const": "assert_criterion" },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "criterionId": { "type": "string", "maxLength": 64 }
+                      },
+                      "required": ["criterionId"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["name", "args"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": { "const": "inspect_network" },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "pageId": { "type": "string", "format": "uuid" },
+                        "urlContains": { "type": "string", "maxLength": 300 },
+                        "limit": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 100
+                        }
+                      },
+                      "required": ["pageId", "limit"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["name", "args"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": { "const": "capture" },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "pageId": { "type": "string", "format": "uuid" },
+                        "reason": { "type": "string", "maxLength": 1000 }
+                      },
+                      "required": ["pageId", "reason"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["name", "args"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": { "const": "submit_case" },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "candidate": {
+                          "type": "object",
+                          "properties": {
+                            "title": {
+                              "type": "string",
+                              "maxLength": 200,
+                              "minLength": 1
+                            },
+                            "summary": { "type": "string", "maxLength": 4000 },
+                            "preconditions": {
+                              "type": "array",
+                              "items": { "type": "string", "maxLength": 1000 },
+                              "maxItems": 20,
+                              "minItems": 0
+                            },
+                            "outline": {
+                              "type": "array",
+                              "items": { "type": "string", "maxLength": 1500 },
+                              "maxItems": 30,
+                              "minItems": 1
+                            },
+                            "criteria": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-zA-Z0-9_.-]+$"
+                                  },
+                                  "kind": {
+                                    "type": "string",
+                                    "enum": [
+                                      "element_visible",
+                                      "text_equals",
+                                      "url_matches",
+                                      "http_status",
+                                      "semantic",
+                                      "visual"
+                                    ]
+                                  },
+                                  "description": {
+                                    "type": "string",
+                                    "maxLength": 2000,
+                                    "minLength": 1
+                                  },
+                                  "sourceKind": {
+                                    "type": "string",
+                                    "enum": [
+                                      "generic_smoke",
+                                      "user_spec",
+                                      "project_knowledge",
+                                      "saved_case",
+                                      "inferred"
+                                    ]
+                                  },
+                                  "sourceRef": {
+                                    "type": "string",
+                                    "maxLength": 500,
+                                    "minLength": 1
+                                  },
+                                  "locator": {
+                                    "type": "object",
+                                    "properties": {
+                                      "by": {
+                                        "type": "string",
+                                        "enum": [
+                                          "role",
+                                          "label",
+                                          "test_id",
+                                          "text",
+                                          "css"
+                                        ]
+                                      },
+                                      "value": {
+                                        "type": "string",
+                                        "maxLength": 500,
+                                        "minLength": 1
+                                      },
+                                      "name": {
+                                        "type": "string",
+                                        "maxLength": 500
+                                      }
+                                    },
+                                    "required": ["by", "value"],
+                                    "additionalProperties": false
+                                  },
+                                  "expectedValue": {
+                                    "anyOf": [
+                                      { "type": "string" },
+                                      { "type": "number" },
+                                      { "type": "boolean" },
+                                      { "type": "null" },
+                                      { "type": "array", "items": {} },
+                                      {
+                                        "type": "object",
+                                        "additionalProperties": {}
+                                      }
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "id",
+                                  "kind",
+                                  "description",
+                                  "sourceKind",
+                                  "sourceRef"
+                                ],
+                                "additionalProperties": false,
+                                "allOf": [
+                                  {
+                                    "if": {
+                                      "properties": {
+                                        "kind": {
+                                          "enum": [
+                                            "element_visible",
+                                            "text_equals"
+                                          ]
+                                        }
+                                      },
+                                      "required": ["kind"]
+                                    },
+                                    "then": { "required": ["locator"] }
+                                  },
+                                  {
+                                    "if": {
+                                      "properties": {
+                                        "kind": {
+                                          "enum": [
+                                            "text_equals",
+                                            "url_matches",
+                                            "http_status"
+                                          ]
+                                        }
+                                      },
+                                      "required": ["kind"]
+                                    },
+                                    "then": { "required": ["expectedValue"] }
+                                  }
+                                ]
+                              },
+                              "maxItems": 20,
+                              "minItems": 1
+                            },
+                            "requiresLogin": {
+                              "type": "boolean",
+                              "default": true
+                            }
+                          },
+                          "required": [
+                            "title",
+                            "summary",
+                            "preconditions",
+                            "outline",
+                            "criteria"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
+                      "required": ["candidate"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["name", "args"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": { "const": "report_suspect" },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "caseId": { "type": "string", "format": "uuid" },
+                        "criterionId": { "type": "string", "maxLength": 64 },
+                        "actual": { "type": "string", "maxLength": 2000 },
+                        "evidenceRefs": {
+                          "type": "array",
+                          "items": { "type": "string", "format": "uuid" },
+                          "maxItems": 30,
+                          "minItems": 1
+                        },
+                        "reproSteps": {
+                          "type": "array",
+                          "items": { "type": "string", "maxLength": 1500 },
+                          "maxItems": 30,
+                          "minItems": 1
+                        }
+                      },
+                      "required": [
+                        "caseId",
+                        "criterionId",
+                        "actual",
+                        "evidenceRefs",
+                        "reproSteps"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["name", "args"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": { "const": "finish_case" },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "summary": { "type": "string", "maxLength": 2000 },
+                        "gaps": {
+                          "type": "array",
+                          "items": { "type": "string", "maxLength": 1000 },
+                          "maxItems": 30,
+                          "minItems": 0
+                        }
+                      },
+                      "required": ["summary", "gaps"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["name", "args"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": { "const": "complete_reproduction" },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "outcome": {
+                          "type": "string",
+                          "enum": ["reproduced", "not_reproduced", "blocked"]
+                        },
+                        "summary": { "type": "string", "maxLength": 2000 },
+                        "evidenceRefs": {
+                          "type": "array",
+                          "items": { "type": "string", "format": "uuid" },
+                          "maxItems": 30,
+                          "minItems": 0
+                        }
+                      },
+                      "required": ["outcome", "summary", "evidenceRefs"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["name", "args"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": { "const": "request_input" },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "auth_profile",
+                            "clarification",
+                            "scope_extension"
+                          ]
+                        },
+                        "prompt": { "type": "string", "maxLength": 2000 }
+                      },
+                      "required": ["kind", "prompt"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["name", "args"],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "capture",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "pageId": { "type": "string", "format": "uuid" },
+            "reason": { "type": "string", "maxLength": 1000 }
+          },
+          "required": ["pageId", "reason"],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "click",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "object",
+              "properties": {
+                "snapshotId": { "type": "string", "format": "uuid" },
+                "pageId": { "type": "string", "format": "uuid" },
+                "frameId": { "type": "string", "maxLength": 120 },
+                "nodeId": { "type": "string", "maxLength": 120 }
+              },
+              "required": ["snapshotId", "pageId", "nodeId"],
+              "additionalProperties": false
+            },
+            "onDialog": { "type": "string", "enum": ["accept", "dismiss"] },
+            "promptText": { "type": "string", "maxLength": 500 }
+          },
+          "required": ["target"],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "hover",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "object",
+              "properties": {
+                "snapshotId": { "type": "string", "format": "uuid" },
+                "pageId": { "type": "string", "format": "uuid" },
+                "frameId": { "type": "string", "maxLength": 120 },
+                "nodeId": { "type": "string", "maxLength": 120 }
+              },
+              "required": ["snapshotId", "pageId", "nodeId"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["target"],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "navigate",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "format": "uri",
+              "maxLength": 8192,
+              "pattern": "^https?://"
+            }
+          },
+          "required": ["url"],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "observe",
+        "parameters": {
+          "type": "object",
+          "properties": { "pageId": { "type": "string", "format": "uuid" } },
+          "required": [],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "press",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "object",
+              "properties": {
+                "snapshotId": { "type": "string", "format": "uuid" },
+                "pageId": { "type": "string", "format": "uuid" },
+                "frameId": { "type": "string", "maxLength": 120 },
+                "nodeId": { "type": "string", "maxLength": 120 }
+              },
+              "required": ["snapshotId", "pageId", "nodeId"],
+              "additionalProperties": false
+            },
+            "key": {
+              "type": "string",
+              "enum": [
+                "Enter",
+                "Escape",
+                "Tab",
+                "Shift+Tab",
+                "ArrowUp",
+                "ArrowDown"
+              ]
+            },
+            "onDialog": { "type": "string", "enum": ["accept", "dismiss"] },
+            "promptText": { "type": "string", "maxLength": 500 }
+          },
+          "required": ["target", "key"],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "scroll",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "pageId": { "type": "string", "format": "uuid" },
+            "direction": { "type": "string", "enum": ["up", "down"] },
+            "pixels": { "type": "integer", "minimum": 1, "maximum": 2000 }
+          },
+          "required": ["pageId", "direction", "pixels"],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "select_option",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "object",
+              "properties": {
+                "snapshotId": { "type": "string", "format": "uuid" },
+                "pageId": { "type": "string", "format": "uuid" },
+                "frameId": { "type": "string", "maxLength": 120 },
+                "nodeId": { "type": "string", "maxLength": 120 }
+              },
+              "required": ["snapshotId", "pageId", "nodeId"],
+              "additionalProperties": false
+            },
+            "value": { "type": "string", "maxLength": 500 }
+          },
+          "required": ["target", "value"],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "type_text",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "object",
+              "properties": {
+                "snapshotId": { "type": "string", "format": "uuid" },
+                "pageId": { "type": "string", "format": "uuid" },
+                "frameId": { "type": "string", "maxLength": 120 },
+                "nodeId": { "type": "string", "maxLength": 120 }
+              },
+              "required": ["snapshotId", "pageId", "nodeId"],
+              "additionalProperties": false
+            },
+            "text": { "type": "string", "maxLength": 2000 }
+          },
+          "required": ["target", "text"],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "wait_for",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "pageId": { "type": "string", "format": "uuid" },
+            "condition": {
+              "type": "string",
+              "enum": ["dom_ready", "navigation", "element_visible"]
+            },
+            "target": {
+              "type": "object",
+              "properties": {
+                "snapshotId": { "type": "string", "format": "uuid" },
+                "pageId": { "type": "string", "format": "uuid" },
+                "frameId": { "type": "string", "maxLength": 120 },
+                "nodeId": { "type": "string", "maxLength": 120 }
+              },
+              "required": ["snapshotId", "pageId", "nodeId"],
+              "additionalProperties": false
+            },
+            "timeoutMs": { "type": "integer", "minimum": 100, "maximum": 15000 }
+          },
+          "required": ["pageId", "condition", "timeoutMs"],
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

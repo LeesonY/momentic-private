@@ -22,6 +22,7 @@ import {
   type ProviderAdapter,
   type ProviderResponse,
   type StructuredOutputMode,
+  type WireSchemaDiagnostic,
 } from './adapter.js';
 import {
   assertHttpsEndpoint,
@@ -280,6 +281,8 @@ export interface CallRecord {
   authorization: 'set' | 'unset';
   rawOutput: string;
   outboundRedacted: string;
+  /** Fixed diagnostics from adapter build, not provider or model data. */
+  wireSchemaDiagnostics?: readonly WireSchemaDiagnostic[];
   data: unknown;
   errorCode: string | null;
   /**
@@ -615,9 +618,17 @@ export function createGateway(options: {
 
     let usedFallback = false;
     let last: CallRecord | null = null;
+    let schemaDiagnostics: Map<string, WireSchemaDiagnostic> | undefined;
     for (const [index, profile] of queue.entries()) {
       if (index > 0) usedFallback = true;
       const record = await callProfile(method, input, profile, started);
+      for (const diagnostic of record.wireSchemaDiagnostics ?? []) {
+        schemaDiagnostics ??= new Map();
+        schemaDiagnostics.set(
+          `${diagnostic.target}:${diagnostic.toolIndex ?? ''}`,
+          diagnostic,
+        );
+      }
       record.fallbackUsed = usedFallback;
       record.fallbackDenied = fallbackDenied;
       record.attemptedModelIds = queue
@@ -628,6 +639,20 @@ export function createGateway(options: {
         record.requestResult === 'rate_limited' ||
         record.requestResult === 'timeout';
       if (!retryable || index === queue.length - 1) break;
+    }
+    if (last && schemaDiagnostics?.size) {
+      // Deduplicate the same schema across profiles and retain diagnostics
+      // from the primary even if the selected fallback uses json_object.
+      const diagnostics = [...schemaDiagnostics.values()];
+      last.wireSchemaDiagnostics = diagnostics;
+      console.warn(
+        JSON.stringify({
+          event: 'model.wire_schema.inline_skipped',
+          taskId: input.taskId,
+          profileId: primary.id,
+          diagnostics,
+        }),
+      );
     }
     return (
       last ??
@@ -989,6 +1014,7 @@ export function createGateway(options: {
     const attempts: UsageAttempt[] = [];
     const raws: string[] = [];
     const outbound: string[] = [];
+    let wireSchemaDiagnostics: readonly WireSchemaDiagnostic[] | undefined;
     let providerCalls = 0;
     let repairCount = 0;
     let rateLimitRetries = 0;
@@ -1016,6 +1042,10 @@ export function createGateway(options: {
         imageUrls,
       };
       let built = options.adapter.build(normalized);
+      // The schema is independent of history, format repairs and rate-limit
+      // retries. Keep the first build's notes for this profile.
+      if (!wireSchemaDiagnostics && built.wireSchemaDiagnostics?.length)
+        wireSchemaDiagnostics = built.wireSchemaDiagnostics;
       if (profile.contextWindowTokens !== undefined) {
         let currentMessages = [...current];
         // The wire payload includes schema/tool definitions and resolved images.
@@ -1105,6 +1135,7 @@ export function createGateway(options: {
         authorization: apiKey ? 'set' : 'unset',
         rawOutput,
         outboundRedacted: outbound.join('\n'),
+        ...(wireSchemaDiagnostics ? { wireSchemaDiagnostics } : {}),
         data,
         errorCode,
         ...(validationFailureKind ? { validationFailureKind } : {}),

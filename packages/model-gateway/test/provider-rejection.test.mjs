@@ -98,6 +98,31 @@ test('a refused request records the provider status; malformed output does not',
   assert.equal('providerStatus' in malformed, false);
 });
 
+test('an explicit json_schema 400 is diagnosed without switching wire formats', async () => {
+  const h = gateway(() =>
+    Response.json(
+      {
+        error: {
+          type: 'invalid_request_error',
+          message: 'response_format.json_schema rejected by fixture validator',
+        },
+      },
+      { status: 400 },
+    ),
+  );
+  const record = await h.gateway.generateDecision(input);
+  assert.equal(record.requestResult, 'malformed');
+  assert.equal(record.errorCode, 'VALIDATION_ERROR');
+  assert.equal(record.providerStatus, 400);
+  assert.equal(record.providerCalls, 1);
+  assert.equal(record.repairCount, 0);
+  assert.match(record.rawOutput, /response_format\.json_schema/u);
+  assert.deepEqual(
+    h.bodies.map((body) => body.response_format.type),
+    ['json_schema'],
+  );
+});
+
 test('the structured-output probe uses a schema shaped like real calls', async () => {
   const h = gateway(() =>
     completion(
