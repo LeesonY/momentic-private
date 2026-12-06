@@ -13219,6 +13219,29 @@
           },
           "selected": {
             "type": "boolean"
+          },
+          "iconHint": {
+            "type": "object",
+            "properties": {
+              "text": {
+                "type": "string",
+                "maxLength": 120,
+                "minLength": 1
+              },
+              "source": {
+                "type": "string",
+                "enum": [
+                  "aria",
+                  "component",
+                  "icon-token"
+                ]
+              }
+            },
+            "required": [
+              "text",
+              "source"
+            ],
+            "additionalProperties": false
           }
         },
         "required": [

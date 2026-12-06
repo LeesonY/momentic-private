@@ -783,6 +783,10 @@ export interface SnapshotNode {
   nativeFormAction?: "dialog_submit" | "implicit_post_button" | "implicit_post_form";
   focused?: boolean;
   selected?: boolean;
+  iconHint?: {
+    text: string;
+    source: "aria" | "component" | "icon-token";
+  };
 }
 export interface NetworkEntry {
   at: string;
