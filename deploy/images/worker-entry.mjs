@@ -28,10 +28,9 @@ const slots = Number(process.env.BROWSER_SLOTS || 4);
 if (!Number.isSafeInteger(slots) || slots < 1)
   throw new Error('Invalid BROWSER_SLOTS');
 // Planner and finalizer tasks do not use a browser. One platform-wide slot
-// serialized every run's planning behind a single long model call.
-const controlSlots = Number(
-  process.env.CONTROL_SLOTS || Math.max(1, Math.floor(slots / 5)),
-);
+// serialized every run's planning behind a single long model call. Each run
+// still holds at most one control task, so the default only bounds the total.
+const controlSlots = Number(process.env.CONTROL_SLOTS || slots);
 if (!Number.isSafeInteger(controlSlots) || controlSlots < 1)
   throw new Error('Invalid CONTROL_SLOTS');
 const vault = await loadProtectedKek();

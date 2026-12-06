@@ -22,9 +22,7 @@ const actor = { userId: adminId };
 const slots = Number(process.env.BROWSER_SLOTS || 4);
 if (!Number.isSafeInteger(slots) || slots < 1)
   throw new Error('Invalid BROWSER_SLOTS');
-const controlSlots = Number(
-  process.env.CONTROL_SLOTS || Math.max(1, Math.floor(slots / 5)),
-);
+const controlSlots = Number(process.env.CONTROL_SLOTS || slots);
 if (!Number.isSafeInteger(controlSlots) || controlSlots < 1)
   throw new Error('Invalid CONTROL_SLOTS');
 const coordinator = new Coordinator({
