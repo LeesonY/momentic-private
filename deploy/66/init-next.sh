@@ -1,52 +1,86 @@
 #!/usr/bin/env bash
-# Idempotent first-time bootstrap for the isolated canary stack on 66:
-#   - Stack project: localqa-next (/data/localqa-next)
-#   - Gateway HTTP port: 8490 (default, configurable via --port)
-#   - Browser concurrency: BROWSER_SLOTS=15 (default, configurable via --slots)
+# Idempotent first-time bootstrap for an isolated secondary LocalQA stack:
+#   - next (default): root@192.168.111.66:/data/localqa-next, port 8490, BROWSER_SLOTS=15
+#   - 34   (host 34): root@192.168.110.34:/data/localqa-34,   port 8490, BROWSER_SLOTS=6
 #
-# Never touches any other stack or tenant on 66, never hardcodes or prints
-# passwords/keys, and never overwrites existing config or secret files.
+# Never touches any other stack or tenant on the target host, never hardcodes or
+# prints passwords/keys, and never overwrites existing config or secret files.
 # Once bootstrapped, routine releases use:
-#   LQA66_STACK=next deploy/66/deploy.sh
+#   deploy/66/deploy.sh --stack next   (or --stack 34)
 set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
 
 usage() {
   cat <<'EOF'
-Usage: deploy/66/init-next.sh [--dry-run] [--port <port>] [--slots <n>]
-  Env: DEPLOY_HOST (default root@192.168.111.66), DEPLOY_PROXY, ADMIN_INITIAL_EMAIL
+Usage: deploy/66/init-next.sh [--stack next|34] [--dry-run] [--port <port>] [--slots <n>]
+  Env: LQA66_STACK=next|34 (default: next), DEPLOY_HOST, DEPLOY_PROXY, ADMIN_INITIAL_EMAIL
 EOF
 }
 
+STACK=${LQA66_STACK:-next}
 DRY=0
-GATEWAY_PORT=8490
-BROWSER_SLOTS=15
+USER_PORT=""
+USER_SLOTS=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) DRY=1; shift ;;
+    --stack)
+      [ "$#" -ge 2 ] || { echo "--stack requires a value (next|34)" >&2; usage >&2; exit 2; }
+      STACK=$2
+      shift 2
+      ;;
+    --stack=*)
+      STACK=${1#--stack=}
+      shift
+      ;;
     --port)
       [ "$#" -ge 2 ] || { echo "--port requires an integer" >&2; exit 2; }
-      GATEWAY_PORT=$2
+      USER_PORT=$2
       shift 2
       ;;
     --port=*)
-      GATEWAY_PORT=${1#--port=}
+      USER_PORT=${1#--port=}
       shift
       ;;
     --slots)
       [ "$#" -ge 2 ] || { echo "--slots requires an integer" >&2; exit 2; }
-      BROWSER_SLOTS=$2
+      USER_SLOTS=$2
       shift 2
       ;;
     --slots=*)
-      BROWSER_SLOTS=${1#--slots=}
+      USER_SLOTS=${1#--slots=}
       shift
       ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+case "$STACK" in
+  next)
+    DEFAULT_HOST=root@192.168.111.66
+    STACK_PROJECT=localqa-next
+    PEER_PROJECT=localqa-test
+    DEFAULT_PORT=8490
+    DEFAULT_SLOTS=15
+    ;;
+  34)
+    DEFAULT_HOST=root@192.168.110.34
+    STACK_PROJECT=localqa-34
+    PEER_PROJECT=""
+    DEFAULT_PORT=8490
+    DEFAULT_SLOTS=6
+    ;;
+  *)
+    echo "invalid stack '$STACK' for init-next.sh: expected 'next' or '34'" >&2
+    exit 2
+    ;;
+esac
+export LQA66_STACK=$STACK
+
+GATEWAY_PORT=${USER_PORT:-$DEFAULT_PORT}
+BROWSER_SLOTS=${USER_SLOTS:-$DEFAULT_SLOTS}
 
 [[ $GATEWAY_PORT =~ ^[0-9]+$ ]] && [ "$GATEWAY_PORT" -ge 1024 ] && [ "$GATEWAY_PORT" -le 65535 ] || {
   echo "invalid --port '$GATEWAY_PORT' (expected 1024..65535, not 8390)" >&2
@@ -61,10 +95,13 @@ fi
   exit 2
 }
 
-STACK_PROJECT=localqa-next
-ROOT=/data/$STACK_PROJECT
-PEER_ROOT=/data/localqa-test
-HOST=${DEPLOY_HOST:-root@192.168.111.66}
+DATA_ROOT=${LQA_DATA_ROOT:-/data}
+ROOT=$DATA_ROOT/$STACK_PROJECT
+PEER_ROOT=""
+if [ -n "$PEER_PROJECT" ]; then
+  PEER_ROOT=$DATA_ROOT/$PEER_PROJECT
+fi
+HOST=${DEPLOY_HOST:-$DEFAULT_HOST}
 HOST_ADDR=${HOST#*@}
 PUBLIC_ORIGIN=${PUBLIC_ORIGIN:-http://$HOST_ADDR:$GATEWAY_PORT}
 ADMIN_EMAIL=${ADMIN_INITIAL_EMAIL:-admin@localqa.internal}
@@ -89,21 +126,21 @@ fi
 SHA=$(git rev-parse HEAD)
 TAG=mo-next-$(git rev-parse --short=7 HEAD)
 
-echo "bootstrap: $STACK_PROJECT ($ROOT)"
+echo "bootstrap: $STACK_PROJECT ($HOST:$ROOT)"
 echo "origin:    $PUBLIC_ORIGIN (BROWSER_SLOTS=$BROWSER_SLOTS)"
 echo "release:   $SHA ($TAG)"
 echo "volumes:   ${STACK_PROJECT}-pgdata, ${STACK_PROJECT}-data, ${STACK_PROJECT}-secrets"
 if [ "$DRY" = 1 ]; then
   state=$(remote "if [ -d $ROOT ]; then echo existing; else echo uninitialized; fi" 2>/dev/null || echo unreachable)
-  echo "66 state:  $state"
+  echo "state:     $state ($HOST_ADDR)"
   exit 0
 fi
 
-# 1. Ensure release archive exists under /data/localqa-next/releases/<tag>:
-#    reuse existing -> read-only local copy from sibling stack -> compressed SSH stream.
+# 1. Ensure release archive exists under $ROOT/releases/<tag>:
+#    reuse existing -> read-only local copy from same-host sibling stack -> compressed SSH stream.
 if remote "test -f $ROOT/releases/$TAG/.deployment-revision"; then
-  echo "releases/$TAG already present in $ROOT; reusing it"
-elif remote "test -f $PEER_ROOT/releases/$TAG/.deployment-revision && [ \"\$(tr -d '[:space:]' < $PEER_ROOT/releases/$TAG/.deployment-revision)\" = '$SHA' ]"; then
+  echo "releases/$TAG already present in $HOST_ADDR:$ROOT; reusing it"
+elif [ -n "$PEER_ROOT" ] && [ "$PEER_ROOT" != "$ROOT" ] && remote "test -d $PEER_ROOT && (test -x $PEER_ROOT/dc.sh || test -f $PEER_ROOT/compose.yml) && test -f $PEER_ROOT/releases/$TAG/.deployment-revision && [ \"\$(tr -d '[:space:]' < $PEER_ROOT/releases/$TAG/.deployment-revision)\" = '$SHA' ]"; then
   remote "set -e
     mkdir -p $ROOT/releases $ROOT/deploy-logs
     chmod 755 $ROOT
@@ -112,9 +149,9 @@ elif remote "test -f $PEER_ROOT/releases/$TAG/.deployment-revision && [ \"\$(tr 
     cp -a $PEER_ROOT/releases/$TAG \$d.part
     chmod u+w \$d.part \$d.part/.deployment-revision \$d.part/.deployment-changes 2>/dev/null || true
     echo $SHA > \$d.part/.deployment-revision
-    echo '${SHA:0:7} initial localqa-next bootstrap' > \$d.part/.deployment-changes
+    echo '${SHA:0:7} initial $STACK_PROJECT bootstrap' > \$d.part/.deployment-changes
     mv \$d.part \$d"
-  echo "copied $ROOT/releases/$TAG from $PEER_ROOT on 66 (same revision $SHA)"
+  echo "copied $ROOT/releases/$TAG from $PEER_ROOT on $HOST_ADDR (same revision $SHA)"
 else
   if command -v xz >/dev/null 2>&1; then
     compress_cmd=(xz -6)
@@ -131,42 +168,57 @@ else
     d=$ROOT/releases/$TAG
     rm -rf \$d.part && mkdir -p \$d.part && $decompress_cmd | tar -x -m -C \$d.part
     echo $SHA > \$d.part/.deployment-revision
-    echo '${SHA:0:7} initial localqa-next bootstrap' > \$d.part/.deployment-changes
+    echo '${SHA:0:7} initial $STACK_PROJECT bootstrap' > \$d.part/.deployment-changes
     mv \$d.part \$d"
-  echo "uploaded $ROOT/releases/$TAG ($codec)"
+  echo "uploaded $HOST_ADDR:$ROOT/releases/$TAG ($codec)"
 fi
 
 # 2. Stage and execute the remote bootstrap script from file (with stdin closed)
 #    so child docker / docker-compose processes can never consume script lines.
-init_runner=$ROOT/deploy-logs/init-next-$TAG.sh
+init_runner=$ROOT/deploy-logs/init-$STACK-$TAG.sh
 remote "mkdir -p $ROOT/deploy-logs && cat > $init_runner && chmod 755 $init_runner" <<'REMOTE_INIT'
 set -euo pipefail
+case ":${PATH:-}:" in
+  *:/usr/local/docker:*) ;;
+  *) [ -d /usr/local/docker ] && export PATH="/usr/local/docker:${PATH:-}" ;;
+esac
 TAG=$1
 SHA=$2
 GATEWAY_PORT=$3
 BROWSER_SLOTS=$4
 PUBLIC_ORIGIN=$5
 ADMIN_EMAIL=$6
+STACK=$7
+STACK_PROJECT=$8
+ROOT=$9
 
-STACK_PROJECT=localqa-next
-ROOT=/data/$STACK_PROJECT
 REL=releases/$TAG
 export COMPOSE_PROJECT_NAME=$STACK_PROJECT
 
 mkdir -p "$ROOT/deploy-logs"
 cd "$ROOT"
-say() { echo "$(date +%T) [init-next] $*"; }
+say() { echo "$(date +%T) [init-$STACK] $*"; }
 
-# Check port availability unless localqa-next-gateway-1 already owns it.
+# Check port availability unless ${STACK_PROJECT}-gateway-1 already owns it.
 if ss -ltn | awk '{print $4}' | grep -Eq "(^|:)${GATEWAY_PORT}\$"; then
   if ! docker ps --format '{{.Names}} {{.Ports}}' | grep -Eq "^${STACK_PROJECT}-gateway-1 .*:${GATEWAY_PORT}->"; then
-    echo "port $GATEWAY_PORT is already in use on 66 by another process; choose another --port" >&2
+    echo "port $GATEWAY_PORT is already in use by another process; choose another --port" >&2
     exit 1
   fi
 fi
 
+mem_available_mb() {
+  [ -r /proc/meminfo ] || return 0
+  awk '/^MemAvailable:/{print int($2/1024); exit}' /proc/meminfo
+}
+
 build_batch() {
-  local pids=() s watcher failed=0 p avail n
+  local pids=() s watcher failed=0 p avail n lowmem_flag
+  avail=$(mem_available_mb)
+  if [ -n "$avail" ] && [ "$avail" -lt 1500 ]; then
+    say "LOW MEMORY (${avail}M available < 1500M); refusing to start builds"
+    exit 1
+  fi
   for s in "$@"; do
     if docker image inspect "${STACK_PROJECT}-$s:$TAG" >/dev/null 2>&1; then
       say "image ${STACK_PROJECT}-$s:$TAG already exists; reusing"
@@ -179,22 +231,26 @@ build_batch() {
     pids+=("$!:$s")
   done
   [ -n "${pids[0]+x}" ] || return 0
+  lowmem_flag="deploy-logs/.lowmem-init-$TAG.$$"
+  rm -f "$lowmem_flag"
   (
     n=0
     while sleep 3; do
-      avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+      avail=$(mem_available_mb)
+      [ -n "$avail" ] || continue
       n=$((n + 1))
       [ $((n % 10)) = 0 ] && say "memory available ${avail}M"
       if [ "$avail" -lt 1500 ]; then
-        say "LOW MEMORY (${avail}M available); stopping localqa-next builds"
-        pkill -f -- "-t ${STACK_PROJECT}-[a-z]*:$TAG" || true
+        : > "$lowmem_flag"
+        say "LOW MEMORY (${avail}M available < 1500M); stopping ${STACK_PROJECT} builds"
+        pkill -f "[-]t ${STACK_PROJECT}-[a-z]*:$TAG" || true
         exit 0
       fi
     done
   ) &
   watcher=$!
   for p in ${pids[@]+"${pids[@]}"}; do
-    if wait "${p%%:*}"; then
+    if wait "${p%%:*}" && [ ! -f "$lowmem_flag" ]; then
       say "built ${p#*:}"
     else
       say "BUILD FAILED ${p#*:}; tail of deploy-logs/$TAG-${p#*:}.build.log:"
@@ -203,11 +259,20 @@ build_batch() {
     fi
   done
   { kill "$watcher" && wait "$watcher"; } 2>/dev/null || true
+  rm -f "$lowmem_flag"
   [ "$failed" = 0 ] || exit 1
 }
 
-build_batch api orchestrator
-build_batch worker web
+init_avail=$(mem_available_mb)
+if [ "$STACK" = 34 ] || { [ -n "$init_avail" ] && [ "$init_avail" -lt 6000 ]; }; then
+  say "serial build mode (MemAvailable=${init_avail:-unknown}M, stack=$STACK)"
+  for s in api orchestrator worker web; do
+    build_batch "$s"
+  done
+else
+  build_batch api orchestrator
+  build_batch worker web
+fi
 for s in api orchestrator worker web; do
   if ! docker image inspect "${STACK_PROJECT}-$s:latest" >/dev/null 2>&1; then
     docker tag "${STACK_PROJECT}-$s:$TAG" "${STACK_PROJECT}-$s:latest"
@@ -228,10 +293,14 @@ docker run --rm --network none --user 0:0 \
   --entrypoint node "${STACK_PROJECT}-api:$TAG" /scripts/init-dev-secrets.mjs < /dev/null
 
 if [ ! -e "$ROOT/dc.sh" ]; then
-  cat > "$ROOT/dc.sh" <<'EOF'
+  cat > "$ROOT/dc.sh" <<EOF
 #!/bin/bash
-export COMPOSE_PROJECT_NAME=localqa-next
-exec docker-compose -p localqa-next -f /data/localqa-next/compose.yml "$@"
+case ":\${PATH:-}:" in
+  *:/usr/local/docker:*) ;;
+  *) [ -d /usr/local/docker ] && export PATH="/usr/local/docker:\${PATH:-}" ;;
+esac
+export COMPOSE_PROJECT_NAME=${STACK_PROJECT}
+exec docker-compose -p ${STACK_PROJECT} -f ${ROOT}/compose.yml "\$@"
 EOF
   chmod 755 "$ROOT/dc.sh"
 fi
@@ -328,7 +397,7 @@ fi
 
 if [ ! -e "$ROOT/compose.yml" ]; then
   cat > "$ROOT/compose.yml" <<EOF
-name: localqa-next
+name: ${STACK_PROJECT}
 
 x-app-env: &app_env
   DATABASE_URL_FILE: /run/secrets/database_url
@@ -346,6 +415,7 @@ x-app-env: &app_env
 services:
   postgres:
     image: postgres:18-alpine
+    container_name: ${STACK_PROJECT}-postgres-1
     restart: unless-stopped
     environment:
       POSTGRES_USER: localqa
@@ -362,7 +432,8 @@ services:
       start_period: 5s
 
   api:
-    image: localqa-next-api:latest
+    image: ${STACK_PROJECT}-api:latest
+    container_name: ${STACK_PROJECT}-api-1
     restart: unless-stopped
     read_only: true
     user: '1001:1001'
@@ -384,7 +455,8 @@ services:
         condition: service_healthy
 
   orchestrator:
-    image: localqa-next-orchestrator:latest
+    image: ${STACK_PROJECT}-orchestrator:latest
+    container_name: ${STACK_PROJECT}-orchestrator-1
     restart: unless-stopped
     read_only: true
     user: '1001:1001'
@@ -408,7 +480,8 @@ services:
         condition: service_healthy
 
   worker:
-    image: localqa-next-worker:latest
+    image: ${STACK_PROJECT}-worker:latest
+    container_name: ${STACK_PROJECT}-worker-1
     init: true
     restart: unless-stopped
     read_only: true
@@ -438,7 +511,8 @@ services:
         condition: service_healthy
 
   web:
-    image: localqa-next-web:latest
+    image: ${STACK_PROJECT}-web:latest
+    container_name: ${STACK_PROJECT}-web-1
     restart: unless-stopped
     read_only: true
     user: '1001:1001'
@@ -454,6 +528,7 @@ services:
 
   gateway:
     image: nginx:1.27-alpine
+    container_name: ${STACK_PROJECT}-gateway-1
     restart: unless-stopped
     ports:
       - '${GATEWAY_PORT}:80'
@@ -473,18 +548,18 @@ services:
 
 volumes:
   pgdata:
-    name: localqa-next-pgdata
+    name: ${STACK_PROJECT}-pgdata
     external: true
   data:
-    name: localqa-next-data
+    name: ${STACK_PROJECT}-data
     external: true
   secrets:
-    name: localqa-next-secrets
+    name: ${STACK_PROJECT}-secrets
     external: true
 
 networks:
   default:
-    name: localqa-next_default
+    name: ${STACK_PROJECT}_default
 EOF
 fi
 
@@ -492,15 +567,15 @@ fi
 
 if [ ! -e "$ROOT/README.txt" ]; then
   cat > "$ROOT/README.txt" <<EOF
-LocalQA Canary 环境 (localqa-next)
+LocalQA 环境 (${STACK_PROJECT})
 目录：${ROOT}
 入口：${PUBLIC_ORIGIN}
 并发槽位：BROWSER_SLOTS=${BROWSER_SLOTS}
-包装脚本：${ROOT}/dc.sh（显式锁定 COMPOSE_PROJECT_NAME=localqa-next）
-日常部署：LQA66_STACK=next deploy/66/deploy.sh
+包装脚本：${ROOT}/dc.sh（显式锁定 COMPOSE_PROJECT_NAME=${STACK_PROJECT}）
+日常部署：deploy/66/deploy.sh --stack ${STACK}
 
 == 版本与回滚 ==
-【$(date '+%F %H:%M')，init-next】初始建栈 = ${REL}（镜像 :${TAG}，提交 ${SHA}）。
+【$(date '+%F %H:%M')，init-${STACK}】初始建栈 = ${REL}（镜像 :${TAG}，提交 ${SHA}）。
 EOF
 fi
 
@@ -536,4 +611,4 @@ done
 say "BOOTSTRAP-DONE $PUBLIC_ORIGIN ($TAG)"
 REMOTE_INIT
 
-remote "bash '$init_runner' '$TAG' '$SHA' '$GATEWAY_PORT' '$BROWSER_SLOTS' '$PUBLIC_ORIGIN' '$ADMIN_EMAIL' < /dev/null"
+remote "bash '$init_runner' '$TAG' '$SHA' '$GATEWAY_PORT' '$BROWSER_SLOTS' '$PUBLIC_ORIGIN' '$ADMIN_EMAIL' '$STACK' '$STACK_PROJECT' '$ROOT' < /dev/null"

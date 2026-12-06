@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Run deployed LocalQA tests on 66 without using the running services.
+# Run deployed LocalQA tests on 66 or 34 without using the running services.
 # DEPLOY_HOST and DEPLOY_PROXY have the same meaning as in deploy.sh.
 set -euo pipefail
 
 usage() {
-  printf '%s\n' 'Usage: deploy/66/test.sh [--stack test|next] [--suite unit|chromium|all] [--sha <short-sha>]'
+  printf '%s\n' 'Usage: deploy/66/test.sh [--stack test|next|34] [--suite unit|chromium|all] [--sha <short-sha>]'
 }
 
 bad_args() {
@@ -19,7 +19,7 @@ sha=current
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --stack)
-      [ "$#" -ge 2 ] || bad_args '--stack requires a value (test|next)'
+      [ "$#" -ge 2 ] || bad_args '--stack requires a value (test|next|34)'
       stack=$2
       shift 2
       ;;
@@ -47,31 +47,47 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$stack" in
-  test|next) ;;
-  *) bad_args "invalid LQA66_STACK '$stack': expected 'test' or 'next'" ;;
+  test|next)
+    default_host=root@192.168.111.66
+    ;;
+  34)
+    default_host=root@192.168.110.34
+    ;;
+  *)
+    bad_args "invalid LQA66_STACK '$stack': expected 'test', 'next' or '34'"
+    ;;
 esac
 export LQA66_STACK=$stack
 
-HOST=${DEPLOY_HOST:-root@192.168.111.66}
+HOST=${DEPLOY_HOST:-$default_host}
 SSH=(ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=40)
 if [ -n "${DEPLOY_PROXY:-}" ]; then SSH+=(-o "ProxyCommand=$DEPLOY_PROXY"); fi
 # Send the script as the SSH command, leaving stdin open for connection checks.
 remote_script=$(cat <<'REMOTE'
 set -euo pipefail
+if [ -d /usr/local/docker ] && [[ ":${PATH:-}:" != *":/usr/local/docker:"* ]]; then
+  export PATH="/usr/local/docker:${PATH:-}"
+fi
 suite=$1
 sha=$2
 stack=${3:-${LQA66_STACK:-test}}
 if [ "$stack" = test ]; then
   STACK_PROJECT=localqa-test
   scratch_prefix=localqa-test66
+  host_tag=66
 elif [ "$stack" = next ]; then
   STACK_PROJECT=localqa-next
   scratch_prefix=localqa-next-test66
+  host_tag=66
+elif [ "$stack" = 34 ]; then
+  STACK_PROJECT=localqa-34
+  scratch_prefix=localqa-34-test
+  host_tag=34
 else
   printf 'test66: invalid stack: %s\n' "$stack" >&2
   exit 2
 fi
-ROOT=/data/$STACK_PROJECT
+ROOT=${LQA_DATA_ROOT:-/data}/$STACK_PROJECT
 
 fail() { printf 'test66: %s\n' "$*" >&2; exit 1; }
 release=
@@ -102,10 +118,10 @@ else
     load_release "$candidate" "$sha" || continue
   done
 fi
-[ -n "$release" ] || fail "no release on 66 for revision $sha (under $ROOT/releases)"
+[ -n "$release" ] || fail "no release on $host_tag for revision $sha (under $ROOT/releases)"
 
 image_id() {
-  docker image inspect --format '{{.Id}}' "$1" || fail "missing/unreadable image on 66: $1"
+  docker image inspect --format '{{.Id}}' "$1" || fail "missing/unreadable image on $host_tag: $1"
 }
 worker_image=$(image_id "${STACK_PROJECT}-worker:$tag")
 if [ "$suite" != chromium ]; then
@@ -174,7 +190,7 @@ exec 3<&0
 watchdog=$!
 exec 3<&-
 
-printf '66 [%s] release: %s (%s)\nRun: %s; suite: %s\n' "$stack" "$release_sha" "$tag" "$run_id" "$suite"
+printf '%s [%s] release: %s (%s)\nRun: %s; suite: %s\n' "$host_tag" "$stack" "$release_sha" "$tag" "$run_id" "$suite"
 printf 'worker image: %s\n' "$worker_image"
 common=(--rm --pull=never --init --network none --user 1001:1001 --label "$label")
 
