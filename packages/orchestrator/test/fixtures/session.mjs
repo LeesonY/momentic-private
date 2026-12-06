@@ -543,6 +543,31 @@ export function sessionFixture(extra = {}, options = {}) {
             .map(currentCase),
         );
       }
+      if (
+        sql.startsWith(
+          'SELECT * FROM case_attempts WHERE project_id=$1 AND run_id=$2 AND case_id=$3 AND task_id=$4',
+        )
+      ) {
+        const attempt = state.attempts
+          .filter((item) => item.caseId === params[2])
+          .sort((left, right) => right.number - left.number)[0];
+        return rows(
+          attempt
+            ? [
+                {
+                  id: attempt.id,
+                  project_id: run.projectId,
+                  run_id: run.id,
+                  case_id: attempt.caseId,
+                  task_id: attempt.jobId,
+                  attempt_number: attempt.number,
+                  status: 'running',
+                  context_id: randomUUID(),
+                },
+              ]
+            : [],
+        );
+      }
       if (sql.includes('SELECT id FROM run_cases')) {
         assert.deepEqual(params.slice(0, 2), [run.projectId, run.id]);
         return rows(

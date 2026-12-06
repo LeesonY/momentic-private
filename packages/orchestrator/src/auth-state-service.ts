@@ -202,6 +202,7 @@ export class AuthStateService {
     await this.live(client, proof, auth);
     return {
       snapshot: current.snapshot,
+      runId: auth.run.id,
       before: before
         ? parseContract('BrowserSnapshot', before.document)
         : undefined,
@@ -246,8 +247,8 @@ export class AuthStateService {
       await client.query<{
         tool_call: { name: string; args: { slot?: string } };
       }>(
-        "SELECT tool_call FROM action_intents WHERE project_id=$1 AND task_id=$2 AND auth_session_id=$3 AND outcome='succeeded' AND execution_state='completed'",
-        [scope.projectId, proof.taskId, sessionId],
+        "SELECT tool_call FROM action_intents WHERE project_id=$1 AND run_id=$2 AND task_id=$3 AND auth_session_id=$4 AND outcome='succeeded' AND execution_state='completed'",
+        [scope.projectId, context.runId, proof.taskId, sessionId],
       )
     ).rows.map((row) => `${row.tool_call.name}:${row.tool_call.args.slot}`);
     if (
@@ -402,7 +403,7 @@ export class AuthStateService {
     const row = (
       await client.query<{ lease_until: Date; expires_at: Date; now: Date }>(
         `SELECT l.lease_until,s.expires_at,clock_timestamp() AS now
-       FROM task_leases l JOIN jobs j ON j.id=l.task_id AND j.fencing_token=l.fencing_token
+       FROM task_leases l JOIN jobs j ON j.project_id=l.project_id AND j.id=l.task_id AND j.fencing_token=l.fencing_token
        JOIN auth_execution_sessions s ON s.id=$3
        WHERE l.task_id=$1 AND l.fencing_token=$2 AND l.released_at IS NULL AND j.status='running'
          AND l.lease_until>clock_timestamp() AND j.lease_until>clock_timestamp()
@@ -451,8 +452,8 @@ export class AuthStateService {
         outcome: string;
         execution_state: string | null;
       }>(
-        'SELECT id,outcome,execution_state FROM action_intents WHERE project_id=$1 AND task_id=$2 ORDER BY id',
-        [auth.run.projectId, auth.job.id],
+        'SELECT id,outcome,execution_state FROM action_intents WHERE project_id=$1 AND run_id=$2 AND task_id=$3 ORDER BY id',
+        [auth.run.projectId, auth.run.id, auth.job.id],
       )
     ).rows;
     if (
@@ -578,9 +579,9 @@ export class AuthStateService {
         end_reason: string;
       }>(
         `SELECT j.document,j.result,j.result_hash,r.context_version,s.id AS auth_session_id,s.status AS session_status,s.end_reason
-       FROM jobs j JOIN task_leases l ON l.task_id=j.id AND l.fencing_token=j.fencing_token
+       FROM jobs j JOIN task_leases l ON l.project_id=j.project_id AND l.task_id=j.id AND l.fencing_token=j.fencing_token
        JOIN runs r ON r.id=j.run_id AND r.project_id=j.project_id
-       JOIN auth_execution_sessions s ON s.task_id=j.id AND s.fencing_token=j.fencing_token
+       JOIN auth_execution_sessions s ON s.project_id=j.project_id AND s.run_id=j.run_id AND s.task_id=j.id AND s.fencing_token=j.fencing_token
        WHERE j.id=$1 AND j.project_id=$2 AND j.status='succeeded' AND j.fencing_token=$3
          AND l.worker_id=$4 AND l.token_hash=$5 FOR UPDATE OF j`,
         [

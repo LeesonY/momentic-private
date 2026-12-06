@@ -94,7 +94,7 @@ async function verifyLeaseNotExpired(
     await client.query<{ lease_until: Date }>(
       `SELECT l.lease_until
        FROM task_leases l
-       JOIN jobs j ON j.id = l.task_id AND j.fencing_token = l.fencing_token
+       JOIN jobs j ON j.project_id = l.project_id AND j.id = l.task_id AND j.fencing_token = l.fencing_token
        WHERE l.task_id = $1
          AND l.fencing_token = $2
          AND l.released_at IS NULL
@@ -201,7 +201,7 @@ export class AuthActionsManager {
       await client.query<{ id: string; revoked: boolean }>(
         `SELECT p.id, p.revoked
          FROM auth_profiles p
-         JOIN runs r ON r.auth_profile_id = p.id
+         JOIN runs r ON r.project_id = p.project_id AND r.auth_profile_id = p.id
          WHERE p.project_id = $1 AND r.id = $2
          FOR SHARE OF p`,
         [scope.projectId, run.id],
@@ -630,10 +630,12 @@ export class AuthActionsManager {
     if (kind === 'self') {
       // The session row is already locked FOR UPDATE, so parallel requests
       // cannot race past this cap. Retries of the same request returned above.
-      const used = (await client.query<{ n: number }>(
-        'SELECT count(*)::integer n FROM action_intents WHERE project_id=$1 AND auth_session_id=$2',
-        [scope.projectId, session.id],
-      )).rows[0]!.n;
+      const used = (
+        await client.query<{ n: number }>(
+          'SELECT count(*)::integer n FROM action_intents WHERE project_id=$1 AND auth_session_id=$2',
+          [scope.projectId, session.id],
+        )
+      ).rows[0]!.n;
       if (used >= MAX_SELF_SIGN_IN_ACTIONS)
         throw new StorageError('AUTH_FAILED');
     }
@@ -683,8 +685,8 @@ export class AuthActionsManager {
     // Insert Step
     const seq = (
       await client.query<{ n: number }>(
-        'SELECT COALESCE(max(seq), 0) + 1 AS n FROM steps WHERE project_id = $1 AND task_id = $2',
-        [scope.projectId, job.id],
+        'SELECT COALESCE(max(seq), 0) + 1 AS n FROM steps WHERE project_id = $1 AND run_id = $2 AND task_id = $3',
+        [scope.projectId, run.id, job.id],
       )
     ).rows[0]!.n;
 
@@ -1086,7 +1088,7 @@ export class AuthActionsManager {
       await client.query<{ id: string; revoked: boolean }>(
         `SELECT p.id, p.revoked
          FROM auth_profiles p
-         JOIN runs r ON r.auth_profile_id = p.id
+         JOIN runs r ON r.project_id = p.project_id AND r.auth_profile_id = p.id
          WHERE p.project_id = $1 AND r.id = $2
          FOR SHARE OF p`,
         [scope.projectId, run.id],
@@ -1164,8 +1166,8 @@ export class AuthActionsManager {
     // Update Step document
     const stepRow = (
       await client.query<{ id: string; document: unknown }>(
-        'SELECT id, document FROM steps WHERE action_id = $1',
-        [grantId],
+        'SELECT id, document FROM steps WHERE project_id = $1 AND run_id = $2 AND task_id = $3 AND action_id = $4',
+        [scope.projectId, run.id, job.id, grantId],
       )
     ).rows[0];
 

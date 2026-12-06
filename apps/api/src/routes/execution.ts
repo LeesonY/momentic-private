@@ -98,7 +98,7 @@ const CASE_RECORDS = `SELECT c.document AS definition,
        c.project_id, c.run_id, v.document AS verdict,
        COALESCE(v.document->>'status', CASE WHEN EXISTS (
          SELECT 1 FROM case_attempts ca
-         WHERE ca.project_id=c.project_id AND ca.case_id=c.id
+         WHERE ca.project_id=c.project_id AND ca.run_id=c.run_id AND ca.case_id=c.id
            AND ca.status IN ('running','completed','interrupted','cancelled')
        ) THEN 'inconclusive' ELSE 'not_run' END) AS outcome
   FROM run_cases c LEFT JOIN final_valid_verdicts v
@@ -181,7 +181,7 @@ export function registerExecutionRoutes(router: Router): void {
                   'finishedAt', to_char(a.finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
                 ) AS dto
          FROM case_attempts a
-         LEFT JOIN verdicts v ON v.project_id = a.project_id AND v.attempt_id = a.id
+         LEFT JOIN verdicts v ON v.project_id = a.project_id AND v.case_id = a.case_id AND v.attempt_id = a.id
          WHERE a.case_id = $1
          ORDER BY a.attempt_number ASC`,
         [caseId],
@@ -203,11 +203,13 @@ export function registerExecutionRoutes(router: Router): void {
     const runId = ctx.params.runId!;
 
     const tasks = await ctx.api.db.actor(ctx.actor!, async (client) => {
-      if (
-        !(await client.query('SELECT 1 FROM runs WHERE id=$1', [runId]))
-          .rowCount
-      )
-        throw new StorageError('NOT_FOUND');
+      const runRow = (
+        await client.query<{ project_id: string }>(
+          'SELECT project_id FROM runs WHERE id=$1',
+          [runId],
+        )
+      ).rows[0];
+      if (!runRow) throw new StorageError('NOT_FOUND');
       const rows = await client.query<{
         document: unknown;
         status: Task['status'];
@@ -221,9 +223,9 @@ export function registerExecutionRoutes(router: Router): void {
                  (COALESCE(finished_at,clock_timestamp())-started_at))))::integer
              END AS elapsed_seconds
          FROM jobs
-         WHERE run_id = $1
+         WHERE project_id = $1 AND run_id = $2
          ORDER BY available_at, id`,
-        [runId],
+        [runRow.project_id, runId],
       );
 
       return rows.rows.map((r) =>
@@ -248,18 +250,20 @@ export function registerExecutionRoutes(router: Router): void {
     const taskId = ctx.params.taskId!;
     const { limit, offset } = parsePagination(ctx.query);
     const page = await ctx.api.db.actor(ctx.actor!, async (client) => {
-      if (
-        !(await client.query('SELECT 1 FROM jobs WHERE id=$1', [taskId]))
-          .rowCount
-      )
-        throw new StorageError('NOT_FOUND');
+      const job = (
+        await client.query<{ project_id: string; run_id: string }>(
+          'SELECT project_id,run_id FROM jobs WHERE id=$1',
+          [taskId],
+        )
+      ).rows[0];
+      if (!job) throw new StorageError('NOT_FOUND');
       const rows = await client.query<{ document: unknown }>(
         `SELECT document
          FROM steps
-         WHERE task_id = $1
+         WHERE project_id = $1 AND run_id = $2 AND task_id = $3
          ORDER BY seq, id
-         LIMIT $2 OFFSET $3`,
-        [taskId, limit + 1, offset],
+         LIMIT $4 OFFSET $5`,
+        [job.project_id, job.run_id, taskId, limit + 1, offset],
       );
       return {
         items: rows.rows
@@ -477,11 +481,13 @@ export function registerExecutionRoutes(router: Router): void {
       const { items, nextCursor } = await ctx.api.db.actor(
         ctx.actor!,
         async (client) => {
-          if (
-            !(await client.query('SELECT 1 FROM runs WHERE id=$1', [runId]))
-              .rowCount
-          )
-            throw new StorageError('NOT_FOUND');
+          const run = (
+            await client.query<{ project_id: string }>(
+              'SELECT project_id FROM runs WHERE id=$1',
+              [runId],
+            )
+          ).rows[0];
+          if (!run) throw new StorageError('NOT_FOUND');
           const rows = await client.query<{
             seq: string;
             type: RunEvent['type'];
@@ -490,10 +496,10 @@ export function registerExecutionRoutes(router: Router): void {
           }>(
             `SELECT seq, type, payload, created_at
          FROM run_events
-         WHERE run_id = $1 AND seq > $2
+         WHERE project_id = $1 AND run_id = $2 AND seq > $3
          ORDER BY seq ASC
-         LIMIT $3`,
-            [runId, afterSeq, limit + 1],
+         LIMIT $4`,
+            [run.project_id, runId, afterSeq, limit + 1],
           );
 
           const hasMore = rows.rows.length > limit;
@@ -529,17 +535,19 @@ export function registerExecutionRoutes(router: Router): void {
     const runId = ctx.params.runId!;
 
     const findings = await ctx.api.db.actor(ctx.actor!, async (client) => {
-      if (
-        !(await client.query('SELECT 1 FROM runs WHERE id=$1', [runId]))
-          .rowCount
-      )
-        throw new StorageError('NOT_FOUND');
+      const run = (
+        await client.query<{ project_id: string }>(
+          'SELECT project_id FROM runs WHERE id=$1',
+          [runId],
+        )
+      ).rows[0];
+      if (!run) throw new StorageError('NOT_FOUND');
       const rows = await client.query<{ document: unknown }>(
         `SELECT document
          FROM findings
-         WHERE run_id = $1
+         WHERE project_id = $1 AND run_id = $2
          ORDER BY id`,
-        [runId],
+        [run.project_id, runId],
       );
       return rows.rows.map((r) => parseContract('Finding', r.document));
     });

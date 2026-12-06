@@ -181,14 +181,24 @@ function isPaginationLabel(label: string, node: SnapshotNode): boolean {
   );
 }
 
+const TRAILING_ACTION_PUNCTUATION = new Set('.!?:。！？…');
 function normalizeActionLabel(label: string): string {
-  return label
+  const normalized = label
     .normalize('NFKC')
     .trim()
     .replace(/^(?:[✓✔☑💾][\uFE0E\uFE0F]?\s*){1,3}/u, '')
     .replace(/\s+/g, ' ')
-    .replace(/(?<=\p{Script=Han})\s+(?=\p{Script=Han})/gu, '')
-    .replace(/\s*[.!?:。！？…]+$/, '');
+    .replace(/(?<=\p{Script=Han})\s+(?=\p{Script=Han})/gu, '');
+  // Remove only trailing punctuation with a linear backwards scan. The old
+  // unanchored prefix for a $-anchored run retries from every possible start
+  // when punctuation appears in the middle of the caption (quadratic work).
+  let end = normalized.length;
+  while (end > 0 && TRAILING_ACTION_PUNCTUATION.has(normalized[end - 1]!))
+    end--;
+  if (end < normalized.length) {
+    while (end > 0 && /\s/u.test(normalized[end - 1]!)) end--;
+  }
+  return normalized.slice(0, end);
 }
 
 function actionLabels(node: SnapshotNode) {

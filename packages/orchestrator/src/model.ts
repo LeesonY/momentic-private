@@ -303,8 +303,8 @@ export class BoundModel {
       }
       const evidence = (
         await client.query(
-          'SELECT id FROM artifacts WHERE project_id=$1 AND task_id=$2',
-          [this.scope.projectId, job.id],
+          'SELECT id FROM artifacts WHERE project_id=$1 AND run_id=$2 AND task_id=$3',
+          [this.scope.projectId, job.run_id, job.id],
         )
       ).rows.map((item: { id: string }) => item.id);
       const imageIds = imageArtifactIds(messages);

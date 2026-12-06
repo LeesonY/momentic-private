@@ -1854,7 +1854,7 @@ export class RunRepository {
     return this.db.actor(actor, async (client) => {
       await runDTO(client, projectId, runId);
       const rows = await client.query<{ status: string | null }>(
-        "SELECT COALESCE(v.document->>'status',CASE WHEN EXISTS(SELECT 1 FROM case_attempts ca WHERE ca.case_id=c.id AND ca.status IN ('running','completed','interrupted','cancelled')) THEN 'inconclusive' END) AS status FROM run_cases c LEFT JOIN final_valid_verdicts v ON v.case_id=c.id WHERE c.project_id=$1 AND c.run_id=$2",
+        "SELECT COALESCE(v.document->>'status',CASE WHEN EXISTS(SELECT 1 FROM case_attempts ca WHERE ca.project_id=c.project_id AND ca.run_id=c.run_id AND ca.case_id=c.id AND ca.status IN ('running','completed','interrupted','cancelled')) THEN 'inconclusive' END) AS status FROM run_cases c LEFT JOIN final_valid_verdicts v ON v.project_id=c.project_id AND v.case_id=c.id WHERE c.project_id=$1 AND c.run_id=$2",
         [projectId, runId],
       );
       const counts = {

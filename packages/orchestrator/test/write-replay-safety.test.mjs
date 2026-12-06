@@ -314,8 +314,19 @@ function grantFixture(t, extraNodes = []) {
       return rows();
     }
     if (sql.includes('SELECT a.id AS action_id,s.id AS step_id')) {
-      const [, , taskId, stepId] = params;
-      const { step, actionId } = steps.get(stepId);
+      const [, , taskId, selectedId] = params;
+      const actionIntent = sql.includes('WHERE a.id=$4')
+        ? intents.get(selectedId)
+        : null;
+      const ownedStep = actionIntent
+        ? [...steps.entries()].find(
+            ([, value]) => value.actionId === actionIntent.id,
+          )
+        : steps.get(selectedId)
+          ? [selectedId, steps.get(selectedId)]
+          : null;
+      if (!ownedStep) return rows();
+      const [stepId, { step, actionId }] = ownedStep;
       return rows([
         {
           action_id: actionId,
@@ -1249,7 +1260,7 @@ function reproductionRetryFixture(
     CREATE UNIQUE INDEX one_fixture_lock ON auth_profile_run_locks(project_id,auth_profile_id) WHERE status='held';
     CREATE TABLE auth_profiles(id,project_id,version,deleted_at,revoked INTEGER);
     CREATE TABLE auth_profile_versions(auth_profile_id,project_id,version,document);
-    CREATE TABLE verdicts(attempt_id,project_id);
+    CREATE TABLE verdicts(attempt_id,project_id,case_id);
     CREATE TABLE model_requests(project_id,task_id,reservation_id,status,redacted_diagnostic);
     CREATE TABLE page_snapshots(id,project_id,run_id,task_id,document,auth_session_id);
     CREATE TABLE run_messages(id,project_id,run_id,actor_id,created_at);

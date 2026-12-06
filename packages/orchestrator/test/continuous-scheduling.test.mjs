@@ -328,9 +328,13 @@ function stopFixture() {
         Object.assign(i, { status: 'expired', version: i.version + 1 });
       return rows(pending.map((document) => ({ document })));
     }
-    if (sql.includes('JOIN verdicts v ON v.attempt_id=a.id'))
+    if (
+      sql.includes(
+        'JOIN verdicts v ON v.project_id=a.project_id AND v.case_id=a.case_id AND v.attempt_id=a.id',
+      )
+    )
       return rows(
-        state.attempts.filter((a) => a.jobId === params[1] && a.verdict),
+        state.attempts.filter((a) => a.jobId === params[2] && a.verdict),
       );
     if (sql.includes('LEFT JOIN final_valid_verdicts'))
       return rows(
@@ -340,8 +344,16 @@ function stopFixture() {
       );
     if (sql.includes('SELECT document FROM run_cases WHERE id=$1'))
       return rows([{ document: state.cases.get(params[0]) }]);
-    if (sql.includes('SELECT * FROM case_attempts WHERE task_id=$1'))
-      return rows(state.attempts.filter((a) => a.jobId === params[0]));
+    if (
+      sql.includes(
+        'SELECT * FROM case_attempts WHERE project_id=$1 AND run_id=$2 AND case_id=$3 AND task_id=$4',
+      )
+    )
+      return rows(
+        state.attempts.filter(
+          (a) => a.jobId === params[3] && a.caseId === params[2],
+        ),
+      );
     if (sql.includes('SELECT id FROM artifacts') && sql.includes('task_id=$3'))
       return rows();
     if (sql.includes('INSERT INTO verdicts')) {

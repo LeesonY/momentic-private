@@ -51,7 +51,7 @@ export function registerInternalRoutes(router: Router): void {
         }>(
           `SELECT j.id, j.project_id, j.worker_id, j.fencing_token, r.context_version
            FROM jobs j
-           JOIN runs r ON r.id = j.run_id
+           JOIN runs r ON r.project_id=j.project_id AND r.id=j.run_id
            WHERE j.id = $1`,
           [taskId],
         )
@@ -118,7 +118,7 @@ export function registerInternalRoutes(router: Router): void {
           await client.query<{ project_id: string }>(
             `SELECT DISTINCT j.project_id
              FROM jobs j
-             JOIN runs r ON r.id = j.run_id
+             JOIN runs r ON r.project_id=j.project_id AND r.id=j.run_id
              JOIN projects p ON p.id = j.project_id AND p.deleted_at IS NULL
              WHERE j.status = 'queued' AND j.available_at <= clock_timestamp() AND r.status IN ('queued', 'running')
                AND ${claimGateSql(true)}
@@ -274,19 +274,33 @@ export function registerInternalRoutes(router: Router): void {
       const contextVersion = integerHeader('x-context-version');
       const owner = await ctx.api.db.actor(
         ctx.api.adminActor,
-        async (client) =>
-          (
+        async (client) => {
+          const byAction = (
+            await client.query<{
+              action_id: string;
+              task_id: string;
+              project_id: string;
+            }>(
+              'SELECT id AS action_id,task_id,project_id FROM action_intents WHERE id=$1',
+              [pathId.toLowerCase()],
+            )
+          ).rows[0];
+          if (byAction) return byAction;
+          return (
             await client.query<{
               action_id: string;
               task_id: string;
               project_id: string;
             }>(
               `SELECT a.id AS action_id,a.task_id,a.project_id
-           FROM action_intents a LEFT JOIN steps s ON s.action_id=a.id
-           WHERE a.id=$1 OR s.id=$1 ORDER BY (a.id=$1) DESC LIMIT 1`,
+               FROM steps s JOIN action_intents a
+                 ON a.project_id=s.project_id AND a.run_id=s.run_id
+                AND a.task_id=s.task_id AND a.id=s.action_id
+               WHERE s.id=$1`,
               [pathId.toLowerCase()],
             )
-          ).rows[0],
+          ).rows[0];
+        },
       );
       if (!owner) throw new StorageError('NOT_FOUND');
       const scope: WorkerScope = { projectId: owner.project_id, workerId };

@@ -270,7 +270,7 @@ export class AuthImportService {
     const row = (
       await client.query<{ deadline: Date; now: Date }>(
         `SELECT LEAST(j.lease_until,l.lease_until,COALESCE(s.expires_at,j.lease_until)) AS deadline,clock_timestamp() AS now
-       FROM jobs j JOIN task_leases l ON l.task_id=j.id AND l.fencing_token=j.fencing_token
+       FROM jobs j JOIN task_leases l ON l.project_id=j.project_id AND l.task_id=j.id AND l.fencing_token=j.fencing_token
        LEFT JOIN auth_execution_sessions s ON s.id=$3
        WHERE j.id=$1 AND j.fencing_token=$2 AND j.status='running' AND l.released_at IS NULL
          AND j.lease_until>clock_timestamp() AND l.lease_until>clock_timestamp()
@@ -451,8 +451,8 @@ export class AuthImportService {
     }
     const count = (
       await client.query<{ n: number }>(
-        'SELECT count(*)::integer n FROM action_intents WHERE project_id=$1 AND task_id=$2',
-        [scope.projectId, proof.taskId],
+        'SELECT count(*)::integer n FROM action_intents WHERE project_id=$1 AND run_id=$2 AND task_id=$3',
+        [scope.projectId, a.run.id, proof.taskId],
       )
     ).rows[0]!.n;
     if (
@@ -488,8 +488,8 @@ export class AuthImportService {
     );
     const seq = (
       await client.query<{ n: number }>(
-        'SELECT COALESCE(max(seq),0)+1 n FROM steps WHERE project_id=$1 AND task_id=$2',
-        [scope.projectId, proof.taskId],
+        'SELECT COALESCE(max(seq),0)+1 n FROM steps WHERE project_id=$1 AND run_id=$2 AND task_id=$3',
+        [scope.projectId, a.run.id, proof.taskId],
       )
     ).rows[0]!.n;
     const step = parseContract('Step', {
@@ -671,8 +671,8 @@ export class AuthImportService {
     );
     const row = (
       await client.query<{ id: string; document: Step }>(
-        'SELECT id,document FROM steps WHERE action_id=$1 FOR UPDATE',
-        [g.id],
+        'SELECT id,document FROM steps WHERE project_id=$1 AND run_id=$2 AND task_id=$3 AND action_id=$4 FOR UPDATE',
+        [g.project_id, g.run_id, g.task_id, g.id],
       )
     ).rows[0];
     if (!row) throw new StorageError('AUTH_FAILED');

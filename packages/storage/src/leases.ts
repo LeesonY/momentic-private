@@ -61,6 +61,7 @@ type JobRow = {
   id: string;
   project_id: string;
   run_id: string;
+  case_id: string | null;
   worker_id: string | null;
   lease_until: Date | null;
   fencing_token: string;
@@ -239,7 +240,7 @@ export async function claimTask(
   // changes. The candidate scan skips other workers' locked task rows.
   const row = (
     await client.query<JobRow>(
-      `SELECT j.*,r.context_version,r.status run_status FROM jobs j JOIN runs r ON r.id=j.run_id
+      `SELECT j.*,r.context_version,r.status run_status FROM jobs j JOIN runs r ON r.project_id=j.project_id AND r.id=j.run_id
        JOIN projects p ON p.id=j.project_id AND p.deleted_at IS NULL
        WHERE j.project_id=$1 AND j.status='queued' AND j.available_at<=clock_timestamp() AND r.status IN ('queued','running')
        AND ${claimGateSql(readRunSignals)}
@@ -258,12 +259,12 @@ export async function claimTask(
          admission
            ? `AND (($2::boolean AND j.role IN ('coordinator','finalizer')) OR ($3::boolean AND j.role NOT IN ('coordinator','finalizer')))
         AND (j.role IN ('coordinator','finalizer') OR
-          (SELECT count(*) FROM budget_reservations b JOIN jobs occupied ON occupied.id=b.task_id
-           WHERE b.run_id=r.id AND b.kind='concurrency' AND b.status='reserved' AND occupied.status='running' AND occupied.role NOT IN ('coordinator','finalizer'))
+          (SELECT count(*) FROM budget_reservations b JOIN jobs occupied ON occupied.project_id=b.project_id AND occupied.run_id=b.run_id AND occupied.id=b.task_id
+           WHERE b.project_id=r.project_id AND b.run_id=r.id AND b.kind='concurrency' AND b.status='reserved' AND occupied.status='running' AND occupied.role NOT IN ('coordinator','finalizer'))
           < (r.effective_config->'budget'->>'concurrency')::integer)
         AND (j.role NOT IN ('coordinator','finalizer') OR NOT EXISTS(
-          SELECT 1 FROM budget_reservations b JOIN jobs occupied ON occupied.id=b.task_id
-          WHERE b.run_id=r.id AND b.kind='concurrency' AND b.status='reserved' AND occupied.status='running' AND occupied.role IN ('coordinator','finalizer')))`
+          SELECT 1 FROM budget_reservations b JOIN jobs occupied ON occupied.project_id=b.project_id AND occupied.run_id=b.run_id AND occupied.id=b.task_id
+          WHERE b.project_id=r.project_id AND b.run_id=r.id AND b.kind='concurrency' AND b.status='reserved' AND occupied.status='running' AND occupied.role IN ('coordinator','finalizer')))`
            : ''
        }
        AND NOT (
@@ -402,7 +403,7 @@ async function currentLease(
 ): Promise<JobRow> {
   const row = (
     await client.query<JobRow>(
-      `SELECT j.*,r.context_version,r.status run_status,(j.lease_until IS NOT NULL AND l.lease_until IS NOT NULL AND j.lease_until>clock_timestamp() AND l.lease_until>clock_timestamp()) AS lease_active FROM jobs j JOIN runs r ON r.id=j.run_id JOIN task_leases l ON l.task_id=j.id AND l.fencing_token=j.fencing_token WHERE j.project_id=$1 AND j.id=$2 AND j.worker_id=$3 AND j.fencing_token=$4 AND j.status='running' AND l.released_at IS NULL AND l.token_hash=$5 FOR UPDATE OF j,l`,
+      `SELECT j.*,r.context_version,r.status run_status,(j.lease_until IS NOT NULL AND l.lease_until IS NOT NULL AND j.lease_until>clock_timestamp() AND l.lease_until>clock_timestamp()) AS lease_active FROM jobs j JOIN runs r ON r.project_id=j.project_id AND r.id=j.run_id JOIN task_leases l ON l.project_id=j.project_id AND l.task_id=j.id AND l.fencing_token=j.fencing_token WHERE j.project_id=$1 AND j.id=$2 AND j.worker_id=$3 AND j.fencing_token=$4 AND j.status='running' AND l.released_at IS NULL AND l.token_hash=$5 FOR UPDATE OF j,l`,
       [
         scope.projectId,
         proof.taskId,
@@ -436,7 +437,7 @@ async function currentLease(
     // the run lock. Do not let a heartbeat revive it inside the stop window.
     const lease = await client.query<{ active: boolean }>(
       `SELECT j.lease_until>clock_timestamp() AND l.lease_until>clock_timestamp() AS active
-       FROM jobs j JOIN task_leases l ON l.task_id=j.id AND l.fencing_token=j.fencing_token
+       FROM jobs j JOIN task_leases l ON l.project_id=j.project_id AND l.task_id=j.id AND l.fencing_token=j.fencing_token
        WHERE j.id=$1 AND l.fencing_token=$2`,
       [row.id, proof.fencingToken],
     );
@@ -478,7 +479,7 @@ async function settleClassifiedPendingWrites(
   // settlement; the job and lease locks are still held here.
   const live = await client.query<{ active: boolean }>(
     `SELECT j.lease_until>clock_timestamp() AND l.lease_until>clock_timestamp() AS active
-     FROM jobs j JOIN task_leases l ON l.task_id=j.id AND l.fencing_token=j.fencing_token
+     FROM jobs j JOIN task_leases l ON l.project_id=j.project_id AND l.task_id=j.id AND l.fencing_token=j.fencing_token
      WHERE j.project_id=$1 AND j.run_id=$2 AND j.id=$3 AND j.fencing_token=$4 AND l.released_at IS NULL`,
     fenceScope,
   );
@@ -619,7 +620,7 @@ export class LeaseRepository {
     return this.#withRunSignals(scope, async (client, readRunSignals) => {
       const candidate = (
         await client.query<JobRow & { result_hash: string }>(
-          'SELECT j.*,r.context_version,r.status run_status FROM jobs j JOIN runs r ON r.id=j.run_id JOIN task_leases l ON l.task_id=j.id AND l.fencing_token=j.fencing_token WHERE j.id=$1 AND j.project_id=$2 AND j.worker_id=$3 AND j.fencing_token=$4 AND l.token_hash=$5 FOR UPDATE OF j',
+          'SELECT j.*,r.context_version,r.status run_status FROM jobs j JOIN runs r ON r.project_id=j.project_id AND r.id=j.run_id JOIN task_leases l ON l.project_id=j.project_id AND l.task_id=j.id AND l.fencing_token=j.fencing_token WHERE j.id=$1 AND j.project_id=$2 AND j.worker_id=$3 AND j.fencing_token=$4 AND l.token_hash=$5 FOR UPDATE OF j',
           [
             proof.taskId,
             scope.projectId,
@@ -700,8 +701,8 @@ export class LeaseRepository {
       );
       const attempt = (
         await client.query<{ task_id: string; case_id: string }>(
-          'SELECT task_id,case_id FROM case_attempts WHERE project_id=$1 AND id=$2',
-          [scope.projectId, verdict.attemptId],
+          'SELECT task_id,case_id FROM case_attempts WHERE project_id=$1 AND run_id=$2 AND id=$3',
+          [scope.projectId, job.run_id, verdict.attemptId],
         )
       ).rows[0];
       if (
@@ -777,8 +778,8 @@ export class LeaseRepository {
       const acted = Boolean(
         (
           await client.query(
-            'SELECT 1 FROM action_intents WHERE project_id=$1 AND task_id=$2 LIMIT 1',
-            [scope.projectId, job.id],
+            'SELECT 1 FROM action_intents WHERE project_id=$1 AND run_id=$2 AND task_id=$3 LIMIT 1',
+            [scope.projectId, job.run_id, job.id],
           )
         ).rowCount,
       );
@@ -824,8 +825,8 @@ export class LeaseRepository {
         [job.id, canRetry ? 'queued' : 'interrupted'],
       );
       await client.query(
-        "UPDATE action_intents SET outcome='unknown', execution_state='completed' WHERE task_id=$1 AND project_id=$2 AND outcome='pending'",
-        [job.id, scope.projectId],
+        "UPDATE action_intents SET outcome='unknown', execution_state='completed' WHERE project_id=$1 AND run_id=$2 AND task_id=$3 AND outcome='pending'",
+        [scope.projectId, job.run_id, job.id],
       );
       if (isAdmin) {
         await client.query(
@@ -850,8 +851,8 @@ export class LeaseRepository {
         );
       }
       await client.query(
-        "UPDATE case_attempts SET status='interrupted',finished_at=clock_timestamp() WHERE project_id=$1 AND task_id=$2 AND status IN ('queued','running')",
-        [scope.projectId, job.id],
+        "UPDATE case_attempts SET status='interrupted',finished_at=clock_timestamp() WHERE project_id=$1 AND run_id=$2 AND case_id=$4 AND task_id=$3 AND status IN ('queued','running')",
+        [scope.projectId, job.run_id, job.id, job.case_id],
       );
       // Unknown model/action reservations are charged conservatively, not released as zero.
       const reservations = await client.query<{
@@ -917,7 +918,7 @@ export class LeaseRepository {
           secret_id: string | null;
           secret_version: number | null;
         }>(
-          'SELECT v.document,v.secret_id,v.secret_version FROM auth_profiles p JOIN auth_profile_versions v ON v.auth_profile_id=p.id AND v.project_id=p.project_id JOIN runs r ON r.auth_profile_id=p.id AND r.auth_profile_version=v.version WHERE p.project_id=$1 AND p.id=$2 AND v.version=$3 AND r.id=$4 AND NOT p.revoked',
+          'SELECT v.document,v.secret_id,v.secret_version FROM auth_profiles p JOIN auth_profile_versions v ON v.auth_profile_id=p.id AND v.project_id=p.project_id JOIN runs r ON r.project_id=p.project_id AND r.auth_profile_id=p.id AND r.auth_profile_version=v.version WHERE p.project_id=$1 AND p.id=$2 AND v.version=$3 AND r.id=$4 AND NOT p.revoked',
           [scope.projectId, authProfileId, authProfileVersion, job.run_id],
         )
       ).rows[0];

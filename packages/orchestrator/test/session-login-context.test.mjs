@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { parseContract } from '@localqa/contracts';
 import { SESSION_AGENT_PROMPT } from '@localqa/agents';
@@ -142,8 +143,25 @@ test('Worker login blocking is persisted as a case report visible to the session
       return { rows: [job] };
     if (sql.includes('SELECT document FROM run_cases WHERE id='))
       return { rows: [{ document: record.definition }] };
-    if (sql.includes('SELECT * FROM case_attempts WHERE task_id='))
-      return { rows: [attempt] };
+    if (
+      sql.includes(
+        'SELECT * FROM case_attempts WHERE project_id=$1 AND run_id=$2 AND case_id=$3 AND task_id=$4',
+      )
+    )
+      return {
+        rows: [
+          {
+            id: attempt.id,
+            project_id: fixture.run.projectId,
+            run_id: fixture.run.id,
+            case_id: attempt.caseId,
+            task_id: attempt.jobId,
+            attempt_number: attempt.number,
+            status: 'running',
+            context_id: randomUUID(),
+          },
+        ],
+      };
     if (sql.includes('INSERT INTO verdicts')) {
       attempt.verdict = parseContract('Verdict', params[4]);
       return { rows: [] };

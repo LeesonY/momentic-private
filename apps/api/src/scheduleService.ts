@@ -295,7 +295,7 @@ export async function enqueueDueSchedules(
       const active =
         (
           await client.query(
-            `SELECT 1 FROM schedule_occurrences o JOIN runs r ON r.id=o.run_id
+            `SELECT 1 FROM schedule_occurrences o JOIN runs r ON r.project_id=o.project_id AND r.id=o.run_id
            WHERE o.schedule_id=$1
              AND r.status NOT IN ('completed','cancelled','failed') LIMIT 1`,
             [row.id],
@@ -354,7 +354,7 @@ async function claimOccurrence(
            ${occurrenceId ? 'AND o.id=$1' : ''}
            AND NOT EXISTS(
              SELECT 1 FROM schedule_occurrences previous
-             JOIN runs r ON r.id=previous.run_id
+             JOIN runs r ON r.project_id=previous.project_id AND r.id=previous.run_id
              WHERE previous.schedule_id=o.schedule_id AND previous.id<>o.id
                AND r.status NOT IN ('completed','cancelled','failed')
            )
@@ -379,7 +379,7 @@ async function claimOccurrence(
     const active =
       (
         await client.query<{ id: string }>(
-          `SELECT o.id FROM schedule_occurrences o JOIN runs r ON r.id=o.run_id
+          `SELECT o.id FROM schedule_occurrences o JOIN runs r ON r.project_id=o.project_id AND r.id=o.run_id
          WHERE o.schedule_id=$1 AND o.id<>$2
            AND r.status NOT IN ('completed','cancelled','failed') LIMIT 1`,
           [schedule.id, row.id],
@@ -510,7 +510,7 @@ export async function runScheduleNow(
     const overlapping =
       (
         await client.query(
-          `SELECT 1 FROM schedule_occurrences o JOIN runs r ON r.id=o.run_id
+          `SELECT 1 FROM schedule_occurrences o JOIN runs r ON r.project_id=o.project_id AND r.id=o.run_id
          WHERE o.schedule_id=$1 AND r.status NOT IN ('completed','cancelled','failed')
          LIMIT 1`,
           [id],

@@ -324,21 +324,52 @@ export function authProfileFixture({
     if (
       sql.includes('FROM auth_action_requests') ||
       sql.includes('INSERT INTO auth_action_requests') ||
-      sql.includes('INSERT INTO steps')
+      sql.includes('INSERT INTO steps') ||
+      sql.includes('SELECT id, document FROM steps WHERE project_id = $1')
     )
       return rows();
-    if (sql.includes('SELECT count(*)::integer n FROM action_intents') &&
-      sql.includes('auth_session_id=$2'))
-      return rows([{ n: [...auth.intents.values()].filter((intent) =>
-        intent.auth_session_id === params[1]).length }]);
+    if (
+      sql.includes('SELECT count(*)::integer n FROM action_intents') &&
+      sql.includes('auth_session_id=$2')
+    )
+      return rows([
+        {
+          n: [...auth.intents.values()].filter(
+            (intent) => intent.auth_session_id === params[1],
+          ).length,
+        },
+      ]);
     if (sql.includes('SELECT count(*)::integer n FROM action_intents')) {
       // Captures are evidence, not test steps: they never spend the allowance.
       assert.match(sql, /tool_call->>'name' <> 'capture'/);
-      const intents = [...auth.intents.values()].filter((intent) =>
-        intent.task_id === params[1] && intent.tool_call?.name !== 'capture' &&
-        (params[2] || intent.auth_session_id == null));
+      const scopedToRun = sql.includes('run_id=$2');
+      const taskId = params[scopedToRun ? 2 : 1];
+      const includePrivate = params[scopedToRun ? 3 : 2];
+      const intents = [...auth.intents.values()].filter(
+        (intent) =>
+          intent.task_id === taskId &&
+          intent.tool_call?.name !== 'capture' &&
+          (includePrivate || intent.auth_session_id == null),
+      );
       return rows([{ n: auth.caseActionCount + intents.length }]);
     }
+    if (
+      sql.startsWith(
+        'SELECT * FROM case_attempts WHERE project_id=$1 AND run_id=$2 AND case_id=$3 AND task_id=$4',
+      )
+    )
+      return rows([
+        {
+          id: randomUUID(),
+          project_id: run.projectId,
+          run_id: run.id,
+          case_id: task.case_id,
+          task_id: task.id,
+          attempt_number: 1,
+          status: 'running',
+          context_id: task.result.authContextId,
+        },
+      ]);
     if (sql.includes('SELECT COALESCE(max(seq)')) return rows([{ n: 1 }]);
     if (sql.includes('AS frozen_version')) {
       const pinned = [...auth.sessions.values()].find(

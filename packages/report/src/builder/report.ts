@@ -572,7 +572,7 @@ export class ReportBuilder {
       }>(
         `SELECT v.id, v.case_id, v.attempt_id, v.document
          FROM final_valid_verdicts v
-         JOIN run_cases c ON c.id = v.case_id
+         JOIN run_cases c ON c.project_id = v.project_id AND c.id = v.case_id
          WHERE c.project_id = $1 AND c.run_id = $2`,
         [projectId, runId],
       )

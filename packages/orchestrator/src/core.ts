@@ -432,7 +432,7 @@ export class Coordinator {
       await client.query('SELECT pg_advisory_xact_lock(741005)');
       const slots = (
         await client.query<{ total: number; project: number }>(
-          "SELECT count(*)::integer AS total,count(*) FILTER(WHERE b.project_id=$1)::integer AS project FROM budget_reservations b JOIN jobs j ON j.id=b.task_id WHERE b.kind='concurrency' AND b.status='reserved' AND j.status='running' AND j.role NOT IN ('coordinator','finalizer')",
+          "SELECT count(*)::integer AS total,count(*) FILTER(WHERE b.project_id=$1)::integer AS project FROM budget_reservations b JOIN jobs j ON j.project_id=b.project_id AND j.run_id=b.run_id AND j.id=b.task_id WHERE b.kind='concurrency' AND b.status='reserved' AND j.status='running' AND j.role NOT IN ('coordinator','finalizer')",
           [data.projectId],
         )
       ).rows[0]!;
@@ -887,7 +887,7 @@ export class Coordinator {
   ): Promise<{ job: JobRow; run: Run }> {
     const job = (
       await client.query<JobRow>(
-        "SELECT j.* FROM jobs j JOIN task_leases l ON l.task_id=j.id AND l.fencing_token=j.fencing_token WHERE j.project_id=$1 AND j.id=$2 AND j.worker_id=$3 AND j.fencing_token=$4 AND j.status='running' AND j.lease_until>clock_timestamp() AND l.lease_until>clock_timestamp() AND l.released_at IS NULL AND l.token_hash=$5 FOR UPDATE OF j,l",
+        "SELECT j.* FROM jobs j JOIN task_leases l ON l.project_id=j.project_id AND l.task_id=j.id AND l.fencing_token=j.fencing_token WHERE j.project_id=$1 AND j.id=$2 AND j.worker_id=$3 AND j.fencing_token=$4 AND j.status='running' AND j.lease_until>clock_timestamp() AND l.lease_until>clock_timestamp() AND l.released_at IS NULL AND l.token_hash=$5 FOR UPDATE OF j,l",
         [
           scope.projectId,
           proof.taskId,
@@ -945,7 +945,7 @@ export class Coordinator {
       await client.query<{ active: boolean; now: Date }>(
         `SELECT j.lease_until>clock_timestamp() AND l.lease_until>clock_timestamp() AS active,
                 clock_timestamp() AS now
-         FROM jobs j JOIN task_leases l ON l.task_id=j.id AND l.fencing_token=j.fencing_token
+         FROM jobs j JOIN task_leases l ON l.project_id=j.project_id AND l.task_id=j.id AND l.fencing_token=j.fencing_token
          WHERE j.project_id=$1 AND j.id=$2 AND j.fencing_token=$3 AND l.released_at IS NULL`,
         [scope.projectId, proof.taskId, proof.fencingToken],
       )
@@ -979,7 +979,7 @@ export class Coordinator {
             project: number;
             control: number;
           }>(
-            "SELECT count(*) FILTER(WHERE j.role NOT IN ('coordinator','finalizer'))::int children,count(*) FILTER(WHERE j.role NOT IN ('coordinator','finalizer') AND b.project_id=$1)::int project,count(*) FILTER(WHERE j.role IN ('coordinator','finalizer'))::int control FROM budget_reservations b JOIN jobs j ON j.id=b.task_id WHERE b.kind='concurrency' AND b.status='reserved' AND j.status='running'",
+            "SELECT count(*) FILTER(WHERE j.role NOT IN ('coordinator','finalizer'))::int children,count(*) FILTER(WHERE j.role NOT IN ('coordinator','finalizer') AND b.project_id=$1)::int project,count(*) FILTER(WHERE j.role IN ('coordinator','finalizer'))::int control FROM budget_reservations b JOIN jobs j ON j.project_id=b.project_id AND j.run_id=b.run_id AND j.id=b.task_id WHERE b.kind='concurrency' AND b.status='reserved' AND j.status='running'",
             [scope.projectId],
           )
         ).rows[0]!;
@@ -1584,7 +1584,7 @@ export class Coordinator {
       let targetUrl = run.targetUrl;
       const raw = (
         await client.query(
-          'SELECT v.*,s.purpose FROM runs r JOIN secret_versions v ON v.secret_id=r.raw_url_secret_id AND v.version=r.raw_url_secret_version AND v.project_id=r.project_id JOIN secrets s ON s.id=v.secret_id WHERE r.id=$1 AND r.project_id=$2 AND NOT s.revoked',
+          'SELECT v.*,s.purpose FROM runs r JOIN secret_versions v ON v.project_id=r.project_id AND v.secret_id=r.raw_url_secret_id AND v.version=r.raw_url_secret_version JOIN secrets s ON s.id=v.secret_id AND s.project_id=v.project_id WHERE r.id=$1 AND r.project_id=$2 AND NOT s.revoked',
           [run.id, scope.projectId],
         )
       ).rows[0];
@@ -1648,8 +1648,8 @@ export class Coordinator {
         ]);
         const existing = (
           await client.query(
-            "SELECT id,context_id FROM case_attempts WHERE project_id=$1 AND task_id=$2 AND status='running' ORDER BY attempt_number DESC LIMIT 1",
-            [scope.projectId, job.id],
+            "SELECT id,context_id FROM case_attempts WHERE project_id=$1 AND run_id=$2 AND case_id=$3 AND task_id=$4 AND status='running' ORDER BY attempt_number DESC LIMIT 1",
+            [scope.projectId, run.id, job.case_id, job.id],
           )
         ).rows[0];
         if (existing) {
@@ -1894,7 +1894,7 @@ export class Coordinator {
     );
     const r = (
       await client.query(
-        'SELECT br.* FROM budget_reservations br JOIN task_leases l ON l.task_id=br.task_id AND l.fencing_token=br.fencing_token WHERE br.project_id=$1 AND br.id=$2 AND br.task_id=$3 AND br.fencing_token=$4 AND l.worker_id=$5 AND l.token_hash=$6 FOR UPDATE OF br',
+        'SELECT br.* FROM budget_reservations br JOIN task_leases l ON l.project_id=br.project_id AND l.task_id=br.task_id AND l.fencing_token=br.fencing_token WHERE br.project_id=$1 AND br.id=$2 AND br.task_id=$3 AND br.fencing_token=$4 AND l.worker_id=$5 AND l.token_hash=$6 FOR UPDATE OF br',
         [
           scope.projectId,
           id,
@@ -2127,7 +2127,7 @@ export class Coordinator {
         ).rows[0]?.document;
         const latest = (
           await client.query<{ result_hash: string }>(
-            "SELECT i.result_hash FROM action_intents i JOIN steps s ON s.action_id=i.id WHERE i.project_id=$1 AND i.run_id=$2 AND i.task_id=$3 AND i.outcome='succeeded' AND i.tool_call->>'name'<>'capture' ORDER BY s.seq DESC LIMIT 1",
+            "SELECT i.result_hash FROM action_intents i JOIN steps s ON s.action_id=i.id AND s.project_id=i.project_id AND s.run_id=i.run_id AND s.task_id=i.task_id WHERE i.project_id=$1 AND i.run_id=$2 AND i.task_id=$3 AND i.outcome='succeeded' AND i.tool_call->>'name'<>'capture' ORDER BY s.seq DESC LIMIT 1",
             [scope.projectId, run.id, job.id],
           )
         ).rows[0];
@@ -2241,7 +2241,7 @@ export class Coordinator {
             throw new StorageError('NOT_FOUND');
           const latest = (
             await client.query(
-              "SELECT i.result_hash FROM action_intents i JOIN steps s ON s.action_id=i.id WHERE i.project_id=$1 AND i.run_id=$2 AND i.task_id=$3 AND i.outcome='succeeded' AND i.tool_call->>'name'<>'capture' ORDER BY s.seq DESC LIMIT 1",
+              "SELECT i.result_hash FROM action_intents i JOIN steps s ON s.action_id=i.id AND s.project_id=i.project_id AND s.run_id=i.run_id AND s.task_id=i.task_id WHERE i.project_id=$1 AND i.run_id=$2 AND i.task_id=$3 AND i.outcome='succeeded' AND i.tool_call->>'name'<>'capture' ORDER BY s.seq DESC LIMIT 1",
               [scope.projectId, run.id, job.id],
             )
           ).rows[0];
@@ -2261,9 +2261,10 @@ export class Coordinator {
             // they do not use up the case's action allowance. Evidence
             // captures do not either: they are read-only screenshots, and the
             // report phase needs one after the last test step.
-            "SELECT count(*)::integer n FROM action_intents WHERE project_id=$1 AND task_id=$2 AND tool_call->>'name' <> 'capture' AND ($3::boolean OR auth_session_id IS NULL)",
+            "SELECT count(*)::integer n FROM action_intents WHERE project_id=$1 AND run_id=$2 AND task_id=$3 AND tool_call->>'name' <> 'capture' AND ($4::boolean OR auth_session_id IS NULL)",
             [
               scope.projectId,
+              run.id,
               job.id,
               (await signInKind(this, client, job, run)) !== 'self',
             ],
@@ -2485,7 +2486,7 @@ export class Coordinator {
     const payload = parseContract('ActionResult', input);
     return this.tx(async (client) => {
       const { job, run } = await this.validateLease(client, scope, proof);
-      const row = (
+      const byAction = (
         await client.query<{
           action_id: string;
           step_id: string;
@@ -2498,14 +2499,37 @@ export class Coordinator {
           context_version: number;
         }>(
           `SELECT a.id AS action_id,s.id AS step_id,a.run_id,a.task_id,
-                s.case_id,s.seq,s.document,a.tool_call,a.context_version
-         FROM action_intents a JOIN steps s ON s.action_id=a.id
-           AND s.project_id=a.project_id AND s.run_id=a.run_id AND s.task_id=a.task_id
-         WHERE a.project_id=$1 AND a.run_id=$2 AND a.task_id=$3
-           AND (a.id=$4 OR s.id=$4)`,
+                  s.case_id,s.seq,s.document,a.tool_call,a.context_version
+           FROM action_intents a JOIN steps s
+             ON s.project_id=a.project_id AND s.run_id=a.run_id
+            AND s.task_id=a.task_id AND s.action_id=a.id
+           WHERE a.project_id=$1 AND a.run_id=$2 AND a.task_id=$3 AND a.id=$4`,
           [scope.projectId, run.id, job.id, actionOrStepId],
         )
       ).rows[0];
+      const row =
+        byAction ??
+        (
+          await client.query<{
+            action_id: string;
+            step_id: string;
+            run_id: string;
+            task_id: string;
+            case_id: string | null;
+            seq: number;
+            document: unknown;
+            tool_call: ToolCall;
+            context_version: number;
+          }>(
+            `SELECT a.id AS action_id,s.id AS step_id,a.run_id,a.task_id,
+                  s.case_id,s.seq,s.document,a.tool_call,a.context_version
+           FROM steps s JOIN action_intents a
+             ON a.project_id=s.project_id AND a.run_id=s.run_id
+            AND a.task_id=s.task_id AND a.id=s.action_id
+           WHERE s.project_id=$1 AND s.run_id=$2 AND s.task_id=$3 AND s.id=$4`,
+            [scope.projectId, run.id, job.id, actionOrStepId],
+          )
+        ).rows[0];
       if (!row) throw new StorageError('NOT_FOUND');
       const step = parseContract('Step', row.document);
       if (row.context_version !== proof.contextVersion)
@@ -2919,7 +2943,7 @@ export class Coordinator {
     return this.tx(async (client) => {
       const existing = (
         await client.query<JobRow>(
-          'SELECT j.* FROM jobs j JOIN task_leases l ON l.task_id=j.id AND l.fencing_token=j.fencing_token WHERE j.id=$1 AND j.project_id=$2 AND l.token_hash=$3 AND l.worker_id=$4 AND j.fencing_token=$5 FOR UPDATE OF j',
+          'SELECT j.* FROM jobs j JOIN task_leases l ON l.project_id=j.project_id AND l.task_id=j.id AND l.fencing_token=j.fencing_token WHERE j.id=$1 AND j.project_id=$2 AND l.token_hash=$3 AND l.worker_id=$4 AND j.fencing_token=$5 FOR UPDATE OF j',
           [
             proof.taskId,
             scope.projectId,
@@ -3106,8 +3130,8 @@ export class Coordinator {
         }
         const attempt = (
           await client.query(
-            "SELECT * FROM case_attempts WHERE task_id=$1 AND project_id=$2 AND status='running' ORDER BY attempt_number DESC LIMIT 1 FOR UPDATE",
-            [job.id, scope.projectId],
+            "SELECT * FROM case_attempts WHERE project_id=$1 AND run_id=$2 AND case_id=$3 AND task_id=$4 AND status='running' ORDER BY attempt_number DESC LIMIT 1 FOR UPDATE",
+            [scope.projectId, run.id, job.case_id, job.id],
           )
         ).rows[0];
         if (!attempt) throw new StorageError('VALIDATION_ERROR');
@@ -3440,9 +3464,9 @@ export class Coordinator {
               `SELECT a.context_id,v.document->>'status' AS verdict_status
                FROM case_attempts a
                LEFT JOIN verdicts v ON v.project_id=a.project_id
-                 AND v.attempt_id=a.id AND v.valid=true
-               WHERE a.project_id=$1 AND a.id=$2 AND a.case_id=$3`,
-              [scope.projectId, row.original_attempt_id, job.case_id],
+                 AND v.case_id=a.case_id AND v.attempt_id=a.id AND v.valid=true
+               WHERE a.project_id=$1 AND a.run_id=$4 AND a.id=$2 AND a.case_id=$3`,
+              [scope.projectId, row.original_attempt_id, job.case_id, run.id],
             )
           ).rows[0];
           if (
@@ -3568,8 +3592,8 @@ export class Coordinator {
       if (
         (
           await client.query(
-            "SELECT 1 FROM action_intents WHERE project_id=$1 AND task_id=$2 AND outcome='pending' LIMIT 1",
-            [scope.projectId, job.id],
+            "SELECT 1 FROM action_intents WHERE project_id=$1 AND run_id=$2 AND task_id=$3 AND outcome='pending' LIMIT 1",
+            [scope.projectId, run.id, job.id],
           )
         ).rowCount
       )
@@ -4033,8 +4057,8 @@ export class Coordinator {
         }
         const acted = (
           await client.query(
-            'SELECT 1 FROM action_intents WHERE project_id=$1 AND task_id=$2 LIMIT 1',
-            [projectId, job.id],
+            'SELECT 1 FROM action_intents WHERE project_id=$1 AND run_id=$2 AND task_id=$3 LIMIT 1',
+            [projectId, run.id, job.id],
           )
         ).rowCount;
         if (acted) {
@@ -4045,8 +4069,8 @@ export class Coordinator {
           await this.interrupt(client, run, job, 'interrupted');
         } else {
           await client.query(
-            "UPDATE case_attempts SET status='interrupted',finished_at=clock_timestamp() WHERE project_id=$1 AND task_id=$2 AND status='running'",
-            [projectId, job.id],
+            "UPDATE case_attempts SET status='interrupted',finished_at=clock_timestamp() WHERE project_id=$1 AND run_id=$2 AND case_id=$4 AND task_id=$3 AND status='running'",
+            [projectId, run.id, job.id, job.case_id],
           );
           await client.query(
             "UPDATE jobs SET status='queued',result=result||'{\"inputId\":null}'::jsonb WHERE id=$1",
@@ -4112,7 +4136,9 @@ export class Coordinator {
         await client.query<{ id: string }>(
           `SELECT r.id FROM runs r WHERE r.project_id=$1 AND
             (r.status NOT IN ('completed','cancelled','failed') OR EXISTS (
-              SELECT 1 FROM steps s JOIN action_intents a ON a.id=s.action_id
+              SELECT 1 FROM steps s JOIN action_intents a
+                ON a.project_id=s.project_id AND a.run_id=s.run_id
+               AND a.task_id=s.task_id AND a.id=s.action_id
               WHERE s.project_id=r.project_id AND s.run_id=r.id
                 AND a.outcome='unknown' AND s.document->>'status'='running'))
             ORDER BY r.id`,
@@ -4153,7 +4179,9 @@ export class Coordinator {
         // after jobs and run are locked, before allocating the event seq.
         const staleSteps = await client.query<{ document: unknown }>(
           `UPDATE steps s SET document=s.document||$3::jsonb
-           FROM action_intents a WHERE s.project_id=$1 AND s.run_id=$2 AND a.id=s.action_id
+           FROM action_intents a WHERE a.project_id=s.project_id AND a.run_id=s.run_id
+             AND a.task_id=s.task_id AND a.id=s.action_id
+             AND s.project_id=$1 AND s.run_id=$2
              AND a.outcome='unknown' AND s.document->>'status'='running'
            RETURNING s.document`,
           [
@@ -4323,8 +4351,8 @@ export class Coordinator {
         )) {
           const hasVerdict = (
             await client.query(
-              'SELECT 1 FROM case_attempts a JOIN verdicts v ON v.attempt_id=a.id WHERE a.project_id=$1 AND a.task_id=$2',
-              [projectId, j.id],
+              'SELECT 1 FROM case_attempts a JOIN verdicts v ON v.project_id=a.project_id AND v.case_id=a.case_id AND v.attempt_id=a.id WHERE a.project_id=$1 AND a.run_id=$2 AND a.task_id=$3',
+              [projectId, run.id, j.id],
             )
           ).rowCount;
           if (!hasVerdict) {
@@ -4560,7 +4588,7 @@ export class Coordinator {
         original_task_id: string;
         document: Finding;
       }>(
-        "SELECT f.*,a.task_id AS original_task_id FROM findings f JOIN case_attempts a ON a.id=f.original_attempt_id AND a.project_id=f.project_id WHERE f.project_id=$1 AND f.run_id=$2 AND f.status='suspected' AND COALESCE(f.document->>'triageDisposition','open')<>'duplicate' AND f.document->>'duplicateOf' IS NULL AND a.finished_at IS NOT NULL ORDER BY f.id",
+        "SELECT f.*,a.task_id AS original_task_id FROM findings f JOIN case_attempts a ON a.project_id=f.project_id AND a.run_id=f.run_id AND a.case_id=f.case_id AND a.id=f.original_attempt_id WHERE f.project_id=$1 AND f.run_id=$2 AND f.status='suspected' AND COALESCE(f.document->>'triageDisposition','open')<>'duplicate' AND f.document->>'duplicateOf' IS NULL AND a.finished_at IS NOT NULL ORDER BY f.id",
         [run.projectId, run.id],
       )
     ).rows;
@@ -4652,7 +4680,7 @@ export class Coordinator {
           entryUrl:
             (
               await client.query(
-                "SELECT j.result->>'entryUrl' url FROM case_attempts a JOIN jobs j ON j.id=a.task_id WHERE a.id=$1 AND a.project_id=$2",
+                "SELECT j.result->>'entryUrl' url FROM case_attempts a JOIN jobs j ON j.project_id=a.project_id AND j.run_id=a.run_id AND j.id=a.task_id WHERE a.id=$1 AND a.project_id=$2",
                 [f.original_attempt_id, run.projectId],
               )
             ).rows[0]?.url ?? run.targetUrl,
@@ -5122,8 +5150,8 @@ export class Coordinator {
     );
     await reconcileExpiredOtpInputs(client, run.projectId, run.id, job.id);
     await client.query(
-      "UPDATE action_intents SET outcome='unknown', execution_state='completed' WHERE project_id=$1 AND task_id=$2 AND outcome='pending'",
-      [run.projectId, job.id],
+      "UPDATE action_intents SET outcome='unknown', execution_state='completed' WHERE project_id=$1 AND run_id=$2 AND task_id=$3 AND outcome='pending'",
+      [run.projectId, run.id, job.id],
     );
     await client.query(
       "UPDATE auth_execution_sessions SET status='ended', ended_at=clock_timestamp(), end_reason='interrupted' WHERE project_id=$1 AND task_id=$2 AND status IN ('allocated','active')",
@@ -5144,7 +5172,7 @@ export class Coordinator {
     );
     const uncertainSteps = (
       await client.query(
-        "UPDATE steps s SET document=s.document||$3::jsonb FROM action_intents i WHERE s.action_id=i.id AND s.project_id=$1 AND i.task_id=$2 AND i.outcome='unknown' AND s.document->>'status'='running' RETURNING s.document",
+        "UPDATE steps s SET document=s.document||$3::jsonb FROM action_intents i WHERE s.project_id=$1 AND s.run_id=$4 AND s.task_id=$2 AND i.project_id=s.project_id AND i.run_id=s.run_id AND i.task_id=s.task_id AND s.action_id=i.id AND i.outcome='unknown' AND s.document->>'status'='running' RETURNING s.document",
         [
           run.projectId,
           job.id,
@@ -5153,6 +5181,7 @@ export class Coordinator {
             finishedAt: new Date().toISOString(),
             summary: 'Action outcome unknown after interruption',
           }),
+          run.id,
         ],
       )
     ).rows;
@@ -5165,8 +5194,8 @@ export class Coordinator {
         parseContract('Step', row.document),
       );
     await client.query(
-      "UPDATE case_attempts SET status=$3,finished_at=clock_timestamp() WHERE project_id=$1 AND task_id=$2 AND status='running'",
-      [run.projectId, job.id, status],
+      "UPDATE case_attempts SET status=$4,finished_at=clock_timestamp() WHERE project_id=$1 AND run_id=$2 AND case_id=$5 AND task_id=$3 AND status='running'",
+      [run.projectId, run.id, job.id, status, job.case_id],
     );
     const pending = (
       await client.query(
@@ -5409,7 +5438,7 @@ export class Coordinator {
     this.checkReproductionReportGate(client, run);
     const rows = (
       await client.query(
-        "SELECT c.id,v.document->>'status' status,EXISTS(SELECT 1 FROM case_attempts a WHERE a.case_id=c.id) started FROM run_cases c LEFT JOIN final_valid_verdicts v ON v.case_id=c.id WHERE c.project_id=$1 AND c.run_id=$2",
+        "SELECT c.id,v.document->>'status' status,EXISTS(SELECT 1 FROM case_attempts a WHERE a.project_id=c.project_id AND a.run_id=c.run_id AND a.case_id=c.id) started FROM run_cases c LEFT JOIN final_valid_verdicts v ON v.project_id=c.project_id AND v.case_id=c.id WHERE c.project_id=$1 AND c.run_id=$2",
         [run.projectId, run.id],
       )
     ).rows;

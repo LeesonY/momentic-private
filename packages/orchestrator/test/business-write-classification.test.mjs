@@ -150,6 +150,30 @@ test('presentation spacing and separators preserve the action verb and object', 
   }
 });
 
+test('maximum-length caption exercises internal punctuation without losing its read-only meaning', () => {
+  // NFKC expands each ellipsis into three periods. Internal runs used to
+  // trigger quadratic matching; the result must remain a non-write caption.
+  const text = `Save ${'…'.repeat(1989)} later`;
+  assert.equal(text.length, 2000);
+  const control = node('', { text, inputType: 'button' });
+  const owned = snapshot(control);
+  assert.equal(
+    classifyBusinessWrite(click(owned, { nodeId: control.nodeId }), owned),
+    'save',
+  );
+  const suffixText = `Save orders${'…'.repeat(1989)}`;
+  const suffixControl = node('', { text: suffixText, inputType: 'button' });
+  const suffixSnapshot = snapshot(suffixControl);
+  assert.equal(suffixText.length, 2000);
+  assert.equal(
+    classifyBusinessWrite(
+      click(suffixSnapshot, { nodeId: suffixControl.nodeId }),
+      suffixSnapshot,
+    ),
+    'save',
+  );
+});
+
 test('trusted caption conflicts favor writes; test IDs never supply action evidence', () => {
   for (const [label, overrides, kind] of [
     ['✓', { name: 'Save' }, 'save'],

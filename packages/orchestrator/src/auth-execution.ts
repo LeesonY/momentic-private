@@ -153,7 +153,7 @@ async function verifyLeaseNotExpired(
     await client.query<{ lease_until: Date }>(
       `SELECT l.lease_until
        FROM task_leases l
-       JOIN jobs j ON j.id = l.task_id AND j.fencing_token = l.fencing_token
+       JOIN jobs j ON j.project_id=l.project_id AND j.id=l.task_id AND j.fencing_token=l.fencing_token
        WHERE l.task_id = $1
          AND l.fencing_token = $2
          AND l.released_at IS NULL
@@ -524,7 +524,8 @@ export class AuthExecutionManager {
              AND j.document->>'summary'<>'auth') AS holder_running
          FROM auth_profile_run_locks l
          JOIN auth_execution_sessions s ON s.id=l.auth_session_id
-         JOIN jobs j ON j.id=s.task_id
+         JOIN jobs j ON j.project_id=s.project_id AND j.run_id=s.run_id AND j.id=s.task_id
+           AND j.fencing_token=s.fencing_token
          WHERE l.project_id=$1 AND l.auth_profile_id=$2 AND l.status='held'
          FOR UPDATE OF l`,
         [scope.projectId, session.auth_profile_id],
@@ -919,8 +920,8 @@ export class AuthExecutionManager {
   ): Promise<string> {
     const open = (
       await client.query<{ id: string; reservation_id: string }>(
-        "SELECT id,reservation_id FROM action_intents WHERE project_id=$1 AND auth_session_id=$2 AND outcome='pending' FOR UPDATE",
-        [scope.projectId, row.id],
+        "SELECT id,reservation_id FROM action_intents WHERE project_id=$1 AND run_id=$2 AND task_id=$3 AND auth_session_id=$4 AND outcome='pending' FOR UPDATE",
+        [scope.projectId, row.run_id, row.task_id, row.id],
       )
     ).rows;
     for (const intent of open) {
@@ -941,8 +942,8 @@ export class AuthExecutionManager {
       );
       await client.query(
         `UPDATE steps SET document=document||'{"status":"unknown","summary":"Auth unknown"}'::jsonb
-         WHERE action_id=$1`,
-        [intent.id],
+         WHERE project_id=$1 AND run_id=$2 AND task_id=$3 AND action_id=$4`,
+        [scope.projectId, row.run_id, row.task_id, intent.id],
       );
     }
     const signedIn =
