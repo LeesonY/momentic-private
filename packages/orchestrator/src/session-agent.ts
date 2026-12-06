@@ -2388,9 +2388,22 @@ export class SessionAgent {
       );
     return true;
   }
-  async finishRun(client: PoolClient, run: Run, reason: string): Promise<void> {
+  async finishRun(
+    client: PoolClient,
+    run: Run,
+    reason: string,
+    caseSummary?: {
+      planned: number;
+      attempted: number;
+      passed: number;
+      issueFound: number;
+      blocked: number;
+      inconclusive: number;
+      notRun: number;
+    },
+  ): Promise<boolean> {
     const document = await this.read(client, run);
-    if (!document) return;
+    if (!document) return false;
     const { writeWait, ...stored } = document;
     const linkedCaseIds = (stored.retests ?? []).flatMap(({ caseId }) =>
       caseId ? [caseId] : [],
@@ -2464,6 +2477,49 @@ export class SessionAgent {
       cases.length && session.status !== 'complete'
         ? await readSessionFindings(client, run)
         : [];
+    const needsFallbackSummary =
+      !session.summary?.trim() && reason === 'model_failure';
+    const reportFindings =
+      reason === 'model_failure' &&
+      !findings.length &&
+      stored.caseIds.length &&
+      session.status !== 'complete'
+        ? await readSessionFindings(client, run)
+        : findings;
+    const exploredCount = session.exploredUrls?.length ?? 0;
+    const attemptedCount =
+      caseSummary?.attempted ??
+      cases.filter((c) => c.outcome !== 'not_run').length;
+    const plannedCount = caseSummary?.planned ?? stored.caseIds.length;
+    const uniqueFindingsCount = reportFindings.filter(
+      (f) => f.triageDisposition !== 'duplicate',
+    ).length;
+    // Explored pages or findings: progress worth keeping when the model fails.
+    const hasSessionProgress = exploredCount > 0 || uniqueFindingsCount > 0;
+    let fallbackSummary = session.summary;
+    if (needsFallbackSummary && (attemptedCount > 0 || hasSessionProgress)) {
+      const passedCount =
+        caseSummary?.passed ??
+        cases.filter((c) => c.outcome === 'passed').length;
+      const issueCount =
+        caseSummary?.issueFound ??
+        cases.filter((c) => c.outcome === 'issue_found').length;
+      const blockedCount =
+        caseSummary?.blocked ??
+        cases.filter((c) => c.outcome === 'blocked').length;
+      const inconclusiveCount =
+        caseSummary?.inconclusive ??
+        cases.filter((c) => c.outcome === 'inconclusive').length;
+      const notRunCount =
+        caseSummary?.notRun ?? Math.max(0, plannedCount - attemptedCount);
+      fallbackSummary = safeWriteText(
+        `运行因 ${reason} 提前收尾，未生成 AI 总结；以下为服务端实测记录汇总：已执行用例 ${attemptedCount}/${plannedCount} 条（通过 ${passedCount}、发现问题 ${issueCount}、受阻 ${blockedCount}、未定论 ${inconclusiveCount}、未执行 ${notRunCount}），记录缺陷 ${uniqueFindingsCount} 项，已探索页面 ${exploredCount} 个。请以服务端记录的执行用例、判定和证据为准；未覆盖的业务功能不得视为通过。`,
+        4000,
+      );
+    }
+    const candidateSummary = session.summary?.trim()
+      ? session.summary
+      : fallbackSummary;
     const retests = closeRetests(
       session,
       targets,
@@ -2503,9 +2559,9 @@ export class SessionAgent {
           retests.retests.some(
             (r) => !r.caseId && r.outcome === 'inconclusive',
           )) &&
-        session.summary
+        candidateSummary
           ? WRITE_HELD_SESSION_SUMMARY
-          : session.summary,
+          : candidateSummary,
       ...(retests.retests.length ? { retests: retests.retests } : {}),
       coverageGaps:
         reason === 'normal' &&
@@ -2526,5 +2582,6 @@ export class SessionAgent {
               (gap) => safeWriteText(gap, 2000),
             ).slice(0, 100),
     });
+    return hasSessionProgress;
   }
 }

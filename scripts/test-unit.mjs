@@ -185,6 +185,9 @@ const files = [
   'apps/api/test/budget-defaults.test.mjs',
   'apps/cli/localqa.test.mjs',
   'apps/cli/localqa-mcp.test.mjs',
+  'packages/storage/test/model-circuit-breaker-migration.test.mjs',
+  'packages/orchestrator/test/model-circuit.test.mjs',
+  'apps/worker/test/model-outage-resilience.test.mjs',
 ];
 
 const result = spawnSync(

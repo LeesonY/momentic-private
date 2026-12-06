@@ -725,6 +725,8 @@ export function sessionFixture(extra = {}, options = {}) {
         return rows([{ url: run.targetUrl }]);
       if (sql.includes('SELECT is_admin() AS allowed'))
         return rows([{ allowed: true }]);
+      if (sql.includes('model_profile_circuit_breakers'))
+        return rows(sql.includes('AS blocked') ? [{ blocked: false }] : []);
       if (sql.includes('INSERT INTO budget_reservations')) return rows();
       throw new Error(`Unhandled fixture query: ${sql}`);
     },

@@ -25,6 +25,20 @@ import {
 } from '@localqa/storage';
 import type { Coordinator } from './core.js';
 import { signInKind } from './auth-execution.js';
+import {
+  checkModelCircuitAdmission,
+  circuitBlockedRecord,
+  circuitVerdict,
+  markModelCircuitAlive,
+  newCircuitObservation,
+  observeProviderFailure,
+  observeProviderResponse,
+  recordModelCircuitOutage,
+  releaseModelCircuitProbe,
+  PROBE_LEASE_MARGIN_SECONDS,
+  type CircuitAdmission,
+  type CircuitObservation,
+} from './model-circuit.js';
 
 export type AgentRoleName = CallInput['role'];
 export interface ModelOptions {
@@ -186,6 +200,7 @@ interface ApprovedImageClaim {
 
 interface FrozenCall {
   profile: GatewayProfile;
+  circuit: CircuitAdmission;
   evidence: string[];
   criterion: Criterion | null;
   role: AgentRoleName;
@@ -354,8 +369,17 @@ export class BoundModel {
           });
         }
       }
+      // Last, so a refused call never holds the half-open probe slot.
+      const circuit = await checkModelCircuitAdmission(
+        client,
+        binding.profileId,
+        proof.taskId,
+        modelCallTimeoutMs(purpose, profile.reasoningEffort) / 1000 +
+          PROBE_LEASE_MARGIN_SECONDS,
+      );
       return {
         profile,
+        circuit,
         evidence,
         criterion: found,
         role: selected.role,
@@ -392,6 +416,10 @@ export class BoundModel {
     return ready;
   }
 
+  private adapterFor(profile: GatewayProfile): ProviderAdapter {
+    return this.options.adapterForKind?.(profile.kind) ?? this.options.adapter;
+  }
+
   private budgetAdapter(
     proof: LeaseProof,
     role: AgentRoleName,
@@ -399,6 +427,7 @@ export class BoundModel {
     budgetDenied: { current: boolean },
     signal?: AbortSignal,
     timeoutMs = modelCallTimeoutMs('decide', profile.reasoningEffort),
+    observation?: CircuitObservation,
   ): ProviderAdapter {
     const metadata = new WeakMap<
       object,
@@ -476,10 +505,32 @@ export class BoundModel {
         });
         const started = Date.now();
         try {
-          const response = await delegate.send(
-            input,
-            signal ? AbortSignal.any([providerSignal, signal]) : providerSignal,
-          );
+          const response = await delegate
+            .send(
+              input,
+              signal
+                ? AbortSignal.any([providerSignal, signal])
+                : providerSignal,
+            )
+            .catch((error: unknown) => {
+              if (observation)
+                observeProviderFailure(
+                  observation,
+                  signal?.aborted
+                    ? 'CANCELLED'
+                    : providerSignal.aborted
+                      ? 'MODEL_TIMEOUT'
+                      : typeof error === 'object' &&
+                          error !== null &&
+                          'code' in error &&
+                          isErrorCode(error.code)
+                        ? error.code
+                        : 'SERVICE_UNAVAILABLE',
+                );
+              throw error;
+            });
+          if (observation)
+            observeProviderResponse(observation, response.httpStatus);
           const latencyMs = Math.max(0, Date.now() - started);
           const validUsage =
             response.usage &&
@@ -573,8 +624,45 @@ export class BoundModel {
     proof: LeaseProof,
     budgetDenied: { current: boolean },
     record: CallRecord,
+    circuit?: {
+      bound: FrozenCall;
+      observation: CircuitObservation;
+    },
   ): Promise<CallRecord> {
-    if (budgetDenied.current) throw new StorageError('BUDGET_EXCEEDED');
+    const verdict = circuit
+      ? circuitVerdict(record, circuit.observation)
+      : 'none';
+    const breaker = circuit && {
+      projectId: this.scope.projectId,
+      runId: circuit.bound.runId,
+      taskId: proof.taskId,
+      profileId: circuit.bound.profile.id,
+    };
+    // A provider outage is counted in its own short transaction.
+    if (circuit && breaker && verdict === 'outage')
+      await recordModelCircuitOutage(this.coordinator, {
+        ...breaker,
+        httpStatus: circuit.observation.lastHttpStatus,
+      });
+    // Cancelled, timed out, rate limited or never sent: no evidence about the
+    // provider. A probe frees its slot and the breaker keeps its state.
+    const releaseProbe =
+      circuit && breaker && verdict === 'none' && circuit.bound.circuit.probe
+        ? breaker
+        : null;
+    if (budgetDenied.current) {
+      if (releaseProbe)
+        await this.coordinator
+          .tx((client) =>
+            releaseModelCircuitProbe(
+              client,
+              releaseProbe.profileId,
+              releaseProbe.taskId,
+            ),
+          )
+          .catch(() => {});
+      throw new StorageError('BUDGET_EXCEEDED');
+    }
     if (record.requestResult === 'malformed')
       // Operator diagnostics: fixed categories and schema paths, no output text.
       console.warn(
@@ -593,9 +681,33 @@ export class BoundModel {
         }),
       );
     // Model output cannot dispatch itself; authority is rechecked after the awaited provider.
-    await this.coordinator.tx((client) =>
-      this.coordinator.validateLease(client, this.scope, proof),
-    );
+    try {
+      await this.coordinator.tx(async (client) => {
+        await this.coordinator.validateLease(client, this.scope, proof);
+        // Any provider answer clears the streak, even for a call admitted
+        // before the breaker opened. A no-op while the breaker is clean.
+        if (breaker && verdict === 'alive')
+          await markModelCircuitAlive(client, breaker);
+        else if (releaseProbe)
+          await releaseModelCircuitProbe(
+            client,
+            releaseProbe.profileId,
+            releaseProbe.taskId,
+          );
+      });
+    } catch (error) {
+      if (releaseProbe)
+        await this.coordinator
+          .tx((client) =>
+            releaseModelCircuitProbe(
+              client,
+              releaseProbe.profileId,
+              releaseProbe.taskId,
+            ),
+          )
+          .catch(() => {});
+      throw error;
+    }
     return record;
   }
 
@@ -652,8 +764,27 @@ export class BoundModel {
             : 'decide')
     )
       throw new StorageError('VALIDATION_ERROR');
-    const images = await this.materializeImages(bound);
+    const prompt =
+      role === 'assertion'
+        ? renderAssertionPrompt()
+        : renderPrompt(role, toolProfile);
     const budgetDenied = { current: false };
+    if (!bound.circuit.allowed)
+      return this.finish(
+        proof,
+        budgetDenied,
+        circuitBlockedRecord({
+          method:
+            role === 'assertion' ? 'evaluateCriterion' : 'generateDecision',
+          profile: bound.profile,
+          adapterVersion: this.adapterFor(bound.profile).version,
+          promptVersion: prompt.version,
+          role,
+          purpose: payload.purpose,
+        }),
+      );
+    const images = await this.materializeImages(bound);
+    const observation = newCircuitObservation();
     const gateway = createGateway({
       rateLimitRetry: { delaysMs: [2000, 4000], ...(signal ? { signal } : {}) },
       profiles: [bound.profile],
@@ -666,12 +797,9 @@ export class BoundModel {
         budgetDenied,
         signal,
         modelCallTimeoutMs(payload.purpose, bound.profile.reasoningEffort),
+        observation,
       ),
     });
-    const prompt =
-      role === 'assertion'
-        ? renderAssertionPrompt()
-        : renderPrompt(role, toolProfile);
     const input: CallInput = {
       ...modelPayload,
       taskId: proof.taskId,
@@ -710,7 +838,7 @@ export class BoundModel {
       role === 'assertion'
         ? await gateway.evaluateCriterion(input)
         : await gateway.generateDecision(input);
-    return this.finish(proof, budgetDenied, record);
+    return this.finish(proof, budgetDenied, record, { bound, observation });
   }
 
   /** Auth recognition is a read-only schema call, with no model tools. */
@@ -769,6 +897,20 @@ export class BoundModel {
     )
       throw new StorageError('VALIDATION_ERROR');
     const budgetDenied = { current: false };
+    if (!bound.circuit.allowed)
+      return this.finish(
+        proof,
+        budgetDenied,
+        circuitBlockedRecord({
+          method: 'generateDecision',
+          profile: bound.profile,
+          adapterVersion: this.adapterFor(bound.profile).version,
+          promptVersion: 'auth.ai.1',
+          role,
+          purpose: 'decide',
+        }),
+      );
+    const observation = newCircuitObservation();
     const gateway = createGateway({
       rateLimitRetry: { delaysMs: [2000, 4000], ...(signal ? { signal } : {}) },
       profiles: [bound.profile],
@@ -779,6 +921,8 @@ export class BoundModel {
         bound.profile,
         budgetDenied,
         signal,
+        undefined,
+        observation,
       ),
     });
     const record = await gateway.generateDecision({
@@ -798,7 +942,7 @@ export class BoundModel {
       ...inputTokenAllowance('decide', bound.profile.contextWindowTokens),
       maxOutputTokens: reservedOutputTokens('decide'),
     });
-    return this.finish(proof, budgetDenied, record);
+    return this.finish(proof, budgetDenied, record, { bound, observation });
   }
 
   async complete(
@@ -819,8 +963,22 @@ export class BoundModel {
       request.profileId,
       request.messages,
     );
-    const images = await this.materializeImages(bound);
     const budgetDenied = { current: false };
+    if (!bound.circuit.allowed)
+      return this.finish(
+        proof,
+        budgetDenied,
+        circuitBlockedRecord({
+          method: 'complete',
+          profile: bound.profile,
+          adapterVersion: this.adapterFor(bound.profile).version,
+          promptVersion: '1.0',
+          role: bound.role,
+          purpose: request.purpose,
+        }),
+      );
+    const images = await this.materializeImages(bound);
+    const observation = newCircuitObservation();
     const gateway = createGateway({
       rateLimitRetry: { delaysMs: [2000, 4000], ...(signal ? { signal } : {}) },
       profiles: [bound.profile],
@@ -833,6 +991,7 @@ export class BoundModel {
         budgetDenied,
         signal,
         modelCallTimeoutMs(request.purpose, bound.profile.reasoningEffort),
+        observation,
       ),
     });
     const record = await gateway.complete(
@@ -856,7 +1015,7 @@ export class BoundModel {
         ...(bound.criterion ? { criterion: bound.criterion } : {}),
       },
     );
-    return this.finish(proof, budgetDenied, record);
+    return this.finish(proof, budgetDenied, record, { bound, observation });
   }
 }
 export { DECISION_SCHEMA };

@@ -93,6 +93,7 @@ import {
   hashToken,
   hashPayload,
   reconcileExpiredOtpInputs,
+  startHeldModelOutageWaits,
   isLocalRecovery,
   isLocalRecoveryStop,
   localRecoveryOpen,
@@ -4130,6 +4131,10 @@ export class Coordinator {
         "UPDATE auth_profile_run_locks l SET status='released', released_at=clock_timestamp(), release_reason='run_finished' FROM runs r WHERE l.project_id=$1 AND r.project_id=l.project_id AND r.id=l.run_id AND l.status='held' AND r.status IN ('completed','cancelled','failed')",
         [projectId],
       );
+      // Ready model work an open breaker holds starts its run's outage wait,
+      // which is bounded (RUN_MODEL_OUTAGE_WAIT_LIMIT_SECONDS). One cheap
+      // query while every breaker is closed.
+      await startHeldModelOutageWaits(client, projectId);
       // Reconcile capacity left by a completed or requeued task. Stale
       // reservations must not permanently starve all control jobs.
       await client.query(
@@ -5449,18 +5454,33 @@ export class Coordinator {
     const summary = (await import('@localqa/domain')).summarize(
       rows.map((r) => r.status ?? (r.started ? 'inconclusive' : 'not_run')),
     );
-    await this.sessions.finishRun(client, run, reason);
+    const hasSessionProgress = await this.sessions.finishRun(
+      client,
+      run,
+      reason,
+      summary,
+    );
+    // A model outage keeps a run that already produced something (executed
+    // cases, explored pages or findings) as completed/partial. A run with no
+    // progress at all still fails.
+    const preserveCompleted =
+      status === 'completed' &&
+      reason === 'model_failure' &&
+      (summary.attempted > 0 || hasSessionProgress);
     const final = await this.change(
       client,
       run,
       status === 'completed' &&
         summary.attempted === 0 &&
-        ['setup_failure', 'model_failure'].includes(reason)
+        ['setup_failure', 'model_failure'].includes(reason) &&
+        !preserveCompleted
         ? 'failed'
         : status,
       'finalize',
       reason,
-      completion(reason, summary),
+      preserveCompleted && summary.attempted === 0
+        ? 'partial'
+        : completion(reason, summary),
     );
     await appendEvent(client, run.projectId, run.id, 'report.ready', {
       schemaVersion: 1,

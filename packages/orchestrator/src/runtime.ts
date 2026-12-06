@@ -31,6 +31,7 @@ import {
   type ModelOptions,
   type AgentRoleName,
 } from './model.js';
+import { deferTaskForModelOutage } from './model-circuit.js';
 import { ArtifactStore, type ReplayAssetUpload } from './artifacts.js';
 import {
   authRecognitionPayload,
@@ -264,6 +265,17 @@ export class RuntimeClient {
     failure?: { code: string; outcome?: string },
   ): Promise<void> {
     return this.#coordinator.stopTask(this.#scope, proof, reason, failure);
+  }
+  deferModelOutage(
+    proof: LeaseProof,
+    failure: { code: string; outcome?: string },
+  ): Promise<boolean> {
+    return deferTaskForModelOutage(
+      this.#coordinator,
+      this.#scope,
+      proof,
+      failure,
+    );
   }
   input(
     proof: LeaseProof,

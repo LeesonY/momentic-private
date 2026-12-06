@@ -202,11 +202,98 @@ function duration(seconds: number): void {
   if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 45)
     throw new StorageError('VALIDATION_ERROR');
 }
+/** A run may wait this long in total for provider outages before failing. */
+export const RUN_MODEL_OUTAGE_WAIT_LIMIT_SECONDS = 3600;
+/** A claimed half-open probe holds the probe slot until its first model call. */
+export const CLAIM_PROBE_LEASE_SECONDS = 120;
+
+function jobModelProfileSql(jobAlias = 'j', runAlias = 'r'): string {
+  return `(CASE ${jobAlias}.role
+    WHEN 'explorer' THEN ${runAlias}.effective_config->'models'->'explorer'->>'profileId'
+    WHEN 'executor' THEN ${runAlias}.effective_config->'models'->'executor'->>'profileId'
+    WHEN 'reproducer' THEN ${runAlias}.effective_config->'models'->'reproducer'->>'profileId'
+    ELSE ${runAlias}.effective_config->'models'->'coordinator'->>'profileId'
+  END)`;
+}
+
+/**
+ * The job calls a model whose breaker is open, or half-open with another
+ * task holding the probe. The uncorrelated EXISTS is an InitPlan evaluated
+ * once per statement: while every breaker is closed the correlated part is
+ * never reached.
+ */
+function modelCircuitHoldSql(jobAlias = 'j', runAlias = 'r'): string {
+  return `(COALESCE(${jobAlias}.document->>'summary','') NOT IN ('preflight','recover')
+    AND EXISTS (SELECT 1 FROM model_profile_circuit_breakers WHERE state <> 'closed')
+    AND EXISTS (
+      SELECT 1 FROM model_profile_circuit_breakers mb
+      WHERE mb.state <> 'closed'
+        AND mb.profile_id::text = ${jobModelProfileSql(jobAlias, runAlias)}
+        AND (
+          (mb.cooldown_until IS NOT NULL AND mb.cooldown_until > clock_timestamp())
+          OR (mb.probe_lease_until IS NOT NULL AND mb.probe_lease_until > clock_timestamp()
+            AND mb.probe_task_id IS DISTINCT FROM ${jobAlias}.id)
+        )
+    ))`;
+}
+
+/** The run has used its whole outage wait allowance (closed plus current wait). */
+function runOutageWaitSpentSql(runId: string): string {
+  return `EXISTS (SELECT 1 FROM run_model_outage_waits w WHERE w.run_id=${runId}
+    AND (w.waited_seconds >= ${RUN_MODEL_OUTAGE_WAIT_LIMIT_SECONDS}
+      OR (w.waiting_since IS NOT NULL AND w.exhausted_at <= clock_timestamp())))`;
+}
+
+/** Held by a model breaker, unless the run's outage wait allowance is spent. */
+function modelCircuitOpenSql(jobAlias = 'j', runAlias = 'r'): string {
+  return `(${modelCircuitHoldSql(jobAlias, runAlias)}
+    AND NOT ${runOutageWaitSpentSql(`${runAlias}.id`)})`;
+}
+
+/**
+ * Start the outage wait of runs whose ready model work an open breaker holds.
+ * Only the first held tick of a wait writes; closing the breaker ends it.
+ */
+export async function startHeldModelOutageWaits(
+  client: PoolClient,
+  projectId: string,
+): Promise<number> {
+  const active = (
+    await client.query<{ active: boolean }>(
+      "SELECT EXISTS (SELECT 1 FROM model_profile_circuit_breakers WHERE state <> 'closed') AS active",
+    )
+  ).rows[0];
+  if (!active?.active) return 0;
+  const started = await client.query(
+    `INSERT INTO run_model_outage_waits(project_id,run_id,profile_id,waiting_since,exhausted_at,updated_at)
+     SELECT DISTINCT ON (r.id) r.project_id, r.id, mb.profile_id, clock_timestamp(),
+       clock_timestamp()+${RUN_MODEL_OUTAGE_WAIT_LIMIT_SECONDS}*interval '1 second', clock_timestamp()
+     FROM jobs j
+     JOIN runs r ON r.project_id=j.project_id AND r.id=j.run_id
+     JOIN model_profile_circuit_breakers mb
+       ON mb.state <> 'closed' AND mb.profile_id::text = ${jobModelProfileSql('j', 'r')}
+     WHERE j.project_id=$1 AND j.status='queued' AND j.available_at<=clock_timestamp()
+       AND r.status IN ('queued','running')
+       AND ${modelCircuitHoldSql('j', 'r')}
+     ORDER BY r.id, mb.profile_id
+     ON CONFLICT (run_id) DO UPDATE SET
+       profile_id=EXCLUDED.profile_id,
+       waiting_since=EXCLUDED.waiting_since,
+       exhausted_at=EXCLUDED.waiting_since
+         + GREATEST(0, ${RUN_MODEL_OUTAGE_WAIT_LIMIT_SECONDS} - run_model_outage_waits.waited_seconds) * interval '1 second',
+       updated_at=EXCLUDED.updated_at
+     WHERE run_model_outage_waits.waiting_since IS NULL`,
+    [projectId],
+  );
+  return started.rowCount ?? 0;
+}
+
 /**
  * The run-level admission gates of claimTask over the aliases j (jobs) and
- * r (runs): stop reasons, the local-recovery window, the active-time budget
- * and expired pending input. Callers that pick a project before claiming use
- * the same text, so a project is never chosen for work claimTask refuses.
+ * r (runs): stop reasons, the local-recovery window, the active-time budget,
+ * expired pending input and open model-profile circuit breakers. Callers that
+ * pick a project before claiming use the same text, so a project is never
+ * chosen for work claimTask refuses.
  */
 export function claimGateSql(readRunSignals: boolean): string {
   const recoveryCandidate = readRunSignals
@@ -220,7 +307,8 @@ export function claimGateSql(readRunSignals: boolean): string {
        ${
          readRunSignals
            ? `AND (COALESCE(r.termination_reason,'') IN (${localRecoveryStopSql}) OR
-         NOT ${expiredPendingInputSql('r.project_id', 'r.id')})`
+         NOT ${expiredPendingInputSql('r.project_id', 'r.id')})
+       AND NOT ${modelCircuitOpenSql('j', 'r')}`
            : ''
        }`;
 }
@@ -352,12 +440,58 @@ export async function claimTask(
   ) {
     return null;
   }
+  // Re-check the model breaker after the run lock, like the gates above. A
+  // claim that finds the half-open slot free becomes the probe until its
+  // first model call renews the lease for that call's own deadline.
+  const usesModel =
+    readRunSignals &&
+    !['preflight', 'recover'].includes(row.document.summary ?? '');
+  let probeProfileId: string | null = null;
+  if (usesModel) {
+    const circuit = (
+      await client.query<{
+        blocked: boolean;
+        probe: boolean;
+        profile_id: string | null;
+      }>(
+        `SELECT ${modelCircuitOpenSql('j', 'r')} AS blocked,
+           (EXISTS (SELECT 1 FROM model_profile_circuit_breakers WHERE state <> 'closed')
+            AND EXISTS (
+              SELECT 1 FROM model_profile_circuit_breakers mb
+              WHERE mb.state <> 'closed'
+                AND mb.profile_id::text = ${jobModelProfileSql('j', 'r')}
+                AND (mb.cooldown_until IS NULL OR mb.cooldown_until <= clock_timestamp())
+                AND (mb.probe_lease_until IS NULL OR mb.probe_lease_until <= clock_timestamp()
+                  OR mb.probe_task_id = j.id)
+            )) AS probe,
+           ${jobModelProfileSql('j', 'r')} AS profile_id
+         FROM jobs j JOIN runs r ON r.project_id=j.project_id AND r.id=j.run_id
+         WHERE j.project_id=$1 AND j.id=$2`,
+        [scope.projectId, row.id],
+      )
+    ).rows[0];
+    if (circuit?.blocked) return null;
+    if (circuit?.probe && circuit.profile_id)
+      probeProfileId = circuit.profile_id;
+  }
   const updated = (
     await client.query<JobRow>(
       `UPDATE jobs SET status='running',started_at=COALESCE(started_at,clock_timestamp()),finished_at=NULL,worker_id=$2,lease_until=clock_timestamp()+$3::integer*interval '1 second',fencing_token=fencing_token+1 WHERE id=$1 AND status='queued' RETURNING *`,
       [row.id, scope.workerId, leaseSeconds],
     )
   ).rows[0]!;
+  if (probeProfileId)
+    await client.query(
+      `UPDATE model_profile_circuit_breakers
+       SET state='half_open',probe_task_id=$2::uuid,
+         probe_lease_until=clock_timestamp()+$3::integer*interval '1 second',
+         updated_at=clock_timestamp()
+       WHERE profile_id::text=$1 AND state <> 'closed'
+         AND (cooldown_until IS NULL OR cooldown_until <= clock_timestamp())
+         AND (probe_lease_until IS NULL OR probe_lease_until <= clock_timestamp()
+           OR probe_task_id = $2::uuid)`,
+      [probeProfileId, updated.id, CLAIM_PROBE_LEASE_SECONDS],
+    );
   const token = newToken();
   await client.query(
     'INSERT INTO task_leases(id,project_id,task_id,worker_id,fencing_token,token_hash,lease_until) VALUES($1,$2,$3,$4,$5,$6,$7)',

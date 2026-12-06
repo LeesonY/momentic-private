@@ -386,6 +386,9 @@ function finishFixture({
         return rows([{ dto: runDto }]);
       if (sql.includes('SELECT * FROM jobs WHERE project_id'))
         return rows([job]);
+      // No model breaker is open in this fixture.
+      if (sql.includes('FROM model_profile_circuit_breakers'))
+        return rows([{ active: false }]);
       throw new Error(`Unhandled fixture query: ${sql.slice(0, 160)}`);
     },
   };

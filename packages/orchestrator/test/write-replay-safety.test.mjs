@@ -1262,6 +1262,8 @@ function reproductionRetryFixture(
     CREATE TABLE auth_profile_versions(auth_profile_id,project_id,version,document);
     CREATE TABLE verdicts(attempt_id,project_id,case_id);
     CREATE TABLE model_requests(project_id,task_id,reservation_id,status,redacted_diagnostic);
+    CREATE TABLE model_profile_circuit_breakers(profile_id PRIMARY KEY,state DEFAULT 'closed',consecutive_failures INTEGER DEFAULT 0,trip_count INTEGER DEFAULT 0,opened_at,cooldown_until,probe_task_id,probe_lease_until,last_error_code,last_http_status,updated_at);
+    CREATE TABLE run_model_outage_waits(project_id,run_id PRIMARY KEY,profile_id,waiting_since,exhausted_at,waited_seconds INTEGER DEFAULT 0,updated_at);
     CREATE TABLE page_snapshots(id,project_id,run_id,task_id,document,auth_session_id);
     CREATE TABLE run_messages(id,project_id,run_id,actor_id,created_at);
     CREATE TABLE audit_log(id INTEGER PRIMARY KEY,project_id,actor_id,action,object_id,result,redacted_summary,created_at DEFAULT (clock_timestamp()));
@@ -1384,6 +1386,7 @@ function reproductionRetryFixture(
                     'budget_closed',
                     'revoked',
                     'holder_running',
+                    'blocked',
                   ].includes(key)
                 ? Boolean(value)
                 : value,

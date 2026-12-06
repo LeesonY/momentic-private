@@ -172,6 +172,46 @@ export function normalizeDocumentStatusUrl(rawUrl: string): string | null {
   }
 }
 
+// A provider outage (HTTP 5xx or a failed connection) may pause a task. The
+// server only pauses it once the model's breaker is open; a single 503, a
+// timeout or a rate limit keeps the ordinary retry/failure path.
+const MODEL_OUTAGE_DEFER_CODES: ReadonlySet<string> = new Set([
+  'SERVICE_UNAVAILABLE',
+]);
+
+function deterministicSessionConclusion(
+  context: NonNullable<Work['session']>,
+  reasonCode: string,
+  malformed = false,
+) {
+  if (malformed) {
+    return {
+      overview:
+        'AI 最终总结无有效结构化结果。请以服务端记录的执行用例、判定和证据为准；未覆盖的业务功能不得视为通过。',
+      caseComments: [],
+      coverageGaps: ['AI 最终总结生成失败，使用服务端证据限定的结果报告。'],
+    };
+  }
+  const cases = context.cases ?? [];
+  const attempted = cases.filter((c) => c.outcome !== 'not_run').length;
+  const passed = cases.filter((c) => c.outcome === 'passed').length;
+  const issues = cases.filter((c) => c.outcome === 'issue_found').length;
+  const blocked = cases.filter((c) => c.outcome === 'blocked').length;
+  const inconclusive = cases.filter((c) => c.outcome === 'inconclusive').length;
+  const notRun = cases.filter((c) => c.outcome === 'not_run').length;
+  const findings = (context.findings ?? []).filter(
+    (f) => f.triageDisposition !== 'duplicate',
+  ).length;
+  const explored = context.session.exploredUrls?.length ?? 0;
+  return {
+    overview: `AI 最终总结因模型服务异常（${reasonCode}）改由服务端实测证据生成：已执行用例 ${attempted}/${cases.length} 条（通过 ${passed}、发现问题 ${issues}、受阻 ${blocked}、未定论 ${inconclusive}、未执行 ${notRun}），记录缺陷 ${findings} 项，已探索页面 ${explored} 个。请以服务端记录的执行用例、判定和证据为准；未覆盖的业务功能不得视为通过。`,
+    caseComments: [],
+    coverageGaps: [
+      `AI 最终总结未由模型生成（${reasonCode}），使用服务端证据限定的结果报告。`,
+    ],
+  };
+}
+
 /** Login entry identity ignores query/hash and trailing slashes, not origin. */
 function sameLoginEntry(targetUrl: string, loginUrl: URL | null): boolean {
   if (!loginUrl) return false;
@@ -1604,6 +1644,22 @@ export class Worker {
     const reportBlockedSettled = (
       ...args: Parameters<Worker['reportBlocked']>
     ) => settle(() => this.reportBlocked(...args));
+    const deferOutage = async (failure: {
+      code: string;
+      outcome?: string;
+    }): Promise<boolean> => {
+      if (!this.runtime.deferModelOutage) return false;
+      settling = true;
+      try {
+        const deferred = await this.runtime.deferModelOutage(proof, failure);
+        if (deferred) clearHeartbeat();
+        else settling = false;
+        return deferred;
+      } catch {
+        settling = false;
+        return false;
+      }
+    };
     try {
       const work = await this.runtime.work(proof);
       if (signal.aborted) throw new DomainError('CANCELLED');
@@ -1677,6 +1733,13 @@ export class Worker {
           );
           if (outcome.status === 'cancelled')
             throw new DomainError('CANCELLED');
+          if (
+            !signal.aborted &&
+            MODEL_OUTAGE_DEFER_CODES.has(code) &&
+            (await deferOutage({ code }))
+          ) {
+            return true;
+          }
           // Mo-style: a sign-in that did not succeed is the sign-in agent's
           // report to the session agent, not a failure of the whole run.
           await settle(() =>
@@ -1835,62 +1898,94 @@ export class Worker {
       }
       if (work.stage === 'finalize') {
         if (work.session) {
-          const record = await this.runtime.model(
-            proof,
-            'finalizer',
-            {
-              purpose: 'summarize',
-              outputSchema: sessionOutputSchema('SessionConclusion'),
-              messages: [
-                {
-                  role: 'system',
-                  content: [
-                    {
-                      type: 'text',
-                      text: SESSION_SUMMARY_PROMPT,
-                    },
-                  ],
-                },
-                {
-                  role: 'user',
-                  content: [
-                    {
-                      type: 'text',
-                      text: JSON.stringify(
-                        sessionModelContext(work.session, 'summarize'),
-                      ),
-                    },
-                  ],
-                },
-              ],
-            },
-            undefined,
-            signal,
-          );
-          if (!['ok', 'repaired'].includes(record.requestResult)) {
-            // Model text cannot invalidate server-owned verdicts.
-            // Provider, network, and billing errors still fail normally.
-            if (
-              record.requestResult !== 'malformed' ||
-              !['MODEL_OUTPUT_TRUNCATED', 'VALIDATION_ERROR'].includes(
-                record.errorCode ?? '',
-              )
-            )
-              throw new DomainError(
-                record.errorCode === 'BUDGET_EXCEEDED'
-                  ? 'MODEL_CONTEXT_EXCEEDED'
-                  : (record.errorCode ?? 'MODEL_FAILURE'),
-              );
-            await finishTask(proof, {
-              stage: 'finalize',
-              conclusion: {
-                overview:
-                  'AI 最终总结无有效结构化结果。请以服务端记录的执行用例、判定和证据为准；未覆盖的业务功能不得视为通过。',
-                caseComments: [],
-                coverageGaps: [
-                  'AI 最终总结生成失败，使用服务端证据限定的结果报告。',
+          let record;
+          try {
+            record = await this.runtime.model(
+              proof,
+              'finalizer',
+              {
+                purpose: 'summarize',
+                outputSchema: sessionOutputSchema('SessionConclusion'),
+                messages: [
+                  {
+                    role: 'system',
+                    content: [
+                      {
+                        type: 'text',
+                        text: SESSION_SUMMARY_PROMPT,
+                      },
+                    ],
+                  },
+                  {
+                    role: 'user',
+                    content: [
+                      {
+                        type: 'text',
+                        text: JSON.stringify(
+                          sessionModelContext(work.session, 'summarize'),
+                        ),
+                      },
+                    ],
+                  },
                 ],
               },
+              undefined,
+              signal,
+            );
+          } catch (error) {
+            const code =
+              error instanceof StorageError || error instanceof DomainError
+                ? error.code
+                : 'MODEL_FAILURE';
+            // Only a provider outage gets the evidence-only summary. Other
+            // failures keep the original stop, with their real reason.
+            if (signal.aborted || !MODEL_OUTAGE_DEFER_CODES.has(code))
+              throw error;
+            if (await deferOutage({ code })) return true;
+            await finishTask(proof, {
+              stage: 'finalize',
+              conclusion: deterministicSessionConclusion(work.session, code),
+            });
+            return true;
+          }
+          if (!['ok', 'repaired'].includes(record.requestResult)) {
+            // Model text cannot invalidate server-owned verdicts.
+            if (
+              record.requestResult === 'malformed' &&
+              ['MODEL_OUTPUT_TRUNCATED', 'VALIDATION_ERROR'].includes(
+                record.errorCode ?? '',
+              )
+            ) {
+              await finishTask(proof, {
+                stage: 'finalize',
+                conclusion: deterministicSessionConclusion(
+                  work.session,
+                  record.errorCode ?? 'MODEL_FAILURE',
+                  true,
+                ),
+              });
+              return true;
+            }
+            const code =
+              record.errorCode === 'BUDGET_EXCEEDED'
+                ? 'MODEL_CONTEXT_EXCEEDED'
+                : (record.errorCode ?? 'MODEL_FAILURE');
+            // Billing, configuration, timeout and other errors still fail
+            // normally. A provider outage (or a call the open breaker refused)
+            // waits for recovery a bounded number of times, then finishes on
+            // server-owned evidence alone.
+            if (signal.aborted || !MODEL_OUTAGE_DEFER_CODES.has(code))
+              throw new DomainError(code);
+            if (
+              await deferOutage({
+                code,
+                outcome: failureOutcome(record),
+              })
+            )
+              return true;
+            await finishTask(proof, {
+              stage: 'finalize',
+              conclusion: deterministicSessionConclusion(work.session, code),
             });
             return true;
           }
@@ -3363,6 +3458,20 @@ export class Worker {
                 ? error.code
                 : 'WORKER_FAILURE';
             if (
+              !reported &&
+              !signal.aborted &&
+              MODEL_OUTAGE_DEFER_CODES.has(code) &&
+              (await deferOutage({
+                code,
+                ...(error instanceof ModelTaskFailure
+                  ? { outcome: error.outcome }
+                  : {}),
+              }))
+            ) {
+              reported = true;
+              return true;
+            }
+            if (
               reported ||
               work.run.executionMode !== 'smoke' ||
               signal.aborted ||
@@ -3498,6 +3607,16 @@ export class Worker {
           if (outcome.status !== 'succeeded') {
             if (RUN_LEVEL_STOPS.has(outcome.reasonCode))
               throw new DomainError(outcome.reasonCode);
+            if (
+              !signal.aborted &&
+              MODEL_OUTAGE_DEFER_CODES.has(outcome.reasonCode) &&
+              (await deferOutage({
+                code: outcome.reasonCode,
+              }))
+            ) {
+              reported = true;
+              return true;
+            }
             reported = true;
             // reportBlocked already knows how an explore task ends: pages=[]
             // plus a warning, so the session continues and the main AI decides
@@ -3532,6 +3651,13 @@ export class Worker {
               : 'AUTH_FAILED';
           if (reported || signal.aborted || RUN_LEVEL_STOPS.has(code))
             throw error;
+          if (
+            MODEL_OUTAGE_DEFER_CODES.has(code) &&
+            (await deferOutage({ code }))
+          ) {
+            reported = true;
+            return true;
+          }
           reported = true;
           const reason = loginReportText({ reasonCode: code, detail: null });
           const signInCatchRecording = await recordingForFinish();
@@ -3677,6 +3803,18 @@ export class Worker {
                   TRANSIENT_REPRODUCTION_FAILURES.has(code))
               ? 'worker_failure'
               : 'setup_failure';
+      if (
+        !signal.aborted &&
+        MODEL_OUTAGE_DEFER_CODES.has(code) &&
+        (await deferOutage({
+          code,
+          ...(error instanceof ModelTaskFailure
+            ? { outcome: error.outcome }
+            : {}),
+        }))
+      ) {
+        return true;
+      }
       // Constant codes only: never page text, model output or credentials.
       console.warn(
         JSON.stringify({
