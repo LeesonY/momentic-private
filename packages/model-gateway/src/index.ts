@@ -17,11 +17,14 @@ export {
   OPENAI_ADAPTER_VERSION,
   OPENAI_DIAGNOSTIC_SAMPLE_CHARS,
   OPENAI_RESPONSE_CHAR_LIMIT,
+  OPENAI_STREAM_ENV,
   toOpenAIChatRequest,
   createOpenAIAdapter,
+  resolveOpenAIStreamEnabled,
   redactThenSample,
   stripTrailingSecretPrefix,
 } from './openai.js';
+export type { OpenAIAdapterOptions } from './openai.js';
 export { createStubAdapter } from './stub.js';
 export {
   ANTHROPIC_ADAPTER_VERSION,

@@ -118,6 +118,7 @@ const files = [
   'packages/model-gateway/test/g3d4-assert-complete.test.mjs',
   'packages/model-gateway/test/g3e-image-assert.test.mjs',
   'packages/model-gateway/test/g3f-output-format.test.mjs',
+  'packages/model-gateway/test/openai-streaming.test.mjs',
   'packages/model-gateway/test/probe-budget.test.mjs',
   'packages/model-gateway/test/t26-billing-http.test.mjs',
   'packages/model-gateway/test/t30-structured-diagnostics.test.mjs',

@@ -1,3 +1,10 @@
+import {
+  OPENAI_STREAM_ENV,
+  readOpenAIStreamOrJsonResponse,
+  resolveOpenAIStreamEnabled,
+  type OpenAIAdapterOptions,
+  type OpenAIResponseReadResult,
+} from './openai-stream.js';
 import type { ModelMessage, ModelReasoningEffort } from '@localqa/contracts';
 import type {
   ProviderAdapter,
@@ -278,7 +285,20 @@ export function httpStatusError(status: number): ProviderResponse['errorCode'] {
   return 'SERVICE_UNAVAILABLE';
 }
 
-export function createOpenAIAdapter(fetchImpl: typeof fetch): ProviderAdapter {
+export {
+  OPENAI_STREAM_ENV,
+  resolveOpenAIStreamEnabled,
+  type OpenAIAdapterOptions,
+};
+
+export function createOpenAIAdapter(
+  fetchImpl: typeof fetch,
+  options?: OpenAIAdapterOptions,
+): ProviderAdapter {
+  const requestModes = new WeakMap<
+    object,
+    { responseFormat: string | undefined; hasImages: boolean }
+  >();
   return {
     kind: 'openai_compatible',
     version: OPENAI_ADAPTER_VERSION,
@@ -293,11 +313,17 @@ export function createOpenAIAdapter(fetchImpl: typeof fetch): ProviderAdapter {
     build(input) {
       assertHttpsEndpoint(input.endpoint, input.dataBoundary);
       const base = input.endpoint.replace(/\/$/, '');
+      const built = buildOpenAIChatRequest(input);
+      if (built.body && typeof built.body === 'object')
+        requestModes.set(built.body, {
+          responseFormat: input.responseFormat,
+          hasImages: Object.keys(input.imageUrls ?? {}).length > 0,
+        });
       return {
         endpoint: base.endsWith('/chat/completions')
           ? base
           : `${base}/chat/completions`,
-        ...buildOpenAIChatRequest(input),
+        ...built,
       };
     },
     async send(input, signal): Promise<ProviderResponse> {
@@ -310,8 +336,30 @@ export function createOpenAIAdapter(fetchImpl: typeof fetch): ProviderAdapter {
           { code: aborted ? 'MODEL_TIMEOUT' : 'SERVICE_UNAVAILABLE' },
         );
       };
+      const mode =
+        input.body && typeof input.body === 'object'
+          ? requestModes.get(input.body as object)
+          : undefined;
+      const streamAllowedForCall =
+        options?.stream === true ||
+        (mode?.responseFormat !== 'native_tools' && !mode?.hasImages);
+      const useStream =
+        streamAllowedForCall && resolveOpenAIStreamEnabled(options);
+      const requestBody =
+        useStream &&
+        input.body !== null &&
+        typeof input.body === 'object' &&
+        !Array.isArray(input.body)
+          ? {
+              ...(input.body as Record<string, unknown>),
+              stream: true,
+              stream_options: { include_usage: true },
+            }
+          : input.body;
       let response: Response;
-      let bounded: { text: string; overLimit: boolean };
+      let statusError: ProviderResponse['errorCode'];
+      let bounded: { text: string; overLimit: boolean } | null = null;
+      let streamRead: OpenAIResponseReadResult | null = null;
       try {
         response = await fetchImpl(input.endpoint, {
           method: 'POST',
@@ -320,19 +368,67 @@ export function createOpenAIAdapter(fetchImpl: typeof fetch): ProviderAdapter {
             authorization: `Bearer ${input.apiKey}`,
             'content-type': 'application/json',
           },
-          body: JSON.stringify(input.body),
+          body: JSON.stringify(requestBody),
         });
-        bounded = await readBoundedBody(response);
+        statusError = httpStatusError(response.status);
+        if (!useStream || statusError !== null) {
+          bounded = await readBoundedBody(response);
+        } else {
+          streamRead = await readOpenAIStreamOrJsonResponse({
+            response,
+            signal,
+            charLimit: OPENAI_RESPONSE_CHAR_LIMIT,
+            statusMapper: httpStatusError,
+          });
+        }
       } catch (error) {
         throw transportError(error);
       }
-      const statusError = httpStatusError(response.status);
+      if (streamRead) {
+        if (streamRead.kind === 'sse_over_limit') {
+          // Partial SSE/JSON can split a secret between frames, not just at
+          // the sample boundary. Do not log partial completion text.
+          return {
+            raw: '',
+            logSample: 'OpenAI SSE response exceeded the size limit',
+            httpStatus: response.status,
+            reportedModelId:
+              streamRead.reportedModelId === null
+                ? null
+                : redactText(streamRead.reportedModelId, [input.apiKey]),
+            usage: streamRead.usage,
+            errorCode: 'BUDGET_EXCEEDED',
+          };
+        }
+        if (streamRead.kind === 'sse_error') {
+          return {
+            raw: '',
+            logSample: redactThenSample(
+              streamRead.rawSample,
+              input.apiKey,
+              streamRead.rawSampleTruncated,
+            ),
+            httpStatus: streamRead.providerStatus ?? response.status,
+            reportedModelId:
+              streamRead.reportedModelId === null
+                ? null
+                : redactText(streamRead.reportedModelId, [input.apiKey]),
+            usage: streamRead.usage,
+            errorCode: streamRead.errorCode,
+          };
+        }
+        bounded =
+          streamRead.kind === 'sse_ok'
+            ? { text: streamRead.text, overLimit: false }
+            : { text: streamRead.text, overLimit: streamRead.overLimit };
+      }
+      const resolvedBounded = bounded!;
       const logSample = redactThenSample(
-        bounded.text,
+        resolvedBounded.text,
         input.apiKey,
-        bounded.overLimit,
+        resolvedBounded.overLimit,
       );
-      if (bounded.overLimit) {
+      if (resolvedBounded.overLimit) {
         return {
           raw: '',
           logSample,
@@ -344,7 +440,7 @@ export function createOpenAIAdapter(fetchImpl: typeof fetch): ProviderAdapter {
       }
       if (statusError) {
         return {
-          raw: bounded.text,
+          raw: resolvedBounded.text,
           logSample,
           httpStatus: response.status,
           reportedModelId: null,
@@ -355,14 +451,17 @@ export function createOpenAIAdapter(fetchImpl: typeof fetch): ProviderAdapter {
       let reportedModelId: string | null = null;
       let usage: ProviderResponse['usage'];
       try {
-        const fields = completionFields(bounded.text);
+        const fields = completionFields(resolvedBounded.text);
         reportedModelId = fields.reportedModelId;
+        // A counted reasoning delta is not reported token usage. Keep null
+        // for non-reported calls until a separate estimator field is wired
+        // through the unchanged Gateway/settlement contract.
         usage = fields.usage;
       } catch {
         usage = null;
       }
       return {
-        raw: bounded.text,
+        raw: resolvedBounded.text,
         logSample,
         httpStatus: response.status,
         reportedModelId,
