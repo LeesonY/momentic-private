@@ -60,24 +60,27 @@ test(
     let container;
     let db;
     try {
-      const password = randomBytes(24).toString('hex');
-      const env = join(scratch, 'postgres.env');
-      writeFileSync(
-        env,
-        `POSTGRES_USER=localqa\nPOSTGRES_DB=localqa\nPOSTGRES_PASSWORD=${password}\n`,
-        { mode: 0o600 },
-      );
-      container = docker(
-        'run',
-        '--detach',
-        '--publish',
-        '127.0.0.1::5432',
-        '--env-file',
-        env,
-        'postgres:18-alpine',
-      );
-      const port = docker('port', container, '5432/tcp').split(':').at(-1);
-      const connection = `postgresql://localqa:${password}@127.0.0.1:${port}/localqa`;
+      let connection = process.env.LOCALQA_TEST_DATABASE_URL?.trim();
+      if (!connection) {
+        const password = randomBytes(24).toString('hex');
+        const env = join(scratch, 'postgres.env');
+        writeFileSync(
+          env,
+          `POSTGRES_USER=localqa\nPOSTGRES_DB=localqa\nPOSTGRES_PASSWORD=${password}\n`,
+          { mode: 0o600 },
+        );
+        container = docker(
+          'run',
+          '--detach',
+          '--publish',
+          '127.0.0.1::5432',
+          '--env-file',
+          env,
+          'postgres:18-alpine',
+        );
+        const port = docker('port', container, '5432/tcp').split(':').at(-1);
+        connection = `postgresql://localqa:${password}@127.0.0.1:${port}/localqa`;
+      }
       let migrated = false;
       for (let i = 0; i < 60; i++) {
         try {

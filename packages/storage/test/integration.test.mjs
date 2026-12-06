@@ -1,8 +1,17 @@
 import assert from 'node:assert/strict';
 import { test, before, after } from 'node:test';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, writeFileSync, chmodSync, symlinkSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import pg from 'pg';
 import { parseContract } from '@localqa/contracts';
 import {
@@ -25,6 +34,7 @@ import {
   authorize,
   criteriaHash,
   attemptDTO,
+  migrate,
 } from '../dist/index.js';
 
 const connection = process.env.LOCALQA_TEST_DATABASE_URL;
@@ -126,6 +136,7 @@ function newRun(projectId = p1.id, extra = {}) {
   });
 }
 before(async () => {
+  await migrate(connection, new URL('../migrations/', import.meta.url));
   vault = await SecretVault.fromProtectedFile(process.env.LOCALQA_TEST_KEK);
   nextVault = await SecretVault.fromProtectedFile(
     process.env.LOCALQA_TEST_NEXT_KEK,
@@ -204,14 +215,22 @@ test('PostgreSQL 18 and all explicit migrations applied; no ORM schema sync', as
   const version = (await pool.query('SHOW server_version')).rows[0]
     .server_version;
   assert(version.startsWith('18.'));
+  const expectedMigrations = readdirSync(
+    new URL('../migrations/', import.meta.url),
+  )
+    .filter((name) => name.endsWith('.sql'))
+    .sort();
+  assert.ok(expectedMigrations.length > 0);
   const migrations = (
     await pool.query('SELECT name,sha256 FROM storage_migrations ORDER BY name')
   ).rows;
-  assert.equal(migrations.length, 10);
-  assert.ok(
-    migrations.some(
-      (migration) => migration.name === '010_regression_module_reviews.sql',
-    ),
+  assert.deepEqual(
+    migrations.map((migration) => migration.name),
+    expectedMigrations,
+  );
+  assert.deepEqual(
+    await migrate(connection, new URL('../migrations/', import.meta.url)),
+    [],
   );
   console.log(JSON.stringify({ postgresVersion: version, migrations }));
   const required = [
@@ -283,16 +302,20 @@ test('AES-256-GCM roundtrip, random nonce, AAD/auth tag tamper rejection and key
   );
 });
 test('protected KEK permissions and symlink rejection', async () => {
-  const dir = new URL('../.evidence/', import.meta.url),
-    unsafe = new URL('unsafe-kek.json', dir),
-    link = new URL('symlink-kek.json', dir);
-  writeFileSync(unsafe, readFileSync(process.env.LOCALQA_TEST_KEK), {
-    mode: 0o644,
-  });
-  chmodSync(unsafe, 0o644);
-  await assert.rejects(SecretVault.fromProtectedFile(fileURLToPath(unsafe)));
-  symlinkSync(process.env.LOCALQA_TEST_KEK, link);
-  await assert.rejects(SecretVault.fromProtectedFile(fileURLToPath(link)));
+  const dir = mkdtempSync(join(tmpdir(), 'localqa-kek-test-')),
+    unsafe = join(dir, 'unsafe-kek.json'),
+    link = join(dir, 'symlink-kek.json');
+  try {
+    writeFileSync(unsafe, readFileSync(process.env.LOCALQA_TEST_KEK), {
+      mode: 0o644,
+    });
+    chmodSync(unsafe, 0o644);
+    await assert.rejects(SecretVault.fromProtectedFile(unsafe));
+    symlinkSync(process.env.LOCALQA_TEST_KEK, link);
+    await assert.rejects(SecretVault.fromProtectedFile(link));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 test('strong scrypt hash uses random salt and no plaintext', async () => {
   const a = await hashPassword('test-only-password'),
@@ -464,13 +487,33 @@ test('environment immutable version snapshots, expectedVersion conflict and comp
   );
 });
 test('auth write-only materials encrypted; origin validation, rotation and metadata-only DTO', async () => {
+  const storageCriterion = {
+    id: 'auth-session-active',
+    kind: 'semantic',
+    description: 'Signed-in workspace visible',
+    sourceKind: 'user_spec',
+    sourceRef: 'auth:storage_state',
+  };
+  await assert.rejects(
+    config.createAuthProfile(actor(owner), p1.id, {
+      name: 'Missing criterion',
+      mode: 'storage_state',
+      allowedOrigins: ['https://fixture.example.test'],
+      secretInput: {
+        storageState: JSON.stringify({ cookies: [], origins: [] }),
+      },
+    }),
+    (error) => error.code === 'VALIDATION_ERROR',
+  );
   auth = await config.createAuthProfile(actor(owner), p1.id, {
     name: 'Test storage state',
     mode: 'storage_state',
     allowedOrigins: ['https://fixture.example.test'],
+    storageCriterion,
     secretInput: { storageState: JSON.stringify({ cookies: [], origins: [] }) },
   });
   assert(auth.hasSecret);
+  assert.deepEqual(auth.storageCriterion, storageCriterion);
   assert(!JSON.stringify(auth).includes('secretInput'));
   assert(!JSON.stringify(auth).includes('storageState'));
   const snapshot = (
@@ -485,6 +528,7 @@ test('auth write-only materials encrypted; origin validation, rotation and metad
       name: 'Bad origin',
       mode: 'storage_state',
       allowedOrigins: ['https://fixture.example.test'],
+      storageCriterion,
       secretInput: {
         storageState: JSON.stringify({
           cookies: [],
@@ -1143,7 +1187,7 @@ test('artifact retention, active run, held materials and references block GC; el
     1,
   );
 });
-test('independent same-criteria reproduction with fresh context and owned evidence can confirm; weakened source cannot', async () => {
+test('independent same-criteria reproduction with fresh context and owned evidence can confirm (including inferred source); dropping reproduction cannot', async () => {
   const r = newRun();
   await runs.create(actor(operator), r);
   await runs.transition(actor(operator), p1.id, r.id, 1, 'running');
@@ -1330,9 +1374,23 @@ test('independent same-criteria reproduction with fresh context and owned eviden
     (await runs.resource(actor(viewer), 'Finding', p1.id, findingId)).status,
     'confirmed',
   );
-  await sqlReject(
+  const inferredConfirmed = {
+    ...confirmed,
+    expectedSource: 'inferred',
+    version: 3,
+  };
+  await pool.query(
     "UPDATE findings SET expected_source='inferred',version=version+1,document=$2 WHERE id=$1",
-    [findingId, { ...confirmed, expectedSource: 'inferred', version: 3 }],
+    [findingId, inferredConfirmed],
+  );
+  assert.equal(
+    (await runs.resource(actor(viewer), 'Finding', p1.id, findingId))
+      .expectedSource,
+    'inferred',
+  );
+  await sqlReject(
+    'UPDATE findings SET reproduction_id=NULL,version=version+1,document=$2 WHERE id=$1',
+    [findingId, { ...inferredConfirmed, reproductionRef: null, version: 4 }],
     '23514',
   );
   await sqlReject(

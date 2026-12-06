@@ -48,24 +48,27 @@ test(
     let container;
     let db;
     try {
-      const password = randomBytes(24).toString('hex');
-      const env = join(scratch, 'postgres.env');
-      writeFileSync(
-        env,
-        `POSTGRES_USER=localqa\nPOSTGRES_DB=localqa\nPOSTGRES_PASSWORD=${password}\n`,
-        { mode: 0o600 },
-      );
-      container = docker(
-        'run',
-        '--detach',
-        '--publish',
-        '127.0.0.1::5432',
-        '--env-file',
-        env,
-        'postgres:18-alpine',
-      );
-      const port = docker('port', container, '5432/tcp').split(':').at(-1);
-      const connection = `postgresql://localqa:${password}@127.0.0.1:${port}/localqa`;
+      let connection = process.env.LOCALQA_TEST_DATABASE_URL?.trim();
+      if (!connection) {
+        const password = randomBytes(24).toString('hex');
+        const env = join(scratch, 'postgres.env');
+        writeFileSync(
+          env,
+          `POSTGRES_USER=localqa\nPOSTGRES_DB=localqa\nPOSTGRES_PASSWORD=${password}\n`,
+          { mode: 0o600 },
+        );
+        container = docker(
+          'run',
+          '--detach',
+          '--publish',
+          '127.0.0.1::5432',
+          '--env-file',
+          env,
+          'postgres:18-alpine',
+        );
+        const port = docker('port', container, '5432/tcp').split(':').at(-1);
+        connection = `postgresql://localqa:${password}@127.0.0.1:${port}/localqa`;
+      }
       let ready = false;
       for (let i = 0; i < 60; i++) {
         try {
@@ -262,20 +265,43 @@ test(
 
       function stoppedBundle(f, lease) {
         const entries = ['rrweb', 'console', 'network'].map((kind) => {
-          const bytes = kind === 'rrweb' ? gzipSync(Buffer.from('[]')) : Buffer.from('[]');
-          return { bytes, artifact: {
-            id: randomUUID(), projectId: f.project.id, runId: f.run.id, taskId: lease.task.id,
-            caseId: lease.task.caseId ?? null, stepId: null, snapshotId: null, kind,
-            status: 'degraded', bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
-            contentUrl: null, redaction: 'applied', error: null, createdAt: new Date().toISOString(),
-          } };
+          const bytes =
+            kind === 'rrweb' ? gzipSync(Buffer.from('[]')) : Buffer.from('[]');
+          return {
+            bytes,
+            artifact: {
+              id: randomUUID(),
+              projectId: f.project.id,
+              runId: f.run.id,
+              taskId: lease.task.id,
+              caseId: lease.task.caseId ?? null,
+              stepId: null,
+              snapshotId: null,
+              kind,
+              status: 'degraded',
+              bytes: bytes.length,
+              sha256: createHash('sha256').update(bytes).digest('hex'),
+              contentUrl: null,
+              redaction: 'applied',
+              error: null,
+              createdAt: new Date().toISOString(),
+            },
+          };
         });
-        return { entries, recording: {
-          taskId: lease.task.id, status: 'degraded', rrwebArtifactId: entries[0].artifact.id,
-          consoleArtifactId: entries[1].artifact.id, networkArtifactId: entries[2].artifact.id,
-          startedAt: new Date(Date.now() - 1000).toISOString(), endedAt: new Date().toISOString(),
-          viewport: null, error: 'Stopped by budget limit',
-        } };
+        return {
+          entries,
+          recording: {
+            taskId: lease.task.id,
+            status: 'degraded',
+            rrwebArtifactId: entries[0].artifact.id,
+            consoleArtifactId: entries[1].artifact.id,
+            networkArtifactId: entries[2].artifact.id,
+            startedAt: new Date(Date.now() - 1000).toISOString(),
+            endedAt: new Date().toISOString(),
+            viewport: null,
+            error: 'Stopped by budget limit',
+          },
+        };
       }
 
       await t.test(
@@ -467,18 +493,49 @@ test(
           const f = await runningReproduction(true, true, false);
           const p = proof(f.reproduction);
           const healthy = stoppedBundle(f, f.reproduction);
-          await assert.rejects(f.runtime.saveStoppedRecording(p, healthy.entries, healthy.recording),
-            (error) => error.code === 'POLICY_DENIED');
+          await assert.rejects(
+            f.runtime.saveStoppedRecording(
+              p,
+              healthy.entries,
+              healthy.recording,
+            ),
+            (error) => error.code === 'POLICY_DENIED',
+          );
           // The metadata transaction rechecks authority too, not just the
           // ArtifactStore preflight before it writes bytes.
-          await assert.rejects(coordinator.saveStoppedRecording(f.scope, p, healthy.entries, healthy.recording),
-            (error) => error.code === 'POLICY_DENIED');
-          assert.equal((await sql("SELECT result ? 'taskRecording' AS attached FROM jobs WHERE id=$1", [p.taskId])).rows[0].attached, false);
-          const cancelled = (await sql('SELECT status FROM jobs WHERE id=$1', [f.other.task.id])).rows[0];
+          await assert.rejects(
+            coordinator.saveStoppedRecording(
+              f.scope,
+              p,
+              healthy.entries,
+              healthy.recording,
+            ),
+            (error) => error.code === 'POLICY_DENIED',
+          );
+          assert.equal(
+            (
+              await sql(
+                "SELECT result ? 'taskRecording' AS attached FROM jobs WHERE id=$1",
+                [p.taskId],
+              )
+            ).rows[0].attached,
+            false,
+          );
+          const cancelled = (
+            await sql('SELECT status FROM jobs WHERE id=$1', [f.other.task.id])
+          ).rows[0];
           assert.equal(cancelled.status, 'cancelled');
           const otherBundle = stoppedBundle(f, f.other);
-          await f.runtime.saveStoppedRecording(proof(f.other), otherBundle.entries, otherBundle.recording);
-          const otherStored = (await sql('SELECT status,result FROM jobs WHERE id=$1', [f.other.task.id])).rows[0];
+          await f.runtime.saveStoppedRecording(
+            proof(f.other),
+            otherBundle.entries,
+            otherBundle.recording,
+          );
+          const otherStored = (
+            await sql('SELECT status,result FROM jobs WHERE id=$1', [
+              f.other.task.id,
+            ])
+          ).rows[0];
           assert.equal(otherStored.status, 'cancelled');
           assert.equal(otherStored.result.taskRecording.status, 'degraded');
           const grant = await f.runtime.grant(p, { name: 'observe', args: {} });
@@ -636,8 +693,16 @@ test(
           ).rows[0];
           assert.equal(job.status, 'cancelled');
           const stopped = stoppedBundle(f, f.reproduction);
-          await f.runtime.saveStoppedRecording(proof(f.reproduction), stopped.entries, stopped.recording);
-          const stored = (await sql('SELECT status,result FROM jobs WHERE id=$1', [f.reproduction.task.id])).rows[0];
+          await f.runtime.saveStoppedRecording(
+            proof(f.reproduction),
+            stopped.entries,
+            stopped.recording,
+          );
+          const stored = (
+            await sql('SELECT status,result FROM jobs WHERE id=$1', [
+              f.reproduction.task.id,
+            ])
+          ).rows[0];
           assert.equal(stored.status, 'cancelled');
           assert.equal(stored.result.taskRecording.status, 'degraded');
           const run = await f.row();
@@ -720,12 +785,35 @@ test(
           await coordinator.tick(f.project.id);
           const stopped = stoppedBundle(f, f.reproduction);
           const oldProof = proof(f.reproduction);
-          await assert.rejects(f.runtime.saveStoppedRecording({ ...oldProof, fencingToken: oldProof.fencingToken - 1 }, stopped.entries, stopped.recording),
-            (error) => error.code === 'LEASE_EXPIRED');
-          await f.runtime.saveStoppedRecording(oldProof, stopped.entries, stopped.recording);
-          assert.equal((await sql('SELECT result FROM jobs WHERE id=$1', [oldProof.taskId])).rows[0].result.taskRecording.status, 'degraded');
-          await assert.rejects(f.runtime.saveStoppedRecording(oldProof, stopped.entries, stopped.recording),
-            (error) => error.code === 'IDEMPOTENCY_CONFLICT');
+          await assert.rejects(
+            f.runtime.saveStoppedRecording(
+              { ...oldProof, fencingToken: oldProof.fencingToken - 1 },
+              stopped.entries,
+              stopped.recording,
+            ),
+            (error) => error.code === 'LEASE_EXPIRED',
+          );
+          await f.runtime.saveStoppedRecording(
+            oldProof,
+            stopped.entries,
+            stopped.recording,
+          );
+          assert.equal(
+            (
+              await sql('SELECT result FROM jobs WHERE id=$1', [
+                oldProof.taskId,
+              ])
+            ).rows[0].result.taskRecording.status,
+            'degraded',
+          );
+          await assert.rejects(
+            f.runtime.saveStoppedRecording(
+              oldProof,
+              stopped.entries,
+              stopped.recording,
+            ),
+            (error) => error.code === 'IDEMPOTENCY_CONFLICT',
+          );
           assert.equal(
             (
               await sql(

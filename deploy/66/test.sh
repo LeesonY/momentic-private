@@ -4,7 +4,7 @@
 set -euo pipefail
 
 usage() {
-  printf '%s\n' 'Usage: deploy/66/test.sh [--stack test|next|34] [--suite unit|chromium|all] [--sha <short-sha>]'
+  printf '%s\n' 'Usage: deploy/66/test.sh [--stack test|next|34] [--suite unit|chromium|pg|all] [--sha <short-sha>]'
 }
 
 bad_args() {
@@ -30,16 +30,29 @@ while [ "$#" -gt 0 ]; do
     --suite)
       [ "$#" -ge 2 ] || bad_args '--suite requires a value'
       case "$2" in
-        unit|chromium|all) suite=$2 ;;
+        unit|chromium|pg|all) suite=$2 ;;
         *) bad_args "unknown suite: $2" ;;
       esac
       shift 2
+      ;;
+    --suite=*)
+      suite=${1#--suite=}
+      case "$suite" in
+        unit|chromium|pg|all) ;;
+        *) bad_args "unknown suite: $suite" ;;
+      esac
+      shift
       ;;
     --sha)
       [ "$#" -ge 2 ] || bad_args '--sha requires a value'
       [[ $2 =~ ^[0-9a-f]{7,40}$ ]] || bad_args '--sha must be 7–40 lowercase hexadecimal digits'
       sha=$2
       shift 2
+      ;;
+    --sha=*)
+      sha=${1#--sha=}
+      [[ $sha =~ ^[0-9a-f]{7,40}$ ]] || bad_args '--sha must be 7–40 lowercase hexadecimal digits'
+      shift
       ;;
     -h|--help) usage; exit 0 ;;
     *) bad_args "unknown option: $1" ;;
@@ -58,6 +71,13 @@ case "$stack" in
     ;;
 esac
 export LQA66_STACK=$stack
+
+remote_env="LQA66_STACK=$stack"
+if [ -n "${LQA_DATA_ROOT:-}" ]; then
+  [[ $LQA_DATA_ROOT == /* ]] || bad_args 'LQA_DATA_ROOT must be an absolute path'
+  quoted_data_root=${LQA_DATA_ROOT//\'/\'\\\'\'}
+  remote_env+=" LQA_DATA_ROOT='$quoted_data_root'"
+fi
 
 HOST=${DEPLOY_HOST:-$default_host}
 SSH=(ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=40)
@@ -124,8 +144,14 @@ image_id() {
   docker image inspect --format '{{.Id}}' "$1" || fail "missing/unreadable image on $host_tag: $1"
 }
 worker_image=$(image_id "${STACK_PROJECT}-worker:$tag")
-if [ "$suite" != chromium ]; then
+if [ "$suite" = unit ] || [ "$suite" = all ]; then
   [ -r "$release/scripts/test-unit.mjs" ] || fail "missing $release/scripts/test-unit.mjs"
+fi
+if [ "$suite" = pg ] || [ "$suite" = all ]; then
+  [ -r "$release/scripts/test-pg.mjs" ] || fail "missing $release/scripts/test-pg.mjs"
+  pg_image=$(image_id postgres:18-alpine)
+fi
+if [ "$suite" != chromium ]; then
   # The worker build does not compile @localqa/api or its @localqa/report dependency.
   api_image=$(image_id "${STACK_PROJECT}-api:$tag")
 fi
@@ -137,8 +163,9 @@ pid=
 watchdog=
 creating=0
 pending_signal=
+api_dist_ready=0
 cleanup() {
-  local status=$? containers id remaining
+  local status=$? containers networks volumes id remaining
   trap - EXIT
   trap '' HUP INT TERM PIPE
   if [ -n "$watchdog" ]; then
@@ -146,7 +173,7 @@ cleanup() {
     wait "$watchdog" 2>/dev/null || true
   fi
   # Stop the Docker CLI, not the container via forwarded TERM (which could
-  # hang waiting for the tests). Reap only containers labelled for this run.
+  # hang waiting for the tests). Reap only resources labelled for this run.
   if [ -n "$pid" ]; then
     kill -KILL "$pid" 2>/dev/null || true
   fi
@@ -166,12 +193,42 @@ cleanup() {
     printf 'test66: could not list containers for %s\n' "$run_id" >&2 || true
     status=1
   fi
+  if networks=$(timeout -k 2s 15s docker network ls -q --filter "label=$label"); then
+    if [ -n "$networks" ]; then
+      while IFS= read -r id; do
+        if ! timeout -k 2s 15s docker network rm "$id" >/dev/null 2>&1; then
+          if ! remaining=$(timeout -k 2s 15s docker network ls -q --filter "id=$id") || [ -n "$remaining" ]; then
+            printf 'test66: could not remove network %s\n' "$id" >&2 || true
+            status=1
+          fi
+        fi
+      done <<<"$networks"
+    fi
+  else
+    printf 'test66: could not list networks for %s\n' "$run_id" >&2 || true
+    status=1
+  fi
+  if volumes=$(timeout -k 2s 15s docker volume ls -q --filter "label=$label"); then
+    if [ -n "$volumes" ]; then
+      while IFS= read -r id; do
+        if ! timeout -k 2s 15s docker volume rm "$id" >/dev/null 2>&1; then
+          if ! remaining=$(timeout -k 2s 15s docker volume ls -q --filter "name=^${id}$") || [ -n "$remaining" ]; then
+            printf 'test66: could not remove volume %s\n' "$id" >&2 || true
+            status=1
+          fi
+        fi
+      done <<<"$volumes"
+    fi
+  else
+    printf 'test66: could not list volumes for %s\n' "$run_id" >&2 || true
+    status=1
+  fi
   rm -rf -- "$scratch" || status=1
   exit "$status"
 }
 handle_signal() {
   # Do not interrupt the Docker create request and race the daemon registering
-  # our container. The labelled container is removable once create returns.
+  # our container/network. Labelled resources are removable once create returns.
   if [ "$creating" = 1 ]; then pending_signal=$1; else exit "$1"; fi
 }
 trap cleanup EXIT
@@ -192,7 +249,7 @@ exec 3<&-
 
 printf '%s [%s] release: %s (%s)\nRun: %s; suite: %s\n' "$host_tag" "$stack" "$release_sha" "$tag" "$run_id" "$suite"
 printf 'worker image: %s\n' "$worker_image"
-common=(--rm --pull=never --init --network none --user 1001:1001 --label "$label")
+common=(--rm --pull=never --init --user 1001:1001 --label "$label")
 
 # Use the mounted release for the test files, scripts, src and test data, not
 # potentially older copies in a re-tagged worker image. Keep pnpm links and
@@ -201,24 +258,38 @@ entry=$(cat <<'CONTAINER'
 set -euo pipefail
 work=$(mktemp -d /tmp/localqa-workspace.XXXXXXXX)
 cp -a --no-preserve=ownership /release/. "$work/"
-if [ "$1" = unit ]; then
+if [ "$1" = unit ] || [ "$1" = pg ]; then
   # Place these artifacts in /app too, where pnpm workspace symlinks resolve.
   tar -xf /unit-dist.tar -C /app
   for package in apps/api packages/report; do
     cp "$work/$package/package.json" "/app/$package/package.json"
   done
 fi
+for package in apps/* packages/*; do
+  if [ -d "$work/$package/dist" ] && [ -d "/app/$package" ]; then
+    rm -rf "/app/$package/dist"
+    cp -a "$work/$package/dist" "/app/$package/dist"
+    if [ -f "$work/$package/package.json" ]; then
+      cp "$work/$package/package.json" "/app/$package/package.json"
+    fi
+  fi
+done
 cd "$work"
 for package in . apps/* packages/*; do
   [ -d "$package" ] || continue
   for part in dist node_modules; do
     built=/app/$package/$part
-    if [ -d "$built" ]; then ln -sT "$built" "$package/$part"; fi
+    if [ -d "$built" ] && [ ! -e "$package/$part" ] && [ ! -L "$package/$part" ]; then
+      ln -sT "$built" "$package/$part"
+    fi
   done
 done
 
 if [ "$1" = unit ]; then
   exec node scripts/test-unit.mjs
+fi
+if [ "$1" = pg ]; then
+  exec node scripts/test-pg.mjs
 fi
 find . -type f -name '*-chromium.test.mjs' -print0 | LC_ALL=C sort -z > "$work/.chromium-tests"
 mapfile -d '' -t files < "$work/.chromium-tests"
@@ -251,6 +322,109 @@ run_container() {
   return "$rc"
 }
 
+prepare_api_dist() {
+  local group=$1 log=$2 rc=0
+  if [ "$api_dist_ready" = 1 ]; then
+    return 0
+  fi
+  # Only compiled files are copied out of the isolated API image. The tar is
+  # read-only in the test container; neither image is modified on the host.
+  printf 'api image (%s artifacts): %s\n' "$group" "$api_image"
+  rm -f -- "$scratch/unit-dist.tar"
+  run_container "$run_id-api-dist" --network none --entrypoint tar \
+    "$api_image" -C /app -cf - apps/api/dist packages/report/dist \
+    > "$scratch/unit-dist.tar" 2> "$log" || rc=$?
+  if [ "$rc" -ne 0 ] || ! chmod 644 "$scratch/unit-dist.tar"; then
+    cat "$log" >&2
+    printf '[%s] tests=n/a pass=n/a fail=n/a (could not prepare build artifacts)\n' "$group" >&2
+    return 1
+  fi
+  api_dist_ready=1
+}
+
+start_pg_infra() {
+  local pg_net="$run_id-pg-net" pg_container="$run_id-postgres"
+  local pg_net_id= pg_cid= pg_password master_key rc=0 ready=0 i running
+  pg_password=$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')
+  master_key=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+  if [ "${#pg_password}" -ne 48 ] || [ "${#master_key}" -ne 64 ]; then
+    echo 'test66: failed to generate ephemeral PostgreSQL credentials' >&2
+    return 1
+  fi
+  (
+    umask 077
+    printf 'POSTGRES_USER=localqa\nPOSTGRES_DB=localqa\nPOSTGRES_PASSWORD=%s\n' "$pg_password" > "$scratch/pg.env"
+    printf 'DATABASE_URL=postgresql://localqa:%s@postgres:5432/localqa\nLQA_MASTER_KEY=%s\n' "$pg_password" "$master_key" > "$scratch/pg-runner.env"
+  )
+
+  creating=1
+  pg_net_id=$(
+    trap '' HUP INT TERM
+    exec docker network create --internal --label "$label" "$pg_net"
+  ) || rc=$?
+  creating=0
+  if [ -n "$pending_signal" ]; then exit "$pending_signal"; fi
+  if [ "$rc" -ne 0 ] || [ -z "$pg_net_id" ]; then
+    echo "test66: could not create internal network $pg_net" >&2
+    return 1
+  fi
+
+  printf 'postgres image: %s\n' "$pg_image"
+  creating=1
+  pg_cid=$(
+    trap '' HUP INT TERM
+    exec docker create --pull=never --init \
+      --name "$pg_container" \
+      --network "$pg_net" \
+      --network-alias postgres \
+      --network-alias localqa-t55-pg \
+      --label "$label" \
+      --env-file "$scratch/pg.env" \
+      --tmpfs /var/lib/postgresql:rw,nosuid,size=512m \
+      --tmpfs /tmp:rw,nosuid,size=64m \
+      --tmpfs /run/postgresql:rw,nosuid,size=16m \
+      "$pg_image" \
+      -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+  ) || rc=$?
+  creating=0
+  if [ -n "$pending_signal" ]; then exit "$pending_signal"; fi
+  if [ "$rc" -ne 0 ] || [[ ! $pg_cid =~ ^[0-9a-f]{64}$ ]]; then
+    echo "test66: could not create PostgreSQL container $pg_container" >&2
+    return 1
+  fi
+
+  if ! docker start "$pg_cid" >/dev/null; then
+    echo "test66: could not start PostgreSQL container $pg_container" >&2
+    docker logs "$pg_cid" >&2 || true
+    return 1
+  fi
+
+  for ((i = 0; i < 60; i++)); do
+    running=$(docker inspect --format '{{.State.Running}}' "$pg_cid" 2>/dev/null || echo false)
+    if [ "$running" != true ]; then
+      break
+    fi
+    if docker exec -e PGPASSWORD="$pg_password" "$pg_cid" \
+      psql -h 127.0.0.1 -U localqa -d localqa -Atqc 'SELECT 1' >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 0.5
+  done
+
+  if [ "$ready" -ne 1 ]; then
+    echo 'test66: disposable PostgreSQL 18 failed readiness check' >&2
+    docker logs "$pg_cid" >&2 || true
+    return 1
+  fi
+}
+
+stop_pg_infra() {
+  timeout -k 2s 20s docker rm -fv "$run_id-postgres" >/dev/null 2>&1 || true
+  timeout -k 2s 15s docker network rm "$run_id-pg-net" >/dev/null 2>&1 || true
+  rm -f -- "$scratch/pg.env" "$scratch/pg-runner.env"
+}
+
 run_suite() {
   local group=$1 log=$scratch/$1.log rc=0
   local -a options
@@ -258,27 +432,31 @@ run_suite() {
   options=(--mount "type=bind,src=$release,dst=/release,readonly"
     -e TZ=Asia/Shanghai -e NO_COLOR=1 -e NODE_OPTIONS=--test-reporter=spec)
   if [ "$group" = unit ]; then
-    # Only compiled files are copied out of the isolated API image. The tar
-    # is read-only in the test container; neither image is modified on 66.
-    printf 'api image (unit artifacts): %s\n' "$api_image"
-    run_container "$run_id-api-dist" --entrypoint tar \
-      "$api_image" -C /app -cf - apps/api/dist packages/report/dist \
-      > "$scratch/unit-dist.tar" 2> "$log" || rc=$?
-    if [ "$rc" -ne 0 ] || ! chmod 644 "$scratch/unit-dist.tar"; then
-      cat "$log" >&2
-      printf '[unit] tests=n/a pass=n/a fail=n/a (could not prepare build artifacts)\n' >&2
+    prepare_api_dist unit "$log" || return 1
+    options+=(--network none
+      --mount "type=bind,src=$scratch/unit-dist.tar,dst=/unit-dist.tar,readonly")
+  elif [ "$group" = pg ]; then
+    prepare_api_dist pg "$log" || return 1
+    if ! start_pg_infra; then
+      stop_pg_infra
+      printf '[pg] tests=n/a pass=n/a fail=n/a (could not start disposable PostgreSQL)\n' >&2
       return 1
     fi
-    options+=(--mount "type=bind,src=$scratch/unit-dist.tar,dst=/unit-dist.tar,readonly")
+    options+=(--network "$run_id-pg-net"
+      --env-file "$scratch/pg-runner.env"
+      --mount "type=bind,src=$scratch/unit-dist.tar,dst=/unit-dist.tar,readonly")
   else
-    options+=(--cap-add SYS_ADMIN --shm-size 256m)
+    options+=(--network none --cap-add SYS_ADMIN --shm-size 256m)
   fi
 
   run_container "$run_id-$group" "${options[@]}" \
     --entrypoint bash "$worker_image" -c "$entry" bash "$group" > "$log" 2>&1 || rc=$?
+  if [ "$group" = pg ]; then
+    stop_pg_infra
+  fi
 
   if ! awk -v group="$group" -v rc="$rc" '
-    /^Chromium test files: / { print }
+    /^(Chromium|PG) test files: / { print }
     /^ℹ (tests|pass|fail|cancelled|skipped|todo) [0-9]+$/ { counts[$2] = $3 }
     END {
       if (!("tests" in counts && "pass" in counts && "fail" in counts)) exit 1
@@ -298,8 +476,9 @@ run_suite() {
 }
 
 failed=0
-if [ "$suite" != chromium ]; then run_suite unit || failed=1; fi
-if [ "$suite" != unit ]; then run_suite chromium || failed=1; fi
+if [ "$suite" = unit ] || [ "$suite" = all ]; then run_suite unit || failed=1; fi
+if [ "$suite" = pg ] || [ "$suite" = all ]; then run_suite pg || failed=1; fi
+if [ "$suite" = chromium ] || [ "$suite" = all ]; then run_suite chromium || failed=1; fi
 exit "$failed"
 REMOTE
 )
@@ -315,7 +494,7 @@ trap 'if [ -n "$ssh_pid" ]; then kill "$ssh_pid" 2>/dev/null || true; fi' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-"${SSH[@]}" -- "$HOST" "LQA66_STACK=$stack bash -c '$quoted' bash $suite $sha $stack" < <(heartbeat) &
+"${SSH[@]}" -- "$HOST" "$remote_env bash -c '$quoted' bash $suite $sha $stack" < <(heartbeat) &
 ssh_pid=$!
 rc=0
 wait "$ssh_pid" || rc=$?
