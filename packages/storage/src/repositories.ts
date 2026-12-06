@@ -90,6 +90,76 @@ async function storeSecret(
   );
   return { id, version: 1 };
 }
+async function deleteUnreferencedProjectSecrets(
+  client: PoolClient,
+  projectId: string,
+  candidateIds: readonly (string | null | undefined)[],
+): Promise<void> {
+  const ids = [
+    ...new Set(
+      candidateIds.filter(
+        (id): id is string => typeof id === 'string' && id.length > 0,
+      ),
+    ),
+  ];
+  if (ids.length === 0) return;
+  await client.query(
+    `DELETE FROM secret_versions sv
+      WHERE sv.project_id = $1
+        AND sv.secret_id = ANY($2::uuid[])
+        AND NOT EXISTS (
+          SELECT 1 FROM auth_profiles a
+          JOIN auth_profile_versions av
+            ON av.project_id = a.project_id AND av.auth_profile_id = a.id
+          WHERE a.project_id = $1
+            AND a.deleted_at IS NULL
+            AND av.secret_id = sv.secret_id
+            AND (
+              (NOT a.revoked AND av.version = a.version)
+              OR EXISTS (
+                SELECT 1 FROM runs r
+                 WHERE r.project_id = $1
+                   AND r.auth_profile_id = a.id
+                   AND r.status NOT IN ('completed','cancelled','failed')
+              )
+            )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM runs r
+           WHERE r.project_id = $1
+             AND r.raw_url_secret_id = sv.secret_id
+             AND (
+               r.status NOT IN ('completed','cancelled','failed')
+               OR (
+                 NOT EXISTS (
+                   SELECT 1 FROM run_deletions d
+                    WHERE d.project_id = r.project_id AND d.run_id = r.id
+                 )
+                 AND (
+                   r.environment_id IS NULL
+                   OR EXISTS (
+                     SELECT 1 FROM environments e
+                      WHERE e.project_id = $1
+                        AND e.id = r.environment_id
+                        AND e.deleted_at IS NULL
+                   )
+                 )
+               )
+             )
+        )`,
+    [projectId, ids],
+  );
+  await client.query(
+    `DELETE FROM secrets s
+      WHERE s.project_id = $1
+        AND s.id = ANY($2::uuid[])
+        AND NOT EXISTS (
+          SELECT 1 FROM secret_versions sv
+           WHERE sv.project_id = s.project_id AND sv.secret_id = s.id
+        )`,
+    [projectId, ids],
+  );
+}
 export class SecretRepository {
   constructor(
     private db: Database,
@@ -199,6 +269,39 @@ export class SecretRepository {
       );
       await audit(client, 'secret.rotated', id, projectId, expectedVersion + 1);
       return this.#metadata(client, projectId, id);
+    });
+  }
+  async delete(
+    actor: Actor,
+    projectId: string,
+    id: string,
+    expectedVersion: number,
+  ): Promise<void> {
+    await this.db.actor(actor, async (client) => {
+      await authorize(client, projectId, 'secret.manage');
+      const row = (
+        await client.query<{ version: number }>(
+          'SELECT version FROM secrets WHERE project_id=$1 AND id=$2 FOR UPDATE',
+          [projectId, id],
+        )
+      ).rows[0];
+      if (!row) throw new StorageError('NOT_FOUND');
+      if (row.version !== expectedVersion)
+        throw new StorageError('VERSION_CONFLICT');
+      await deleteUnreferencedProjectSecrets(client, projectId, [id]);
+      if (
+        (
+          await client.query(
+            'SELECT 1 FROM secrets WHERE project_id=$1 AND id=$2',
+            [projectId, id],
+          )
+        ).rowCount
+      )
+        throw new StorageError(
+          'CONFIG_IN_USE',
+          '密钥仍被配置或会话引用，请先解除引用后再删除',
+        );
+      await audit(client, 'secret.deleted', id, projectId, expectedVersion);
     });
   }
 }
@@ -726,14 +829,31 @@ export class ConfigurationRepository {
       const deleted = parseContract(kind, {
         ...current,
         version: current.version + 1,
-        ...(kind === 'AuthProfile' ? { status: 'revoked' } : {}),
+        ...(kind === 'AuthProfile'
+          ? { status: 'revoked', hasSecret: false }
+          : {}),
       });
       if (kind === 'AuthProfile') {
+        const authSecretIds = (
+          await client.query<{ secret_id: string }>(
+            'SELECT DISTINCT secret_id FROM auth_profile_versions WHERE project_id=$1 AND auth_profile_id=$2 AND secret_id IS NOT NULL',
+            [projectId, id],
+          )
+        ).rows.map((item) => item.secret_id);
         await client.query(
           `INSERT INTO auth_profile_versions(project_id,auth_profile_id,version,document,environment_id,secret_id,secret_version)
-           SELECT project_id,auth_profile_id,$4,$5,environment_id,secret_id,secret_version
+           SELECT project_id,auth_profile_id,$4,$5,environment_id,NULL,NULL
            FROM auth_profile_versions WHERE project_id=$1 AND auth_profile_id=$2 AND version=$3`,
           [projectId, id, current.version, deleted.version, deleted],
+        );
+        await deleteUnreferencedProjectSecrets(
+          client,
+          projectId,
+          authSecretIds,
+        );
+        await client.query(
+          'SELECT public.purge_terminal_auth_material($1::uuid, NULL, $2::uuid)',
+          [projectId, id],
         );
       } else {
         const environment = parseContract('Environment', deleted);
@@ -746,6 +866,17 @@ export class ConfigurationRepository {
             deleted,
             environment.defaultAuthProfileId,
           ],
+        );
+        const envUrlSecrets = (
+          await client.query<{ raw_url_secret_id: string }>(
+            'SELECT DISTINCT raw_url_secret_id FROM runs WHERE project_id=$1 AND environment_id=$2 AND raw_url_secret_id IS NOT NULL',
+            [projectId, id],
+          )
+        ).rows.map((item) => item.raw_url_secret_id);
+        await deleteUnreferencedProjectSecrets(
+          client,
+          projectId,
+          envUrlSecrets,
         );
       }
       await audit(
@@ -1025,22 +1156,24 @@ export class ConfigurationRepository {
           throw new StorageError('VERSION_CONFLICT');
       } else
         await bump(client, 'auth_profiles', projectId, id, expectedVersion);
-      const secret = secretInput
-        ? await storeSecret(
-            client,
-            this.vault,
-            projectId,
-            old.name,
-            'auth',
-            JSON.stringify(secretInput),
-          )
-        : null;
+      const secret =
+        secretInput && !revoke
+          ? await storeSecret(
+              client,
+              this.vault,
+              projectId,
+              old.name,
+              'auth',
+              JSON.stringify(secretInput),
+            )
+          : null;
       const dto = parseContract('AuthProfile', {
         ...old,
         ...patch,
         version: expectedVersion + 1,
         status: revoke ? 'revoked' : old.status,
-        hasSecret: secret ? true : old.hasSecret,
+        // A revoked profile keeps no secret: revocation destroys it below.
+        hasSecret: revoke ? false : secret !== null || old.hasSecret,
       });
       await client.query(
         'INSERT INTO auth_profile_versions(project_id,auth_profile_id,version,document,environment_id,secret_id,secret_version) VALUES($1,$2,$3,$4,$5,$6,$7)',
@@ -1050,10 +1183,32 @@ export class ConfigurationRepository {
           dto.version,
           dto,
           dto.environmentId,
-          secret?.id ?? previous.secret_id,
-          secret?.version ?? previous.secret_version,
+          revoke ? null : (secret?.id ?? previous.secret_id),
+          revoke ? null : (secret?.version ?? previous.secret_version),
         ],
       );
+      if (revoke || secret) {
+        const staleRows = (
+          await client.query<{ secret_id: string }>(
+            secret
+              ? 'SELECT DISTINCT secret_id FROM auth_profile_versions WHERE project_id=$1 AND auth_profile_id=$2 AND secret_id IS NOT NULL AND secret_id<>$3'
+              : 'SELECT DISTINCT secret_id FROM auth_profile_versions WHERE project_id=$1 AND auth_profile_id=$2 AND secret_id IS NOT NULL',
+            secret ? [projectId, id, secret.id] : [projectId, id],
+          )
+        ).rows.map((item) => item.secret_id);
+        await deleteUnreferencedProjectSecrets(client, projectId, [
+          ...staleRows,
+          ...(previous.secret_id && previous.secret_id !== secret?.id
+            ? [previous.secret_id]
+            : []),
+        ]);
+        if (revoke) {
+          await client.query(
+            'SELECT public.purge_terminal_auth_material($1::uuid, NULL, $2::uuid)',
+            [projectId, id],
+          );
+        }
+      }
       await audit(client, 'auth.updated', id, projectId, dto.version);
       return dto;
     });
@@ -1327,6 +1482,12 @@ export class ModelRepository {
           'MODEL_NOT_CONFIGURED',
           inUseModelMessage('schedule', scheduleProjects),
         );
+      const credentials = (
+        await client.query<{ credential_id: string }>(
+          'SELECT DISTINCT credential_id FROM model_profile_versions WHERE profile_id=$1 AND credential_id IS NOT NULL',
+          [id],
+        )
+      ).rows.map((item) => item.credential_id);
       const deleted = parseContract('ModelProfile', {
         ...current,
         status: 'disabled',
@@ -1337,9 +1498,23 @@ export class ModelRepository {
         [id],
       );
       await client.query(
-        'INSERT INTO model_profile_versions(profile_id,version,document,credential_id) VALUES($1,$2,$3,$4)',
-        [id, deleted.version, deleted, row.credential_id],
+        'INSERT INTO model_profile_versions(profile_id,version,document,credential_id) VALUES($1,$2,$3,NULL)',
+        [id, deleted.version, deleted],
       );
+      if (credentials.length > 0) {
+        await client.query(
+          `DELETE FROM platform_secrets ps
+            WHERE ps.id = ANY($1::uuid[])
+              AND NOT EXISTS (
+                SELECT 1 FROM model_profiles mp
+                JOIN model_profile_versions mv ON mv.profile_id = mp.id
+                WHERE mp.deleted_at IS NULL
+                  AND mp.id <> $2
+                  AND mv.credential_id = ps.id
+              )`,
+          [credentials, id],
+        );
+      }
       await audit(client, 'model.deleted', id, null, deleted.version);
     });
   }
@@ -1734,8 +1909,9 @@ export class RunRepository {
           project_id: string;
           status: string;
           version: number;
+          raw_url_secret_id: string | null;
         }>(
-          'SELECT project_id,status,version FROM runs WHERE id=$1 FOR UPDATE',
+          'SELECT project_id,status,version,raw_url_secret_id FROM runs WHERE id=$1 FOR UPDATE',
           [id],
         )
       ).rows[0];
@@ -1753,9 +1929,16 @@ export class RunRepository {
           '运行尚未结束，请先停止运行后再删除',
         );
       await client.query(
+        'SELECT public.purge_terminal_auth_material($1::uuid, $2::uuid, NULL)',
+        [row.project_id, id],
+      );
+      await client.query(
         'INSERT INTO run_deletions(project_id,run_id,deleted_by) VALUES($1,$2,$3)',
         [row.project_id, id, actor.userId],
       );
+      await deleteUnreferencedProjectSecrets(client, row.project_id, [
+        row.raw_url_secret_id,
+      ]);
       await audit(client, 'run.deleted', id, row.project_id, row.version);
     });
   }

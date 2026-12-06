@@ -1052,7 +1052,8 @@ export class MockApiClient implements ApiClient {
       ...patch,
       version: found.version + 1,
       status: revoke ? 'revoked' : found.status,
-      hasSecret: secretInput !== undefined || found.hasSecret,
+      // Revocation destroys the stored secret, as the server does.
+      hasSecret: revoke ? false : secretInput !== undefined || found.hasSecret,
     };
     this.authProfiles = this.authProfiles.map((profile) =>
       profile.id === authProfileId ? updated : profile,

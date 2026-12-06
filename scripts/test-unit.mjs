@@ -24,6 +24,7 @@ const files = [
   'packages/orchestrator/test/session-capacity.test.mjs',
   'packages/storage/test/lease-recovery-diagnostics.test.mjs',
   'packages/storage/test/business-write-relations.test.mjs',
+  'packages/storage/test/secret-lifecycle-cleanup.test.mjs',
   'packages/storage/test/classified-completion.test.mjs',
   'packages/orchestrator/test/cross-run-findings.test.mjs',
   'apps/api/test/project-findings.test.mjs',

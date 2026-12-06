@@ -127,6 +127,11 @@ export function mapDatabaseError(error: unknown): never {
       'FORBIDDEN',
       '认证配置已删除或吊销，请重新选择认证配置',
     );
+  if (db.message === 'AUTH_PROFILE_CHANGED')
+    throw new StorageError(
+      'VERSION_CONFLICT',
+      '认证配置已更新，请重新发起任务',
+    );
   if (db.message === 'MODEL_NOT_CONFIGURED')
     throw new StorageError(
       'MODEL_NOT_CONFIGURED',

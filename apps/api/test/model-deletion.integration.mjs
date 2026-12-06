@@ -374,7 +374,14 @@ test(
       );
       const frozen = await models.readVersion(actor, model.id, 1, project.id);
       assert.equal(frozen.document.name, model.name);
-      assert.equal(frozen.apiKey, 'owned-fixture-model-key');
+      assert.equal(frozen.apiKey, null);
+      const remainingSecrets = await db.actor(
+        actor,
+        async (c) =>
+          (await c.query('SELECT count(*)::int AS count FROM platform_secrets'))
+            .rows[0].count,
+      );
+      assert.equal(remainingSecrets, 0);
       await result(await request.get(`${origin}/api/v1/runs/${run.id}`), 200);
       // A selected binding held by a stale API request cannot create a new run.
       await assert.rejects(

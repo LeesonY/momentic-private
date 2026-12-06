@@ -341,7 +341,7 @@ test('mock agent creation retains declarations, not values, and can be edited', 
   );
 });
 
-test('mock metadata updates and revocation never re-expose or erase a secret flag', async () => {
+test('mock revocation never re-exposes a secret and clears the secret flag', async () => {
   const client = new MockApiClient();
   const profile = (await client.listAuthProfiles(MOCK_PROJECT_ID)).items.find(
     (item) => item.mode === 'form',
@@ -352,7 +352,8 @@ test('mock metadata updates and revocation never re-expose or erase a secret fla
   });
   assert.equal(saved.version, profile.version + 1);
   assert.equal(saved.status, 'revoked');
-  assert.equal(saved.hasSecret, profile.hasSecret);
+  assert.equal(profile.hasSecret, true);
+  assert.equal(saved.hasSecret, false);
   assertNoSecrets(client, saved, []);
   await assert.rejects(
     client.updateAuthProfile(saved.id, {
