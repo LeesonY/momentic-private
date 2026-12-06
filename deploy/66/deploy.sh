@@ -1,40 +1,86 @@
 #!/usr/bin/env bash
-# Deploy the pushed HEAD of this checkout to the 66 test host (LocalQA under
-# /data/localqa-test, http://192.168.111.66:8390).
+# Deploy the pushed HEAD of this checkout to a LocalQA stack on the 66 host:
+#   - test (default): /data/localqa-test, http://192.168.111.66:8390
+#   - next (canary):  /data/localqa-next, http://192.168.111.66:8490
 #
-# Only the services whose code changed since the release running on 66 are
-# rebuilt, in parallel. The host side (deploy/66/remote.sh) refuses to swap
-# while jobs are running, backs up the database, keeps the old images as
+# Recommended rollout flow for every new commit:
+#   LQA66_STACK=next deploy/66/deploy.sh    # 1) canary on localqa-next (:8490)
+#   deploy/66/deploy.sh                     # 2) promote to localqa-test (:8390)
+#
+# Only the services whose code changed since the release running on the target
+# stack are rebuilt, in parallel. The host side (deploy/66/remote.sh) refuses to
+# swap while jobs are running, backs up the database, keeps the old images as
 # :before-<tag>, waits for the new containers to be healthy and rolls back on
 # any failure.
 #
-#   deploy/66/deploy.sh              rebuild what changed, then deploy
-#   deploy/66/deploy.sh --dry-run    print the plan only
-#   deploy/66/deploy.sh --all        rebuild all four services
-#   deploy/66/deploy.sh --force      swap even while jobs run (they are interrupted)
+#   deploy/66/deploy.sh                     rebuild what changed, deploy to test
+#   deploy/66/deploy.sh --stack next        rebuild what changed, deploy to next
+#   deploy/66/deploy.sh --dry-run           print the plan only
+#   deploy/66/deploy.sh --all               rebuild all four services
+#   deploy/66/deploy.sh --force             swap even while jobs run (interrupted)
 #
-# Env: DEPLOY_HOST (default root@192.168.111.66); DEPLOY_PROXY, an ssh
-# ProxyCommand such as '/usr/bin/nc -X 5 -x 127.0.0.1:6790 %h %p' when the LAN
-# is only reachable through a SOCKS proxy.
+# Env: LQA66_STACK (test|next, default test); DEPLOY_HOST (default
+# root@192.168.111.66); DEPLOY_PROXY, an ssh ProxyCommand such as
+# '/usr/bin/nc -X 5 -x 127.0.0.1:6790 %h %p' when the LAN is only reachable
+# through a SOCKS proxy.
 set -euo pipefail
-cd "$(git rev-parse --show-toplevel)"
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+cd "$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
+
+usage() {
+  cat <<'EOF'
+Usage: deploy/66/deploy.sh [--stack test|next] [--dry-run] [--all] [--force]
+  Env: LQA66_STACK=test|next (default: test), DEPLOY_HOST, DEPLOY_PROXY
+EOF
+}
+
+STACK=${LQA66_STACK:-test}
+ALL=0 DRY=0 FORCE=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --all) ALL=1; shift ;;
+    --dry-run) DRY=1; shift ;;
+    --force) FORCE=1; shift ;;
+    --stack)
+      [ "$#" -ge 2 ] || { echo "--stack requires a value (test|next)" >&2; usage >&2; exit 2; }
+      STACK=$2
+      shift 2
+      ;;
+    --stack=*)
+      STACK=${1#--stack=}
+      shift
+      ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+case "$STACK" in
+  test)
+    STACK_PROJECT=localqa-test
+    PEER_PROJECT=localqa-next
+    GATEWAY_PORT=8390
+    ;;
+  next)
+    STACK_PROJECT=localqa-next
+    PEER_PROJECT=localqa-test
+    GATEWAY_PORT=8490
+    ;;
+  *)
+    echo "invalid LQA66_STACK '$STACK': expected 'test' or 'next'" >&2
+    exit 2
+    ;;
+esac
+export LQA66_STACK=$STACK
+
 HOST=${DEPLOY_HOST:-root@192.168.111.66}
-ROOT=/data/localqa-test
-SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30)
+ROOT=/data/$STACK_PROJECT
+PEER_ROOT=/data/$PEER_PROJECT
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=40)
 if [ -n "${DEPLOY_PROXY:-}" ]; then SSH+=(-o "ProxyCommand=$DEPLOY_PROXY"); fi
 remote() { "${SSH[@]}" "$HOST" "$@"; }
 PNPM=(npx --yes pnpm@10.34.0)
 ALL_SERVICES="api orchestrator worker web"
-
-ALL=0 DRY=0 FORCE=0
-for arg in "$@"; do
-  case $arg in
-    --all) ALL=1 ;;
-    --dry-run) DRY=1 ;;
-    --force) FORCE=1 ;;
-    *) echo "unknown option: $arg" >&2; exit 2 ;;
-  esac
-done
 
 # Only committed and pushed code goes to 66, so local, GitHub and 66 match.
 if ! git diff --quiet || ! git diff --cached --quiet; then
@@ -42,8 +88,10 @@ if ! git diff --quiet || ! git diff --cached --quiet; then
   [ $DRY = 1 ] || exit 1
 fi
 git fetch --quiet origin
-upstream=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}')
-if [ "$(git rev-parse HEAD)" != "$(git rev-parse "$upstream")" ]; then
+if ! upstream=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null); then
+  echo "HEAD has no upstream branch; check out a pushed branch first" >&2
+  [ $DRY = 1 ] || exit 1
+elif [ "$(git rev-parse HEAD)" != "$(git rev-parse "$upstream")" ]; then
   echo "HEAD differs from $upstream; push first" >&2
   [ $DRY = 1 ] || exit 1
 fi
@@ -51,7 +99,7 @@ SHA=$(git rev-parse HEAD)
 TAG=mo-next-$(git rev-parse --short=7 HEAD)
 
 # Revision of the release running on 66 (full or short SHA).
-BASE=$(remote "cat $ROOT/src/.deployment-revision 2>/dev/null || basename \"\$(readlink $ROOT/src)\"" | tr -d '[:space:]')
+BASE=$(remote "cat $ROOT/src/.deployment-revision 2>/dev/null || basename \"\$(readlink $ROOT/src 2>/dev/null)\" 2>/dev/null || true" | tr -d '[:space:]')
 BASE=${BASE#mo-next-}
 
 pick() {
@@ -89,36 +137,81 @@ pick() {
 }
 SERVICES=$(pick "$BASE")
 
-echo "66 runs:  $BASE"
+echo "stack:    $STACK ($ROOT, port $GATEWAY_PORT)"
+echo "66 [$STACK] runs: ${BASE:-(none)}"
 echo "deploy:   $SHA ($TAG)"
-git --no-pager log --oneline --no-decorate "$BASE..HEAD" 2>/dev/null | head -20 | sed 's/^/          /'
+if [ -n "$BASE" ]; then
+  { git --no-pager log --oneline --no-decorate "$BASE..HEAD" 2>/dev/null || true; } | head -20 | sed 's/^/          /'
+fi
 echo "rebuild:  ${SERVICES:-(nothing)}"
 [ $DRY = 1 ] && exit 0
 if [ -z "$SERVICES" ]; then
-  echo "no service changed since $BASE; nothing to deploy"
+  echo "no service changed since $BASE on [$STACK]; nothing to deploy"
   exit 0
 fi
 
-# Upload the commit as releases/<tag> (skipped when it is already there).
+# Prepare releases/<tag>:
+#   1) reuse if already in target stack;
+#   2) copy locally on 66 (read-only from sibling stack) when the same commit is
+#      already staged there (e.g. promoting next -> test in ~0.1s);
+#   3) otherwise stream a compressed git archive over SSH with keepalives so slow
+#      SOCKS links do not hit Broken pipe timeouts.
+changes=""
+if [ -n "$BASE" ]; then
+  changes=$({ git --no-pager log --format='%h %s' --no-decorate "$BASE..HEAD" 2>/dev/null || true; } | head -20)
+fi
 if remote "test -f $ROOT/releases/$TAG/.deployment-revision"; then
-  echo "releases/$TAG already on 66; reusing it"
-else
-  changes=$(git --no-pager log --format='%h %s' --no-decorate "$BASE..HEAD" 2>/dev/null | head -20 || true)
-  git archive --format=tar HEAD | remote "set -e
+  echo "releases/$TAG already on 66 [$STACK]; reusing it"
+elif remote "test -f $PEER_ROOT/releases/$TAG/.deployment-revision && [ \"\$(tr -d '[:space:]' < $PEER_ROOT/releases/$TAG/.deployment-revision)\" = '$SHA' ]"; then
+  remote "set -e
+    mkdir -p $ROOT/releases
     d=$ROOT/releases/$TAG
-    rm -rf \$d.part && mkdir -p \$d.part && tar -x -m -C \$d.part
+    rm -rf \$d.part
+    cp -a $PEER_ROOT/releases/$TAG \$d.part
+    chmod u+w \$d.part \$d.part/.deployment-revision \$d.part/.deployment-changes 2>/dev/null || true
     echo $SHA > \$d.part/.deployment-revision
     cat > \$d.part/.deployment-changes <<'CHANGES'
 $changes
 CHANGES
     mv \$d.part \$d"
-  echo "uploaded releases/$TAG"
+  echo "copied releases/$TAG from $PEER_ROOT to $ROOT on 66 (same revision $SHA)"
+else
+  if command -v xz >/dev/null 2>&1; then
+    compress_cmd=(xz -6)
+    decompress_cmd="xz -dc"
+    codec="xz"
+  else
+    compress_cmd=(gzip -9)
+    decompress_cmd="gzip -dc"
+    codec="gzip"
+  fi
+  git archive --format=tar HEAD | "${compress_cmd[@]}" | remote "set -e
+    mkdir -p $ROOT/releases
+    d=$ROOT/releases/$TAG
+    rm -rf \$d.part && mkdir -p \$d.part && $decompress_cmd | tar -x -m -C \$d.part
+    echo $SHA > \$d.part/.deployment-revision
+    cat > \$d.part/.deployment-changes <<'CHANGES'
+$changes
+CHANGES
+    mv \$d.part \$d"
+  echo "uploaded releases/$TAG to $ROOT ($codec)"
 fi
 
-# Run the host side detached, so a dropped ssh session does not stop it.
+# Stage the local stack-aware remote.sh into deploy-logs/remote-<tag>.sh before
+# detaching. Even if releases/<tag> comes from an older commit whose archived
+# deploy/66/remote.sh hardcoded /data/localqa-test, the runner executed on 66 is
+# guaranteed to honor LQA66_STACK and never touch another stack.
 log=$ROOT/deploy-logs/$TAG.log
-pid=$(remote "mkdir -p $ROOT/deploy-logs && cd $ROOT && setsid nohup bash releases/$TAG/deploy/66/remote.sh $TAG '$SERVICES' $FORCE > $log 2>&1 < /dev/null & echo \$!")
-echo "running on 66 (pid $pid); log: $log"
+runner=$ROOT/deploy-logs/remote-$TAG.sh
+pid=$(remote "set -e
+  mkdir -p $ROOT/deploy-logs
+  cat > $runner
+  chmod 755 $runner
+  grep -q 'LQA66_STACK' $runner
+  cd $ROOT
+  LQA66_STACK=$STACK setsid nohup bash $runner $TAG '$SERVICES' $FORCE > $log 2>&1 < /dev/null &
+  echo \$!" < "$SCRIPT_DIR/remote.sh")
+echo "running on 66 [$STACK] (pid $pid); log: $log"
 remote "tail -n +1 -f --pid=$pid $log" || true
 last=$(remote "tail -n 1 $log" || true)
 case $last in

@@ -4,7 +4,7 @@
 set -euo pipefail
 
 usage() {
-  printf '%s\n' 'Usage: deploy/66/test.sh [--suite unit|chromium|all] [--sha <short-sha>]'
+  printf '%s\n' 'Usage: deploy/66/test.sh [--stack test|next] [--suite unit|chromium|all] [--sha <short-sha>]'
 }
 
 bad_args() {
@@ -13,10 +13,20 @@ bad_args() {
   exit 2
 }
 
+stack=${LQA66_STACK:-test}
 suite=all
 sha=current
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --stack)
+      [ "$#" -ge 2 ] || bad_args '--stack requires a value (test|next)'
+      stack=$2
+      shift 2
+      ;;
+    --stack=*)
+      stack=${1#--stack=}
+      shift
+      ;;
     --suite)
       [ "$#" -ge 2 ] || bad_args '--suite requires a value'
       case "$2" in
@@ -36,15 +46,32 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+case "$stack" in
+  test|next) ;;
+  *) bad_args "invalid LQA66_STACK '$stack': expected 'test' or 'next'" ;;
+esac
+export LQA66_STACK=$stack
+
 HOST=${DEPLOY_HOST:-root@192.168.111.66}
-SSH=(ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30)
+SSH=(ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=40)
 if [ -n "${DEPLOY_PROXY:-}" ]; then SSH+=(-o "ProxyCommand=$DEPLOY_PROXY"); fi
 # Send the script as the SSH command, leaving stdin open for connection checks.
 remote_script=$(cat <<'REMOTE'
 set -euo pipefail
 suite=$1
 sha=$2
-ROOT=/data/localqa-test
+stack=${3:-${LQA66_STACK:-test}}
+if [ "$stack" = test ]; then
+  STACK_PROJECT=localqa-test
+  scratch_prefix=localqa-test66
+elif [ "$stack" = next ]; then
+  STACK_PROJECT=localqa-next
+  scratch_prefix=localqa-next-test66
+else
+  printf 'test66: invalid stack: %s\n' "$stack" >&2
+  exit 2
+fi
+ROOT=/data/$STACK_PROJECT
 
 fail() { printf 'test66: %s\n' "$*" >&2; exit 1; }
 release=
@@ -80,14 +107,14 @@ fi
 image_id() {
   docker image inspect --format '{{.Id}}' "$1" || fail "missing/unreadable image on 66: $1"
 }
-worker_image=$(image_id "localqa-test-worker:$tag")
+worker_image=$(image_id "${STACK_PROJECT}-worker:$tag")
 if [ "$suite" != chromium ]; then
   [ -r "$release/scripts/test-unit.mjs" ] || fail "missing $release/scripts/test-unit.mjs"
   # The worker build does not compile @localqa/api or its @localqa/report dependency.
-  api_image=$(image_id "localqa-test-api:$tag")
+  api_image=$(image_id "${STACK_PROJECT}-api:$tag")
 fi
 
-scratch=$(mktemp -d /tmp/localqa-test66.XXXXXXXX)
+scratch=$(mktemp -d "/tmp/${scratch_prefix}.XXXXXXXX")
 run_id=${scratch##*/}
 label=io.localqa.test66=$run_id
 pid=
@@ -147,7 +174,7 @@ exec 3<&0
 watchdog=$!
 exec 3<&-
 
-printf '66 release: %s (%s)\nRun: %s; suite: %s\n' "$release_sha" "$tag" "$run_id" "$suite"
+printf '66 [%s] release: %s (%s)\nRun: %s; suite: %s\n' "$stack" "$release_sha" "$tag" "$run_id" "$suite"
 printf 'worker image: %s\n' "$worker_image"
 common=(--rm --pull=never --init --network none --user 1001:1001 --label "$label")
 
@@ -272,7 +299,7 @@ trap 'if [ -n "$ssh_pid" ]; then kill "$ssh_pid" 2>/dev/null || true; fi' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-"${SSH[@]}" -- "$HOST" "bash -c '$quoted' bash $suite $sha" < <(heartbeat) &
+"${SSH[@]}" -- "$HOST" "LQA66_STACK=$stack bash -c '$quoted' bash $suite $sha $stack" < <(heartbeat) &
 ssh_pid=$!
 rc=0
 wait "$ssh_pid" || rc=$?
