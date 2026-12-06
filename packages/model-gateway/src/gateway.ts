@@ -1934,9 +1934,13 @@ function dropEmptyOptionalFields(
       : null;
     if (childSchema && !required.has(key)) {
       const minLength = childSchema['minLength'];
+      // An empty string can never satisfy minLength >= 1 or a format such as
+      // uuid; an absent optional field means the same thing to the reader.
       if (
         (child === null && !allowsNull(childSchema)) ||
-        (child === '' && typeof minLength === 'number' && minLength >= 1)
+        (child === '' &&
+          ((typeof minLength === 'number' && minLength >= 1) ||
+            typeof childSchema['format'] === 'string'))
       )
         continue;
     }

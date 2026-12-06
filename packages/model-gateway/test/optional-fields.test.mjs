@@ -43,6 +43,7 @@ const schema = {
         title: { type: 'string', minLength: 1 },
         summary: { type: 'string', minLength: 1 },
         note: { type: ['string', 'null'] },
+        retestOf: { type: 'string', format: 'uuid' },
       },
     },
   },
@@ -99,6 +100,19 @@ test('empty optional fields are dropped instead of failing the whole decision', 
     rationale: '派发登录用例',
     cases: [{ title: '登录成功', note: null }],
   });
+});
+
+test('an empty optional formatted field (retestOf "") is dropped, not repaired', async () => {
+  const { record, calls } = await decide(
+    JSON.stringify({
+      action: 'dispatch',
+      rationale: '派发新用例',
+      cases: [{ title: '列表查询', retestOf: '' }],
+    }),
+  );
+  assert.equal(record.requestResult, 'ok');
+  assert.equal(calls, 1, 'no repair round');
+  assert.deepEqual(record.data.cases, [{ title: '列表查询' }]);
 });
 
 test('required fields are never dropped: an empty required value still fails', async () => {
