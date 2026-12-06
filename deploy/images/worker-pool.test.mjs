@@ -17,3 +17,10 @@ test('worker pool scales past the in-flight claim count and stays bounded', () =
   assert.equal(workerPoolMax(0), 8);
   assert.equal(workerPoolMax(Number.NaN), 8);
 });
+
+test('control slots for planners widen the pool, still bounded', () => {
+  assert.equal(workerPoolMax(25, undefined, 5), 37);
+  assert.equal(workerPoolMax(15, undefined, 3), 25);
+  assert.equal(workerPoolMax(25, undefined, 0), 33, 'invalid control count acts as 1');
+  assert.equal(workerPoolMax(40, undefined, 8), 40);
+});

@@ -27,6 +27,13 @@ const scratch = '/var/localqa/scratch';
 const slots = Number(process.env.BROWSER_SLOTS || 4);
 if (!Number.isSafeInteger(slots) || slots < 1)
   throw new Error('Invalid BROWSER_SLOTS');
+// Planner and finalizer tasks do not use a browser. One platform-wide slot
+// serialized every run's planning behind a single long model call.
+const controlSlots = Number(
+  process.env.CONTROL_SLOTS || Math.max(1, Math.floor(slots / 5)),
+);
+if (!Number.isSafeInteger(controlSlots) || controlSlots < 1)
+  throw new Error('Invalid CONTROL_SLOTS');
 const vault = await loadProtectedKek();
 const identity = (
   await readFile(
@@ -37,7 +44,7 @@ const identity = (
 if (!identity) throw new Error('Worker identity missing');
 const workerId = `worker-${createHash('sha256').update(identity).digest('hex').slice(0, 32)}`;
 const db = new Database(connectionString, {
-  poolMax: workerPoolMax(slots, process.env.DB_POOL_MAX),
+  poolMax: workerPoolMax(slots, process.env.DB_POOL_MAX, controlSlots),
 });
 const adminId = await db.auth(
   async (client) =>
@@ -55,6 +62,7 @@ const coordinator = new Coordinator({
   vault,
   platformSlots: slots,
   projectSlots: slots,
+  controlSlots,
 });
 const artifacts = new ArtifactStore(
   process.env.DATA_DIR || '/var/localqa/data',
@@ -202,11 +210,12 @@ try {
       // Spread each round across projects before offering another slot to one
       // project. Rotate the starting project between rounds to avoid a stable
       // lexicographic winner when total demand exceeds browser capacity.
-      // Browser capacity limits children. One additional leased control job
-      // keeps planning/reporting responsive while every browser slot is busy.
-      const offers = projectOffers(projects, slots + 1, nextProject++);
+      // Browser capacity limits children. The control slots (planning and
+      // reporting) are leased beside them, so planning still runs while every
+      // browser slot is busy.
+      const offers = projectOffers(projects, slots + controlSlots, nextProject++);
       for (const [offered, projectId] of offers.entries()) {
-        if (!running || active.size >= slots + 1) break;
+        if (!running || active.size >= slots + controlSlots) break;
         const runtime = new RuntimeClient(
           coordinator,
           { projectId, workerId: `${workerId}-${offered}` },

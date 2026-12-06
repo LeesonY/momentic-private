@@ -288,6 +288,8 @@ export interface CoordinatorOptions {
   vault: SecretVault;
   platformSlots?: number;
   projectSlots?: number;
+  /** Planner/finalizer tasks that may run at once across the platform. */
+  controlSlots?: number;
   protectedOrigins?: readonly string[];
 }
 export class Coordinator {
@@ -303,6 +305,7 @@ export class Coordinator {
   readonly authImportService: AuthImportService;
   readonly platformSlots: number;
   readonly projectSlots: number;
+  readonly controlSlots: number;
   readonly protectedOrigins: readonly string[];
   private readonly reproductionReportGates = new WeakMap<PoolClient, string>();
 
@@ -319,6 +322,7 @@ export class Coordinator {
     this.authImportService = new AuthImportService(this);
     this.platformSlots = options.platformSlots ?? 4;
     this.projectSlots = options.projectSlots ?? 4;
+    this.controlSlots = options.controlSlots ?? 1;
     this.protectedOrigins = options.protectedOrigins ?? [];
     if (
       !Number.isSafeInteger(this.platformSlots) ||
@@ -991,7 +995,7 @@ export class Coordinator {
             children:
               slots.children < this.platformSlots &&
               slots.project < this.projectSlots,
-            control: slots.control < 1,
+            control: slots.control < this.controlSlots,
           },
           true,
         );
