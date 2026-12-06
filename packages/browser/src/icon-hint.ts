@@ -107,8 +107,17 @@ export function extractIconHintsInPage(
   const controls =
     'button,a[href],input,select,textarea,[role="button"],[role="link"],[role="menuitem"],[role="tab"]';
   const stopwords = new Set(['icon', 'svg', 'loading', 'setting']);
-  const poppers = '.el-popper,[role="tooltip"],.el-tooltip__popper,.el-popover';
+  const poppers = '.el-popper,[role="tooltip"],.el-tooltip__popper';
+  const tooltipSurfaces = '[role="tooltip"],.el-tooltip__popper';
+  const nonTooltipContainers =
+    '.el-popover,.ant-popover,[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"],[role="grid"],[role="tree"],[role="region"]';
+  // A description that holds controls, options or a panel is content, not a
+  // purpose: a popover's column list, a select's dropdown.
+  const descriptionBlockers = `${controls},${nonTooltipContainers},[role="option"]`;
   const maxHintSourceChars = 4096;
+  // A plain (non-tooltip) description must read as one control's purpose.
+  // Same value as ICON_HINT_TOOLTIP_MAX_LENGTH; this runs in the page.
+  const maxDescriptionChars = 120;
   const wrapperStop = new Set(
     'toolbar group menu menubar tablist navigation main form'.split(' '),
   );
@@ -368,6 +377,51 @@ export function extractIconHintsInPage(
     }
     return '';
   };
+  const paginationHint = (el: Element): string => {
+    const directTokens = (el.getAttribute('class') ?? '')
+      .toLowerCase()
+      .split(/\s+/u)
+      .filter(Boolean);
+    if (
+      directTokens.includes('btn-prev') ||
+      directTokens.includes('el-pagination__prev')
+    )
+      return '上一页';
+    if (
+      directTokens.includes('btn-next') ||
+      directTokens.includes('el-pagination__next')
+    )
+      return '下一页';
+    const inPagination = Boolean(
+      el.closest(
+        '.el-pagination,.ant-pagination,.pagination,[role="navigation"]',
+      ),
+    );
+    if (!inPagination) return '';
+    for (const node of [el, ...loneWrapper(el)]) {
+      const tokens = (node.getAttribute('class') ?? '')
+        .toLowerCase()
+        .split(/\s+/u)
+        .filter(Boolean);
+      if (
+        tokens.some((token) =>
+          /^(?:btn-prev|ant-pagination-prev|pagination-prev|page-prev|prev-page)$/u.test(
+            token,
+          ),
+        )
+      )
+        return '上一页';
+      if (
+        tokens.some((token) =>
+          /^(?:btn-next|ant-pagination-next|pagination-next|page-next|next-page)$/u.test(
+            token,
+          ),
+        )
+      )
+        return '下一页';
+    }
+    return '';
+  };
   const candidates =
     input.candidates ??
     nodeIds
@@ -411,14 +465,33 @@ export function extractIconHintsInPage(
             typeof root.getElementById === 'function'
               ? root.getElementById(key)
               : trigger.ownerDocument.getElementById(key);
-          if (!target || privateElement(target)) continue;
+          if (
+            !target ||
+            privateElement(target) ||
+            target.closest(nonTooltipContainers) ||
+            safeQuery(target, descriptionBlockers).length > 0
+          )
+            continue;
+          const tooltipOwner = target.closest(tooltipSurfaces);
+          if (
+            tooltipOwner &&
+            (privateElement(tooltipOwner) ||
+              safeQuery(tooltipOwner, controls).length > 0)
+          )
+            continue;
           const rawText = target.textContent ?? '';
-          if (rawText.length <= maxHintSourceChars) found = clean(rawText);
+          const sourceLimit = tooltipOwner
+            ? maxHintSourceChars
+            : maxDescriptionChars;
+          if (rawText.replace(/\s+/gu, ' ').trim().length <= sourceLimit)
+            found = clean(rawText);
           if (!found && target.parentElement) {
             const popper = target.parentElement.closest(poppers);
             const ids = popper ? safeQuery(popper, '[role="tooltip"][id]') : [];
             if (
               popper &&
+              !popper.closest(nonTooltipContainers) &&
+              safeQuery(popper, controls).length === 0 &&
               ids.length <= 1 &&
               ids.every((x) => x.id === key) &&
               !/^el-popper-container/iu.test(popper.id) &&
@@ -442,6 +515,13 @@ export function extractIconHintsInPage(
         (!component.fragment || fragmentOwners.get(component.owner) === 1)
       ) {
         found = component.text;
+        source = 'component';
+      }
+    }
+    if (!found) {
+      const pager = paginationHint(el);
+      if (pager) {
+        found = pager;
         source = 'component';
       }
     }

@@ -116,21 +116,33 @@ test('same-address navigate really reloads three times without weakening inert-c
   const host = await listen((req, res) => {
     if (req.url === '/login') loads++;
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.end('<!doctype html><html><body><button type="button">登录</button></body></html>');
+    res.end(
+      '<!doctype html><html><body><button type="button">登录</button></body></html>',
+    );
   });
   const manager = new BrowserManager();
   try {
     const browser = await session(manager, host.origin);
     let snapshot;
     for (let i = 0; i < 4; i++) {
-      const navigation = await browser.executeTool({ name: 'navigate', args: { url: `${host.origin}/login` } });
+      const navigation = await browser.executeTool({
+        name: 'navigate',
+        args: { url: `${host.origin}/login` },
+      });
       assert.equal(navigation.status, 'succeeded', navigation.reasonCode ?? '');
       snapshot = navigation.data;
     }
-    assert.equal(loads, 4, 'initial load plus three fresh HTTP document requests');
+    assert.equal(
+      loads,
+      4,
+      'initial load plus three fresh HTTP document requests',
+    );
     for (let i = 0; i < 3; i++) {
       const button = snapshot.nodes.find((node) => node.role === 'button');
-      const result = await browser.executeTool({ name: 'click', args: { target: target(snapshot, button) } });
+      const result = await browser.executeTool({
+        name: 'click',
+        args: { target: target(snapshot, button) },
+      });
       assert.equal(result.status, i < 2 ? 'succeeded' : 'failed');
       if (i < 2) snapshot = result.data;
       else assert.equal(result.reasonCode, 'REPEATED_ACTION_LIMIT');
@@ -212,6 +224,95 @@ test('a page that keeps mutating stops at the navigation cap and says so', async
       elapsedMs < 4500,
       `the wait stays bounded by the cap (${elapsedMs} ms)`,
     );
+    await browser.close();
+  } finally {
+    await manager.close();
+    await host.close();
+  }
+});
+
+test('same-document observe, click, scroll, hash navigation, and forceFresh retain main-document responseStatus while cross-document 404 or about:blank updates it', async () => {
+  const host = await listen((req, res) => {
+    if (req.url === '/missing') {
+      res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><body><p>未找到页面</p></body></html>');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><html><body style="min-height: 1600px">
+      <main>
+        <button type="button" id="open-modal" onclick="location.hash='#modal';document.getElementById('dlg').hidden=false">打开详情</button>
+        <div id="dlg" hidden>详情内容</div>
+        <a href="/missing" id="go-missing">跳转404</a>
+      </main>
+    </body></html>`);
+  });
+  const manager = new BrowserManager();
+  try {
+    const browser = await session(manager, host.origin);
+    const initialBlank = await browser.getSnapshot();
+    assert.equal(initialBlank.responseStatus, null);
+
+    const nav = await browser.executeTool({
+      name: 'navigate',
+      args: { url: `${host.origin}/list` },
+    });
+    assert.equal(nav.status, 'succeeded');
+    assert.equal(nav.data.responseStatus, 200);
+
+    const observed = await browser.executeTool({
+      name: 'observe',
+      args: { pageId: nav.data.pageId },
+    });
+    assert.equal(observed.status, 'succeeded');
+    assert.equal(observed.data.responseStatus, 200);
+
+    const modalBtn = observed.data.nodes.find(
+      (node) => node.role === 'button' && node.name === '打开详情',
+    );
+    assert.ok(modalBtn);
+    const clicked = await browser.executeTool({
+      name: 'click',
+      args: { target: target(observed.data, modalBtn) },
+    });
+    assert.equal(clicked.status, 'succeeded');
+    assert.equal(clicked.data.responseStatus, 200);
+
+    const scrolled = await browser.executeTool({
+      name: 'scroll',
+      args: { pageId: clicked.data.pageId, direction: 'down', pixels: 240 },
+    });
+    assert.equal(scrolled.status, 'succeeded');
+    assert.equal(scrolled.data.responseStatus, 200);
+
+    const hashNav = await browser.executeTool({
+      name: 'navigate',
+      args: { url: `${host.origin}/list#section-2` },
+    });
+    assert.equal(hashNav.status, 'succeeded');
+    assert.equal(hashNav.data.responseStatus, 200);
+
+    const fresh200 = await browser.getSnapshot({ forceFresh: true });
+    assert.equal(fresh200.responseStatus, 200);
+
+    const link404 = fresh200.nodes.find(
+      (node) => node.role === 'link' && node.name === '跳转404',
+    );
+    assert.ok(link404);
+    const clicked404 = await browser.executeTool({
+      name: 'click',
+      args: { target: target(fresh200, link404) },
+    });
+    assert.equal(clicked404.status, 'succeeded');
+    assert.equal(clicked404.data.responseStatus, 404);
+
+    const fresh404 = await browser.getSnapshot({ forceFresh: true });
+    assert.equal(fresh404.responseStatus, 404);
+
+    await browser.getPage().goto('about:blank');
+    const resetBlank = await browser.getSnapshot({ forceFresh: true });
+    assert.equal(resetBlank.responseStatus, null);
+
     await browser.close();
   } finally {
     await manager.close();

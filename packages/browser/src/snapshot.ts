@@ -111,9 +111,99 @@ export function scrubSnapshotNodeCaptions(
 }
 
 // Ant's searchable input can have opacity:0; this is the visible click surface.
-// The resolver uses it only to locate the exact element pinned by a snapshot.
+// Element Plus renders the visible single-select surface on .el-select__wrapper.
+// The resolver uses these only to locate the exact element pinned by a snapshot.
 export const ANT_SELECT_TRIGGER =
   '.ant-select div.ant-select-selector,.ant-select div.ant-select-selection';
+export const ELEMENT_PLUS_SELECT_TRIGGER = '.el-select .el-select__wrapper';
+
+/**
+ * Normalizes an HTTP(S) document URL for same-document status inheritance,
+ * stripping credentials and `#hash` fragments while redacting sensitive query values.
+ * Non-HTTP URLs (e.g., `about:blank`, `data:`) return `null`.
+ */
+export function normalizeMainDocumentUrl(rawUrl: string): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(sanitizeUrl(rawUrl));
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    parsed.username = '';
+    parsed.password = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+const pageMainDocumentResponses = new WeakMap<
+  object,
+  { normalizedUrl: string; status: number }
+>();
+const trackedResponsePages = new WeakSet<object>();
+
+/**
+ * Tracks main-frame HTTP document navigation responses on `page` so subsequent
+ * non-navigating snapshots (`observe`, `click`, `scroll`, `getSnapshot({ forceFresh: true })`)
+ * on the same normalized document URL retain the latest main-document `responseStatus`.
+ */
+export function trackPageMainDocumentResponses(page: Page): void {
+  if (
+    !page ||
+    typeof (page as { on?: unknown }).on !== 'function' ||
+    trackedResponsePages.has(page)
+  ) {
+    return;
+  }
+  trackedResponsePages.add(page);
+  page.on('response', (res) => {
+    try {
+      const req = res.request();
+      if (req.isNavigationRequest() && res.frame() === page.mainFrame()) {
+        const normalizedUrl = normalizeMainDocumentUrl(res.url());
+        if (normalizedUrl) {
+          pageMainDocumentResponses.set(page, {
+            normalizedUrl,
+            status: res.status(),
+          });
+        }
+      }
+    } catch {
+      // Ignore detached frames or non-standard mock objects
+    }
+  });
+  page.on('framenavigated', (frame) => {
+    try {
+      if (frame === page.mainFrame()) {
+        const normalizedUrl = normalizeMainDocumentUrl(frame.url());
+        const cached = pageMainDocumentResponses.get(page);
+        if (
+          !normalizedUrl ||
+          (cached && cached.normalizedUrl !== normalizedUrl)
+        ) {
+          pageMainDocumentResponses.delete(page);
+        }
+      }
+    } catch {
+      // Ignore detached frames
+    }
+  });
+}
+
+export function getTrackedMainDocumentStatus(
+  page: Page,
+  rawUrl?: string,
+): number | null {
+  if (!page || typeof page !== 'object') return null;
+  const normalizedUrl = normalizeMainDocumentUrl(rawUrl ?? page.url());
+  if (!normalizedUrl) return null;
+  const cached = pageMainDocumentResponses.get(page);
+  return cached && cached.normalizedUrl === normalizedUrl
+    ? cached.status
+    : null;
+}
 
 export interface SnapshotPublication {
   accept(): void;
@@ -586,11 +676,30 @@ export async function captureBrowserSnapshot(
 ): Promise<BrowserSnapshot> {
   const prepare = options.prepare;
   prepare?.assertActive();
+  trackPageMainDocumentResponses(page);
   const snapshotId = randomUUID();
   const pageId = options.pageId || randomUUID();
   const stateVersion = options.stateVersion ?? 1;
   const rawUrl = page.url();
+  const normalizedDocUrl = normalizeMainDocumentUrl(rawUrl);
   const displayUrl = sanitizeUrl(rawUrl).slice(0, 8192);
+  let resolvedResponseStatus: number | null;
+  if (typeof options.lastResponseStatus === 'number') {
+    resolvedResponseStatus = options.lastResponseStatus;
+    if (normalizedDocUrl) {
+      pageMainDocumentResponses.set(page, {
+        normalizedUrl: normalizedDocUrl,
+        status: options.lastResponseStatus,
+      });
+    }
+  } else if (
+    'lastResponseStatus' in options &&
+    options.lastResponseStatus === null
+  ) {
+    resolvedResponseStatus = null;
+  } else {
+    resolvedResponseStatus = getTrackedMainDocumentStatus(page, rawUrl);
+  }
   const title = await page.title().catch(() => null);
   prepare?.assertActive();
   const viewportSize = page.viewportSize() || { width: 1280, height: 720 };
@@ -769,7 +878,7 @@ export async function captureBrowserSnapshot(
     frameIds: frameIds.slice(0, 100),
     displayUrl,
     title: title?.slice(0, 500) ?? '',
-    responseStatus: options.lastResponseStatus ?? null,
+    responseStatus: resolvedResponseStatus,
     capturedAt: new Date().toISOString(),
     stateVersion,
     viewport: {
@@ -890,8 +999,12 @@ async function extractNodesFromFrame(
   truncated: boolean;
   registry: JSHandle<{ byNodeId: Map<string, Element> }>;
 }> {
-  const args = { fId: frameId, ant: ANT_SELECT_TRIGGER };
-  const handle = await frame.evaluateHandle(({ fId, ant }) => {
+  const args = {
+    fId: frameId,
+    ant: ANT_SELECT_TRIGGER,
+    elPlus: ELEMENT_PLUS_SELECT_TRIGGER,
+  };
+  const handle = await frame.evaluateHandle(({ fId, ant, elPlus }) => {
     const selector = [
       'button',
       'a[href]',
@@ -915,10 +1028,11 @@ async function extractNodesFromFrame(
       '[data-test]',
       '[tabindex]',
       ant,
+      elPlus,
     ].join(',');
     // Controls whose own text already covers everything inside them. A text run
     // nested in one of these would only duplicate the control's text.
-    const CONTROL_TEXT_OWNER = `button,a[href],select,textarea,input,option,optgroup,summary,canvas,${ant}`;
+    const CONTROL_TEXT_OWNER = `button,a[href],select,textarea,input,option,optgroup,summary,canvas,${ant},${elPlus}`;
     // Live regions that already become a control node carrying their text.
     const LIVE_REGION =
       '[role="alert"],[role="status"],[role="log"],[role="tooltip"]';
@@ -1180,6 +1294,16 @@ async function extractNodesFromFrame(
             'input[role="combobox"],input.ant-select-selection-search-input',
           )
         : null;
+      const elPlusSelect = el.matches(elPlus) ? el.closest('.el-select') : null;
+      const elPlusField = elPlusSelect
+        ? el.querySelector<HTMLInputElement>(
+            'input[role="combobox"],input.el-select__input',
+          )
+        : null;
+      const elPlusHiddenInput =
+        el instanceof HTMLInputElement &&
+        el.matches('.el-select__input') &&
+        Boolean(el.closest('.el-select__wrapper'));
       // Creating a synthetic wrapper node must not re-expose the text/value
       // of a private selected label, placeholder, or other child control.
       const isSensitiveAttr =
@@ -1187,7 +1311,7 @@ async function extractNodesFromFrame(
         el.getAttribute('autocomplete') === 'current-password' ||
         el.getAttribute('autocomplete') === 'new-password' ||
         Boolean(
-          antSelect &&
+          (antSelect || elPlusSelect) &&
           (el.closest(PRIVATE_CONTROL) || el.querySelector(PRIVATE_CONTROL)),
         );
       const isSensitive = isPassword || isHiddenInput || isSensitiveAttr;
@@ -1196,7 +1320,8 @@ async function extractNodesFromFrame(
       const style = window.getComputedStyle(el);
       const isVisible =
         !isHiddenInput &&
-        (!antSelect || checkVisibility(el)) &&
+        (!(antSelect || elPlusSelect || elPlusHiddenInput) ||
+          checkVisibility(el)) &&
         style.display !== 'none' &&
         style.visibility !== 'hidden' &&
         style.opacity !== '0' &&
@@ -1206,12 +1331,15 @@ async function extractNodesFromFrame(
       const isEnabled =
         !(el as HTMLButtonElement).disabled &&
         el.getAttribute('aria-disabled') !== 'true' &&
+        !el.matches('.is-disabled') &&
         !antSelect?.matches('.ant-select-disabled,[aria-disabled="true"]') &&
-        !antField?.disabled;
+        !antField?.disabled &&
+        !elPlusSelect?.matches('.is-disabled,[aria-disabled="true"]') &&
+        !elPlusField?.disabled;
 
       const role =
         el.getAttribute('role') ||
-        (antSelect
+        (antSelect || elPlusSelect
           ? 'combobox'
           : tag === 'a'
             ? 'link'
@@ -1224,7 +1352,9 @@ async function extractNodesFromFrame(
       const explicitAriaLabel = el.getAttribute('aria-label');
       const ariaLabel =
         explicitAriaLabel ||
-        (!isSensitive && antField?.getAttribute('aria-label')) ||
+        (!isSensitive &&
+          (antField?.getAttribute('aria-label') ||
+            elPlusField?.getAttribute('aria-label'))) ||
         '';
       const fieldLabels =
         el instanceof HTMLInputElement
@@ -1232,13 +1362,25 @@ async function extractNodesFromFrame(
               .map((label) => label.textContent ?? '')
               .join(' ')
               .trim()
-          : '';
+          : elPlusField && !isSensitive
+            ? Array.from(elPlusField.labels ?? [])
+                .map((label) => label.textContent ?? '')
+                .join(' ')
+                .trim()
+            : '';
       const fieldName = el instanceof HTMLInputElement ? el.name : '';
       const placeholder =
         (el as HTMLInputElement).placeholder ||
         (antSelect && !isSensitive
           ? el
               .querySelector('.ant-select-selection-placeholder')
+              ?.textContent?.trim()
+          : '') ||
+        (elPlusSelect && !isSensitive
+          ? el
+              .querySelector(
+                '.el-select__selected-item.is-transparent,.el-select__placeholder.is-transparent',
+              )
               ?.textContent?.trim()
           : '') ||
         '';
@@ -1248,7 +1390,9 @@ async function extractNodesFromFrame(
       let text: string;
       if (!isSensitive) {
         text = (
-          (antSelect ? (el as HTMLElement).innerText : el.textContent) || ''
+          (antSelect || elPlusSelect
+            ? (el as HTMLElement).innerText
+            : el.textContent) || ''
         )
           .trim()
           .replace(/\s+/g, ' ');
@@ -1274,6 +1418,31 @@ async function extractNodesFromFrame(
             '.ant-select-selection-item,.ant-select-selection-selected-value',
           ),
         ).find(checkVisibility);
+        value = isSensitiveAttr
+          ? label
+            ? '[redacted]'
+            : ''
+          : (label?.innerText ?? '')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, VALUE_LIMIT);
+      } else if (
+        elPlusSelect &&
+        !elPlusSelect.matches('.is-multiple,.el-select--multiple') &&
+        !elPlusSelect.querySelector(
+          '.is-multiple,.el-select__tags,.el-select__tags-text,.el-tag,[aria-multiselectable="true"]',
+        )
+      ) {
+        const label = Array.from(
+          el.querySelectorAll<HTMLElement>(
+            '.el-select__selected-item:not(.el-select__input-wrapper)',
+          ),
+        ).find(
+          (item) =>
+            !item.classList.contains('is-transparent') &&
+            !item.classList.contains('is-hidden') &&
+            checkVisibility(item),
+        );
         value = isSensitiveAttr
           ? label
             ? '[redacted]'

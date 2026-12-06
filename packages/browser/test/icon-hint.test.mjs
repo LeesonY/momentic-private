@@ -424,3 +424,176 @@ test('candidate extraction uses Frame evaluate so the browser helper runs in the
   assert.equal(mainWorld, true);
   assert.ok(button);
 });
+
+test('non-tooltip aria-describedby (el-popover / role=dialog / plain panel) never preempts componentHints or leaks popover content', () => {
+  const doc = new Document();
+  const toolbar = doc.append(makeElement('div', { role: 'toolbar' }));
+
+  // 1. Button wrapped in outer ElTooltip ("字段显示设置") + inner persistent ElPopover (role="dialog").
+  const dualDialogBtn = toolbar.append(
+    makeElement('button', {
+      id: 'col-setting-dialog',
+      class: 'el-button el-tooltip__trigger',
+      'aria-describedby': 'popover-cols-dialog',
+    }),
+  );
+  attachTooltip(dualDialogBtn, '字段显示设置');
+  const dialogPopover = doc.append(
+    makeElement(
+      'div',
+      {
+        id: 'popover-cols-dialog',
+        class: 'el-popper el-popover',
+        role: 'dialog',
+      },
+      '列设置 资产名称 IP地址 所属部门 确定 重置',
+    ),
+  );
+  dialogPopover.append(makeElement('button', {}, '确定'));
+
+  // 2. Legacy Element Plus ElPopover that still carries role="tooltip" alongside .el-popover.
+  const dualLegacyBtn = toolbar.append(
+    makeElement('button', {
+      id: 'col-setting-legacy',
+      class: 'el-button el-tooltip__trigger',
+      'aria-describedby': 'popover-cols-legacy',
+    }),
+  );
+  attachTooltip(dualLegacyBtn, '字段显示设置');
+  doc.append(
+    makeElement(
+      'div',
+      {
+        id: 'popover-cols-legacy',
+        class: 'el-popper el-popover',
+        role: 'tooltip',
+      },
+      '列设置 漏洞等级 发现时间 处置状态',
+    ),
+  );
+
+  // 3. Standalone button with non-tooltip aria-describedby and no ElTooltip must not absorb panel prose.
+  const plainPopoverBtn = toolbar.append(
+    makeElement('button', {
+      id: 'plain-popover-btn',
+      'aria-describedby': 'plain-panel',
+    }),
+  );
+  doc.append(
+    makeElement(
+      'div',
+      { id: 'plain-panel', role: 'dialog' },
+      '大段筛选面板表单内容',
+    ),
+  );
+
+  const hints = extractIconHintsInPage(
+    {
+      byNodeId: new Map([
+        ['col-setting-dialog', dualDialogBtn],
+        ['col-setting-legacy', dualLegacyBtn],
+        ['plain-popover-btn', plainPopoverBtn],
+      ]),
+    },
+    ['col-setting-dialog', 'col-setting-legacy', 'plain-popover-btn'],
+  );
+  assert.deepEqual(hints, {
+    'col-setting-dialog': { text: '字段显示设置', source: 'component' },
+    'col-setting-legacy': { text: '字段显示设置', source: 'component' },
+  });
+});
+
+test('nameless pagination btn-prev and btn-next buttons emit contract-valid component hints', () => {
+  const doc = new Document();
+  const pager = doc.append(makeElement('div', { class: 'el-pagination' }));
+  const prev = pager.append(
+    makeElement('button', { id: 'p-prev', class: 'btn-prev', type: 'button' }),
+  );
+  prev
+    .append(makeElement('i', { class: 'el-icon' }))
+    .append(makeElement('svg'));
+  const next = pager.append(
+    makeElement('button', { id: 'p-next', class: 'btn-next', type: 'button' }),
+  );
+  next
+    .append(makeElement('i', { class: 'el-icon' }))
+    .append(makeElement('svg'));
+
+  const hints = extractIconHintsInPage(
+    {
+      byNodeId: new Map([
+        ['prev', prev],
+        ['next', next],
+      ]),
+    },
+    ['prev', 'next'],
+  );
+  const prevHint = sanitizeIconHint(hints.prev);
+  const nextHint = sanitizeIconHint(hints.next);
+  assert.deepEqual(prevHint, { text: '上一页', source: 'component' });
+  assert.deepEqual(nextHint, { text: '下一页', source: 'component' });
+  assert.equal(
+    validateContract('SnapshotNode', buttonNode({ iconHint: prevHint }))
+      .success,
+    true,
+  );
+  assert.equal(
+    validateContract('SnapshotNode', buttonNode({ iconHint: nextHint }))
+      .success,
+    true,
+  );
+  assert.equal(
+    isNamelessInteractiveControl(buttonNode({ text: '上一页' })),
+    false,
+  );
+});
+
+test('a plain description must be short and hold no options or panel to count as a purpose', () => {
+  const doc = new Document();
+  doc.append(
+    makeElement('button', { id: 'short', 'aria-describedby': 'short-desc' }),
+  );
+  doc.append(makeElement('span', { id: 'short-desc' }, '删除该行'));
+  doc.append(
+    makeElement('button', { id: 'long', 'aria-describedby': 'long-desc' }),
+  );
+  doc.append(
+    makeElement('div', { id: 'long-desc' }, '大段说明文字'.repeat(30)),
+  );
+  doc.append(
+    makeElement('button', { id: 'listy', 'aria-describedby': 'listy-desc' }),
+  );
+  const listy = doc.append(makeElement('div', { id: 'listy-desc' }));
+  listy.append(makeElement('div', { role: 'listbox' }, '选项一 选项二'));
+  // A real tooltip may be longer; it is clipped to the contract length.
+  doc.append(
+    makeElement('button', {
+      id: 'tip-long',
+      'aria-describedby': 'tip-long-desc',
+    }),
+  );
+  doc.append(
+    makeElement(
+      'div',
+      { id: 'tip-long-desc', role: 'tooltip' },
+      '较长的提示文字'.repeat(30),
+    ),
+  );
+  const hints = extractIconHintsInPage(
+    {
+      byNodeId: new Map(
+        ['short', 'long', 'listy', 'tip-long'].map((id) => [
+          id,
+          doc.getElementById(id),
+        ]),
+      ),
+    },
+    ['short', 'long', 'listy', 'tip-long'],
+  );
+  assert.deepEqual(hints.short, { text: '删除该行', source: 'aria' });
+  assert.equal(hints.long, undefined);
+  assert.equal(hints.listy, undefined);
+  const tip = sanitizeIconHint(hints['tip-long']);
+  assert.equal(tip.source, 'aria');
+  assert.ok(Array.from(tip.text).length <= 120);
+});

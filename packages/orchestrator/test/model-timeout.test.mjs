@@ -120,6 +120,7 @@ const success = () =>
   );
 function fixture(role, transport) {
   const diagnostics = [];
+  const updates = [];
   const settled = [];
   const state = coordinator(document(), role);
   const original = state.tx;
@@ -132,8 +133,11 @@ function fixture(role, transport) {
           if (
             sql.includes('UPDATE model_requests') &&
             sql.includes('$2::jsonb')
-          )
-            diagnostics.push(JSON.parse(args[1]));
+          ) {
+            const patch = JSON.parse(args[1]);
+            diagnostics.push(patch);
+            updates.push({ status: args[3] ?? 'unknown', diagnostic: patch });
+          }
           return client.query(sql, args);
         },
       }),
@@ -148,7 +152,7 @@ function fixture(role, transport) {
       decryptKey: () => 'owned-timeout-fixture-key',
     },
   );
-  return { model, state, diagnostics, settled };
+  return { model, state, diagnostics, updates, settled };
 }
 function hanging() {
   let started;
@@ -196,6 +200,8 @@ test('planning can complete after 30 seconds; planning and summaries use the 120
   const record = await pending;
   assert.equal(record.requestResult, 'ok');
   assert.equal(f.diagnostics[0].timeoutMs, 120000);
+  assert.equal(f.updates[0]?.status, 'settled');
+  assert.equal(f.updates[0]?.diagnostic.latencyMs, 45000);
   assert.equal(modelCallTimeoutMs('summarize'), 120000);
 });
 test('a 60 second ordinary call timeout retains its error and unknown usage', async (t) => {
@@ -259,4 +265,46 @@ test('deeper reasoning gets a longer model deadline', () => {
   assert.equal(modelCallTimeoutMs('summarize', 'xhigh'), 360000);
   assert.equal(modelCallTimeoutMs('plan', 'max'), 600000);
   assert.equal(modelCallTimeoutMs('decide', 'max'), 300000);
+});
+
+test('settled model_requests record non-negative provider latencyMs', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  let started;
+  const ready = new Promise((resolve) => {
+    started = resolve;
+  });
+  const f = fixture(
+    'executor',
+    () =>
+      new Promise((resolve) => {
+        setTimeout(() => resolve(success()), 185);
+        started();
+      }),
+  );
+  const originalSettle = f.state.settle;
+  f.state.settle = async (...args) => {
+    t.mock.timers.tick(300);
+    return originalSettle(...args);
+  };
+  const pending = f.model.call(proof, 'executor', payload());
+  await ready;
+  t.mock.timers.tick(185);
+  const record = await pending;
+  assert.equal(record.requestResult, 'ok');
+  assert.equal(f.updates.length, 1);
+  assert.equal(f.updates[0].status, 'settled');
+  assert.equal(Number.isSafeInteger(f.updates[0].diagnostic.latencyMs), true);
+  assert.equal(f.updates[0].diagnostic.latencyMs, 185);
+
+  let now = 5000;
+  t.mock.method(Date, 'now', () => now);
+  const skewed = fixture('executor', async () => {
+    now = 4980;
+    return success();
+  });
+  const skewedRecord = await skewed.model.call(proof, 'executor', payload());
+  assert.equal(skewedRecord.requestResult, 'ok');
+  assert.equal(skewed.updates.length, 1);
+  assert.equal(skewed.updates[0].status, 'settled');
+  assert.equal(skewed.updates[0].diagnostic.latencyMs, 0);
 });

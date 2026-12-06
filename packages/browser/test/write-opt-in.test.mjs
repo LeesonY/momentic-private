@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
 import { test } from 'node:test';
-import { BrowserSessionImpl } from '../dist/index.js';
+import { BrowserSessionImpl, normalizeMainDocumentUrl } from '../dist/index.js';
 
 const origin = 'https://fixture.test';
 const scope = `${origin}/approved`;
@@ -361,7 +361,17 @@ async function fixture(t, tag = 'button') {
     );
     return result;
   };
-  return { clock, state, trace, request, execute, target, before };
+  return {
+    clock,
+    state,
+    trace,
+    request,
+    execute,
+    target,
+    before,
+    session,
+    page,
+  };
 }
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -684,4 +694,95 @@ test('ordinary click cancellation during the legacy response wait preserves its 
     ...domStop(400),
     [400, 'snapshot'],
   ]);
+});
+
+test('same-document snapshots inherit the latest main-document responseStatus across observe, click, scroll, hash changes, and forceFresh', async (t) => {
+  assert.equal(normalizeMainDocumentUrl('about:blank'), null);
+  assert.equal(normalizeMainDocumentUrl('data:text/html,hi'), null);
+  assert.equal(
+    normalizeMainDocumentUrl('https://user:pw@fixture.test/app?page=1#tab-2'),
+    'https://fixture.test/app?page=1',
+  );
+  assert.equal(
+    normalizeMainDocumentUrl('https://fixture.test/app?token=secret-1#hash'),
+    'https://fixture.test/app?token=%5Bredacted%5D',
+  );
+
+  const { execute, state, session, page } = await fixture(t);
+  const url = `${scope}/results`;
+  const nav = await execute({ name: 'navigate', args: { url } });
+  assertSucceeded(nav);
+  assert.equal(nav.data.responseStatus, 200);
+
+  // Hash-only SPA route change keeps the same normalized document URL.
+  state.url = `${url}#drawer-open`;
+  const observed = await execute({
+    name: 'observe',
+    args: { pageId: nav.data.pageId },
+  });
+  assertSucceeded(observed);
+  assert.equal(observed.data.responseStatus, 200);
+
+  const clicked = await execute({
+    name: 'click',
+    args: {
+      target: {
+        snapshotId: observed.data.snapshotId,
+        pageId: observed.data.pageId,
+        nodeId: 'testid_surface',
+      },
+    },
+  });
+  assertSucceeded(clicked);
+  assert.equal(clicked.data.responseStatus, 200);
+
+  const scrolled = await execute({
+    name: 'scroll',
+    args: { pageId: clicked.data.pageId, direction: 'down', pixels: 120 },
+  });
+  assertSucceeded(scrolled);
+  assert.equal(scrolled.data.responseStatus, 200);
+
+  const fresh = await session.getSnapshot({ forceFresh: true });
+  assert.equal(fresh.responseStatus, 200);
+
+  // Main-frame document response from a link click updates the tracked status.
+  const nextUrl = `${scope}/created`;
+  state.effect = () => {
+    state.url = nextUrl;
+    const navReq = {
+      method: () => 'GET',
+      url: () => nextUrl,
+      resourceType: () => 'document',
+      isNavigationRequest: () => true,
+      frame: () => page.mainFrame(),
+    };
+    page.emit('response', {
+      url: () => nextUrl,
+      status: () => 201,
+      ok: () => true,
+      frame: () => page.mainFrame(),
+      request: () => navReq,
+    });
+    page.emit('framenavigated', page.mainFrame());
+  };
+  const afterLinkClick = await execute({
+    name: 'click',
+    args: {
+      target: {
+        snapshotId: fresh.snapshotId,
+        pageId: fresh.pageId,
+        nodeId: 'testid_surface',
+      },
+    },
+  });
+  assertSucceeded(afterLinkClick);
+  assert.equal(afterLinkClick.data.responseStatus, 201);
+  state.effect = () => {};
+
+  // Navigating to an unrecorded non-HTTP document resets responseStatus to null.
+  state.url = 'about:blank';
+  page.emit('framenavigated', page.mainFrame());
+  const blankSnap = await session.getSnapshot({ forceFresh: true });
+  assert.equal(blankSnap.responseStatus, null);
 });

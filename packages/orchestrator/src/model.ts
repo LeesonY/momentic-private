@@ -480,6 +480,7 @@ export class BoundModel {
             input,
             signal ? AbortSignal.any([providerSignal, signal]) : providerSignal,
           );
+          const latencyMs = Math.max(0, Date.now() - started);
           const validUsage =
             response.usage &&
             Number.isSafeInteger(response.usage.inputTokens) &&
@@ -523,6 +524,7 @@ export class BoundModel {
                   reportedModelId: response.reportedModelId,
                   httpStatus: response.httpStatus,
                   errorCode: response.errorCode,
+                  latencyMs,
                 }),
                 scope.projectId,
                 alreadyUnknown ? 'unknown' : 'settled',

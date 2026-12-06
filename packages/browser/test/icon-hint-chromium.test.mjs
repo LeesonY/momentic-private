@@ -378,3 +378,168 @@ test('Chromium snapshot enforces sensitive control exclusion, remembered secret 
     await fixture.close();
   }
 });
+
+test('Element Plus persistent el-popover never preempts outer ElTooltip component hint, and nameless el-pagination btn-prev/btn-next emit component hints', async () => {
+  const html = `<!doctype html>
+  <html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <style>
+      .toolbar, .el-pagination { display: flex; gap: 8px; align-items: center; padding: 12px; }
+      .el-button, .btn-prev, .btn-next { min-width: 32px; min-height: 32px; padding: 6px; }
+      .fc-icon-setting::before { content: "\\e63c"; }
+      .el-icon svg { width: 14px; height: 14px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div id="toolbar" class="toolbar">
+        <button id="col-dialog" type="button" class="el-button el-tooltip__trigger" aria-describedby="el-id-popover-dialog">
+          <span><i class="fc-icon-setting"></i></span>
+        </button>
+        <button id="col-legacy" type="button" class="el-button el-tooltip__trigger" aria-describedby="el-id-popover-legacy">
+          <span><i class="fc-icon-setting"></i></span>
+        </button>
+        <button id="popover-only" type="button" class="el-button" aria-describedby="el-id-popover-standalone">
+          <span><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 2h12v12H2z"></path></svg></span>
+        </button>
+      </div>
+
+      <div class="el-pagination is-background">
+        <button type="button" class="btn-prev is-first" disabled aria-disabled="true">
+          <i class="el-icon"><svg viewBox="0 0 1024 1024"><path d="M609.4 824.6L296.8 512l312.6-312.6"></path></svg></i>
+        </button>
+        <ul class="el-pager">
+          <li class="number is-active" tabindex="0">1</li>
+          <li class="number" tabindex="0">2</li>
+        </ul>
+        <button type="button" class="btn-next is-last">
+          <i class="el-icon"><svg viewBox="0 0 1024 1024"><path d="M340.8 199.4L653.4 512 340.8 824.6"></path></svg></i>
+        </button>
+        <button type="button" class="btn-next">下一页</button>
+      </div>
+
+      <div id="el-popper-container-2048">
+        <div id="el-id-popover-dialog" class="el-popper is-light el-popover" role="dialog" aria-hidden="true" style="display:none">
+          <div class="el-popover__title">列设置</div>
+          <label><input type="checkbox" checked>资产名称</label>
+          <label><input type="checkbox" checked>IP地址</label>
+          <button type="button">确定</button>
+        </div>
+        <div id="el-id-popover-legacy" class="el-popper is-light el-popover" role="tooltip" aria-hidden="true" style="display:none">
+          <div class="el-popover__title">列设置</div>
+          <span>漏洞等级 发现时间 处置状态</span>
+        </div>
+        <div id="el-id-popover-standalone" class="el-popper is-light el-popover" role="dialog" aria-hidden="true" style="display:none">
+          <div>高级筛选表单整块文本</div>
+        </div>
+      </div>
+    </main>
+    <script>
+      (() => {
+        const toolbar = document.getElementById('toolbar');
+        const rootInst = {
+          type: { name: 'AssetListView' },
+          vnode: { el: toolbar, props: {} },
+          subTree: { el: toolbar },
+          props: {},
+          parent: null,
+        };
+        function attachDualTooltipPopover(id, tooltipContent) {
+          const btn = document.getElementById(id);
+          const outerTooltip = {
+            type: { name: 'ElTooltip' },
+            vnode: { el: null, props: { content: tooltipContent } },
+            subTree: { el: document.createComment('outer-tooltip') },
+            props: { content: tooltipContent, disabled: false },
+            parent: rootInst,
+          };
+          const innerPopover = {
+            type: { name: 'ElPopover' },
+            vnode: { el: null, props: { trigger: 'click' } },
+            subTree: { el: document.createComment('inner-popover') },
+            props: { trigger: 'click' },
+            parent: outerTooltip,
+          };
+          const innerTooltip = {
+            type: { name: 'ElTooltip' },
+            vnode: { el: null, props: { trigger: 'click', content: '' } },
+            subTree: { el: document.createComment('inner-empty') },
+            props: { trigger: 'click', content: '', disabled: false },
+            parent: innerPopover,
+          };
+          Object.defineProperty(btn, '__vueParentComponent', {
+            value: {
+              type: { name: 'ElButton' },
+              vnode: { el: btn, props: {} },
+              subTree: { el: btn },
+              props: {},
+              parent: innerTooltip,
+            },
+            configurable: true,
+          });
+        }
+        attachDualTooltipPopover('col-dialog', '字段显示设置');
+        attachDualTooltipPopover('col-legacy', '字段显示设置');
+      })();
+    </script>
+  </body>
+  </html>`;
+
+  const fixture = await listenHtml(html);
+  const manager = new BrowserManager();
+  let session;
+  try {
+    session = await manager.createSession({
+      projectId: randomUUID(),
+      runId: randomUUID(),
+      taskId: randomUUID(),
+      allowedOrigins: [fixture.origin],
+      mode: 'non_submitting',
+    });
+    const nav = await session.executeTool({
+      name: 'navigate',
+      args: { url: `${fixture.origin}/popover-pager` },
+    });
+    assert.equal(nav.status, 'succeeded');
+
+    const snapshot = await session.getSnapshot({ forceFresh: true });
+    assert.equal(validateContract('BrowserSnapshot', snapshot).success, true);
+
+    const buttons = snapshot.nodes.filter((n) => n.role === 'button');
+    // 3 toolbar buttons + 3 pagination buttons ( popover internal button is display:none -> visible:false )
+    const visibleButtons = buttons.filter((n) => n.visible);
+    assert.equal(visibleButtons.length, 6);
+
+    // 1. Dual ElTooltip + ElPopover (both role="dialog" and legacy role="tooltip" .el-popover)
+    // take outer ElTooltip's component hint instead of sucking Popover column list.
+    assert.deepEqual(visibleButtons[0].iconHint, {
+      text: '字段显示设置',
+      source: 'component',
+    });
+    assert.deepEqual(visibleButtons[1].iconHint, {
+      text: '字段显示设置',
+      source: 'component',
+    });
+    // Standalone popover button without ElTooltip must not absorb Popover text.
+    assert.equal(visibleButtons[2].iconHint, undefined);
+
+    // 2. Pagination nameless btn-prev / btn-next emit clear component hints, while named button stays untouched.
+    assert.equal(visibleButtons[3].enabled, false);
+    assert.deepEqual(visibleButtons[3].iconHint, {
+      text: '上一页',
+      source: 'component',
+    });
+    assert.equal(visibleButtons[4].enabled, true);
+    assert.deepEqual(visibleButtons[4].iconHint, {
+      text: '下一页',
+      source: 'component',
+    });
+    assert.equal(visibleButtons[5].text, '下一页');
+    assert.equal(visibleButtons[5].iconHint, undefined);
+  } finally {
+    await session?.close();
+    await manager.close();
+    await fixture.close();
+  }
+});

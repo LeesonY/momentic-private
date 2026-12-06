@@ -27,7 +27,10 @@ import { WaitAndRecoveryManager } from './waiter.js';
 import { ToolExecutor } from './executor.js';
 import {
   captureBrowserSnapshot,
+  getTrackedMainDocumentStatus,
+  normalizeMainDocumentUrl,
   scrubSnapshotNodeCaptions,
+  trackPageMainDocumentResponses,
 } from './snapshot.js';
 import { sanitizeText, sanitizeUrl } from './redaction.js';
 import {
@@ -176,6 +179,7 @@ export class BrowserSessionImpl implements BrowserSession {
     this.recordingViewport = options.viewport ?? { width: 1280, height: 720 };
 
     this.recorder.attachToPage(page);
+    trackPageMainDocumentResponses(page);
 
     if (this.recordingEnabled) {
       this.replayAssets = new ReplayAssetCollector({
@@ -199,6 +203,7 @@ export class BrowserSessionImpl implements BrowserSession {
       this.pages.set(newPageId, newPage);
       this.pageIds.set(newPage, newPageId);
       this.recorder.attachToPage(newPage);
+      trackPageMainDocumentResponses(newPage);
       newPage.on('close', () => {
         this.pages.delete(newPageId);
         this.pageIds.delete(newPage);
@@ -464,10 +469,25 @@ export class BrowserSessionImpl implements BrowserSession {
   }): Promise<BrowserSnapshot> {
     return this.withSessionLock(async () => {
       if (!this.currentSnapshot || options?.forceFresh) {
+        const trackedStatus = getTrackedMainDocumentStatus(this.page);
+        const sameDocFallback =
+          trackedStatus === null &&
+          this.currentSnapshot &&
+          // Never borrow another tab's status for a same-URL document.
+          this.currentSnapshot.pageId === this.activePageId &&
+          typeof this.currentSnapshot.responseStatus === 'number' &&
+          normalizeMainDocumentUrl(this.currentSnapshot.displayUrl) !== null &&
+          normalizeMainDocumentUrl(this.currentSnapshot.displayUrl) ===
+            normalizeMainDocumentUrl(this.page.url())
+            ? this.currentSnapshot.responseStatus
+            : undefined;
         this.currentSnapshot = await captureBrowserSnapshot(this.page, {
           pageId: this.activePageId,
           stateVersion: ++this.stateVersion,
           recorder: this.recorder,
+          ...(sameDocFallback !== undefined
+            ? { lastResponseStatus: sameDocFallback }
+            : {}),
         });
       }
       return this.redactAuthenticationSnapshot(this.currentSnapshot);

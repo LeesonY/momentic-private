@@ -156,6 +156,7 @@ function dom() {
   body.root = doc;
   const clicks = [];
   const grants = [];
+  const presses = [];
   let childHandles = 0;
   class Handle {
     constructor(value) {
@@ -179,6 +180,10 @@ function dom() {
     }
     asElement() {
       return this.value instanceof Element ? this : null;
+    }
+    async press(key) {
+      presses.push([this.value, key]);
+      this.value.onKey?.(key);
     }
     async click({ timeout }) {
       assert.ok(timeout > 0 && timeout <= 2000);
@@ -223,7 +228,7 @@ function dom() {
       );
     }
   }
-  return { el, body, select, clicks, grants, fire };
+  return { el, body, select, clicks, grants, fire, presses };
 }
 
 const option = (el, label, props = {}, ...children) =>
@@ -522,23 +527,224 @@ test('a default submit opener and unsupported ordinary inputs do not click', asy
   assert.deepEqual(clicks, []);
 });
 
-test('unsupported Element Plus layout is rejected before changing selection', async () => {
-  const { el, body, select, clicks } = dom();
-  const trigger = el('input', {
-    attrs: { role: 'combobox', 'aria-expanded': 'false' },
-  });
-  body.append(
-    el(
+test('Element Plus .el-select__wrapper supports single-select with aria-controls teleported dropdown and pagination sizes while rejecting multiselect/malformed layouts', async (t) => {
+  // 1. Malformed wrapper without selection/placeholder slot is still rejected safely.
+  {
+    const { el, body, select, clicks } = dom();
+    const trigger = el('input', {
+      attrs: { role: 'combobox', 'aria-expanded': 'false' },
+    });
+    body.append(
+      el(
+        'div',
+        { classes: 'el-select' },
+        el('div', { classes: 'el-select__wrapper is-focused' }, trigger),
+      ),
+    );
+    assert.equal(
+      (await select(trigger, '启用')).reasonCode,
+      'SELECT_TARGET_UNSUPPORTED',
+    );
+    assert.deepEqual(clicks, []);
+  }
+
+  // 2. Multi-select Element Plus (.is-multiple / .el-tag / .el-select__tags) is skipped.
+  for (const multiClass of ['is-multiple', 'el-select--multiple']) {
+    const { el, body, select, clicks } = dom();
+    const combo = el('input', {
+      classes: 'el-select__input',
+      attrs: { role: 'combobox', 'aria-controls': 'ep-multi-list' },
+    });
+    const wrapper = el(
       'div',
-      { classes: 'el-select' },
-      el('div', { classes: 'el-select__wrapper is-focused' }, trigger),
-    ),
-  );
-  assert.equal(
-    (await select(trigger, '启用')).reasonCode,
-    'SELECT_TARGET_UNSUPPORTED',
-  );
-  assert.deepEqual(clicks, []);
+      { classes: 'el-select__wrapper' },
+      el(
+        'div',
+        { classes: 'el-select__selection' },
+        el('div', { classes: 'el-select__selected-item el-tag', label: 'A' }),
+        el(
+          'div',
+          { classes: 'el-select__selected-item el-select__input-wrapper' },
+          combo,
+        ),
+      ),
+    );
+    body.append(el('div', { classes: `el-select ${multiClass}` }, wrapper));
+    body.append(
+      el(
+        'div',
+        { classes: 'el-popper el-select__popper' },
+        el(
+          'div',
+          { classes: 'el-select-dropdown is-multiple' },
+          el(
+            'ul',
+            { attrs: { id: 'ep-multi-list', role: 'listbox' } },
+            option(el, '启用'),
+          ),
+        ),
+      ),
+    );
+    assert.equal(
+      (await select(wrapper, '启用')).reasonCode,
+      'SELECT_TARGET_UNSUPPORTED',
+    );
+    assert.deepEqual(clicks, []);
+  }
+
+  // 3. Standard Element Plus single-select with .is-transparent placeholder ("请选择")
+  // and teleported #el-id-* listbox inside .el-popper > .el-select-dropdown.
+  {
+    const { el, body, select, clicks } = dom();
+    const combo = el('input', {
+      classes: 'el-select__input',
+      attrs: {
+        role: 'combobox',
+        'aria-controls': 'el-id-1024-list',
+        'aria-expanded': 'false',
+      },
+      style: { opacity: '0' },
+    });
+    const placeholder = el('div', {
+      classes: 'el-select__selected-item el-select__placeholder is-transparent',
+      label: '请选择',
+    });
+    const wrapper = el(
+      'div',
+      { classes: 'el-select__wrapper' },
+      el(
+        'div',
+        { classes: 'el-select__selection' },
+        el(
+          'div',
+          {
+            classes:
+              'el-select__selected-item el-select__input-wrapper is-hidden',
+          },
+          combo,
+        ),
+        placeholder,
+      ),
+    );
+    const owner = el('div', { classes: 'el-select' }, wrapper);
+    const picked = option(el, '高危资产', {
+      onClick: () => {
+        placeholder.classes.delete('is-transparent');
+        placeholder.label = '高危资产';
+        combo.attrs['aria-expanded'] = 'false';
+        popper.style.display = 'none';
+        popper.attrs['aria-hidden'] = 'true';
+      },
+    });
+    const disabledItem = option(el, '禁用分类', { classes: 'is-disabled' });
+    const popper = el(
+      'div',
+      {
+        classes: 'el-popper el-select__popper',
+        attrs: { 'aria-hidden': 'true' },
+        style: { display: 'none' },
+      },
+      el(
+        'div',
+        { classes: 'el-select-dropdown' },
+        el(
+          'ul',
+          { attrs: { id: 'el-id-1024-list', role: 'listbox' } },
+          picked,
+          disabledItem,
+        ),
+      ),
+    );
+    // Unrelated visible dropdown in body must be ignored via aria-controls.
+    const unrelated = el(
+      'div',
+      { classes: 'el-select-dropdown' },
+      option(el, '高危资产'),
+    );
+    wrapper.onClick = () => {
+      combo.attrs['aria-expanded'] = 'true';
+      delete popper.style.display;
+      popper.attrs['aria-hidden'] = 'false';
+    };
+    body.append(owner);
+    body.append(unrelated);
+    body.append(popper);
+
+    // Selecting from inner combobox target clicks the visible wrapper and exact option.
+    assert.deepEqual(await select(combo, '高危资产'), { status: 'succeeded' });
+    assert.deepEqual(clicks, [wrapper, picked]);
+
+    // Selecting a disabled option fails with TARGET_DISABLED without clicking it.
+    noWait(t);
+    clicks.length = 0;
+    assert.equal(
+      (await select(wrapper, '禁用分类')).reasonCode,
+      'TARGET_DISABLED',
+    );
+    assert.deepEqual(clicks, [wrapper]);
+  }
+
+  // 4. Element Plus pagination .el-pagination__sizes page-size selector ("10条/页" -> "20条/页").
+  {
+    const { el, body, select, clicks } = dom();
+    const selectedItem = el('div', {
+      classes: 'el-select__selected-item el-select__placeholder',
+      label: '10条/页',
+    });
+    const wrapper = el(
+      'div',
+      {
+        classes: 'el-select__wrapper',
+        attrs: {
+          role: 'combobox',
+          'aria-controls': 'el-id-pager-sizes',
+          'aria-expanded': 'false',
+        },
+      },
+      el('div', { classes: 'el-select__selection' }, selectedItem),
+    );
+    const page20 = option(el, '20条/页', {
+      onClick: () => {
+        selectedItem.label = '20条/页';
+        wrapper.attrs['aria-expanded'] = 'false';
+        popper.attrs['aria-hidden'] = 'true';
+      },
+    });
+    const popper = el(
+      'div',
+      {
+        attrs: { id: 'el-id-pager-sizes', 'aria-hidden': 'true' },
+        classes: 'el-popper el-select__popper',
+      },
+      el(
+        'div',
+        { classes: 'el-select-dropdown' },
+        option(el, '10条/页'),
+        page20,
+        option(el, '50条/页'),
+      ),
+    );
+    wrapper.onClick = () => {
+      wrapper.attrs['aria-expanded'] = 'true';
+      popper.attrs['aria-hidden'] = 'false';
+    };
+    body.append(
+      el(
+        'div',
+        { classes: 'el-pagination' },
+        el(
+          'span',
+          { classes: 'el-pagination__sizes' },
+          el('div', { classes: 'el-select' }, wrapper),
+        ),
+      ),
+    );
+    body.append(popper);
+    assert.deepEqual(await select(wrapper, '20条/页'), {
+      status: 'succeeded',
+    });
+    assert.deepEqual(clicks, [wrapper, page20]);
+  }
 });
 
 test('oversized lists are a scan limit, not evidence of ambiguity', async () => {
@@ -735,4 +941,105 @@ test('declared duplicate ARIA IDs do not permit a fallback to a different dropdo
   const probe = createCustomSelectProbe(trigger, 'x');
   assert.ok(probe);
   assert.equal(probe.findOption().kind, 'popup_ambiguous');
+});
+
+test('an Element Plus multiple select without tags is refused: before opening when its dropdown is linked, otherwise closed again after opening', async (t) => {
+  const multipleSelect = (el, { linked }) => {
+    const combo = el('input', {
+      classes: 'el-select__input',
+      attrs: {
+        role: 'combobox',
+        'aria-expanded': 'false',
+        ...(linked ? { 'aria-controls': 'ep-empty-multi' } : {}),
+      },
+      style: { opacity: '0' },
+    });
+    const wrapper = el(
+      'div',
+      { classes: 'el-select__wrapper' },
+      el(
+        'div',
+        { classes: 'el-select__selection' },
+        el(
+          'div',
+          {
+            classes:
+              'el-select__selected-item el-select__input-wrapper is-hidden',
+          },
+          combo,
+        ),
+        el('div', {
+          classes:
+            'el-select__selected-item el-select__placeholder is-transparent',
+          label: '请选择',
+        }),
+      ),
+    );
+    // Element Plus marks only the dropdown as multiple until a tag exists.
+    const popper = el(
+      'div',
+      {
+        classes: 'el-popper el-select__popper',
+        attrs: { 'aria-hidden': 'true' },
+        style: { display: 'none' },
+      },
+      el(
+        'div',
+        { classes: 'el-select-dropdown is-multiple' },
+        el(
+          'ul',
+          { attrs: { id: 'ep-empty-multi', role: 'listbox' } },
+          option(el, '启用'),
+        ),
+      ),
+    );
+    wrapper.onClick = () => {
+      combo.attrs['aria-expanded'] = 'true';
+      delete popper.style.display;
+      popper.attrs['aria-hidden'] = 'false';
+    };
+    combo.onKey = (key) => {
+      if (key !== 'Escape') return;
+      combo.attrs['aria-expanded'] = 'false';
+      popper.style.display = 'none';
+      popper.attrs['aria-hidden'] = 'true';
+    };
+    return {
+      combo,
+      wrapper,
+      popper,
+      owner: el('div', { classes: 'el-select' }, wrapper),
+    };
+  };
+
+  // Linked by aria-controls: refused before any click.
+  {
+    const { el, body, select, clicks, presses } = dom();
+    const { wrapper, owner, popper } = multipleSelect(el, { linked: true });
+    body.append(owner);
+    body.append(popper);
+    assert.equal(
+      (await select(wrapper, '启用')).reasonCode,
+      'SELECT_TARGET_UNSUPPORTED',
+    );
+    assert.deepEqual(clicks, []);
+    assert.deepEqual(presses, []);
+  }
+
+  // Not linked: only opening reveals it; the dropdown this action opened is
+  // closed with Escape on the select's own input, and no option is clicked.
+  {
+    noWait(t);
+    const { el, body, select, clicks, presses } = dom();
+    const { combo, wrapper, owner, popper } = multipleSelect(el, {
+      linked: false,
+    });
+    body.append(owner);
+    body.append(popper);
+    const result = await select(wrapper, '启用');
+    assert.equal(result.reasonCode, 'SELECT_TARGET_UNSUPPORTED');
+    assert.deepEqual(clicks, [wrapper]);
+    assert.deepEqual(presses, [[combo, 'Escape']]);
+    assert.equal(popper.style.display, 'none');
+  }
 });

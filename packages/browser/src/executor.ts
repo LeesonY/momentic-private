@@ -28,7 +28,9 @@ import { resolveTarget } from './resolver.js';
 import { selectCustomOption } from './custom-select.js';
 import {
   captureBrowserSnapshot,
+  getTrackedMainDocumentStatus,
   isSameOriginOwnedFrame,
+  normalizeMainDocumentUrl,
   snapshotEnterButton,
   snapshotNodeElement,
   type SnapshotOptions,
@@ -266,8 +268,35 @@ async function inspectedEnterButton(
  * shows a state the user never sees; when the cap is reached anyway the
  * observation says so instead of pretending to be settled.
  */
+function inheritedResponseStatusOptions(
+  currentSnapshot: BrowserSnapshot | null,
+  page: Page,
+  pageId: string | undefined,
+): Pick<SnapshotOptions, 'lastResponseStatus'> {
+  if (getTrackedMainDocumentStatus(page) !== null) {
+    return {};
+  }
+  if (!currentSnapshot || typeof currentSnapshot.responseStatus !== 'number') {
+    return {};
+  }
+  // Another tab can show the same URL from a different response (a popup's
+  // first response can arrive before its listener): never borrow across pages.
+  if (!pageId || currentSnapshot.pageId !== pageId) {
+    return {};
+  }
+  const prevDoc = normalizeMainDocumentUrl(currentSnapshot.displayUrl);
+  const nextDoc = normalizeMainDocumentUrl(page.url());
+  return prevDoc !== null && prevDoc === nextDoc
+    ? { lastResponseStatus: currentSnapshot.responseStatus }
+    : {};
+}
+
 async function captureSettledSnapshot(
-  ctx: { stateVersion: number; recorder: SessionRecorder },
+  ctx: {
+    stateVersion: number;
+    recorder: SessionRecorder;
+    currentSnapshot?: BrowserSnapshot | null;
+  },
   page: Page,
   pageId: string,
   settled: { stable: boolean },
@@ -276,7 +305,16 @@ async function captureSettledSnapshot(
     'lastResponseStatus' | 'onIncomplete' | 'prepare'
   > = {},
 ): Promise<BrowserSnapshot> {
+  const statusFallback =
+    'lastResponseStatus' in options
+      ? {}
+      : inheritedResponseStatusOptions(
+          ctx.currentSnapshot ?? null,
+          page,
+          pageId,
+        );
   return captureBrowserSnapshot(page, {
+    ...statusFallback,
     ...options,
     pageId,
     stateVersion: ++ctx.stateVersion,
@@ -644,6 +682,11 @@ export class ToolExecutor {
             pageId: targetPageId,
             stateVersion: ++ctx.stateVersion,
             recorder: ctx.recorder,
+            ...inheritedResponseStatusOptions(
+              ctx.currentSnapshot,
+              targetPage,
+              targetPageId,
+            ),
           });
           return this.finalizeResult(
             {
@@ -719,6 +762,19 @@ export class ToolExecutor {
           // loaded so a redirect cannot move the session onto a disallowed or
           // restricted origin.
           const finalUrl = ctx.page.url();
+          const navigationStatusOptions: Pick<
+            SnapshotOptions,
+            'lastResponseStatus'
+          > =
+            responseStatus !== null
+              ? { lastResponseStatus: responseStatus }
+              : url.includes('#')
+                ? inheritedResponseStatusOptions(
+                    ctx.currentSnapshot,
+                    ctx.page,
+                    ctx.pageId,
+                  )
+                : { lastResponseStatus: null };
           if (/^https?:\/\//i.test(finalUrl)) {
             const finalCheck = ctx.policy.checkNavigationUrl(finalUrl);
             if (!finalCheck.allowed) {
@@ -727,7 +783,7 @@ export class ToolExecutor {
                 ctx.page,
                 ctx.pageId,
                 settled,
-                { lastResponseStatus: responseStatus },
+                navigationStatusOptions,
               );
               return this.finalizeResult(
                 {
@@ -754,7 +810,7 @@ export class ToolExecutor {
             ctx.page,
             ctx.pageId,
             settled,
-            { lastResponseStatus: responseStatus },
+            navigationStatusOptions,
           );
 
           // Check action repetition loop
@@ -1483,6 +1539,11 @@ export class ToolExecutor {
             pageId,
             stateVersion: ++ctx.stateVersion,
             recorder: ctx.recorder,
+            ...inheritedResponseStatusOptions(
+              ctx.currentSnapshot,
+              targetPage,
+              pageId,
+            ),
           });
 
           return this.finalizeResult(
@@ -1581,6 +1642,11 @@ export class ToolExecutor {
             pageId,
             stateVersion: ++ctx.stateVersion,
             recorder: ctx.recorder,
+            ...inheritedResponseStatusOptions(
+              ctx.currentSnapshot,
+              targetPage,
+              pageId,
+            ),
           });
 
           return this.finalizeResult(

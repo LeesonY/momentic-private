@@ -8,6 +8,11 @@ import {
   focusChange,
   focusChangeLine,
   focusLabel,
+  MAX_SELECTION_CHANGE_ITEMS,
+  MAX_TEXT_CHANGE_ITEMS,
+  selectedLabels,
+  selectionChanges,
+  selectionChangeLine,
   textChanges,
   textChangeLine,
 } from '../dist/observation-text-diff.js';
@@ -168,18 +173,38 @@ test('a notice that disappears is reported, and an ordinary action stays quiet',
   );
 });
 
-test('the list is capped and says how much it dropped', () => {
+test('the list keeps up to 32 detail/table items intact and reports omitted count past MAX_TEXT_CHANGE_ITEMS', () => {
+  assert.equal(MAX_TEXT_CHANGE_ITEMS, 32);
   const before = snapshot();
+  // 20 detail drawer fields fit completely without any omitted suffix.
+  const detail20 = snapshot(
+    Array.from({ length: 20 }, (_, index) =>
+      message(`detail_field_${index}`, `字段值 ${index}`, 'main_node_0'),
+    ),
+  );
+  const fullDetailChanges = textChanges(before, detail20);
+  assert.equal(fullDetailChanges.appeared.length, 20);
+  assert.ok(
+    fullDetailChanges.appeared.every((item) => !item.startsWith('…（另有')),
+  );
+
+  // 40 items are capped at 32 items + 1 accurate omitted summary line.
+  const overlong = `${'长字段内容'.repeat(20)}`;
   const after = snapshot(
-    Array.from({ length: 9 }, (_, index) =>
-      message(`main_text_${index}`, `提示 ${index}`, 'main_node_0'),
+    Array.from({ length: 40 }, (_, index) =>
+      message(
+        `main_text_${index}`,
+        index === 0 ? overlong : `提示 ${index}`,
+        'main_node_0',
+      ),
     ),
   );
   const changes = textChanges(before, after);
-  assert.equal(changes.appeared.length, 7);
-  assert.equal(changes.appeared.at(-1), '…（另有 3 条）');
-  // Each entry is bounded and names its control.
-  assert.ok(changes.appeared[0].endsWith('（请输入账号）'));
+  assert.equal(changes.appeared.length, 33);
+  assert.equal(changes.appeared.at(-1), '…（另有 8 条）');
+  // Single-item text truncation (80 chars + ellipsis) and owner attribution remain intact.
+  assert.ok(changes.appeared[0].includes('…（请输入账号）'));
+  assert.ok(changes.appeared[1].endsWith('（请输入账号）'));
 });
 
 test('a control flagged aria-invalid is marked for the model', () => {
@@ -506,4 +531,112 @@ test('hover action uses 悬停 in textChangeLine, focusChangeLine, and trailEntr
     textChanges: '悬停后新出现：个人资料',
     focusChange: '悬停后焦点：请输入账号 → 登录',
   });
+});
+
+test('selectionChanges tracks pagination 1 -> 2 -> 1, tabs, options, and radios while ignoring renumbered static state', () => {
+  const pagerNode = (id, page, selected, role = 'button') => ({
+    nodeId: id,
+    frameId: 'main',
+    role,
+    name: String(page),
+    text: String(page),
+    visible: true,
+    enabled: true,
+    bounds: { left: 0, top: 0, width: 28, height: 28 },
+    ...(selected ? { selected: true } : {}),
+  });
+
+  const page1 = snapshot([
+    pagerNode('p1_a', 1, true),
+    pagerNode('p2_a', 2, false),
+  ]);
+  const page2 = snapshot([
+    pagerNode('p1_b', 1, false),
+    pagerNode('p2_b', 2, true),
+  ]);
+  const backToPage1 = snapshot([
+    pagerNode('p1_c', 1, true),
+    pagerNode('p2_c', 2, false),
+  ]);
+
+  const toPage2 = selectionChanges(page1, page2);
+  assert.deepEqual(toPage2, {
+    selected: ['button 2'],
+    deselected: ['button 1'],
+  });
+  assert.equal(
+    selectionChangeLine('click', toPage2),
+    '点击后选中：button 2；取消选中：button 1',
+  );
+
+  const toPage1 = selectionChanges(page2, backToPage1);
+  assert.deepEqual(toPage1, {
+    selected: ['button 1'],
+    deselected: ['button 2'],
+  });
+  assert.equal(
+    selectionChangeLine('click', toPage1),
+    '点击后选中：button 1；取消选中：button 2',
+  );
+  assert.deepEqual(selectedLabels(page2), ['button 2']);
+
+  // Renumbered nodeIds with unchanged selection stay quiet.
+  assert.equal(selectionChanges(page1, backToPage1), null);
+
+  // Tab, option, radio, and menuitemradio transitions are captured too.
+  const tabBefore = snapshot([
+    { ...pagerNode('tab_1', '基本信息', true, 'tab') },
+    { ...pagerNode('tab_2', '操作日志', false, 'tab') },
+    { ...pagerNode('radio_1', '启用', true, 'radio') },
+    { ...pagerNode('radio_2', '停用', false, 'radio') },
+  ]);
+  const tabAfter = snapshot([
+    { ...pagerNode('tab_1_next', '基本信息', false, 'tab') },
+    { ...pagerNode('tab_2_next', '操作日志', true, 'tab') },
+    { ...pagerNode('radio_1_next', '启用', false, 'radio') },
+    { ...pagerNode('radio_2_next', '停用', true, 'radio') },
+    { ...pagerNode('opt_20', '20条/页', true, 'option') },
+    { ...pagerNode('menu_desc', '倒序排列', true, 'menuitemradio') },
+  ]);
+  const multi = selectionChanges(tabBefore, tabAfter);
+  assert.deepEqual(multi, {
+    selected: [
+      'tab 操作日志',
+      'radio 停用',
+      'option 20条/页',
+      'menuitemradio 倒序排列',
+    ],
+    deselected: ['tab 基本信息', 'radio 启用'],
+  });
+
+  // Trail entry and actionObservation carry selectionChanges only when non-null.
+  const entry = trailEntry(
+    { name: 'click', args: { target: { nodeId: 'p2_a' } } },
+    page1,
+    true,
+    null,
+    null,
+    null,
+    toPage2,
+  );
+  assert.equal(
+    entry.selectionChanges,
+    '点击后选中：button 2；取消选中：button 1',
+  );
+  const observed = actionObservation(page2, null, null, true, toPage2);
+  assert.deepEqual(observed.selectionChanges, toPage2);
+
+  // Covering a pager with a modal (no other pager selected) does not report false deselection.
+  assert.equal(selectionChanges(page1, snapshot()), null);
+
+  // Selection items past MAX_SELECTION_CHANGE_ITEMS=16 report exact omitted count.
+  assert.equal(MAX_SELECTION_CHANGE_ITEMS, 16);
+  const manySelected = snapshot(
+    Array.from({ length: 20 }, (_, i) =>
+      pagerNode(`opt_${i}`, `选项 ${i}`, true, 'option'),
+    ),
+  );
+  const capped = selectionChanges(snapshot(), manySelected);
+  assert.equal(capped.selected.length, 17);
+  assert.equal(capped.selected.at(-1), '…（另有 4 条）');
 });

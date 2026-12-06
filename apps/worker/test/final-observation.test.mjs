@@ -17,11 +17,19 @@ import {
   createOpenAIAdapter,
   redactMessages,
 } from '@localqa/model-gateway';
-import { roleToolSchemas } from '@localqa/orchestrator';
+import { compileRegression, roleToolSchemas } from '@localqa/orchestrator';
 import {
   actionObservation,
+  buildMilestoneObservation,
   compactObservation,
+  normalizeDocumentStatusUrl,
+  REPORT_INPUT_TOKENS,
+  REPORT_MILESTONE_CHAR_LIMIT,
+  REPORT_MILESTONE_ITEM_LIMIT,
+  REPORT_MILESTONE_LIMIT,
+  REPORT_PART_LIMIT,
   reportPrompt,
+  TRAIL_TEXT_CHANGE_ITEMS,
   Worker,
 } from '../dist/index.js';
 import { dialogLine } from '../dist/observation-text-diff.js';
@@ -1529,3 +1537,986 @@ for (const contextWindowTokens of [undefined, 16_000]) {
     assert.doesNotMatch(payload, /pin=0;/);
   });
 }
+
+test('milestoneObservations preserve detail drawer fields and pagination 1 -> 2 -> 1 after returning to initial list', async () => {
+  assert.match(reportPrompt(false), /milestoneObservations/);
+  assert.match(reportPrompt(false), /selectionChanges/);
+
+  const detailBtn = node('btn_detail', {
+    role: 'button',
+    name: '详情',
+    text: '详情',
+  });
+  const closeBtn = node('btn_close', {
+    role: 'button',
+    name: '关闭',
+    text: '关闭',
+  });
+  const page1Btn = (selected) =>
+    node('btn_p1', {
+      role: 'button',
+      name: '1',
+      text: '1',
+      ...(selected ? { selected: true } : {}),
+    });
+  const page2Btn = (selected) =>
+    node('btn_p2', {
+      role: 'button',
+      name: '2',
+      text: '2',
+      ...(selected ? { selected: true } : {}),
+    });
+
+  const listPage1 = snapshot([
+    detailBtn,
+    page1Btn(true),
+    page2Btn(false),
+    node('cell_p1', { role: 'cell', name: 'EVT-001', text: 'EVT-001' }),
+  ]);
+  const detailDrawer = snapshot([
+    closeBtn,
+    node('drawer_1', {
+      role: 'dialog',
+      name: '事件详情抽屉',
+      text: '事件详情抽屉',
+    }),
+    node('ro_id', {
+      role: 'textbox',
+      name: '事件编号',
+      value: 'EVT-001',
+    }),
+    ...Array.from({ length: 14 }, (_, idx) =>
+      node(`detail_row_${idx}`, {
+        role: 'statictext',
+        name: `详情字段${idx}：正常`,
+        text: `详情字段${idx}：正常`,
+      }),
+    ),
+  ]);
+  const listAfterClose = snapshot([
+    detailBtn,
+    page1Btn(true),
+    page2Btn(false),
+    node('cell_p1', { role: 'cell', name: 'EVT-001', text: 'EVT-001' }),
+  ]);
+  const listPage2 = snapshot([
+    detailBtn,
+    page1Btn(false),
+    page2Btn(true),
+    node('cell_p2', { role: 'cell', name: 'EVT-021', text: 'EVT-021' }),
+  ]);
+  const listBackToPage1 = snapshot([
+    detailBtn,
+    page1Btn(true),
+    page2Btn(false),
+    node('cell_p1', { role: 'cell', name: 'EVT-001', text: 'EVT-001' }),
+  ]);
+
+  const callQueue = [
+    [
+      {
+        name: 'click',
+        args: {
+          target: {
+            snapshotId: listPage1.snapshotId,
+            pageId,
+            nodeId: 'btn_detail',
+            frameId: 'main',
+          },
+        },
+      },
+    ],
+    [
+      {
+        name: 'click',
+        args: {
+          target: {
+            snapshotId: detailDrawer.snapshotId,
+            pageId,
+            nodeId: 'btn_close',
+            frameId: 'main',
+          },
+        },
+      },
+    ],
+    [
+      {
+        name: 'click',
+        args: {
+          target: {
+            snapshotId: listAfterClose.snapshotId,
+            pageId,
+            nodeId: 'btn_p2',
+            frameId: 'main',
+          },
+        },
+      },
+    ],
+    [
+      {
+        name: 'click',
+        args: {
+          target: {
+            snapshotId: listPage2.snapshotId,
+            pageId,
+            nodeId: 'btn_p1',
+            frameId: 'main',
+          },
+        },
+      },
+    ],
+  ];
+  const clickResults = [
+    detailDrawer,
+    listAfterClose,
+    listPage2,
+    listBackToPage1,
+  ];
+
+  const ids = {
+    project: randomUUID(),
+    run: randomUUID(),
+    task: randomUUID(),
+    context: randomUUID(),
+  };
+  const scratch = mkdtempSync(join(tmpdir(), 'localqa-milestones-'));
+  const modelPayloads = [];
+  let seq = 0;
+  try {
+    const worker = new Worker({
+      runtime: {
+        async claim() {
+          return {
+            task: { id: ids.task, role: 'executor' },
+            fencingToken: 1,
+            leaseToken: 'fake',
+            contextVersion: 1,
+          };
+        },
+        async work() {
+          return {
+            stage: 'execute',
+            task: { id: ids.task, role: 'executor' },
+            definition,
+            targetUrl: 'http://fixture.local/login',
+            contextId: ids.context,
+            run: {
+              projectId: ids.project,
+              id: ids.run,
+              executionMode: 'smoke',
+              effectiveConfig: {
+                authProfileVersion: null,
+                actionPolicy: 'non_submitting',
+                allowedOrigins: ['http://fixture.local'],
+                budget: { maxActionsPerCase: 10, maxPages: 2, maxDepth: 1 },
+              },
+            },
+          };
+        },
+        async requireAnonymousOrInput() {
+          return true;
+        },
+        async model(_proof, _role, payload) {
+          modelPayloads.push(payload);
+          const schema = payload.outputSchema ?? {};
+          if (
+            Array.isArray(schema.required) &&
+            schema.required.includes('bug')
+          ) {
+            parseContract('ModelRequest', modelRequest(payload));
+            return { requestResult: 'ok', data: sampleReport };
+          }
+          const nextCalls = callQueue.shift();
+          return nextCalls
+            ? {
+                requestResult: 'ok',
+                data: { done: false, toolCalls: nextCalls },
+              }
+            : { requestResult: 'ok', data: { done: true, toolCalls: [] } };
+        },
+        async grant() {
+          return { step: { id: randomUUID(), seq: ++seq } };
+        },
+        async record() {},
+        async upload(_proof, input) {
+          return { ...input, id: randomUUID() };
+        },
+        async finish() {},
+        async stop() {},
+        async heartbeat() {
+          return { contextVersion: 1, cancelRequested: false };
+        },
+      },
+      browser: {
+        async createSession() {
+          return {
+            id: ids.context,
+            activePageId: pageId,
+            getPageById() {
+              return undefined;
+            },
+            executeTool(call) {
+              if (call.name === 'capture') return captureResult(ids, scratch);
+              if (call.name === 'navigate') return success(listPage1);
+              if (call.name === 'click') return success(clickResults.shift());
+              if (call.name === 'observe') return success(listBackToPage1);
+              assert.fail(`unexpected tool: ${call.name}`);
+            },
+            async close() {},
+          };
+        },
+      },
+      scratch,
+      heartbeatMs: 10000,
+    });
+    assert.equal(await worker.once(), true);
+    const payload = JSON.parse(
+      modelPayloads.at(-1).messages.at(-1).content[0].text,
+    );
+    assert.ok(Array.isArray(payload.milestoneObservations));
+    assert.equal(payload.milestoneObservations.length, 4);
+
+    // Milestone 0: opened detail drawer — retains modal name, readonly input value, and all 14 detail fields!
+    const drawerMilestone = payload.milestoneObservations[0];
+    assert.equal(drawerMilestone.activeModal, '事件详情抽屉');
+    assert.deepEqual(drawerMilestone.fieldValues, ['事件编号=EVT-001']);
+    assert.ok(drawerMilestone.highlights.includes('详情字段13：正常'));
+    // The step's own line stays short (TRAIL_TEXT_CHANGE_ITEMS=8) and says
+    // how many fields it left to the milestone.
+    assert.equal(TRAIL_TEXT_CHANGE_ITEMS, 8);
+    assert.ok(payload.actions[0].textChanges.includes('详情字段0：正常'));
+    assert.ok(!payload.actions[0].textChanges.includes('详情字段13：正常'));
+    assert.match(payload.actions[0].textChanges, /…（另有 \d+ 条）/);
+
+    // Milestone 2: flipped to page 2 — retains selected=['button 2'], selectionChanges, and EVT-021 even after returning to page 1!
+    const page2Milestone = payload.milestoneObservations[2];
+    assert.deepEqual(page2Milestone.selected, ['button 2']);
+    assert.deepEqual(page2Milestone.selectionChanges, {
+      selected: ['button 2'],
+      deselected: ['button 1'],
+    });
+    assert.ok(page2Milestone.highlights.includes('EVT-021'));
+    assert.equal(
+      payload.actions[2].selectionChanges,
+      '点击后选中：button 2；取消选中：button 1',
+    );
+    assert.equal(
+      payload.actions[3].selectionChanges,
+      '点击后选中：button 1；取消选中：button 2',
+    );
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test('milestone budget enforces per-milestone caps (8 keyframes / 16 items / 1200 chars) and evicts earliest milestones before clipping criteria', async () => {
+  assert.equal(REPORT_MILESTONE_LIMIT, 8);
+  assert.equal(REPORT_MILESTONE_ITEM_LIMIT, 16);
+  assert.equal(REPORT_MILESTONE_CHAR_LIMIT, 1_200);
+
+  const before = snapshot([account]);
+  const hugeAfter = snapshot([
+    node('dlg', { role: 'dialog', name: '超长详情弹窗'.repeat(10) }),
+    ...Array.from({ length: 24 }, (_, idx) =>
+      node(`val_${idx}`, {
+        role: 'textbox',
+        name: `字段名${idx}`,
+        value: `字段内容_${idx}_${'甲'.repeat(40)}`,
+      }),
+    ),
+    ...Array.from({ length: 25 }, (_, idx) =>
+      node(`txt_${idx}`, {
+        role: 'statictext',
+        name: `新增文本_${idx}_${'乙'.repeat(40)}`,
+        text: `新增文本_${idx}_${'乙'.repeat(40)}`,
+      }),
+    ),
+  ]);
+  const single = buildMilestoneObservation(
+    { seq: 5, action: 'click', target: 'button 详情', executed: true },
+    before,
+    hugeAfter,
+    {
+      appeared: Array.from(
+        { length: 25 },
+        (_, idx) => `新增文本_${idx}_${'乙'.repeat(40)}`,
+      ),
+      disappeared: [],
+    },
+    null,
+  );
+  assert.ok(single);
+  assert.ok(
+    JSON.stringify(single).length <= REPORT_MILESTONE_CHAR_LIMIT,
+    `single milestone length ${JSON.stringify(single).length} <= 1200`,
+  );
+  assert.equal(single.truncated, true);
+
+  // 12 milestones are sampled to 8 keyframes with milestoneTrailOmitted=4 when within token budget.
+  const twelveMilestones = Array.from({ length: 12 }, (_, idx) => ({
+    seq: idx + 2,
+    step: `click · 步骤 ${idx}`,
+    url: `http://fixture.local/step/${idx}`,
+    ...(idx === 6
+      ? {
+          selectionChanges: {
+            selected: ['button 2'],
+            deselected: ['button 1'],
+          },
+        }
+      : {}),
+    highlights: [`关键证据 ${idx}`],
+  }));
+  let sampledPayload;
+  const smallWorker = reportWorker((request) => {
+    sampledPayload = JSON.parse(request.messages[1].content[0].text);
+    return { requestResult: 'ok', data: sampleReport };
+  });
+  await smallWorker.agentReport(
+    {},
+    'executor',
+    { definition },
+    snapshot([account]),
+    [{ action: 'click', seq: 2, executed: true }],
+    new AbortController().signal,
+    null,
+    null,
+    twelveMilestones,
+  );
+  assert.equal(sampledPayload.milestoneObservations.length, 8);
+  assert.equal(sampledPayload.milestoneTrailOmitted, 4);
+  assert.equal(sampledPayload.milestoneObservations[0].seq, 2);
+  assert.equal(sampledPayload.milestoneObservations[1].seq, 3);
+  assert.equal(sampledPayload.milestoneObservations.at(-1).seq, 13);
+  assert.ok(
+    sampledPayload.milestoneObservations.some((m) => m.seq === 8),
+    'high-signal selection milestone in the middle is prioritized over plain steps',
+  );
+
+  // Tier 1 truncation: when adding 8 rich milestones pushes input past REPORT_INPUT_TOKENS,
+  // earliest milestones are compressed/evicted BEFORE criteria or finalObservation are truncated!
+  const mediumCriteria = Array.from({ length: 12 }, (_, idx) => ({
+    ...definition.criteria[0],
+    id: `crit_${idx}`,
+    description: `验收规则 ${idx}：${'必须核对详情抽屉字段与列表记录一致且不丢失限定条件。'.repeat(18)}`,
+  }));
+  const mediumCase = parseContract('CaseDefinition', {
+    ...definition,
+    summary: '中等规模用例验证里程碑优先压缩与裁剪。'.repeat(40),
+    outline: Array.from(
+      { length: 20 },
+      (_, idx) =>
+        `步骤 ${idx}：${'打开并验证业务模块列表筛选与详情内容。'.repeat(12)}`,
+    ),
+    criteria: mediumCriteria,
+  });
+  const richFinal = snapshot(
+    Array.from({ length: 120 }, (_, idx) =>
+      node(`row_${idx}`, {
+        role: 'cell',
+        name: `列表行记录_${idx}_${'业务数据列'.repeat(14)}`,
+        text: `列表行记录_${idx}_${'业务数据列'.repeat(14)}`,
+      }),
+    ),
+  );
+  const eightHeavyMilestones = Array.from({ length: 8 }, (_, idx) => ({
+    seq: idx + 2,
+    step: `click · 里程碑动作 ${idx}`,
+    url: `http://fixture.local/module/${idx}`,
+    title: `模块标题 ${idx}`,
+    activeModal: `抽屉 ${idx}`,
+    fieldValues: Array.from(
+      { length: 12 },
+      (_, j) => `字段_${idx}_${j}=${'值内容记录'.repeat(10)}`,
+    ),
+    highlights: Array.from(
+      { length: 12 },
+      (_, j) => `摘要_${idx}_${j}_${'观察明细记录'.repeat(10)}`,
+    ),
+  }));
+  let tier1Payload;
+  let tier1Messages;
+  const tier1Worker = reportWorker((request) => {
+    tier1Messages = request.messages;
+    tier1Payload = JSON.parse(request.messages[1].content[0].text);
+    return {
+      requestResult: 'ok',
+      data: {
+        ...sampleReport,
+        status: 'passed',
+        criteria: mediumCriteria.map(({ id }) => ({
+          criterionId: id,
+          result: 'passed',
+          reason: '完整保留验收标准',
+        })),
+      },
+    };
+  });
+  const tier1Report = await tier1Worker.agentReport(
+    {},
+    'executor',
+    { definition: mediumCase },
+    richFinal,
+    Array.from({ length: 8 }, (_, idx) => ({
+      action: 'click',
+      seq: idx + 2,
+      target: `button 动作${idx}`,
+      executed: true,
+    })),
+    new AbortController().signal,
+    null,
+    null,
+    eightHeavyMilestones,
+  );
+  assert.equal(tier1Payload.inputTruncated, true);
+  assert.equal(
+    tier1Payload.assignedCase.criteria.some((c) => c.descriptionTruncated),
+    false,
+    'Tier 1 milestone compression/eviction keeps 100% of criteria intact',
+  );
+  assert.equal(tier1Report.status, 'passed');
+  assert.equal(
+    tier1Payload.finalObservation.nodes.length,
+    121,
+    'finalObservation nodes stay intact while milestones absorb the budget cut',
+  );
+  assert.ok(
+    tier1Messages[1].content[0].text.length <= REPORT_PART_LIMIT,
+    'stays under REPORT_PART_LIMIT',
+  );
+  assert.ok(REPORT_INPUT_TOKENS > 0);
+
+  // Tier 2 extreme trajectory (> 60,000 chars with 12 milestones + 45 actions + 20 long criteria + 200 nodes)
+  const extremeCriteria = Array.from({ length: 20 }, (_, idx) => ({
+    ...definition.criteria[0],
+    id: `ext_${idx}`,
+    description: '长验收条件说明。'.repeat(200),
+  }));
+  const extremeCase = parseContract('CaseDefinition', {
+    ...definition,
+    summary: '超长轨迹摘要。'.repeat(150),
+    outline: Array.from({ length: 25 }, () => '超长步骤大纲说明。'.repeat(60)),
+    criteria: extremeCriteria,
+  });
+  let extremeMessages;
+  const extremeWorker = reportWorker((request) => {
+    extremeMessages = request.messages;
+    return { requestResult: 'ok', data: sampleReport };
+  });
+  await extremeWorker.agentReport(
+    {},
+    'executor',
+    { definition: extremeCase },
+    richFinal,
+    Array.from({ length: 45 }, (_, idx) => ({
+      action: 'click',
+      seq: idx + 2,
+      target: `button 超长目标_${idx}_${'名'.repeat(60)}`,
+      executed: true,
+      textChanges: `点击后新出现：${'变化文本'.repeat(40)}`,
+    })),
+    new AbortController().signal,
+    null,
+    null,
+    [...eightHeavyMilestones, ...twelveMilestones.slice(0, 4)],
+  );
+  assert.ok(extremeMessages[1].content[0].text.length <= REPORT_PART_LIMIT);
+  assert.ok(JSON.stringify(extremeMessages).length <= 40_000);
+  const extremePayload = JSON.parse(extremeMessages[1].content[0].text);
+  assert.equal(extremePayload.inputTruncated, true);
+});
+
+test('same-document responseStatus fallback preserves HTTP 200 across hash changes, final observe, and generic_smoke while clearing on cross-document or failed navigate', async () => {
+  assert.equal(
+    normalizeDocumentStatusUrl('http://fixture.local/login#section-2'),
+    'http://fixture.local/login',
+  );
+  assert.equal(normalizeDocumentStatusUrl('about:blank'), null);
+  assert.equal(normalizeDocumentStatusUrl('data:text/html,hi'), null);
+
+  // 1. Smoke executor: navigate returns 200, click (#tab-2) and final observe return null -> finalObservation.status stays 200!
+  const entry = snapshot([account]);
+  const afterHashClick = {
+    ...snapshot([account]),
+    displayUrl: 'http://fixture.local/login#tab-2',
+    responseStatus: null,
+  };
+  const finalNullStatus = {
+    ...snapshot([account]),
+    displayUrl: 'http://fixture.local/login#tab-2',
+    responseStatus: null,
+  };
+  const sameDocResult = await runExecutor({
+    proposedCalls: [clickOn(entry)],
+    executeTool(call) {
+      if (call.name === 'navigate') return success(entry);
+      if (call.name === 'click') return success(afterHashClick);
+      if (call.name === 'observe') return success(finalNullStatus);
+      assert.fail(`unexpected tool: ${call.name}`);
+    },
+  });
+  const sameDocPayload = reportInput(sameDocResult);
+  assert.equal(sameDocPayload.finalObservation.status, 200);
+  const toolObs = JSON.parse(
+    sameDocResult.modelPayloads[1].messages.find(({ role }) => role === 'tool')
+      .content[1].text,
+  ).observation;
+  assert.equal(toolObs.status, 200);
+
+  // 2. Cross-document URL change without responseStatus does NOT leak the previous page's 200!
+  const crossDocAfter = {
+    ...snapshot([account]),
+    displayUrl: 'http://fixture.local/other-page',
+    responseStatus: null,
+  };
+  const crossDocResult = await runExecutor({
+    proposedCalls: [clickOn(entry)],
+    executeTool(call) {
+      if (call.name === 'navigate') return success(entry);
+      if (call.name === 'click') return success(crossDocAfter);
+      if (call.name === 'observe') return success(crossDocAfter);
+      assert.fail(`unexpected tool: ${call.name}`);
+    },
+  });
+  assert.equal(reportInput(crossDocResult).finalObservation.status, null);
+
+  // 3. Failed navigate clears cached document status so subsequent observe does not inherit stale 200!
+  let seenInitial = false;
+  const failedNavResult = await runExecutor({
+    proposedCalls: [
+      { name: 'navigate', args: { url: 'http://fixture.local/login' } },
+    ],
+    executeTool(call) {
+      if (call.name === 'navigate') {
+        if (!seenInitial) {
+          seenInitial = true;
+          return success(entry);
+        }
+        return { status: 'failed', reasonCode: 'ACTION_TIMEOUT', data: null };
+      }
+      if (call.name === 'observe') return success(finalNullStatus);
+      assert.fail(`unexpected tool: ${call.name}`);
+    },
+  });
+  assert.equal(reportInput(failedNavResult).finalObservation.status, null);
+
+  // 4. Regression generic_smoke (smoke.http 200-399 + smoke.visible): final observe with responseStatus=null inherits 200 and passes!
+  const ids = {
+    project: randomUUID(),
+    run: randomUUID(),
+    task: randomUUID(),
+    context: randomUUID(),
+    case: randomUUID(),
+    sourceVer: randomUUID(),
+  };
+  const scratch = mkdtempSync(join(tmpdir(), 'localqa-smoke-http-'));
+  const smokeCriteria = [
+    {
+      id: 'smoke.http',
+      kind: 'http_status',
+      description: 'HTTP 200-399',
+      sourceKind: 'generic_smoke',
+      sourceRef: 'FR-013/016',
+      expectedValue: { min: 200, max: 399 },
+    },
+    {
+      id: 'smoke.visible',
+      kind: 'element_visible',
+      description: 'Body visible',
+      sourceKind: 'generic_smoke',
+      sourceRef: 'FR-016',
+      locator: { by: 'css', value: 'body' },
+    },
+  ];
+  const smokeDoc = {
+    schemaVersion: 1,
+    kind: 'localqa/test',
+    id: 'smoke_case',
+    name: 'Fixed technical smoke',
+    criteria: smokeCriteria,
+    steps: [
+      { kind: 'navigate', url: 'http://fixture.local/login' },
+      { kind: 'assert', criterionId: 'smoke.http' },
+      { kind: 'assert', criterionId: 'smoke.visible' },
+    ],
+  };
+  const smokeDef = parseContract('CaseDefinition', {
+    id: ids.case,
+    runId: ids.run,
+    projectId: ids.project,
+    title: 'Fixed technical smoke',
+    summary: 'Verify entry HTTP status and visible content',
+    preconditions: [],
+    outline: [
+      'Navigate http://fixture.local/login',
+      'Observe visible primary content',
+    ],
+    criteria: smokeCriteria,
+    regression: {
+      sourceVersionId: ids.sourceVer,
+      sourceDocumentSha256: 'a'.repeat(64),
+      document: smokeDoc,
+      moduleSnapshots: [],
+    },
+    version: 1,
+  });
+  const compiledSmoke = compileRegression(smokeDoc, {
+    projectId: ids.project,
+    env: {},
+    allowedOrigins: ['http://fixture.local'],
+    maxExpandedSteps: 100,
+    resolveModule: () => undefined,
+  });
+  const regressionFinishes = [];
+  let seq = 0;
+  try {
+    const worker = new Worker({
+      runtime: {
+        async claim() {
+          return {
+            task: { id: ids.task, role: 'executor' },
+            fencingToken: 1,
+            leaseToken: 'fake',
+            contextVersion: 1,
+          };
+        },
+        async work() {
+          return {
+            stage: 'execute',
+            task: { id: ids.task, role: 'executor' },
+            definition: smokeDef,
+            regressionPlan: { steps: compiledSmoke },
+            targetUrl: 'http://fixture.local/login',
+            contextId: ids.context,
+            run: {
+              projectId: ids.project,
+              id: ids.run,
+              executionMode: 'regression',
+              effectiveConfig: {
+                authProfileVersion: null,
+                actionPolicy: 'non_submitting',
+                allowedOrigins: ['http://fixture.local'],
+                budget: { maxActionsPerCase: 8, maxPages: 2, maxDepth: 1 },
+              },
+            },
+          };
+        },
+        async requireAnonymousOrInput() {
+          return true;
+        },
+        async grant() {
+          return { step: { id: randomUUID(), seq: ++seq } };
+        },
+        async record() {},
+        async upload(_proof, artifact) {
+          return { ...artifact, id: randomUUID() };
+        },
+        async finish(_proof, _result, results) {
+          regressionFinishes.push(results);
+        },
+        async stop() {
+          assert.fail('regression generic_smoke should finish cleanly');
+        },
+        async heartbeat() {
+          return { contextVersion: 1, cancelRequested: false };
+        },
+      },
+      browser: {
+        async createSession() {
+          const observedNullStatus = {
+            ...snapshot([account]),
+            responseStatus: null,
+          };
+          return {
+            id: ids.context,
+            activePageId: pageId,
+            getPageById() {
+              return undefined;
+            },
+            async getSnapshot() {
+              return observedNullStatus;
+            },
+            async resolveRegressionLocator() {
+              return {
+                pageId,
+                snapshotId: observedNullStatus.snapshotId,
+                nodeId: account.nodeId,
+                frameId: 'main',
+              };
+            },
+            executeTool(call) {
+              if (call.name === 'capture') return captureResult(ids, scratch);
+              if (call.name === 'navigate') return success(entry);
+              if (call.name === 'observe') return success(observedNullStatus);
+              assert.fail(`unexpected tool: ${call.name}`);
+            },
+            async close() {},
+          };
+        },
+      },
+      scratch,
+      heartbeatMs: 10000,
+    });
+    assert.equal(await worker.once(), true);
+    assert.equal(regressionFinishes.length, 1);
+    assert.deepEqual(
+      regressionFinishes[0].map(({ criterionId, result }) => [
+        criterionId,
+        result,
+      ]),
+      [
+        ['smoke.http', 'passed'],
+        ['smoke.visible', 'passed'],
+      ],
+    );
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test('a long case with verbose steps still reports the final page and its milestones (Tier 2 priority)', async () => {
+  const STEPS = 16;
+  const ROWS = 40;
+  const query = node('btn_query', {
+    role: 'button',
+    name: '查询',
+    text: '查询',
+  });
+  const fixed = Array.from({ length: 150 }, (_, idx) =>
+    node(`fixed_${idx}`, {
+      role: 'statictext',
+      name: `固定文字节点${idx}用于最终页面观察`,
+      text: `固定文字节点${idx}用于最终页面观察`,
+    }),
+  );
+  // Every click replaces 40 table rows: 40 appear and 40 disappear (>= 32).
+  const rows = (batch) =>
+    Array.from({ length: ROWS }, (_, idx) =>
+      node(`cell_${batch}_${idx}`, {
+        role: 'cell',
+        name: '',
+        text: `第${batch}批数据行${idx}：订单编号ZXCV${1000 + idx}状态已完成金额${idx * 13}`,
+      }),
+    );
+  let current = snapshot([query, ...fixed]);
+  let clicks = 0;
+  const ids = {
+    project: randomUUID(),
+    run: randomUUID(),
+    task: randomUUID(),
+    context: randomUUID(),
+  };
+  const scratch = mkdtempSync(join(tmpdir(), 'localqa-long-report-'));
+  const modelPayloads = [];
+  let seq = 0;
+  try {
+    const worker = new Worker({
+      runtime: {
+        async claim() {
+          return {
+            task: { id: ids.task, role: 'executor' },
+            fencingToken: 1,
+            leaseToken: 'fake',
+            contextVersion: 1,
+          };
+        },
+        async work() {
+          return {
+            stage: 'execute',
+            task: { id: ids.task, role: 'executor' },
+            definition,
+            targetUrl: 'http://fixture.local/login',
+            contextId: ids.context,
+            run: {
+              projectId: ids.project,
+              id: ids.run,
+              executionMode: 'smoke',
+              effectiveConfig: {
+                authProfileVersion: null,
+                actionPolicy: 'non_submitting',
+                allowedOrigins: ['http://fixture.local'],
+                budget: { maxActionsPerCase: 30, maxPages: 2, maxDepth: 1 },
+              },
+            },
+          };
+        },
+        async requireAnonymousOrInput() {
+          return true;
+        },
+        async model(_proof, _role, payload) {
+          modelPayloads.push(payload);
+          const schema = payload.outputSchema ?? {};
+          if (
+            Array.isArray(schema.required) &&
+            schema.required.includes('bug')
+          ) {
+            parseContract('ModelRequest', modelRequest(payload));
+            return { requestResult: 'ok', data: sampleReport };
+          }
+          if (clicks >= STEPS)
+            return { requestResult: 'ok', data: { done: true, toolCalls: [] } };
+          clicks += 1;
+          return {
+            requestResult: 'ok',
+            data: {
+              done: false,
+              toolCalls: [
+                {
+                  name: 'click',
+                  args: {
+                    target: {
+                      snapshotId: current.snapshotId,
+                      pageId,
+                      nodeId: 'btn_query',
+                      frameId: 'main',
+                    },
+                  },
+                },
+              ],
+            },
+          };
+        },
+        async grant() {
+          return { step: { id: randomUUID(), seq: ++seq } };
+        },
+        async record() {},
+        async upload(_proof, input) {
+          return { ...input, id: randomUUID() };
+        },
+        async finish() {},
+        async stop() {},
+        async heartbeat() {
+          return { contextVersion: 1, cancelRequested: false };
+        },
+      },
+      browser: {
+        async createSession() {
+          return {
+            id: ids.context,
+            activePageId: pageId,
+            getPageById() {
+              return undefined;
+            },
+            executeTool(call) {
+              if (call.name === 'capture') return captureResult(ids, scratch);
+              if (call.name === 'navigate') return success(current);
+              if (call.name === 'click') {
+                current = snapshot([query, ...fixed, ...rows(clicks)]);
+                return success(current);
+              }
+              if (call.name === 'observe') {
+                current = snapshot([query, ...fixed, ...rows('final')]);
+                return success(current);
+              }
+              assert.fail(`unexpected tool: ${call.name}`);
+            },
+            async close() {},
+          };
+        },
+      },
+      scratch,
+      heartbeatMs: 10000,
+    });
+    assert.equal(await worker.once(), true);
+    const messages = modelPayloads.at(-1).messages;
+    const payload = JSON.parse(messages.at(-1).content[0].text);
+    assert.equal(payload.actions.length, STEPS);
+    for (const action of payload.actions) {
+      const items = (action.textChanges ?? '').split('、').length;
+      assert.ok(items <= 2 * TRAIL_TEXT_CHANGE_ITEMS + 2, action.textChanges);
+    }
+    assert.ok(
+      payload.finalObservation.nodes.length >= 60,
+      `final page kept ${payload.finalObservation.nodes.length} nodes`,
+    );
+    assert.ok(
+      payload.milestoneObservations?.length > 0,
+      'milestones survive verbose step lines',
+    );
+    assert.equal(
+      payload.assignedCase.criteria.some((c) => c.descriptionTruncated),
+      false,
+    );
+    assert.ok(messages[1].content[0].text.length <= REPORT_PART_LIMIT);
+    assert.ok(
+      Math.ceil(JSON.stringify(messages).length / 4) <= REPORT_INPUT_TOKENS,
+    );
+
+    // Force the Tier 2 path: the same 16 steps with verbose step lines
+    // (32+32 items each, ~2k characters). The final page and the milestones
+    // are restored before any step line.
+    const rowsText = (batch) =>
+      Array.from(
+        { length: 32 },
+        (_, j) =>
+          `第${batch}批数据行${j}：订单编号ZXCV${1000 + j}状态已完成金额${j * 13}元`,
+      ).join('、');
+    const verboseTrail = payload.actions.map((action, idx) => ({
+      ...action,
+      textChanges: `点击后新出现：${rowsText(idx)}；消失：${rowsText(idx - 1)}`,
+    }));
+    const milestones = Array.from({ length: 10 }, (_, idx) => ({
+      seq: idx + 2,
+      step: `click · button 查询`,
+      url: 'http://fixture.local/login',
+      selected: [`button ${idx + 1}`],
+      highlights: [`第${idx}批数据行0：订单编号ZXCV1000状态已完成`],
+    }));
+    let tier2;
+    let tier2Messages;
+    const tier2Worker = reportWorker((request) => {
+      tier2Messages = request.messages;
+      tier2 = JSON.parse(request.messages[1].content[0].text);
+      return { requestResult: 'ok', data: sampleReport };
+    });
+    await tier2Worker.agentReport(
+      {},
+      'executor',
+      { definition },
+      current,
+      verboseTrail,
+      new AbortController().signal,
+      null,
+      null,
+      milestones,
+    );
+    assert.equal(tier2.inputTruncated, true, 'the Tier 2 path ran');
+    assert.ok(
+      tier2.finalObservation.nodes.length >= 60,
+      `Tier 2 kept ${tier2.finalObservation.nodes.length} final nodes`,
+    );
+    assert.ok(tier2.milestoneObservations?.length > 0);
+    assert.ok(
+      tier2.actions.some((action) => !action.textChanges),
+      'step lines are what gave way',
+    );
+    assert.ok(
+      Math.ceil(JSON.stringify(tier2Messages).length / 4) <=
+        REPORT_INPUT_TOKENS,
+    );
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test('a document status is inherited only on the same page: another tab at the same URL does not borrow it', async () => {
+  const entry = snapshot([account]);
+  const otherTab = randomUUID();
+  const otherTabSnapshot = () => ({
+    ...snapshot([account]),
+    pageId: otherTab,
+    responseStatus: null,
+  });
+  const result = await runExecutor({
+    proposedCalls: [clickOn(entry)],
+    executeTool(call) {
+      if (call.name === 'navigate') return success(entry);
+      if (call.name === 'click') return success(otherTabSnapshot());
+      if (call.name === 'observe') return success(otherTabSnapshot());
+      assert.fail(`unexpected tool: ${call.name}`);
+    },
+  });
+  const payload = reportInput(result);
+  assert.equal(payload.finalObservation.url, entry.displayUrl);
+  assert.equal(payload.finalObservation.status, null);
+});

@@ -21,6 +21,13 @@ export interface TextChangeSummary {
   disappeared: string[];
 }
 
+export interface SelectionChangeSummary {
+  /** Controls whose selected state became true after the action, e.g. "button 2". */
+  selected: string[];
+  /** Controls whose selected state changed from true to false, e.g. "button 1". */
+  deselected: string[];
+}
+
 /** Roles that carry rendered page text rather than an interactive element. */
 const TEXT_ROLES = new Set([
   'statictext',
@@ -34,9 +41,35 @@ const TEXT_ROLES = new Set([
   'tooltip',
 ]);
 
-const MAX_ITEMS = 6;
+/** Container/hidden roles that never represent an individual selectable item. */
+const NON_SELECTABLE_ROLES = new Set([
+  'form',
+  'dialog',
+  'alertdialog',
+  'main',
+  'region',
+  'group',
+  'list',
+  'navigation',
+  'table',
+  'iframe',
+  'password',
+  'hidden',
+  'canvas',
+]);
+
+/** sinceLastAction and milestone highlights: a detail drawer's fields fit. */
+export const MAX_TEXT_CHANGE_ITEMS = 32;
+/**
+ * One step's line in the action trail and its action observation. A report
+ * carries up to 30 of these lines; at 32 items each they crowd the final page
+ * and the milestones out of the report budget.
+ */
+export const TRAIL_TEXT_CHANGE_ITEMS = 8;
+export const MAX_SELECTION_CHANGE_ITEMS = 16;
 const TEXT_LIMIT = 80;
 const OWNER_LIMIT = 40;
+const SELECTION_LABEL_LIMIT = 60;
 
 const clip = (value: string, max: number) => {
   const flat = value.replace(/\s+/g, ' ').trim();
@@ -65,18 +98,21 @@ function textKeys(snapshot: BrowserSnapshot | null): Map<string, string> {
   return keys;
 }
 
-function collect(difference: Iterable<[string, string]>): {
+function collect(
+  difference: Iterable<[string, string]>,
+  maxItems = MAX_TEXT_CHANGE_ITEMS,
+): {
   items: string[];
   dropped: number;
 } {
   const all = [...difference].map(([, label]) => label);
-  if (all.length > MAX_ITEMS)
+  if (all.length > maxItems)
     return {
       items: [
-        ...all.slice(0, MAX_ITEMS),
-        `…（另有 ${all.length - MAX_ITEMS} 条）`,
+        ...all.slice(0, maxItems),
+        `…（另有 ${all.length - maxItems} 条）`,
       ],
-      dropped: all.length - MAX_ITEMS,
+      dropped: all.length - maxItems,
     };
   return { items: all, dropped: 0 };
 }
@@ -88,18 +124,132 @@ function collect(difference: Iterable<[string, string]>): {
 export function textChanges(
   before: BrowserSnapshot | null,
   after: BrowserSnapshot | null,
+  maxItems = MAX_TEXT_CHANGE_ITEMS,
 ): TextChangeSummary | null {
   if (!before || !after) return null;
   const previous = textKeys(before);
   const next = textKeys(after);
   const appeared = collect(
     [...next].filter(([key]) => !previous.has(key)),
+    maxItems,
   ).items;
   const disappeared = collect(
     [...previous].filter(([key]) => !next.has(key)),
+    maxItems,
   ).items;
   if (!appeared.length && !disappeared.length) return null;
   return { appeared, disappeared };
+}
+
+interface SelectionEntry {
+  role: string;
+  label: string;
+  selectedCount: number;
+}
+
+function selectionState(
+  snapshot: BrowserSnapshot | null,
+): Map<string, SelectionEntry> {
+  const entries = new Map<string, SelectionEntry>();
+  if (!snapshot) return entries;
+  const byNodeId = new Map(
+    snapshot.nodes.map((node) => [node.nodeId, node] as const),
+  );
+  for (const node of snapshot.nodes) {
+    if (!node.visible || node.sensitive) continue;
+    if (NON_SELECTABLE_ROLES.has(node.role)) continue;
+    const related = node.relatedNodeId
+      ? byNodeId.get(node.relatedNodeId)
+      : undefined;
+    // Skip child statictext captions whose owning control is already in the
+    // snapshot so a single tab or page button is not counted twice.
+    if (
+      node.role === 'statictext' &&
+      related &&
+      related.visible &&
+      !NON_SELECTABLE_ROLES.has(related.role)
+    )
+      continue;
+    const rawText =
+      node.name ||
+      node.text ||
+      (node.ariaPageNumber ? `第 ${node.ariaPageNumber} 页` : '');
+    const rawLabel = clip(rawText, SELECTION_LABEL_LIMIT);
+    const owner = related?.name.trim();
+    const ownerLabel =
+      owner && owner !== rawText.trim() ? clip(owner, OWNER_LIMIT) : '';
+    if (!rawLabel && !ownerLabel) continue;
+    const head =
+      node.role === 'statictext'
+        ? rawLabel
+        : rawLabel
+          ? `${node.role} ${rawLabel}`
+          : node.role;
+    const label = ownerLabel ? `${head}（${ownerLabel}）` : head;
+    const key = `${node.frameId}\u0000${node.role}\u0000${ownerLabel}\u0000${rawLabel}`;
+    const existing = entries.get(key);
+    if (existing) {
+      if (node.selected) existing.selectedCount += 1;
+    } else {
+      entries.set(key, {
+        role: node.role,
+        label,
+        selectedCount: node.selected ? 1 : 0,
+      });
+    }
+  }
+  return entries;
+}
+
+/** Visible controls currently marked selected=true in a snapshot, bounded. */
+export function selectedLabels(
+  snapshot: BrowserSnapshot | null,
+  maxItems = MAX_SELECTION_CHANGE_ITEMS,
+): string[] {
+  const state = selectionState(snapshot);
+  const selected = [...state].filter(([, entry]) => entry.selectedCount > 0);
+  return collect(
+    selected.map(([key, entry]) => [key, entry.label] as [string, string]),
+    maxItems,
+  ).items;
+}
+
+/**
+ * Controls whose `selected` boolean state changed between two observations
+ * (pagination page numbers, tabs, options, radios, menuitemradios, checkboxes).
+ * Returns null when selection did not change so ordinary steps stay quiet.
+ */
+export function selectionChanges(
+  before: BrowserSnapshot | null,
+  after: BrowserSnapshot | null,
+): SelectionChangeSummary | null {
+  if (!before || !after) return null;
+  const previous = selectionState(before);
+  const next = selectionState(after);
+  const nextSelectedRoles = new Set(
+    [...next.values()]
+      .filter((entry) => entry.selectedCount > 0)
+      .map((entry) => entry.role),
+  );
+  const gained: Array<[string, string]> = [];
+  for (const [key, entry] of next) {
+    if (entry.selectedCount > (previous.get(key)?.selectedCount ?? 0))
+      gained.push([key, entry.label]);
+  }
+  const lost: Array<[string, string]> = [];
+  for (const [key, entry] of previous) {
+    const afterEntry = next.get(key);
+    if (
+      entry.selectedCount > (afterEntry?.selectedCount ?? 0) &&
+      (afterEntry !== undefined || nextSelectedRoles.has(entry.role))
+    )
+      lost.push([key, entry.label]);
+  }
+  if (!gained.length && !lost.length) return null;
+  return {
+    selected: collect(gained, MAX_SELECTION_CHANGE_ITEMS).items,
+    deselected: collect(lost, MAX_SELECTION_CHANGE_ITEMS).items,
+  };
 }
 
 /**
@@ -214,6 +364,21 @@ export function textChangeLine(
     parts.push(`新出现：${changes.appeared.join('、')}`);
   if (changes.disappeared.length)
     parts.push(`消失：${changes.disappeared.join('、')}`);
+  const verb = ACTION_VERBS[action] ?? action;
+  return parts.length ? `${verb}后${parts.join('；')}` : null;
+}
+
+/** One trail line for the report: 「点击后选中：button 2；取消选中：button 1」 */
+export function selectionChangeLine(
+  action: string,
+  changes: SelectionChangeSummary | null,
+): string | null {
+  if (!changes) return null;
+  const parts: string[] = [];
+  if (changes.selected.length)
+    parts.push(`选中：${changes.selected.join('、')}`);
+  if (changes.deselected.length)
+    parts.push(`取消选中：${changes.deselected.join('、')}`);
   const verb = ACTION_VERBS[action] ?? action;
   return parts.length ? `${verb}后${parts.join('；')}` : null;
 }

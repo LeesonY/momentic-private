@@ -7,6 +7,7 @@ import type {
 import { STABLE_REASON_CODES, type StableReasonCode } from './types.js';
 import {
   ANT_SELECT_TRIGGER,
+  ELEMENT_PLUS_SELECT_TRIGGER,
   isSameOriginOwnedFrame,
   snapshotFrameUnchanged,
   snapshotRegistryElement,
@@ -393,7 +394,9 @@ async function pinnedLocatorFor(
   // Only admit this class locator when it contains the registry-pinned
   // object; it is deliberately not a uniqueness fallback in bindUniqueTarget.
   if (node.role === 'combobox') {
-    const locator = frame.locator(ANT_SELECT_TRIGGER);
+    const locator = frame.locator(
+      `${ANT_SELECT_TRIGGER},${ELEMENT_PLUS_SELECT_TRIGGER}`,
+    );
     const index = await indexIn(locator);
     if (index >= 0) return locator.nth(index);
   }

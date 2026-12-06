@@ -15,6 +15,7 @@ type OptionLookup =
       kind:
         | 'no_popup'
         | 'no_option'
+        | 'multiple'
         | 'popup_ambiguous'
         | 'option_ambiguous'
         | 'stale'
@@ -56,18 +57,20 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
   if (!container) return null;
   const owner = container;
   const family = elementSelect ? 'element' : antSelect ? 'ant' : 'aria';
-  // Element Plus uses a different wrapper and multiselect markup. Don't
-  // assume it's a single-value Element UI 2.x control.
-  if (family === 'element' && owner.querySelector('.el-select__wrapper'))
-    return null;
-
   const one = (root: Element, selector: string) => {
     const all = root.querySelectorAll<DomElement>(selector);
     return all.length === 1 ? all[0]! : null;
   };
+  const hasElementPlusWrapper =
+    family === 'element' && owner.querySelector('.el-select__wrapper') !== null;
+  const elementPlusWrapper = hasElementPlusWrapper
+    ? one(owner, '.el-select__wrapper')
+    : null;
+  if (hasElementPlusWrapper && !elementPlusWrapper) return null;
+
   const clickable =
     family === 'element'
-      ? one(owner, 'input.el-input__inner')
+      ? (elementPlusWrapper ?? one(owner, 'input.el-input__inner'))
       : family === 'ant'
         ? one(owner, '.ant-select-selector, .ant-select-selection')
         : (combo as DomElement);
@@ -83,9 +86,10 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
 
   // Only model the single-value interaction. Never toggle a multi-select tag.
   const multiselect = () =>
-    owner.matches('.ant-select-multiple') ||
-    owner.querySelector('.el-select__tags, [aria-multiselectable="true"]') !==
-      null;
+    owner.matches('.ant-select-multiple, .is-multiple, .el-select--multiple') ||
+    owner.querySelector(
+      '.is-multiple, .el-select__tags, .el-select__tags-text, .el-tag, [aria-multiselectable="true"]',
+    ) !== null;
   const popupSelector =
     family === 'element'
       ? '.el-select-dropdown'
@@ -114,12 +118,15 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
       let ancestor: Element | null = node;
       ancestor;
       ancestor = ancestor.parentElement
-    )
+    ) {
+      const style = win.getComputedStyle(ancestor);
       if (
-        win.getComputedStyle(ancestor).opacity === '0' ||
+        style.display === 'none' ||
+        style.opacity === '0' ||
         ancestor.getAttribute('aria-hidden') === 'true'
       )
         return false;
+    }
     return true;
   };
   const ownerSelector =
@@ -145,22 +152,34 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
   const localPopups = new Set(
     Array.from(owner.querySelectorAll(popupSelector)).filter(belongsHere),
   );
+  const preexistingBodyPopups = elementPlusWrapper
+    ? new Set(Array.from(doc.querySelectorAll(popupSelector)).filter(visible))
+    : null;
   const showsOpen = () => {
-    const expanded = [owner, trigger, ...trigger.querySelectorAll('input')].map(
-      (element) => element.getAttribute('aria-expanded'),
-    );
+    const expanded = [
+      owner,
+      trigger,
+      ...owner.querySelectorAll('[role="combobox"], input'),
+    ].map((element) => element.getAttribute('aria-expanded'));
     if (expanded.includes('true')) return true;
     if (expanded.includes('false')) return false;
     return (
       (family === 'ant' && owner.matches('.ant-select-open')) ||
-      (family === 'element' && hitArea.matches('.is-focus'))
+      (family === 'element' &&
+        !elementPlusWrapper &&
+        hitArea.matches('.is-focus'))
     );
   };
 
   function ownedPopups() {
-    // Ant's aria-controls can name the virtual list's hidden ARIA mirror.
-    // Its closest dropdown is the container for the *visible* option rows.
-    const controls = [owner, trigger, ...trigger.querySelectorAll('input')];
+    // Ant's aria-controls can name the virtual list's hidden ARIA mirror, and
+    // Element Plus's aria-controls/aria-owns names the teleported #el-id-* ul
+    // (or outer .el-popper). Resolve the enclosing/contained dropdown container.
+    const controls = [
+      owner,
+      trigger,
+      ...owner.querySelectorAll('[role="combobox"], input'),
+    ];
     const ids = new Set(
       controls.flatMap((control) =>
         ['aria-controls', 'aria-owns'].flatMap((attr) =>
@@ -177,11 +196,47 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
         const linked = doc.querySelectorAll(`#${win.CSS.escape(id)}`);
         if (linked.length > 1)
           return { owned: true, ambiguous: true, popups: [] };
-        const layer = linked[0]?.closest(popupSelector);
+        const node = linked[0];
+        const layer = node
+          ? (node.closest(popupSelector) ?? one(node, popupSelector))
+          : null;
         if (layer && belongsHere(layer)) popups.add(layer);
       }
       // A declared but missing link must not fall back to another open list.
       return { owned: true, ambiguous: false, popups: [...popups] };
+    }
+    if (elementPlusWrapper) {
+      const describedIds = new Set(
+        controls.flatMap((control) =>
+          (control.getAttribute('aria-describedby') ?? '')
+            .trim()
+            .split(/\s+/)
+            .filter(Boolean),
+        ),
+      );
+      if (describedIds.size) {
+        const describedPopups = new Set<Element>();
+        for (const id of describedIds) {
+          const linked = doc.querySelectorAll(`#${win.CSS.escape(id)}`);
+          if (linked.length > 1)
+            return { owned: true, ambiguous: true, popups: [] };
+          const node = linked[0];
+          const popper =
+            node?.closest('.el-select__popper, .el-select-dropdown') ??
+            (node?.matches('.el-popper') ? node : null);
+          const layer = popper
+            ? (popper.closest(popupSelector) ?? one(popper, popupSelector))
+            : null;
+          if (layer && belongsHere(layer)) describedPopups.add(layer);
+        }
+        if (describedPopups.size > 0) {
+          return {
+            owned: true,
+            ambiguous: false,
+            popups: [...describedPopups],
+          };
+        }
+      }
     }
     for (const popup of owner.querySelectorAll(popupSelector))
       if (belongsHere(popup)) localPopups.add(popup);
@@ -216,6 +271,19 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
       )
         candidates.push(popup);
     }
+    if (candidates.length === 0 && elementPlusWrapper) {
+      const teleported = Array.from(doc.querySelectorAll(popupSelector)).filter(
+        (popup) =>
+          popup.ownerDocument === doc &&
+          belongsHere(popup) &&
+          visible(popup) &&
+          (!preexistingBodyPopups?.has(popup) || showsOpen()),
+      );
+      if (teleported.length > 1)
+        return { owned: true, ambiguous: true, popups: [] };
+      if (teleported.length === 1)
+        return { owned: true, ambiguous: false, popups: teleported };
+    }
     return {
       owned: candidates.length > 0,
       ambiguous: false,
@@ -225,6 +293,22 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
 
   function displayValue(): string | null {
     if (!triggerIntact()) return null;
+    if (elementPlusWrapper) {
+      if (
+        !elementPlusWrapper.querySelector(
+          '.el-select__selection, .el-select__selected-item, .el-select__placeholder',
+        )
+      )
+        return null;
+      const labels = Array.from(
+        elementPlusWrapper.querySelectorAll(
+          '.el-select__selected-item:not(.el-select__input-wrapper), .el-select__placeholder:not(.el-select__selected-item)',
+        ),
+      ).filter(
+        (item) => !item.matches('.is-transparent, .is-hidden') && visible(item),
+      );
+      return labels.length > 1 ? null : labels[0] ? textOf(labels[0]) : '';
+    }
     if (trigger.localName === 'input')
       return normalize((trigger as HTMLInputElement).value);
     if (family === 'ant') {
@@ -240,10 +324,19 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
     if (trigger.querySelector(popupSelector)) return null;
     return textOf(trigger);
   }
+  // Element Plus marks a multiple select on its dropdown, not on the root,
+  // until a tag is chosen.
+  const multiplePopup = (popup: Element) =>
+    popup.matches('.is-multiple') ||
+    popup.getAttribute('aria-multiselectable') === 'true' ||
+    popup.querySelector('[aria-multiselectable="true"]') !== null;
   const original = displayValue();
   if (original === null || multiselect()) return null;
   const initiallyOwned = ownedPopups();
   if (family === 'aria' && !initiallyOwned.owned) return null;
+  // Its dropdown exists (hidden) before the first open, linked by
+  // aria-controls: refuse before clicking anything.
+  if (initiallyOwned.popups.some(multiplePopup)) return null;
   const alreadyOpen =
     showsOpen() ||
     initiallyOwned.ambiguous ||
@@ -263,8 +356,8 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
       return { kind: 'popup_ambiguous', element: null };
     const popup = candidates[0];
     if (!popup) return { kind: 'no_popup', element: null };
-    if (popup.getAttribute('aria-multiselectable') === 'true' || multiselect())
-      return { kind: 'no_option', element: null };
+    if (multiplePopup(popup) || multiselect())
+      return { kind: 'multiple', element: null };
     const rows = popup.querySelectorAll<DomElement>(rowSelector);
     if (rows.length > 3000) return { kind: 'scan_limit', element: null };
     let match: DomElement | null = null;
@@ -455,6 +548,15 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
     inspectClick,
     guardClick,
     applied: () => wanted !== original && displayValue() === wanted,
+    // The select's own text input: Escape there closes a dropdown this
+    // action opened, without clicking anything else on the page.
+    dismissTarget: (): DomElement | null =>
+      trigger.localName === 'input'
+        ? trigger
+        : one(
+            owner,
+            'input[role="combobox"], input.el-select__input, input.ant-select-selection-search-input',
+          ),
   };
 }
 
@@ -589,6 +691,18 @@ export async function selectCustomOption(
         await guard.dispose().catch(() => {});
       }
     }
+    const dismiss = async () => {
+      const handle = await probe.evaluateHandle((state) =>
+        state!.dismissTarget(),
+      );
+      try {
+        await handle.asElement()?.press('Escape', { timeout: 1000 });
+      } catch {
+        // Best effort: the refusal below stands whether or not it closed.
+      } finally {
+        await handle.dispose().catch(() => {});
+      }
+    };
     if (!start.alreadyOpen) {
       const handle = await probe.evaluateHandle((state) => state!.trigger);
       try {
@@ -618,6 +732,14 @@ export async function selectCustomOption(
           } finally {
             await handle.dispose().catch(() => {});
           }
+        }
+        if (kind === 'multiple') {
+          // Opening revealed a multiple select: close what this action opened.
+          if (!start.alreadyOpen) await dismiss();
+          return failure(
+            CODE.SELECT_TARGET_UNSUPPORTED,
+            '目标是多选下拉控件，只支持单选下拉。',
+          );
         }
         if (kind !== 'no_popup' && kind !== 'no_option') return rejected(kind);
         if (Date.now() >= optionDeadline)
