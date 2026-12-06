@@ -525,7 +525,6 @@ export class AuthExecutionManager {
          FROM auth_profile_run_locks l
          JOIN auth_execution_sessions s ON s.id=l.auth_session_id
          JOIN jobs j ON j.project_id=s.project_id AND j.run_id=s.run_id AND j.id=s.task_id
-           AND j.fencing_token=s.fencing_token
          WHERE l.project_id=$1 AND l.auth_profile_id=$2 AND l.status='held'
          FOR UPDATE OF l`,
         [scope.projectId, session.auth_profile_id],
