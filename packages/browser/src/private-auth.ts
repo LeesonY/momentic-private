@@ -421,7 +421,7 @@ function redactSnapshot(
   targets: readonly NodeTarget[],
 ): BrowserSnapshot {
   const text = (value: string) => scrub(value, secrets);
-  return {
+  const redacted: BrowserSnapshot = {
     ...snapshot,
     displayUrl: text(snapshot.displayUrl),
     title: text(snapshot.title),
@@ -450,6 +450,7 @@ function redactSnapshot(
       };
     }),
   };
+  return redacted;
 }
 
 /**

@@ -290,6 +290,26 @@ const clip = (value: string, max: number) => {
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 };
 
+function iconHintLine(
+  node: Pick<BrowserSnapshot['nodes'][number], 'iconHint'>,
+): string | undefined {
+  const hint = node.iconHint;
+  if (!hint) return undefined;
+  const source =
+    hint.source === 'aria'
+      ? 'ARIA 描述'
+      : hint.source === 'component'
+        ? '组件提示'
+        : '图标标识，低置信度';
+  const confidence = hint.source === 'icon-token' ? '，低置信度图标线索' : '';
+  return `${confidence ? '图标线索' : '用途提示'}（不是按钮名${confidence}；来源：${source}）：${clip(hint.text, 120)}`;
+}
+
+function observationHintField(node: BrowserSnapshot['nodes'][number]) {
+  const hint = iconHintLine(node);
+  return hint ? { hint } : {};
+}
+
 function downloadLine(download: DownloadNote): string {
   const status = {
     started: '已触发，仍在下载',
@@ -414,6 +434,7 @@ export function actionObservation(
         ...(node.focused ? { focused: true } : {}),
         ...(node.selected ? { selected: true } : {}),
         ...(node.enabled ? {} : { enabled: false }),
+        ...observationHintField(node),
       };
     }),
     ...(snapshot.consoleSummary.length
@@ -467,6 +488,7 @@ export function compactObservation(snapshot: BrowserSnapshot, limit = 150) {
         ...(node.invalid ? { invalid: true } : {}),
         ...(node.focused ? { focused: true } : {}),
         ...(node.selected ? { selected: true } : {}),
+        ...observationHintField(node),
       };
     }),
     console: snapshot.consoleSummary

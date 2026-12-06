@@ -7,6 +7,7 @@ export * from './policy.js';
 export * from './recorder.js';
 export * from './replay-assets.js';
 export * from './action-audit.js';
+export * from './icon-hint.js';
 export * from './snapshot.js';
 export * from './resolver.js';
 export * from './waiter.js';

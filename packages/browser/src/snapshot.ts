@@ -4,6 +4,11 @@ import type { BrowserSnapshot, SnapshotNode } from '@localqa/contracts';
 import { validateContract } from '@localqa/contracts';
 import { sanitizeUrl, sanitizeText } from './redaction.js';
 import type { SessionRecorder } from './recorder.js';
+import {
+  extractFrameIconHints,
+  isNamelessInteractiveControl,
+  sanitizeIconHint,
+} from './icon-hint.js';
 
 const CAPTION_CREDENTIAL =
   /(?:访问凭证|登录凭证|认证凭证|凭证|凭据|密码|口令|密钥|验证码|令牌|(?<![\w.-])(?:(?:x|proxy)[-_.])?(?:pass(?:word|wd|phrase|code)?|pwd|credentials?|secret|api[-_. ]?key|authorization|auth|cookie|set[-_]cookie|token|otp|csrf|xsrf|(?:one[-_. ]?time|verification)[-_. ]?(?:code|token|password)|(?:access|refresh|client|session|bearer|api|auth|csrf|xsrf|private|id)[-_. ]?(?:token|secret|key|id)))["'”’]?[^\S\r\n]*[:：=＝][^\S\r\n]*/giu;
@@ -61,8 +66,21 @@ export function scrubSnapshotNodeCaptions(
   redact: (value: string) => string = (value) => value,
   hide = false,
 ): SnapshotNode {
-  const { activationLabel, activationLabels, ...rest } = node;
-  if (hide) return { ...rest, name: '•', text: '•' };
+  const {
+    activationLabel,
+    activationLabels,
+    iconHint: oldIconHint,
+    ...rest
+  } = node;
+  const iconHint = sanitizeIconHint(oldIconHint, (value) =>
+    scrubCaptionAssignments(redact(value)),
+  );
+  if (hide)
+    return {
+      ...rest,
+      name: '•',
+      text: '•',
+    };
   const clean = (value: string, max: number) =>
     Array.from(
       scrubCaptionAssignments(redact(value))
@@ -84,6 +102,7 @@ export function scrubSnapshotNodeCaptions(
     : [];
   return {
     ...rest,
+    ...(iconHint ? { iconHint } : {}),
     name: clean(node.name, 1000),
     text: clean(node.text, 2000),
     ...(primary ? { activationLabel: primary } : {}),
@@ -649,12 +668,27 @@ export async function captureBrowserSnapshot(
             return enterButtonNodeId ? { ...node, enterButtonNodeId } : node;
           })
         : frameExtract.nodes;
-      for (const node of frameNodes) {
-        if (allNodes.length >= 1000) {
-          isTruncated = true;
-          break;
-        }
-        allNodes.push(node);
+      const remaining = Math.max(0, 1000 - allNodes.length);
+      if (frameNodes.length > remaining) isTruncated = true;
+      const admittedNodes = frameNodes.slice(0, remaining);
+      const hintCandidates = admittedNodes
+        .filter(isNamelessInteractiveControl)
+        .map((node) => node.nodeId);
+      const iconRedactor = options.recorder?.redactAuthenticationText
+        ? options.recorder.redactAuthenticationText.bind(options.recorder)
+        : (value: string) => value;
+      const frameHints = hintCandidates.length
+        ? await extractFrameIconHints(
+            frame,
+            frameExtract.registry,
+            hintCandidates,
+            (value) => scrubCaptionAssignments(iconRedactor(value)),
+          ).catch(() => new Map())
+        : new Map();
+      prepare?.assertActive();
+      for (const node of admittedNodes) {
+        const iconHint = frameHints.get(node.nodeId);
+        allNodes.push(iconHint ? { ...node, iconHint } : node);
       }
     } catch {
       assertActive?.();
@@ -769,6 +803,7 @@ export async function captureBrowserSnapshot(
       `Generated BrowserSnapshot violated contract schema: ${errorDetails}`,
     );
   }
+  // Capture attaches a contract-approved iconHint directly to its SnapshotNode.
 
   assertActive?.();
   const register = () => {

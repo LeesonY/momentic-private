@@ -505,7 +505,7 @@ export class BrowserSessionImpl implements BrowserSession {
         );
       return value;
     };
-    return {
+    const redactedSnapshot: BrowserSnapshot = {
       ...snapshot,
       displayUrl: text(snapshot.displayUrl),
       title: text(snapshot.title),
@@ -556,6 +556,7 @@ export class BrowserSessionImpl implements BrowserSession {
           }
         : {}),
     };
+    return redactedSnapshot;
   }
 
   public async captureScreenshot(options?: {

@@ -35,6 +35,36 @@ function longForm() {
   return nodes;
 }
 
+test('nameless iconHint appears as an explicitly non-name hint in action and report projections', () => {
+  const snapshot = {
+    snapshotId: '11111111-1111-4111-8111-111111111111',
+    pageId: '22222222-2222-4222-8222-222222222222',
+    displayUrl: 'https://fixture.test/list',
+    title: 'list',
+    responseStatus: 200,
+    truncated: false,
+    consoleSummary: [],
+    nodes: [
+      node('button_56', 'button', 'button_56', {
+        iconHint: { text: '生成报表', source: 'component' },
+      }),
+      node('button_57', 'button', 'button_57', {
+        iconHint: { text: 'download', source: 'icon-token' },
+      }),
+    ],
+  };
+  const acting = actionObservation(snapshot).nodes;
+  const report = compactObservation(snapshot).nodes;
+  for (const view of [acting, report]) {
+    assert.equal(view[0].name, 'button_56');
+    assert.equal(view[0].text, undefined);
+    assert.match(view[0].hint, /提示.*不是按钮名.*组件提示.*生成报表/u);
+    assert.equal(view[1].name, 'button_57');
+    assert.match(view[1].hint, /图标线索.*不是按钮名.*低置信度.*download/u);
+    assert.doesNotMatch(view[1].hint, /读|安全|允许/u);
+  }
+});
+
 test('a message under control #230 and its field reach the model window', () => {
   const nodes = longForm();
   const window = observeWindow(nodes, 200);

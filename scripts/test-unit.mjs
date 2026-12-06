@@ -141,6 +141,7 @@ const files = [
   'packages/orchestrator/test/g3c-bound-model.test.mjs',
   'packages/orchestrator/test/g3d-process-model.test.mjs',
   'packages/orchestrator/test/regression-compiler.test.mjs',
+  'packages/browser/test/icon-hint.test.mjs',
   'packages/browser/test/auth-state.test.mjs',
   'packages/browser/test/dialogs.test.mjs',
   'packages/browser/test/custom-select.test.mjs',
