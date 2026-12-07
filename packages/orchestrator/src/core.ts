@@ -106,6 +106,8 @@ import {
   type Actor,
   type WorkerScope,
   type LeaseProof,
+  NO_WRITE_OBSERVED_SUMMARY,
+  settleActionIntent,
 } from '@localqa/storage';
 import {
   DomainError,
@@ -267,6 +269,8 @@ export interface Work {
   signIn?: boolean;
   /** A session explorer of a login-bound run: it explores signed out. */
   withoutSignIn?: boolean;
+  /** Scrubbed, bounded session test objective summary for directed exploration. */
+  sessionObjective?: string;
   session?: SessionContext;
 }
 export interface Reservation {
@@ -1756,9 +1760,16 @@ export class Coordinator {
       const session = ['coordinator', 'finalizer'].includes(job.role)
         ? await this.sessions.context(client, run)
         : null;
+      const sessionObjective =
+        run.executionMode === 'smoke' &&
+        job.role === 'explorer' &&
+        stage === 'explore'
+          ? await this.sessions.explorerObjective(client, run)
+          : null;
       return {
         run,
         ...(session ? { session } : {}),
+        ...(sessionObjective ? { sessionObjective } : {}),
         task: { ...job.document, status: job.status },
         stage,
         targetUrl,
@@ -2464,6 +2475,7 @@ export class Coordinator {
     evidence: string[] = [],
     reasonCode?: string | null,
     notDispatched?: true,
+    noWriteObserved?: true,
   ): Promise<void> {
     return this.tx((client) =>
       this.recordActionIn(
@@ -2477,6 +2489,7 @@ export class Coordinator {
         undefined,
         reasonCode,
         notDispatched,
+        noWriteObserved,
       ),
     );
   }
@@ -2575,6 +2588,7 @@ export class Coordinator {
     transportFingerprint?: string,
     reasonCode?: string | null,
     notDispatched?: true,
+    noWriteObserved?: true,
   ): Promise<void> {
     const { job, run } = await this.validateLease(client, scope, proof);
     const intent = (
@@ -2600,12 +2614,24 @@ export class Coordinator {
       notDispatched === true;
     const outcome =
       couldBeAmbiguous && !provenUndispatched ? 'unknown' : status;
+    // The in-process browser proved that a succeeded classified action used
+    // no write channel in its observation window (no non-GET request, new
+    // page, form submission or WebSocket frame). The intent keeps its
+    // business_write_kind (replay safety, retries and model-outage deferral
+    // still see a write); it is only marked so ledger counts and reports can
+    // tell "opened a form, no write observed". HTTP results cannot attest it.
+    const provenNoWrite =
+      write &&
+      status === 'succeeded' &&
+      transportFingerprint === undefined &&
+      noWriteObserved === true;
     const hash = hashPayload({
       status,
       snapshot,
       evidence,
       ...(transportFingerprint === undefined ? {} : { transportFingerprint }),
       ...(provenUndispatched ? { notDispatched: true } : {}),
+      ...(provenNoWrite ? { noWriteObserved: true } : {}),
     });
     const recorded = (
       await client.query(
@@ -2646,13 +2672,11 @@ export class Coordinator {
     ).rows.map((row) => row.id);
     if (owned.length !== new Set(evidence).size)
       throw new StorageError('NOT_FOUND');
-    await client.query(
-      'UPDATE action_intents SET outcome=$2,result_hash=$3 WHERE id=$1',
-      [grant.id, outcome, hash],
-    );
+    await settleActionIntent(client, grant.id, outcome, hash, provenNoWrite);
     const step = settledStep(current, outcome, evidence, reasonCode);
     if (write && outcome === 'unknown')
       step.summary = '写操作结果未知，需人工核对。';
+    if (provenNoWrite) step.summary = NO_WRITE_OBSERVED_SUMMARY;
     await client.query('UPDATE steps SET document=$2 WHERE id=$1', [
       step.id,
       step,
@@ -5454,33 +5478,38 @@ export class Coordinator {
     const summary = (await import('@localqa/domain')).summarize(
       rows.map((r) => r.status ?? (r.started ? 'inconclusive' : 'not_run')),
     );
-    const hasSessionProgress = await this.sessions.finishRun(
+    // Session-managed runs only: the shared rule (run-outcome.ts) decides
+    // the terminal reason once, for both this run record and the report.
+    const sessionFinish = await this.sessions.finishRun(
       client,
       run,
       reason,
       summary,
+      status,
     );
+    const hasSessionProgress = sessionFinish?.progress ?? false;
+    const effectiveReason = (sessionFinish?.reason ?? reason) as typeof reason;
     // A model outage keeps a run that already produced something (executed
     // cases, explored pages or findings) as completed/partial. A run with no
     // progress at all still fails.
     const preserveCompleted =
       status === 'completed' &&
-      reason === 'model_failure' &&
+      effectiveReason === 'model_failure' &&
       (summary.attempted > 0 || hasSessionProgress);
     const final = await this.change(
       client,
       run,
       status === 'completed' &&
         summary.attempted === 0 &&
-        ['setup_failure', 'model_failure'].includes(reason) &&
+        ['setup_failure', 'model_failure'].includes(effectiveReason) &&
         !preserveCompleted
         ? 'failed'
         : status,
       'finalize',
-      reason,
+      effectiveReason,
       preserveCompleted && summary.attempted === 0
         ? 'partial'
-        : completion(reason, summary),
+        : completion(effectiveReason, summary),
     );
     await appendEvent(client, run.projectId, run.id, 'report.ready', {
       schemaVersion: 1,

@@ -31,6 +31,51 @@ export interface CaseWriteHold {
 export type CaseWriteHoldScope = 'report' | 'decision' | 'admission';
 
 export const WRITE_RECONCILIATION_NOTE = '写操作结果未知，需人工核对';
+
+/** Write-observation marker of a settled classified intent (migration 050). */
+export const NO_WRITE_OBSERVED = 'none_observed';
+/** Step summary shown for an intent settled with that marker. */
+export const NO_WRITE_OBSERVED_SUMMARY =
+  '仅打开表单或入口：观察窗口内未发现写请求，未计入业务写；防重放与重试仍按写操作对待。';
+
+/**
+ * Settle one action intent. With `noWriteObserved` (only for a succeeded,
+ * classified intent) it is marked as "no write observed" while keeping its
+ * business_write_kind: replay safety, retries and model-outage deferral keep
+ * treating it as a write; only ledger counts and reports exclude it.
+ */
+export async function settleActionIntent(
+  client: PoolClient,
+  id: string,
+  outcome: 'succeeded' | 'failed' | 'cancelled' | 'unknown',
+  resultHash: string,
+  noWriteObserved = false,
+): Promise<void> {
+  await client.query(
+    `UPDATE action_intents SET outcome=$2,result_hash=$3,
+       write_observation=CASE WHEN $4::boolean THEN '${NO_WRITE_OBSERVED}' ELSE write_observation END
+     WHERE id=$1`,
+    [id, outcome, resultHash, noWriteObserved],
+  );
+}
+
+/**
+ * The business writes of a run as the ledger counts them: classified,
+ * non-private intents, without those the browser proved wrote nothing.
+ */
+export async function countLedgerBusinessWrites(
+  client: PoolClient,
+  run: Pick<Run, 'projectId' | 'id'>,
+): Promise<number> {
+  const { rows } = await client.query<{ n: number }>(
+    `SELECT count(*)::integer AS n FROM action_intents
+     WHERE project_id=$1 AND run_id=$2 AND business_write_kind IS NOT NULL
+       AND auth_session_id IS NULL AND write_observation IS NULL`,
+    [run.projectId, run.id],
+  );
+  return rows[0]?.n ?? 0;
+}
+
 export function businessWriteLabel(kind: BusinessWriteKind): string {
   return writeLabels[kind];
 }

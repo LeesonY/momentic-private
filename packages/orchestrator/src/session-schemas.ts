@@ -301,7 +301,7 @@ function rejectedPlanNotice(
       reasonCode: failure.reasonCode,
       schemaErrors: [],
       dispatchNotes,
-      instruction: `上一轮 action=dispatch，但 cases、exploreTargets、signedOutExploreTargets 和 retryCaseIds 都为零（或全部被平台按范围、步数、重复、重跑条件或名额规则去掉${where}），没有派出任何任务。上一轮 rationale 里打算补测的内容，如果还需要测，请写成 cases（或先用 exploreTargets / signedOutExploreTargets 探索）；确实不再需要测试时用 action=finish。再次空派工将直接收尾。`,
+      instruction: `上一轮 action=dispatch，但 cases、exploreTargets、signedOutExploreTargets 和 retryCaseIds 都为零（或全部被平台按范围、步数、重复、重跑条件或名额规则去掉${where}），没有派出任何任务。严禁在 exploreTargets / signedOutExploreTargets 中重复派发已在 sessionState.exploredUrls / signedOutExploredUrls 里的地址！上一轮 rationale 里打算补测的内容如果还需要测：若目标功能位于已探索入口下的导航菜单、Tab 或 SPA 子视图中，请以该已知根/入口地址作为 cases[].entryUrl，直接写成「点击对应导航菜单/链接进入目标模块并验证」的 cases；若 observations 的节点中已有尚未探索的新同源链接 href，可派发该新 href 到 exploreTargets 或直接作为 cases[].entryUrl 写成 cases；确实不再需要测试时用 action=finish。再次空派工将直接收尾。`,
     };
   }
   const reason = failure.providerStatus

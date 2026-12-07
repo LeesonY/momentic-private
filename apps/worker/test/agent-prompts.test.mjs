@@ -183,16 +183,16 @@ test('browser role prompts explain onDialog, promptText, and hover, while non-br
   assert.equal(renderPrompt('assertion').text.includes('hover'), false);
 });
 
-test('prompt version is mo.20 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.20');
+test('prompt version is mo.21 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.21');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.20', `${role} version is mo.20`);
-    assert.match(rendered.text, /^promptVersion=mo\.20$/m);
+    assert.equal(rendered.version, 'mo.21', `${role} version is mo.21`);
+    assert.match(rendered.text, /^promptVersion=mo\.21$/m);
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.20');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.20$/m);
+  assert.equal(assertionPrompt.version, 'mo.21');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.21$/m);
 });
 
 test('the session planner splits independent pages and budgets individual actions', () => {
@@ -220,5 +220,60 @@ test('the planner distinguishes a repeated blocker from an actually changed prec
   assert.match(
     SESSION_AGENT_PROMPT,
     /不依赖该受阻点且未验证的检查.*coverageGaps/,
+  );
+});
+
+test('prompts explain writeScope same-origin prefix semantics, explorer case-binding denials, and frozen permissions', () => {
+  assert.match(SESSION_AGENT_PROMPT, /writeScope 按同源 URL 路径前缀匹配/);
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /根路径 http:\/\/host\/ 已覆盖该同源站点的全部子路径页面/,
+  );
+  assert.match(SESSION_AGENT_PROMPT, /\/a 覆盖 \/a 及 \/a\/\.\.\./);
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /已被 writeScope 前缀覆盖时，绝不要再用 action=ask 请求用户将该子页面加入 writeScope/,
+  );
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /BUSINESS_WRITE_REQUIRES_CASE.*未绑定具体测试用例，而不是缺少 writeScope/,
+  );
+  assert.match(SESSION_AGENT_PROMPT, /直接编写并派发 cases\[\] 用例/);
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /actionPolicy 与 writeScope 在创建运行时已由平台冻结，回复提问无法动态扩权/,
+  );
+  assert.doesNotMatch(
+    SESSION_AGENT_PROMPT,
+    /只有这些情况用 action=ask[^\n]*需要超出 actionPolicy \/ writeScope 的权限/,
+  );
+
+  for (const role of AGENT_ROLES) {
+    const { text } = renderPrompt(role);
+    assert.match(text, /writeScope 按同源 URL 路径前缀匹配/);
+    assert.match(
+      text,
+      /BUSINESS_WRITE_REQUIRES_CASE.*未绑定用例而非缺少 writeScope/,
+    );
+    assert.match(text, /提问回复都不能动态扩权/);
+  }
+});
+
+test('planner and explorer prompts guide same-origin href reuse, deduped exploreTargets, and sessionObjective focus', () => {
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /observations\[\]\.nodes\[\] 中可见同源链接的 href/,
+  );
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /不要在 exploreTargets \/ signedOutExploreTargets 中重复派发已在 sessionState\.exploredUrls/,
+  );
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /可见同源链接（role=link）可能带规范化后的 href/,
+  );
+  assert.match(
+    renderPrompt('explorer').text,
+    /sessionObjective（会话测试目标摘要）.*优先围绕该目标展开对应的导航菜单/,
   );
 });

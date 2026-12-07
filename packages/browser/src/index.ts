@@ -13,4 +13,5 @@ export * from './resolver.js';
 export * from './waiter.js';
 export * from './executor.js';
 export * from './session.js';
+export * from './write-evidence.js';
 export * from './trusted-auth-primitives.js';

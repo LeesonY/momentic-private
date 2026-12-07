@@ -324,6 +324,7 @@ async function runExecutor({
       evidence,
       reasonCode,
       notDispatched,
+      noWriteObserved,
     ) {
       records.push({
         status,
@@ -331,6 +332,7 @@ async function runExecutor({
         snapshot: recorded ?? null,
         evidence: evidence ?? [],
         ...(notDispatched ? { notDispatched } : {}),
+        ...(noWriteObserved ? { noWriteObserved } : {}),
       });
     },
     async upload(_proof, input) {
@@ -2519,4 +2521,97 @@ test('a document status is inherited only on the same page: another tab at the s
   const payload = reportInput(result);
   assert.equal(payload.finalObservation.url, entry.displayUrl);
   assert.equal(payload.finalObservation.status, null);
+});
+
+// Review p156 / P5 (production 52665f97, a7dd052d): clicking 新建Workflow on a
+// list page only opened a blank form, the SPA changed its route twice and the
+// classified create became ACTION_OUTCOME_UNKNOWN, ending a read-only case.
+// With browser proof that no write channel was used, it is an ordinary step.
+for (const [label, shape] of [
+  ['route changes leave the write unconfirmed', { unconfirmed: true }],
+  ['the opened form never settles', { unstable: true }],
+  ['the entry is confirmed', {}],
+]) {
+  test(`P5: a create entry proven free of writes settles as succeeded and the case continues: ${label}`, async () => {
+    const list = snapshot([account]);
+    const open = clickOn(list);
+    const cancel = clickOn(list);
+    let clicks = 0;
+    const result = await runExecutor({
+      actionPolicy: 'approved_workflows',
+      writeKind: 'create',
+      proposedCalls: [open, cancel],
+      executeTool(action, options) {
+        if (action.name !== 'click') return success(list);
+        clicks += 1;
+        options.onWritePhase?.('pre_dispatch');
+        options.onWritePhase?.('dispatching');
+        if (shape.unconfirmed) options.onWritePhase?.('unconfirmed');
+        options.onWriteEvidence?.({ mutationObserved: false });
+        const form = snapshot([account, accountHint]);
+        return success(shape.unstable ? { ...form, settled: false } : form);
+      },
+    });
+    assert.equal(typeof result.toolOptions[1]?.onWriteEvidence, 'function');
+    assert.equal(clicks, 2, 'the case goes on to 取消');
+    assert.equal(result.records[1].status, 'succeeded');
+    assert.equal(result.records[1].noWriteObserved, true);
+    assert.equal(result.records[2].status, 'succeeded');
+    assert.equal(result.records[2].noWriteObserved, true);
+    assert.equal(result.finishes[0]?.failure, undefined);
+    assert.equal(result.finishes[0]?.agentReport.status, 'passed');
+  });
+}
+
+test('P5: a write channel seen by the browser keeps the conservative unknown outcome', async () => {
+  const list = snapshot([account]);
+  const open = clickOn(list);
+  const result = await runExecutor({
+    actionPolicy: 'approved_workflows',
+    writeKind: 'create',
+    proposedCalls: [open, open],
+    executeTool(action, options) {
+      if (action.name !== 'click') return success(list);
+      options.onWritePhase?.('pre_dispatch');
+      options.onWritePhase?.('dispatching');
+      options.onWritePhase?.('unconfirmed');
+      options.onWriteEvidence?.({ mutationObserved: true });
+      return success(snapshot([account]));
+    },
+  });
+  assert.deepEqual(result.records[1], {
+    status: 'unknown',
+    reasonCode: 'ACTION_OUTCOME_UNKNOWN',
+    snapshot: null,
+    evidence: [],
+  });
+  assert.equal(result.finishes[0]?.failure.code, 'ACTION_OUTCOME_UNKNOWN');
+  assert.deepEqual(result.toolCalls, ['navigate', 'click']);
+});
+
+test('P5: a failed write never settles from evidence and ordinary clicks never ask for it', async () => {
+  const list = snapshot([account]);
+  const failed = await runExecutor({
+    actionPolicy: 'approved_workflows',
+    writeKind: 'create',
+    proposedCalls: [clickOn(list)],
+    executeTool(action, options) {
+      if (action.name !== 'click') return success(list);
+      options.onWritePhase?.('pre_dispatch');
+      options.onWritePhase?.('dispatching');
+      options.onWriteEvidence?.({ mutationObserved: false });
+      return { status: 'failed', reasonCode: 'ACTION_TIMEOUT', data: null };
+    },
+  });
+  assert.equal(failed.records[1].status, 'unknown');
+  assert.equal(failed.records[1].noWriteObserved, undefined);
+  const ordinary = await runExecutor({
+    actionPolicy: 'approved_workflows',
+    proposedCalls: [clickOn(list)],
+    executeTool: () => success(list),
+  });
+  assert.equal(
+    Object.hasOwn(ordinary.toolOptions[1], 'onWriteEvidence'),
+    false,
+  );
 });

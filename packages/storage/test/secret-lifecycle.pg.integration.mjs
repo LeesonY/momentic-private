@@ -413,7 +413,12 @@ after(async () => {
 });
 
 test('049 applies to a populated release N-1 database without touching any row', async () => {
-  assert.deepEqual(await migrate(connection, MIGRATIONS), [LAST]);
+  // 049 and any later migration of this release (e.g. 050) apply in order.
+  const pending = readdirSync(MIGRATIONS)
+    .filter((name) => name.endsWith('.sql') && name >= LAST)
+    .sort();
+  assert.equal(pending[0], LAST);
+  assert.deepEqual(await migrate(connection, MIGRATIONS), pending);
   assert.deepEqual(await snapshot(), seededBefore);
   assert.deepEqual(await migrate(connection, MIGRATIONS), []);
   const recorded = await one(

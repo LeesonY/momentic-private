@@ -346,6 +346,8 @@ D["SnapshotNode"]["properties"]["selected"] = BOOL
 # Read without interacting: an ARIA description, a UI component's tooltip
 # text, or (low confidence) an icon token such as "upload". Untrusted page text.
 D["SnapshotNode"]["properties"]["iconHint"] = obj({"text": text(120, minLength=1), "source": enum("aria", "component", "icon-token")})
+# Normalized, redacted same-origin HTTP(S) destination for visible anchor links.
+D["SnapshotNode"]["properties"]["href"] = text(2048, minLength=1, pattern="^https?://")
 D["ConsoleEntry"] = obj({"at": DATE, "level": enum("log", "info", "warn", "error"), "source": enum("console", "pageerror"), "text": text(500)})
 D["NetworkEntry"] = obj({"at": DATE, "method": text(20), "url": text(2000), "resourceType": text(40), "status": nullable(integer()), "failed": BOOL, "durationMs": nullable(integer())})
 D["NetworkEntry"]["properties"]["summary"] = text(1000)

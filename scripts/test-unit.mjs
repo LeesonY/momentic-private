@@ -8,6 +8,7 @@
 //   packages/orchestrator/test/slot-fairness,
 //   apps/worker/test/{integration,t10-b5-fakebrowser,*.integration}
 // - Chromium: packages/browser/test/{browser,trusted-auth-primitives,*chromium*},
+//   packages/orchestrator/test/*chromium*,
 //   apps/worker/test/{auth-adapters,auth-import-browser,auth-import-task},
 //   packages/report/test/integration
 // See `pnpm test:integration` and `pnpm acceptance --list`.
@@ -189,6 +190,9 @@ const files = [
   'packages/storage/test/model-circuit-breaker-migration.test.mjs',
   'packages/orchestrator/test/model-circuit.test.mjs',
   'apps/worker/test/model-outage-resilience.test.mjs',
+  'packages/agents/test/prompts-write-scope.test.mjs',
+  'packages/browser/test/snapshot-href.test.mjs',
+  'packages/orchestrator/test/session-zero-case-p1.test.mjs',
 ];
 
 const result = spawnSync(

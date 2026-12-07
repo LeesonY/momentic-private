@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import { BrowserSessionImpl } from '@localqa/browser';
 import {
   hashPayload,
+  NO_WRITE_OBSERVED_SUMMARY,
   readCaseWriteHolds,
   readFindingWriteHolds,
 } from '@localqa/storage';
@@ -347,8 +348,12 @@ function grantFixture(t, extraNodes = []) {
       return rows([{ document: steps.get(params[0]).step }]);
     if (sql.startsWith('SELECT id FROM artifacts WHERE')) return rows();
     if (sql.startsWith('UPDATE action_intents SET outcome=$2')) {
-      const [id, outcome, result_hash] = params;
-      Object.assign(intents.get(id), { outcome, result_hash });
+      const [id, outcome, result_hash, noWrite] = params;
+      Object.assign(intents.get(id), {
+        outcome,
+        result_hash,
+        ...(noWrite === true ? { write_observation: 'none_observed' } : {}),
+      });
       db.prepare('UPDATE action_intents SET outcome=? WHERE id=?').run(
         outcome,
         id,
@@ -2630,4 +2635,92 @@ test('#10 extra: the first pending observation starts a fresh window after delay
   assert.deepEqual(f.job(first.id), terminal);
   assert.equal(f.releasedAt(first.id), releasedAt);
   assert.equal(f.interruptions(first.id), 1);
+});
+
+// Review p156 / P5: a list-page 新建* entry stays a classified create write at
+// grant time and keeps that classification. When the browser proves the click
+// used no write channel, the intent settles as succeeded and is only marked
+// "no write observed": it is not a hold and the ledger count excludes it, but
+// replay safety, retries and model-outage deferral still see a write.
+test('P5: a create entry with browser proof of no write is marked, not reclassified; without proof it is an ordinary write', async (t) => {
+  const entry = (nodeId, name) => ({
+    nodeId,
+    frameId: 'main',
+    role: 'button',
+    name,
+    text: name,
+    visible: true,
+    enabled: true,
+    inputType: 'button',
+  });
+  const f = grantFixture(t, [
+    entry('new_agent', '新建Agent'),
+    entry('new_workflow', '新建Workflow'),
+    entry('new_task', '新建任务'),
+  ]);
+  const record = (lane, grant, status, noWriteObserved) =>
+    f.coordinator.recordAction(
+      lane.scope,
+      lane.proof,
+      grant,
+      status,
+      null,
+      [],
+      undefined,
+      undefined,
+      noWriteObserved,
+    );
+  const lane = f.forCase();
+  for (const index of [2, 3, 4]) {
+    const grant = await lane.activate(index);
+    // The grant stays conservative: classified, case-bound, held while pending.
+    assert.equal(grant.businessWriteKind, 'create');
+    assert.equal(
+      (await readCaseWriteHolds(f.client, f.run, [lane.definition.id])).get(
+        lane.definition.id,
+      ).pending.kind,
+      'create',
+    );
+    await record(lane, grant, 'succeeded', true);
+    const intent = f.intents.get(grant.id);
+    assert.equal(intent.outcome, 'succeeded');
+    // Still a write for replay safety, retries and model-outage deferral.
+    assert.equal(intent.business_write_kind, 'create');
+    assert.equal(intent.write_observation, 'none_observed');
+    const step = f.steps.get(grant.step.id).step;
+    assert.equal(step.status, 'succeeded');
+    assert.equal(step.summary, NO_WRITE_OBSERVED_SUMMARY);
+    assert.equal(
+      (await readCaseWriteHolds(f.client, f.run, [lane.definition.id])).size,
+      0,
+      'a settled intent is not a hold: the case is not interrupted',
+    );
+  }
+  // The case continues (e.g. 取消 and a later real 保存) without a hold.
+  const save = await lane.save();
+  assert.equal(save.businessWriteKind, 'save');
+
+  // Without the proof, a succeeded create is an ordinary write (no marker).
+  const other = f.forCase();
+  const kept = await other.activate(2);
+  await record(other, kept, 'succeeded', undefined);
+  assert.equal(f.intents.get(kept.id).business_write_kind, 'create');
+  assert.equal(f.intents.get(kept.id).write_observation, undefined);
+  assert.equal(f.steps.get(kept.step.id).step.summary, 'Browser succeeded');
+
+  // The proof never applies to an ambiguous failure: it stays unknown.
+  const third = f.forCase();
+  const failed = await third.activate(3);
+  await record(third, failed, 'failed', true);
+  assert.equal(f.intents.get(failed.id).outcome, 'unknown');
+  assert.equal(f.intents.get(failed.id).write_observation, undefined);
+  await assert.rejects(third.activate.bind(third, 0), {
+    code: 'ACTION_OUTCOME_UNKNOWN',
+  });
+
+  // Explorers are still refused before any click: no case, no create.
+  const explorer = f.forCase(null, { role: 'explorer', stage: 'explore' });
+  await assert.rejects(explorer.activate.bind(explorer, 2), {
+    code: 'BUSINESS_WRITE_REQUIRES_CASE',
+  });
 });

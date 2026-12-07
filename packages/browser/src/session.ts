@@ -24,6 +24,7 @@ import { PolicyInterceptor } from './policy.js';
 import { SessionRecorder, isValidUuid } from './recorder.js';
 import { ReplayAssetCollector } from './replay-assets.js';
 import { WaitAndRecoveryManager } from './waiter.js';
+import { watchWriteEvidence } from './write-evidence.js';
 import { ToolExecutor } from './executor.js';
 import {
   captureBrowserSnapshot,
@@ -147,6 +148,16 @@ export class BrowserSessionImpl implements BrowserSession {
 
   private readonly pages = new Map<string, Page>();
   private readonly pageIds = new Map<Page, string>();
+  /** Frames sent by any WebSocket of this context: write-channel evidence. */
+  private socketFramesSent = 0;
+  private trackSocketFrames(page: Page): void {
+    if (typeof page.on !== 'function') return;
+    page.on('websocket', (socket) => {
+      socket.on('framesent', () => {
+        this.socketFramesSent++;
+      });
+    });
+  }
 
   constructor(
     id: string,
@@ -180,6 +191,7 @@ export class BrowserSessionImpl implements BrowserSession {
 
     this.recorder.attachToPage(page);
     trackPageMainDocumentResponses(page);
+    this.trackSocketFrames(page);
 
     if (this.recordingEnabled) {
       this.replayAssets = new ReplayAssetCollector({
@@ -204,6 +216,7 @@ export class BrowserSessionImpl implements BrowserSession {
       this.pageIds.set(newPage, newPageId);
       this.recorder.attachToPage(newPage);
       trackPageMainDocumentResponses(newPage);
+      this.trackSocketFrames(newPage);
       newPage.on('close', () => {
         this.pages.delete(newPageId);
         this.pageIds.delete(newPage);
@@ -379,6 +392,18 @@ export class BrowserSessionImpl implements BrowserSession {
       else
         callerSignal?.addEventListener('abort', callerAborted, { once: true });
       let writeUnconfirmed = false;
+      const onWriteEvidence = options?.onWritePhase
+        ? options.onWriteEvidence
+        : undefined;
+      // Subscribed before the first driver command. A watch that cannot start
+      // gives no evidence, so the caller keeps its conservative settlement.
+      const evidenceWatch =
+        onWriteEvidence && !combinedController.signal.aborted
+          ? await watchWriteEvidence(
+              this.evidencePage(toolCall),
+              () => this.socketFramesSent,
+            ).catch(() => undefined)
+          : undefined;
       try {
         const onWritePhase = options?.onWritePhase;
         const { result, snapshot } = await this.executor.execute(toolCall, {
@@ -399,6 +424,17 @@ export class BrowserSessionImpl implements BrowserSession {
             : undefined,
         });
         this.currentSnapshot = snapshot;
+        const evidence = await evidenceWatch?.finish();
+        if (
+          evidence &&
+          result.status === 'succeeded' &&
+          !combinedController.signal.aborted
+        ) {
+          // No write channel was used: the audit journal records the action's
+          // own outcome rather than an unconfirmed write.
+          if (!evidence.mutationObserved) writeUnconfirmed = false;
+          onWriteEvidence?.(evidence);
+        }
         // The task continues in its login browser. Known auth values remain
         // private even if the application echoes them on a later page.
         if (result.data === (snapshot as unknown as ToolResult['data'])) {
@@ -435,10 +471,18 @@ export class BrowserSessionImpl implements BrowserSession {
           });
         return result;
       } finally {
+        await evidenceWatch?.finish().catch(() => undefined);
         sessionSignal.removeEventListener('abort', sessionAborted);
         callerSignal?.removeEventListener('abort', callerAborted);
       }
     });
+  }
+
+  /** The page a targeted tool acts on; the active page otherwise. */
+  private evidencePage(toolCall: ToolCall): Page {
+    const args = toolCall.args as { target?: { pageId?: unknown } } | undefined;
+    const pageId = args?.target?.pageId;
+    return (typeof pageId === 'string' && this.pages.get(pageId)) || this.page;
   }
 
   public async resolveRegressionLocator(

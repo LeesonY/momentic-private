@@ -19,6 +19,10 @@ import {
   sessionEntryUrl,
   type SessionSource,
 } from './session-planning.js';
+import {
+  endedOnPermissionQuestion,
+  sessionTerminalReason,
+} from './run-outcome.js';
 import { mergeSessionFindings } from './session-findings.js';
 import {
   EXPLORE_WRITE_REFUSAL_LIMIT,
@@ -834,6 +838,7 @@ export interface SessionContext {
           | 'role'
           | 'name'
           | 'text'
+          | 'href'
           | 'value'
           | 'relatedNodeId'
           | 'placeholder'
@@ -910,12 +915,95 @@ function plannerDisplayUrl(value: string): string {
   }
 }
 
+/** Upper bound of one planner-facing link href. */
+export const PLANNER_HREF_LIMIT = 200;
+const UUID_SEGMENT =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const HEX_SEGMENT = /^[0-9a-f]{32,}$/i;
+const JWT_SEGMENT = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
+
+/** A path segment that looks like a secret or opaque token: a UUID, 32+ hex
+ * digits, a JWT, or a 20+ character run mixing letters and digits (random
+ * base62/base64url). Ordinary slugs such as report-2024-annual are kept. */
+export function isTokenLikePathSegment(segment: string): boolean {
+  let value = segment;
+  try {
+    value = decodeURIComponent(segment);
+  } catch {
+    // Keep the raw segment when its percent-encoding is malformed.
+  }
+  if (UUID_SEGMENT.test(value) || HEX_SEGMENT.test(value)) return true;
+  if (JWT_SEGMENT.test(value)) return true;
+  return value
+    .split(/[-_.~]/)
+    .some(
+      (part) =>
+        part.length >= 20 &&
+        /^[A-Za-z0-9+/=]+$/.test(part) &&
+        /[0-9]/.test(part) &&
+        /[A-Za-z]/.test(part),
+    );
+}
+
+/** The planner's view of a same-origin link: path only (no credentials,
+ * query or fragment), token-like path segments redacted, at most
+ * PLANNER_HREF_LIMIT characters. */
+export function plannerSameOriginHref(
+  rawHref: string | undefined,
+  pageDisplayUrl: string,
+): string | undefined {
+  if (!rawHref || !pageDisplayUrl) return undefined;
+  try {
+    const pageOrigin = new URL(pageDisplayUrl).origin;
+    const target = new URL(rawHref);
+    if (
+      (target.protocol !== 'http:' && target.protocol !== 'https:') ||
+      !pageOrigin ||
+      pageOrigin === 'null' ||
+      target.origin !== pageOrigin
+    )
+      return undefined;
+    const shown = plannerDisplayUrl(target.toString());
+    if (!shown) return undefined;
+    const url = new URL(shown);
+    const segments = url.pathname.split('/');
+    if (segments.some(isTokenLikePathSegment))
+      url.pathname = segments
+        .map((segment) =>
+          isTokenLikePathSegment(segment) ? '[redacted]' : segment,
+        )
+        .join('/');
+    return url.toString().slice(0, PLANNER_HREF_LIMIT) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function summarizeExplorerObjective(
+  objective: string,
+  recentUserMessages: readonly string[] = [],
+): string | null {
+  const seen = new Set<string>();
+  const parts: string[] = [];
+  for (const raw of [objective, ...recentUserMessages]) {
+    const scrubbed = safeWriteText(raw, 500).replace(/\s+/gu, ' ').trim();
+    if (!scrubbed) continue;
+    const key = scrubbed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    parts.push(scrubbed);
+  }
+  if (!parts.length) return null;
+  return safeWriteText(parts.join('；'), 500) || null;
+}
+
 /** One scrubbed projection feeds both the observation and its source text.
  * Use snapshot-local ordinals, not raw DOM IDs or the filtered list index. */
 function plannerObservation(
   snapshot: BrowserSnapshot,
   pageRef: string | undefined,
 ): SessionContext['observations'][number] {
+  const pageDisplayUrl = plannerDisplayUrl(snapshot.displayUrl);
   const keyFor = (frame: string, id: string) => JSON.stringify([frame, id]);
   const relations = new Map<string, string | null>();
   const ranked = snapshot.nodes.map((node, index) => {
@@ -926,7 +1014,7 @@ function plannerObservation(
   });
   return {
     snapshotId: snapshot.snapshotId,
-    displayUrl: plannerDisplayUrl(snapshot.displayUrl),
+    displayUrl: pageDisplayUrl,
     ...(pageRef ? { pageRef } : {}),
     title: safeWriteText(snapshot.title, 500),
     responseStatus: snapshot.responseStatus,
@@ -938,11 +1026,15 @@ function plannerObservation(
       const relatedNodeId = n.relatedNodeId
         ? relations.get(keyFor(n.frameId, n.relatedNodeId))
         : undefined;
+      const href = !n.sensitive
+        ? plannerSameOriginHref(n.href, pageDisplayUrl)
+        : undefined;
       return {
         nodeId: n.nodeRef,
         role: safeWriteText(n.role, 120),
         name: safeWriteText(n.name, 160),
         text: safeWriteText(n.text, 240),
+        ...(href ? { href } : {}),
         ...(n.value !== undefined
           ? {
               value:
@@ -985,6 +1077,31 @@ export function loginReportText(report: {
   return `登录没有完成（${code}）。`;
 }
 
+/** Did any explorer page of this run, other than the platform's sign-in
+ * steps, answer below 400 (or without a status, e.g. a route change)? An
+ * entry that only answered 4xx/5xx is not a reached page. Without an answer
+ * from the database the page counts as reached. */
+export async function explorerReachedPage(
+  client: PoolClient,
+  run: Pick<Run, 'projectId' | 'id'>,
+): Promise<boolean> {
+  const reached = (
+    await client.query<{ reached: boolean | null }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM page_snapshots p
+         JOIN jobs j ON j.project_id=p.project_id AND j.run_id=p.run_id AND j.id=p.task_id
+         WHERE p.project_id=$1 AND p.run_id=$2 AND j.role='explorer'
+           AND p.auth_session_id IS NULL
+           AND (p.document->>'redacted')::boolean IS TRUE
+           AND (p.document->>'responseStatus' IS NULL
+                OR (p.document->>'responseStatus')::integer < 400)
+       ) AS reached`,
+      [run.projectId, run.id],
+    )
+  ).rows[0]?.reached;
+  return reached !== false;
+}
+
 /** Model proposes work; transactions own IDs, quotas, source checks and dispatch. */
 export class SessionAgent {
   constructor(private coordinator: Coordinator) {}
@@ -1020,6 +1137,25 @@ export class SessionAgent {
       )
     ).rows[0];
     return row ? parseContract('SessionReport', row.document) : null;
+  }
+  async explorerObjective(
+    client: PoolClient,
+    run: Run,
+  ): Promise<string | null> {
+    const session = await this.read(client, run);
+    if (!session) return null;
+    const messages = (
+      await client.query<{ redacted_text?: string }>(
+        'SELECT redacted_text FROM run_messages WHERE project_id=$1 AND run_id=$2 AND actor_id IS NOT NULL AND context_version<=$3 ORDER BY created_at DESC LIMIT 3',
+        [run.projectId, run.id, run.contextVersion],
+      )
+    ).rows
+      .map((row) =>
+        typeof row.redacted_text === 'string' ? row.redacted_text : '',
+      )
+      .filter(Boolean)
+      .reverse();
+    return summarizeExplorerObjective(session.objective, messages);
   }
   async write(
     client: PoolClient,
@@ -2388,6 +2524,8 @@ export class SessionAgent {
       );
     return true;
   }
+  /** Session-managed runs only (null otherwise): the terminal reason the run
+   * and its report share, and whether there is progress worth keeping. */
   async finishRun(
     client: PoolClient,
     run: Run,
@@ -2401,9 +2539,10 @@ export class SessionAgent {
       inconclusive: number;
       notRun: number;
     },
-  ): Promise<boolean> {
+    status: 'completed' | 'cancelled' = 'completed',
+  ): Promise<{ progress: boolean; reason: string } | null> {
     const document = await this.read(client, run);
-    if (!document) return false;
+    if (!document) return null;
     const { writeWait, ...stored } = document;
     const linkedCaseIds = (stored.retests ?? []).flatMap(({ caseId }) =>
       caseId ? [caseId] : [],
@@ -2486,7 +2625,9 @@ export class SessionAgent {
       session.status !== 'complete'
         ? await readSessionFindings(client, run)
         : findings;
-    const exploredCount = session.exploredUrls?.length ?? 0;
+    const exploredCount =
+      (session.exploredUrls?.length ?? 0) +
+      (session.signedOutExploredUrls?.length ?? 0);
     const attemptedCount =
       caseSummary?.attempted ??
       cases.filter((c) => c.outcome !== 'not_run').length;
@@ -2496,6 +2637,27 @@ export class SessionAgent {
     ).length;
     // Explored pages or findings: progress worth keeping when the model fails.
     const hasSessionProgress = exploredCount > 0 || uniqueFindingsCount > 0;
+    const outcomeFacts = {
+      status,
+      reason,
+      taskIntent: run.effectiveConfig.taskIntent,
+      attempted: attemptedCount,
+      findings: uniqueFindingsCount,
+      reachedPage: exploredCount > 0,
+      permissionQuestion: endedOnPermissionQuestion([
+        ...session.coverageGaps,
+        ...(session.plannerGaps ?? []),
+      ]),
+    };
+    // Only when the rule could apply: did any explorer page (other than the
+    // platform's own sign-in steps) answer below 400? Entry pages that only
+    // answered 4xx/5xx are not a reached page. No answer keeps the page.
+    if (
+      outcomeFacts.reachedPage &&
+      sessionTerminalReason({ ...outcomeFacts, reachedPage: false }) !== reason
+    )
+      outcomeFacts.reachedPage = await explorerReachedPage(client, run);
+    const effectiveReason = sessionTerminalReason(outcomeFacts);
     let fallbackSummary = session.summary;
     if (needsFallbackSummary && (attemptedCount > 0 || hasSessionProgress)) {
       const passedCount =
@@ -2564,7 +2726,7 @@ export class SessionAgent {
           : candidateSummary,
       ...(retests.retests.length ? { retests: retests.retests } : {}),
       coverageGaps:
-        reason === 'normal' &&
+        effectiveReason === 'normal' &&
         !writeGaps.length &&
         !reviewNotes.length &&
         !retests.gaps.length
@@ -2575,13 +2737,15 @@ export class SessionAgent {
                 ...session.coverageGaps,
                 ...reviewNotes,
                 ...retests.gaps,
-                ...(reason === 'normal'
+                ...(effectiveReason === 'normal'
                   ? []
-                  : [`运行提前结束：${reason}，覆盖范围以实际执行记录为准。`]),
+                  : [
+                      `运行提前结束：${effectiveReason}，覆盖范围以实际执行记录为准。`,
+                    ]),
               ],
               (gap) => safeWriteText(gap, 2000),
             ).slice(0, 100),
     });
-    return hasSessionProgress;
+    return { progress: hasSessionProgress, reason: effectiveReason };
   }
 }

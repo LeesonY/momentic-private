@@ -7,6 +7,7 @@ import {
   BrowserSessionImpl,
   type BrowserPort,
   type BrowserSession,
+  type BrowserWriteEvidence,
   type BrowserWritePhase,
   type SessionRecording,
 } from '@localqa/browser';
@@ -78,7 +79,12 @@ import {
   createExploreWriteDenialGuard,
 } from './action-denial-count.js';
 import { withApprovedBrowserAuth } from './auth-import-task.js';
-import { finishPermissionLockedQuestion } from './session-permission.js';
+import {
+  finishPermissionLockedQuestion,
+  finishWriteScopeExpansionAsk,
+  isWriteScopeExpansionAsk,
+  writeScopeAskRejection,
+} from './session-permission.js';
 import { hasReadableMainContent } from './technical-smoke.js';
 import {
   missingRecording,
@@ -1753,40 +1759,66 @@ export class Worker {
       }
       if (work.stage === 'plan') {
         if (work.session) {
-          const record = await this.runtime.model(
-            proof,
-            'planner',
-            {
-              purpose: 'plan',
-              outputSchema: sessionOutputSchema('SessionDecision'),
-              messages: [
-                {
-                  role: 'system',
-                  content: [
-                    {
-                      type: 'text',
-                      text: SESSION_AGENT_PROMPT,
-                    },
-                  ],
-                },
-                {
-                  role: 'user',
-                  content: [
-                    {
-                      type: 'text',
-                      text: JSON.stringify({
-                        targetUrl: work.run.targetUrl,
-                        allowedOrigins: work.run.effectiveConfig.allowedOrigins,
-                        ...sessionModelContext(work.session),
-                      }),
-                    },
-                  ],
-                },
-              ],
-            },
-            undefined,
-            signal,
-          );
+          const session = work.session;
+          const plan = (extra?: Record<string, unknown>) =>
+            this.runtime.model(
+              proof,
+              'planner',
+              {
+                purpose: 'plan',
+                outputSchema: sessionOutputSchema('SessionDecision'),
+                messages: [
+                  {
+                    role: 'system',
+                    content: [
+                      {
+                        type: 'text',
+                        text: SESSION_AGENT_PROMPT,
+                      },
+                    ],
+                  },
+                  {
+                    role: 'user',
+                    content: [
+                      {
+                        type: 'text',
+                        text: JSON.stringify({
+                          targetUrl: work.run.targetUrl,
+                          allowedOrigins:
+                            work.run.effectiveConfig.allowedOrigins,
+                          ...sessionModelContext(session),
+                          ...extra,
+                        }),
+                      },
+                    ],
+                  },
+                ],
+              },
+              undefined,
+              signal,
+            );
+          let record = await plan();
+          // A question asking to widen the frozen writeScope is not sent to
+          // the user. The planner is told why, once, and plans again; asking
+          // again in the same round finishes with a coverage gap.
+          let writeScopeAskRejected = false;
+          if (['ok', 'repaired'].includes(record.requestResult)) {
+            const first = parseSessionDecision(record.data).decision;
+            if (
+              isWriteScopeExpansionAsk(
+                work.run.effectiveConfig.actionPolicy,
+                first,
+              )
+            ) {
+              writeScopeAskRejected = true;
+              record = await plan({
+                previousAskRejected: writeScopeAskRejection(
+                  work.run.effectiveConfig.writeScope ?? [],
+                  first.question ?? '',
+                ),
+              });
+            }
+          }
           if (!['ok', 'repaired'].includes(record.requestResult)) {
             // No model-generated business criteria are trusted when the
             // planner's structured response is truncated or malformed.
@@ -1824,6 +1856,29 @@ export class Worker {
           const { decision, notes: reviewNotes } = parseSessionDecision(
             record.data,
           );
+          if (
+            writeScopeAskRejected &&
+            isWriteScopeExpansionAsk(
+              work.run.effectiveConfig.actionPolicy,
+              decision,
+            )
+          ) {
+            await finishTask(proof, {
+              stage: 'plan',
+              decision: finishWriteScopeExpansionAsk(
+                reviewNotes.length
+                  ? {
+                      ...decision,
+                      coverageGaps: [
+                        ...decision.coverageGaps,
+                        ...reviewNotes,
+                      ].slice(-20),
+                    }
+                  : decision,
+              ),
+            });
+            return true;
+          }
           const permissionLocked = finishPermissionLockedQuestion(
             work.run.effectiveConfig.actionPolicy,
             reviewNotes.length
@@ -2311,6 +2366,13 @@ export class Worker {
               return;
             dispatch.phase = phase;
           };
+          // Browser proof that a succeeded classified click/Enter used no
+          // write channel (no non-GET request, new page, form submission or
+          // WebSocket frame): it settles as an ordinary, unledgered action.
+          let noWriteObserved = false;
+          const onWriteEvidence = (evidence: BrowserWriteEvidence) => {
+            noWriteObserved = evidence.mutationObserved === false;
+          };
           const writeOutcomeUnknown = () =>
             write && dispatch.phase !== 'pre_dispatch';
           const recordNonSuccess = (
@@ -2330,7 +2392,7 @@ export class Worker {
           try {
             result = await session!.executeTool(actual, {
               signal,
-              ...(write ? { onWritePhase } : {}),
+              ...(write ? { onWritePhase, onWriteEvidence } : {}),
             });
           } catch (error) {
             if (actual.name === 'navigate') documentStatus.clear();
@@ -2350,9 +2412,11 @@ export class Worker {
               throw new DomainError('ACTION_OUTCOME_UNKNOWN');
             throw error;
           }
+          const settledWithoutWrite =
+            write && result.status === 'succeeded' && noWriteObserved;
           if (
             result.status !== 'succeeded' ||
-            dispatch.phase === 'unconfirmed'
+            (dispatch.phase === 'unconfirmed' && !settledWithoutWrite)
           ) {
             if (actual.name === 'navigate') documentStatus.clear();
             const cancelled =
@@ -2419,7 +2483,7 @@ export class Worker {
             ) {
               snapshot = { ...snapshot, responseStatus: knownStatus.status };
             } else documentStatus.delete(snapshot.pageId);
-            if (write && snapshot.settled === false)
+            if (write && snapshot.settled === false && !settledWithoutWrite)
               throw new DomainError('ACTION_OUTCOME_UNKNOWN');
             if (snapshot.snapshotId) knownEvidenceIds.add(snapshot.snapshotId);
             if (work.authStateId && approvedLoginPage) {
@@ -2481,7 +2545,16 @@ export class Worker {
                 graph.visit(actual.args.url, depth, snapshot);
               }
             }
-            await this.runtime.record(proof, grant, 'succeeded', snapshot);
+            await this.runtime.record(
+              proof,
+              grant,
+              'succeeded',
+              snapshot,
+              [],
+              undefined,
+              undefined,
+              settledWithoutWrite ? true : undefined,
+            );
             exploreWriteDenials?.observedSuccess(previousObservation, snapshot);
             return snapshot;
           } catch (error) {
@@ -3054,12 +3127,28 @@ export class Worker {
                           : '按这条用例的前提和步骤在页面上操作并观察结果。通过页面上的链接、菜单和按钮进入目标页面，不要自己拼接或猜测网址。做完、确认了问题或无法继续时 done=true，之后会单独让你提交报告。',
                       }
                     : {
-                        instruction: exploreWriteDenials
-                          ? UNASSIGNED_EXPLORER_INSTRUCTION
-                          : work.run.effectiveConfig.actionPolicy ===
-                              'approved_workflows'
-                            ? '探索该区域的业务流程；只在 writeScope 内操作指定测试数据，不重复提交，清理未验证时说明，不确认 Bug。'
-                            : '探索该区域的入口、控件和可观察流程；不执行提交操作，不确认 Bug。',
+                        ...(typeof work.sessionObjective === 'string' &&
+                        work.sessionObjective.trim()
+                          ? {
+                              sessionObjective: clip(
+                                work.sessionObjective.trim(),
+                                500,
+                              ),
+                            }
+                          : {}),
+                        instruction: `${
+                          exploreWriteDenials
+                            ? UNASSIGNED_EXPLORER_INSTRUCTION
+                            : work.run.effectiveConfig.actionPolicy ===
+                                'approved_workflows'
+                              ? '探索该区域的业务流程；只在 writeScope 内操作指定测试数据，不重复提交，清理未验证时说明，不确认 Bug。'
+                              : '探索该区域的入口、控件和可观察流程；不执行提交操作，不确认 Bug。'
+                        }${
+                          typeof work.sessionObjective === 'string' &&
+                          work.sessionObjective.trim()
+                            ? '优先围绕 sessionObjective（本次会话测试目标摘要）展开相关导航菜单、标签页或页面入口进行定向探索，不要把步数耗在与测试目标无关的模块上。'
+                            : ''
+                        }`,
                       }),
                   ...(taskSignedIn
                     ? { authentication: SIGNED_IN_TASK_INSTRUCTION }

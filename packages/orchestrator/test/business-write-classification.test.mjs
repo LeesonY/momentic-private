@@ -1909,3 +1909,81 @@ test('snapshot marks only native submitters with a real effective POST form owne
       JSON.stringify(extra),
     );
 });
+
+// Review p156 H1: create words stay a mutation for every role. The browser
+// keyword check only covers role=button, so for these menu items and links
+// the grant's mutationIntent is the only guard in non_submitting runs and
+// outside an approved writeScope.
+test('create-word menu items and links that write immediately stay refused outside the write scope', () => {
+  for (const [label, overrides, ledger] of [
+    ['新建文件夹', { role: 'menuitem', inputType: undefined }, 'create'],
+    ['一键创建', { role: 'menuitem', inputType: undefined }, null],
+    ['新增', { role: 'link', inputType: undefined }, 'create'],
+    ['快速新建', { role: 'link', inputType: undefined }, null],
+    [
+      '新建笔记',
+      {
+        role: 'link',
+        inputType: undefined,
+        hasNavigationHref: true,
+        href: 'https://fixture.test/notes/create?title=x',
+      },
+      'create',
+    ],
+    ['新建会话', { inputType: 'button' }, 'create'],
+  ]) {
+    const control = node(label, overrides);
+    const owned = snapshot(control);
+    const call = click(owned);
+    assert.equal(mutationIntent(control), true, label);
+    assert.equal(
+      grantDenial(owned, call, 'non_submitting'),
+      'OUT_OF_SCOPE_MUTATION',
+      `non_submitting: ${label}`,
+    );
+    assert.equal(
+      evaluateTargetGrant({
+        call,
+        target: call.args.target,
+        owned,
+        latestResultHash: hashPayload({
+          status: 'succeeded',
+          snapshot: owned,
+          evidence: [],
+        }),
+        signedOutCase: false,
+        actionPolicy: 'approved_workflows',
+        writeScope: ['https://fixture.test/other'],
+      }).denial,
+      'OUT_OF_SCOPE_MUTATION',
+      `outside writeScope: ${label}`,
+    );
+    // Inside the approved scope the ledger stays conservative: a create
+    // entry is still a classified write (bound to a case, held, replay-safe).
+    assert.equal(
+      classifyBusinessWrite(call, owned),
+      ledger,
+      `ledger: ${label}`,
+    );
+    assert.equal(grantDenial(owned, call, 'approved_workflows'), null, label);
+  }
+});
+
+test('list-toolbar create entries remain classified create writes (P5 is settled by evidence, not by relaxing the grant)', () => {
+  for (const label of ['新建Agent', '新建Workflow', '新建任务', '新增']) {
+    const control = node(label, { inputType: 'button' });
+    const owned = snapshot(control);
+    const call = click(owned);
+    assert.equal(classifyBusinessWrite(call, owned), 'create', label);
+    assert.equal(
+      grantDenial(owned, call, 'non_submitting'),
+      'OUT_OF_SCOPE_MUTATION',
+      label,
+    );
+  }
+  // The keyword set is unchanged: 添加/Add/New are not new create words.
+  for (const label of ['添加条件', 'Add filter', 'New tab']) {
+    const owned = snapshot(node(label, { inputType: 'button' }));
+    assert.equal(classifyBusinessWrite(click(owned), owned), null, label);
+  }
+});

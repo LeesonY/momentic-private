@@ -70,6 +70,7 @@ export function scrubSnapshotNodeCaptions(
     activationLabel,
     activationLabels,
     iconHint: oldIconHint,
+    href: oldHref,
     ...rest
   } = node;
   const iconHint = sanitizeIconHint(oldIconHint, (value) =>
@@ -81,6 +82,10 @@ export function scrubSnapshotNodeCaptions(
       name: '•',
       text: '•',
     };
+  const href =
+    oldHref === undefined
+      ? undefined
+      : normalizeSameOriginHref(oldHref, { redact });
   const clean = (value: string, max: number) =>
     Array.from(
       scrubCaptionAssignments(redact(value))
@@ -103,11 +108,104 @@ export function scrubSnapshotNodeCaptions(
   return {
     ...rest,
     ...(iconHint ? { iconHint } : {}),
+    ...(href ? { href } : {}),
     name: clean(node.name, 1000),
     text: clean(node.text, 2000),
     ...(primary ? { activationLabel: primary } : {}),
     ...(labels.length ? { activationLabels: labels } : {}),
   };
+}
+
+/**
+ * Normalizes a link's raw `href` to a redacted same-origin HTTP(S) URL.
+ * Rejects empty/fragment-only anchors (`#`, `#section`), pseudo/non-HTTP schemes
+ * (`javascript:`, `mailto:`, `tel:`, `data:`, `blob:`, etc.), and cross-origin targets,
+ * while stripping credentials/fragments and redacting sensitive query parameters.
+ */
+export function normalizeSameOriginHref(
+  rawHref: string | null | undefined,
+  options: {
+    baseUrl?: string | null | undefined;
+    mainOrigin?: string | null | undefined;
+    redact?: ((value: string) => string) | undefined;
+  } = {},
+): string | undefined {
+  if (typeof rawHref !== 'string') return undefined;
+  const trimmed = rawHref.trim();
+  if (!trimmed || trimmed.startsWith('#')) return undefined;
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return undefined;
+  }
+  if (
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/u.test(trimmed) &&
+    !/^https?:/iu.test(trimmed)
+  ) {
+    return undefined;
+  }
+  let resolved: URL;
+  try {
+    const base =
+      typeof options.baseUrl === 'string' &&
+      /^https?:\/\//iu.test(options.baseUrl)
+        ? options.baseUrl
+        : undefined;
+    resolved = base ? new URL(trimmed, base) : new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+    return undefined;
+  }
+  if (options.mainOrigin !== undefined) {
+    if (
+      !options.mainOrigin ||
+      options.mainOrigin === 'null' ||
+      resolved.origin !== options.mainOrigin
+    ) {
+      return undefined;
+    }
+  }
+  resolved.username = '';
+  resolved.password = '';
+  resolved.hash = '';
+  let cleanUrl: URL;
+  try {
+    cleanUrl = new URL(sanitizeUrl(resolved.toString()));
+  } catch {
+    return undefined;
+  }
+  const redact = options.redact;
+  const scrubPart = (value: string) =>
+    scrubCaptionAssignments(redact ? redact(value) : value)
+      .replaceAll('\0', '\uFFFD')
+      .replace(/[\uD800-\uDFFF]/gu, '\uFFFD');
+  const rawSegments = cleanUrl.pathname.split('/');
+  let pathChanged = false;
+  const scrubbedSegments = rawSegments.map((segment) => {
+    if (!segment) return segment;
+    let decoded = segment;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      // Keep raw segment on malformed percent-encoding
+    }
+    const next = scrubPart(decoded);
+    if (next === decoded) return segment;
+    pathChanged = true;
+    return encodeURIComponent(next);
+  });
+  if (pathChanged) cleanUrl.pathname = scrubbedSegments.join('/');
+  for (const [key, val] of [...cleanUrl.searchParams.entries()]) {
+    if (val === '[redacted]') continue;
+    const nextVal = scrubPart(val);
+    if (nextVal !== val) cleanUrl.searchParams.set(key, nextVal);
+  }
+  const finalHref = cleanUrl.toString();
+  if (!/^https?:\/\//u.test(finalHref) || finalHref.length > 2048) {
+    return undefined;
+  }
+  return finalHref;
 }
 
 // Ant's searchable input can have opacity:0; this is the visible click surface.
@@ -721,11 +819,33 @@ export async function captureBrowserSnapshot(
   let capturedMainFrame = false;
 
   const frames = page.frames();
+  const initialMainFrame =
+    typeof (page as { mainFrame?: unknown }).mainFrame === 'function'
+      ? page.mainFrame()
+      : frames[0];
+  const mainFrameUrl =
+    typeof initialMainFrame?.url === 'function'
+      ? initialMainFrame.url()
+      : rawUrl;
+  const mainOrigin = (() => {
+    try {
+      const parsed = new URL(mainFrameUrl);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+        ? parsed.origin
+        : null;
+    } catch {
+      return null;
+    }
+  })();
 
   for (let i = 0; i < frames.length; i++) {
     assertActive?.();
     const frame = frames[i]!;
-    const isMain = frame === page.mainFrame();
+    const resolvedMain =
+      typeof (page as { mainFrame?: unknown }).mainFrame === 'function'
+        ? page.mainFrame()
+        : (initialMainFrame ?? frame);
+    const isMain = frame === resolvedMain;
     const frameId = isMain
       ? 'main'
       : `frame-${i}-${frame.name() || 'subframe'}`.slice(0, 120);
@@ -737,7 +857,7 @@ export async function captureBrowserSnapshot(
     try {
       // Do not disclose cross-origin frame text to the model even if
       // Playwright is technically capable of evaluating its DOM.
-      if (!isSameOriginOwnedFrame(frame, page.mainFrame()))
+      if (!isSameOriginOwnedFrame(frame, resolvedMain))
         throw new Error('FRAME_ORIGIN_NOT_ALLOWED');
       const witness = await newDomWitness(frame);
       // Evaluate within frame context
@@ -749,6 +869,8 @@ export async function captureBrowserSnapshot(
           frameId,
           prepare?.assertActive,
           options.recorder?.redactAuthenticationText?.bind(options.recorder),
+          mainOrigin,
+          mainFrameUrl,
         );
       } catch (error) {
         const witnesses = new Map([[frameId, witness]]);
@@ -977,7 +1099,10 @@ export async function captureBrowserSnapshot(
   return snapshot;
 }
 
-type ExtractedNode = Omit<SnapshotNode, 'sensitive'> & { isSensitive: boolean };
+type ExtractedNode = Omit<SnapshotNode, 'sensitive' | 'href'> & {
+  isSensitive: boolean;
+  rawHref?: string;
+};
 
 /**
  * Extracts interactive and content nodes from a Playwright Frame.
@@ -994,6 +1119,8 @@ async function extractNodesFromFrame(
   frameId: string,
   assertActive?: () => void,
   redact?: (value: string) => string,
+  mainOrigin: string | null = null,
+  mainFallbackUrl?: string,
 ): Promise<{
   nodes: SnapshotNode[];
   truncated: boolean;
@@ -1536,6 +1663,15 @@ async function extractNodesFromFrame(
       const href = tag === 'a' ? el.getAttribute('href')?.trim() : undefined;
       const hasNavigationHref =
         !!href && href !== '#' && !/^(?!https?:)[a-z][a-z0-9+.-]*:/i.test(href);
+      const rawHref =
+        isVisible &&
+        !isSensitive &&
+        !el.closest(PRIVATE_CONTROL) &&
+        hasNavigationHref &&
+        !href.startsWith('#') &&
+        href.length <= 4096
+          ? href
+          : undefined;
 
       let name =
         testId ||
@@ -1636,6 +1772,7 @@ async function extractNodesFromFrame(
         ...(activationLabel ? { activationLabel } : {}),
         ...(activationLabels.length ? { activationLabels } : {}),
         ...(hasNavigationHref ? { hasNavigationHref: true } : {}),
+        ...(rawHref ? { rawHref } : {}),
         ...(formActionEvidence ? { formActionEvidence } : {}),
         ...(value !== undefined ? { value } : {}),
         // The control's own hint stays a separate field: a rendered validation
@@ -1839,20 +1976,30 @@ async function extractNodesFromFrame(
       textCandidateOverflow ||
       keptText.length <
         critical.length + messages.length + labels.length + ordinary.length;
+    const baseUri =
+      typeof (document as { baseURI?: unknown }).baseURI === 'string'
+        ? (document as { baseURI: string }).baseURI
+        : undefined;
     return {
       results,
       truncated:
         scanned >= MAX_SCAN || elements.length >= MAX_CONTROLS || textClipped,
       byNodeId,
+      baseUri,
     };
   }, args);
 
-  let rawNodes: { results: ExtractedNode[]; truncated: boolean };
+  let rawNodes: {
+    results: ExtractedNode[];
+    truncated: boolean;
+    baseUri?: string | undefined;
+  };
   try {
     assertActive?.();
     rawNodes = await handle.evaluate((value) => ({
       results: value.results,
       truncated: value.truncated,
+      baseUri: value.baseUri,
     }));
     assertActive?.();
   } catch (error) {
@@ -1861,10 +2008,34 @@ async function extractNodesFromFrame(
     throw error;
   }
 
+  const frameUrl = frame.url();
+  const baseUrl =
+    rawNodes.baseUri && /^https?:\/\//iu.test(rawNodes.baseUri)
+      ? rawNodes.baseUri
+      : /^https?:\/\//iu.test(frameUrl)
+        ? frameUrl
+        : mainFallbackUrl && /^https?:\/\//iu.test(mainFallbackUrl)
+          ? mainFallbackUrl
+          : undefined;
+
   // Apply Node.js-side regex sanitization
   return {
-    nodes: rawNodes.results.map(({ isSensitive, ...node }) => {
-      const clean = scrubSnapshotNodeCaptions(node, redact);
+    nodes: rawNodes.results.map(({ isSensitive, rawHref, ...node }) => {
+      const normalizedHref =
+        !isSensitive && node.visible && rawHref
+          ? normalizeSameOriginHref(rawHref, {
+              baseUrl,
+              mainOrigin,
+              redact,
+            })
+          : undefined;
+      const clean = scrubSnapshotNodeCaptions(
+        {
+          ...node,
+          ...(normalizedHref ? { href: normalizedHref } : {}),
+        },
+        redact,
+      );
       return {
         ...clean,
         ...(isSensitive ? { sensitive: true } : {}),

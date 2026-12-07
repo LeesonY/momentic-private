@@ -21,6 +21,20 @@ export interface BrowserExecuteToolOptions {
    * command is attempted, a failure or cancellation does not prove no write.
    */
   onWritePhase?: (phase: BrowserWritePhase) => void;
+  /**
+   * Internal opt-in, only together with onWritePhase. Called once, after a
+   * succeeded result, with what the observation window (from before the first
+   * driver command until the result) saw. `mutationObserved` is false only
+   * when no write channel was used: no non-GET request anywhere in the
+   * context, no new page, no native form submission and no WebSocket frame.
+   * Not called for a failed/cancelled result or when the watch could not start.
+   */
+  onWriteEvidence?: (evidence: BrowserWriteEvidence) => void;
+}
+
+export interface BrowserWriteEvidence {
+  /** False only with complete proof that no write channel was used. */
+  mutationObserved: boolean;
 }
 
 /**

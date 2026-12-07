@@ -603,7 +603,7 @@ export function reviewSessionProposal(
     if (explored.has(url)) {
       coverageGaps.push(
         attachedObservations.has(url)
-          ? `之前已探索：${noteUrl(url)}（当前规划上下文投影含同地址观察；仍以本轮模型实际输入和登录态为准）`
+          ? `之前已探索：${noteUrl(url)}（当前规划上下文投影含同地址观察；请勿重复探索，若目标在导航菜单/子视图下请用该地址作 entryUrl 写点击进入的 cases）`
           : `之前探索过，但本轮规划上下文投影未附观察：${noteUrl(url)}（不能据历史判定；已跳过重复派发，需注明覆盖缺口）`,
       );
       continue;
@@ -641,7 +641,7 @@ export function reviewSessionProposal(
     if (signedOutExplored.has(url)) {
       coverageGaps.push(
         attachedObservations.has(url)
-          ? `之前未登录探索过：${noteUrl(url)}（当前规划上下文投影含同地址观察；仍需核对登录态和页面内容）`
+          ? `之前未登录探索过：${noteUrl(url)}（当前规划上下文投影含同地址观察；请勿重复派发未登录探索，可直接用该地址作 entryUrl 写 requiresLogin=false 的 cases）`
           : `之前未登录探索过，但本轮规划上下文投影未附观察：${noteUrl(url)}（不能据历史判定；已跳过重复派发，需注明覆盖缺口）`,
       );
       continue;

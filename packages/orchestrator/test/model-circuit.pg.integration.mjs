@@ -577,6 +577,49 @@ test('defer refuses a task that recorded a business write, and a run whose outag
   await clearQueue();
 });
 
+test('defer still refuses a task whose create intent was settled as "no write observed" (review p156)', async () => {
+  await clearQueue();
+  await closeBreaker();
+  const opened = await seedRun({ jobs: 1 });
+  const lease = await coordinator.claim(scope(), 45);
+  assert.equal(lease?.task.id, opened.taskIds[0]);
+  const reservation = randomUUID();
+  await root.query(
+    `INSERT INTO budget_reservations(id,project_id,run_id,task_id,request_id,fencing_token,kind,reserved,status)
+     VALUES ($1,$2,$3,$4,$5,$6,'action','{"actions":1}','settled')`,
+    [
+      reservation,
+      project.id,
+      opened.runId,
+      lease.task.id,
+      randomUUID(),
+      lease.fencingToken,
+    ],
+  );
+  await root.query(
+    `INSERT INTO action_intents(id,project_id,run_id,task_id,fencing_token,context_version,reservation_id,tool_call,business_write_kind,outcome,write_observation)
+     VALUES ($1,$2,$3,$4,$5,1,$6,'{"name":"click","args":{}}','create','succeeded','none_observed')`,
+    [
+      randomUUID(),
+      project.id,
+      opened.runId,
+      lease.task.id,
+      lease.fencingToken,
+      reservation,
+    ],
+  );
+  await openBreaker();
+  assert.equal(
+    await deferTaskForModelOutage(coordinator, scope(), proofOf(lease), {
+      code: 'SERVICE_UNAVAILABLE',
+    }),
+    false,
+    'never replayed from the beginning: it may still have written',
+  );
+  await clearQueue();
+  await closeBreaker();
+});
+
 test('BoundModel over real PostgreSQL: 5xx streak opens the breaker, open breaker refuses without a request, failed probe escalates, 429 frees the probe, 200 closes', async () => {
   await clearQueue();
   await root.query(

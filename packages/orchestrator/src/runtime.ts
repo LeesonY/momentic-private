@@ -184,6 +184,7 @@ export class RuntimeClient {
     evidence: string[] = [],
     reasonCode?: string | null,
     notDispatched?: true,
+    noWriteObserved?: true,
   ): Promise<void> {
     return this.#coordinator.recordAction(
       this.#scope,
@@ -194,6 +195,7 @@ export class RuntimeClient {
       evidence,
       reasonCode,
       notDispatched,
+      noWriteObserved,
     );
   }
   upload(

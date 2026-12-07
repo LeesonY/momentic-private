@@ -787,6 +787,7 @@ export interface SnapshotNode {
     text: string;
     source: "aria" | "component" | "icon-token";
   };
+  href?: string;
 }
 export interface NetworkEntry {
   at: string;

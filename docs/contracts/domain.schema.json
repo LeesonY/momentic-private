@@ -6620,6 +6620,12 @@
             "source"
           ],
           "additionalProperties": false
+        },
+        "href": {
+          "type": "string",
+          "maxLength": 2048,
+          "minLength": 1,
+          "pattern": "^https?://"
         }
       },
       "required": [
