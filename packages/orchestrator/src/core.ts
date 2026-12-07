@@ -2,6 +2,7 @@ import { sanitizeText } from '@localqa/browser';
 import { taskFailure, TRANSIENT_REPRODUCTION_FAILURES } from '@localqa/domain';
 import { createHash, randomUUID } from 'node:crypto';
 import { SessionAgent, type SessionContext } from './session-agent.js';
+import { preservesPartialProgress } from './run-outcome.js';
 import { parseSessionDecision } from './session-planning.js';
 import { linkMergedFindingEvidence } from './session-findings.js';
 import { parseAgentReport, verdictFromReport } from './agent-report.js';
@@ -3685,6 +3686,17 @@ export class Coordinator {
         ).rows[0]!.now;
         if (now >= importDeadline) throw new StorageError('LEASE_EXPIRED');
       }
+      // An accepted result is the only event that can complete a recovery
+      // (a local recovery's own result never does).
+      if (
+        !waitingConclusion &&
+        !isLocalRecovery(job) &&
+        run.terminationReason === 'worker_failure'
+      )
+        await this.reconcileWorkerFailure(
+          client,
+          await runDTO(client, scope.projectId, run.id),
+        );
       if (
         ['explore', 'execute', 'reproduce', 'recover'].includes(
           String(result['stage']),
@@ -4779,6 +4791,275 @@ export class Coordinator {
       throw DEFER_REPRODUCTION_REPORT;
   }
 
+  /**
+   * Clears a worker_failure whose lost work has been made good (see
+   * hasUnresolvedWorkerFailure). Called when a task result is accepted, the
+   * only event that can complete a recovery; finalize applies the same rule,
+   * so no tick has to poll it.
+   */
+  private async reconcileWorkerFailure(
+    client: PoolClient,
+    run: Run,
+  ): Promise<Run> {
+    if (
+      run.terminationReason !== 'worker_failure' ||
+      TERMINAL.has(run.status) ||
+      run.status === 'cancelling'
+    )
+      return run;
+    if (await this.hasUnresolvedWorkerFailure(client, run)) return run;
+    return this.change(client, run, run.status, run.phase, null);
+  }
+
+  /**
+   * Whether a run's worker_failure still describes lost work. It is made good
+   * only when every interrupted non-reproducer task (other than one stopped
+   * for user input) was replaced:
+   * - nothing is pending: no local recovery, no executor of an interrupted
+   *   case, no explorer while an interrupted exploration is unresolved;
+   * - preflight/auth: the stage succeeded later; finalizer: the latest one
+   *   succeeded; planner: a plan of the same or a later round succeeded;
+   * - case: its final valid verdict exists, is not WORKER_INTERRUPTED and was
+   *   not written by a local recovery;
+   * - explorer: its entry was explored successfully later, or (sessions) a
+   *   later planning round reviewed it and succeeded and later-round work
+   *   succeeded; outside sessions a later exploration succeeded;
+   * - no interrupted task left an unknown or pending business write.
+   * In-memory checks run first. Of the queries, the business-write check runs
+   * first: once true it stays true (an interrupted task cannot settle).
+   */
+  private async hasUnresolvedWorkerFailure(
+    client: PoolClient,
+    run: Run,
+  ): Promise<boolean> {
+    const allJobs = (
+      await client.query<JobRow & { finished_at?: Date | string | null }>(
+        'SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2',
+        [run.projectId, run.id],
+      )
+    ).rows;
+    const pending = (j: JobRow) =>
+      ['queued', 'running', 'waiting'].includes(j.status);
+    const interrupted = allJobs.filter(
+      (j) =>
+        j.role !== 'reproducer' &&
+        j.result?.['interruptionReason'] !== 'user_input' &&
+        (j.status === 'interrupted' ||
+          (['coordinator', 'finalizer'].includes(j.role) &&
+            ['failed', 'cancelled'].includes(j.status))),
+    );
+    if (!interrupted.length) return true;
+    if (allJobs.some((j) => isLocalRecovery(j) && pending(j))) return true;
+
+    const jobAttempt = (j: JobRow) => j.document.attempt ?? 1;
+    const jobContext = (j: JobRow) => {
+      if (typeof j.unique_key !== 'string') return run.contextVersion;
+      const matched = /:v(\d+):\d+$/u.exec(j.unique_key)?.[1];
+      return matched !== undefined ? Number(matched) : run.contextVersion;
+    };
+    const stageOf = (j: JobRow) =>
+      String(j.result?.['stage'] ?? j.document.summary);
+    const finishedMs = (j: (typeof allJobs)[number]) =>
+      j.finished_at ? new Date(j.finished_at).getTime() : NaN;
+    const finishedAfter = (
+      later: (typeof allJobs)[number],
+      earlier: (typeof allJobs)[number],
+    ) => {
+      const a = finishedMs(earlier);
+      const b = finishedMs(later);
+      return Number.isFinite(a) && Number.isFinite(b)
+        ? b >= a
+        : jobContext(later) > jobContext(earlier) ||
+            jobAttempt(later) > jobAttempt(earlier);
+    };
+    const entryUrl = (j: JobRow) =>
+      typeof j.result?.['entryUrl'] === 'string' ? j.result['entryUrl'] : null;
+    const succeededExplorer = (o: JobRow) =>
+      o.role === 'explorer' &&
+      stageOf(o) === 'explore' &&
+      o.status === 'succeeded';
+
+    const interruptedCaseIds = new Set<string>();
+    const unresolvedExplorers: typeof allJobs = [];
+    for (const j of interrupted) {
+      if (j.case_id) {
+        if (j.role === 'executor') interruptedCaseIds.add(j.case_id);
+        continue;
+      }
+      const stage = stageOf(j);
+      if (stage === 'auth' || stage === 'preflight') {
+        if (
+          !allJobs.some((o) => stageOf(o) === stage && o.status === 'succeeded')
+        )
+          return true;
+        continue;
+      }
+      if (j.role === 'finalizer') {
+        const latestFinalizer = allJobs
+          .filter((o) => o.role === 'finalizer')
+          .sort(
+            (a, b) =>
+              jobContext(b) - jobContext(a) || jobAttempt(b) - jobAttempt(a),
+          )[0];
+        if (latestFinalizer?.status !== 'succeeded') return true;
+        continue;
+      }
+      if (j.role === 'coordinator') {
+        const round = Number(j.result?.['sessionRound']);
+        const sessionRound = Number.isInteger(round) && round > 0;
+        if (
+          !allJobs.some(
+            (o) =>
+              o.role === 'coordinator' &&
+              stageOf(o) === 'plan' &&
+              jobContext(o) >= jobContext(j) &&
+              (!sessionRound || Number(o.result?.['sessionRound']) >= round) &&
+              o.status === 'succeeded',
+          )
+        )
+          return true;
+        continue;
+      }
+      if (j.role === 'explorer' && stage === 'explore') {
+        const url = entryUrl(j);
+        const reExplored =
+          url !== null &&
+          allJobs.some(
+            (o) =>
+              o.id !== j.id &&
+              succeededExplorer(o) &&
+              entryUrl(o) === url &&
+              finishedAfter(o, j),
+          );
+        if (!reExplored) unresolvedExplorers.push(j);
+        continue;
+      }
+      return true;
+    }
+    for (const caseId of interruptedCaseIds)
+      if (
+        allJobs.some(
+          (o) => o.case_id === caseId && o.role === 'executor' && pending(o),
+        )
+      )
+        return true;
+    if (
+      unresolvedExplorers.length > 0 &&
+      allJobs.some((o) => o.role === 'explorer' && pending(o))
+    )
+      return true;
+
+    const unknownWrite = await client.query(
+      `SELECT 1 FROM action_intents a JOIN jobs j
+         ON j.project_id=a.project_id AND j.run_id=a.run_id AND j.id=a.task_id
+        WHERE a.project_id=$1 AND a.run_id=$2
+          AND j.status='interrupted'
+          AND COALESCE(j.result->>'interruptionReason','')<>'user_input'
+          AND a.auth_session_id IS NULL
+          AND a.business_write_kind IS NOT NULL
+          AND a.outcome IN ('unknown','pending')
+        LIMIT 1`,
+      [run.projectId, run.id],
+    );
+    if ((unknownWrite.rowCount ?? unknownWrite.rows.length) > 0) return true;
+
+    if (interruptedCaseIds.size > 0) {
+      // The view already lets a newer attempt without a valid verdict
+      // supersede an older one, so a missing row means "no result yet".
+      const verdicts = (
+        await client.query<{
+          case_id: string;
+          verdict_id: string | null;
+          reason_code: string | null;
+          source_role: string | null;
+          source_stage: string | null;
+        }>(
+          `SELECT c.id AS case_id,v.id AS verdict_id,
+                  v.document->>'reasonCode' AS reason_code,
+                  src.role AS source_role,
+                  src.document->>'summary' AS source_stage
+             FROM run_cases c
+             LEFT JOIN final_valid_verdicts v
+               ON v.project_id=c.project_id AND v.case_id=c.id
+             LEFT JOIN case_attempts a
+               ON a.project_id=v.project_id AND a.id=v.attempt_id
+             LEFT JOIN jobs src
+               ON src.project_id=a.project_id AND src.id=a.task_id
+            WHERE c.project_id=$1 AND c.run_id=$2 AND c.id=ANY($3::uuid[])`,
+          [run.projectId, run.id, [...interruptedCaseIds]],
+        )
+      ).rows;
+      if (
+        verdicts.length !== interruptedCaseIds.size ||
+        verdicts.some(
+          (v) =>
+            !v.verdict_id ||
+            v.reason_code === 'WORKER_INTERRUPTED' ||
+            v.source_role !== 'executor' ||
+            v.source_stage === 'recover',
+        )
+      )
+        return true;
+    }
+
+    if (unresolvedExplorers.length > 0) {
+      const session = await this.sessions.read(client, run);
+      const explorerRound = (j: JobRow) => {
+        const fromKey =
+          typeof j.unique_key === 'string'
+            ? /:explorer:(?:explore:)?session:(\d+):/u.exec(j.unique_key)?.[1]
+            : undefined;
+        if (fromKey !== undefined) return Number(fromKey);
+        const fromResult = Number(j.result?.['sessionRound']);
+        return Number.isInteger(fromResult) && fromResult > 0 ? fromResult : 0;
+      };
+      for (const exp of unresolvedExplorers) {
+        if (!session) {
+          if (
+            !allJobs.some(
+              (o) =>
+                o.id !== exp.id &&
+                succeededExplorer(o) &&
+                finishedAfter(o, exp),
+            )
+          )
+            return true;
+          continue;
+        }
+        // The session made successful progress after the lost exploration: a
+        // later planning round reviewed it and succeeded, and work dispatched
+        // after it succeeded. A review alone is not enough: a run whose only
+        // exploration crashed has not shown that its entry is unreachable, so
+        // it must not fall through to setup_failure.
+        const round = explorerRound(exp);
+        const later = (o: (typeof allJobs)[number], laterRound: number) =>
+          round > 0 ? laterRound > round : finishedAfter(o, exp);
+        if (!(session.reviewedTaskIds ?? []).includes(exp.id)) return true;
+        const plannerContinued = allJobs.some(
+          (o) =>
+            o.role === 'coordinator' &&
+            stageOf(o) === 'plan' &&
+            o.status === 'succeeded' &&
+            later(o, Number(o.result?.['sessionRound'])),
+        );
+        const childContinued = allJobs.some(
+          (o) =>
+            o.status === 'succeeded' &&
+            ((succeededExplorer(o) && later(o, explorerRound(o))) ||
+              (o.role === 'executor' &&
+                !isLocalRecovery(o) &&
+                !!o.case_id &&
+                session.history.some(
+                  (h) => h.caseIds.includes(o.case_id!) && later(o, h.round),
+                ))),
+        );
+        if (!plannerContinued || !childContinued) return true;
+      }
+    }
+
+    return false;
+  }
+
   private async advanceWithReproductionGate(
     client: PoolClient,
     run: Run,
@@ -5348,7 +5629,7 @@ export class Coordinator {
     await this.tx(async (client) => {
       const { job, run } = await this.validateLease(client, scope, proof, true);
       if (run.status === 'cancelling' || TERMINAL.has(run.status)) return;
-      const current =
+      let current =
         reason === 'budget_limit' && job.role !== 'reproducer'
           ? await this.checkTimeBudget(client, run)
           : run;
@@ -5372,6 +5653,8 @@ export class Coordinator {
       // A late worker stop must not replace the established stop reason or
       // restart its recovery window.
       if (isRunStopping(current.terminationReason)) return;
+      if (current.terminationReason === 'worker_failure')
+        current = { ...current, terminationReason: null };
       if (
         job.role === 'reproducer' &&
         !current.terminationReason &&
@@ -5469,6 +5752,13 @@ export class Coordinator {
     status: 'completed' | 'cancelled',
   ): Promise<void> {
     this.checkReproductionReportGate(client, run);
+    if (
+      status === 'completed' &&
+      reason === 'worker_failure' &&
+      run.terminationReason === 'worker_failure' &&
+      !(await this.hasUnresolvedWorkerFailure(client, run))
+    )
+      reason = 'normal';
     const rows = (
       await client.query(
         "SELECT c.id,v.document->>'status' status,EXISTS(SELECT 1 FROM case_attempts a WHERE a.project_id=c.project_id AND a.run_id=c.run_id AND a.case_id=c.id) started FROM run_cases c LEFT JOIN final_valid_verdicts v ON v.project_id=c.project_id AND v.case_id=c.id WHERE c.project_id=$1 AND c.run_id=$2",
@@ -5494,14 +5784,15 @@ export class Coordinator {
     // progress at all still fails.
     const preserveCompleted =
       status === 'completed' &&
-      effectiveReason === 'model_failure' &&
+      preservesPartialProgress(effectiveReason) &&
       (summary.attempted > 0 || hasSessionProgress);
     const final = await this.change(
       client,
       run,
       status === 'completed' &&
         summary.attempted === 0 &&
-        ['setup_failure', 'model_failure'].includes(effectiveReason) &&
+        (effectiveReason === 'setup_failure' ||
+          preservesPartialProgress(effectiveReason)) &&
         !preserveCompleted
         ? 'failed'
         : status,

@@ -11,15 +11,17 @@
 ```bash
 # 如本机直连 66，省略 DEPLOY_PROXY。
 export DEPLOY_PROXY='/usr/bin/nc -X 5 -x 127.0.0.1:6790 %h %p'
-deploy/66/test.sh                              # 当前部署，依次跑 unit、chromium
-deploy/66/test.sh --suite unit                 # scripts/test-unit.mjs
+deploy/66/test.sh                              # 当前 test 栈部署，依次跑 unit、pg、chromium
+deploy/66/test.sh --stack next --suite unit    # 指定 next 栈（仅支持 test|next），跑 scripts/test-unit.mjs
+deploy/66/test.sh --suite pg                   # 一次性隔离 PostgreSQL 18 跑 scripts/test-pg.mjs
 deploy/66/test.sh --suite chromium             # 发布目录中所有 *-chromium.test.mjs
 deploy/66/test.sh --suite all --sha cb021d0     # 选择 66 上已存在的发布版本
+deploy/66/test.sh --suite unit --commit        # 把只改测试/文档、已推送或工作区干净的提交叠加到 66 临时目录运行
 ```
 
-默认使用 `/data/localqa-test/src` 所指发布目录及其 `.deployment-revision`；`--sha` 优先匹配同名发布标签，也接受已经上传的唯一 SHA 前缀（至少 7 位）。与部署脚本一样，SSH 可通过 `DEPLOY_HOST`（默认 `root@192.168.111.66`）和 `DEPLOY_PROXY` 配置。测试需要 66 上已有匹配的 `releases/mo-next-<短 SHA>` 和 `localqa-test-worker:mo-next-<短 SHA>`；`unit` 还从同版本 API 镜像取得 API 与 Report 编译产物。不构建或拉取镜像，也不上传本机改动。
+默认使用 `/data/localqa-test/src`（`--stack next` 时为 `/data/localqa-next/src`）所指发布目录及其 `.deployment-revision`；`--sha` 优先匹配同名发布标签，也接受已经上传的唯一 SHA 前缀（至少 7 位）。`--commit [<rev>]`（或 `--head`，默认本地 HEAD；HEAD 须工作区干净，其他提交须已推送或工作区干净）把尚未部署的提交叠加到 66 的一次性临时目录，复用当前已部署镜像的编译产物运行。只允许相对已部署版本改动测试文件（`apps|packages/*/test(s)/**`、包内 `scripts/test-*` 与 `*.test|spec|integration.{mjs,cjs,js}`、根 `scripts/test-*`、`scripts/test/**`）、`deploy/66/test.sh`、`docs/**` 和 `*.md`，这些都不进编译产物；其他改动（源码、`.ts` 测试、迁移、`package.json`/锁文件/`tsconfig`、非测试脚本、其他部署脚本与镜像文件）一律拒绝并提示先部署。与部署脚本一样，SSH 可通过 `DEPLOY_HOST`（默认 `root@192.168.111.66`）和 `DEPLOY_PROXY` 配置。测试需要 66 上已有匹配的 `releases/mo-next-<短 SHA>` 和对应栈的 `worker`/`api` 镜像，不构建或拉取镜像。
 
-源码从发布目录只读挂载。测试容器用 `--rm --network none`，只允许容器内回环，不接入应用网络、不挂载服务数据或密钥，也不访问 LocalQA 数据库；`all` 不包含 PostgreSQL 集成测试。Chromium 使用 Worker 的用户 `1001:1001`、`SYS_ADMIN`、256 MiB 共享内存及 `--init`；各测试文件依次运行，时区固定为 `Asia/Shanghai`（与时间标签测试输入一致）。脚本汇报各组 `tests/pass/fail` 和失败用例，任一组失败会返回非零；退出或 SSH 连接中断时清理本次的临时资源。
+源码从发布目录（或叠加临时目录）只读挂载。`unit` 与 `chromium` 容器用 `--rm --network none`；`pg` 使用每轮独立 `--internal` 网络与 `tmpfs` 一次性 `postgres:18-alpine`，均不接入应用网络、不挂载服务数据或密钥，也不访问在线 LocalQA 数据库。Chromium 使用 Worker 的用户 `1001:1001`、`SYS_ADMIN`、256 MiB 共享内存及 `--init`；各测试文件依次运行，时区固定为 `Asia/Shanghai`（与时间标签测试输入一致）。脚本汇报各组 `tests/pass/fail` 和失败用例，任一组失败会返回非零；退出或 SSH 连接中断时清理本次的临时资源。
 
 ---
 
@@ -60,15 +62,15 @@ LocalQA 采用基于 Docker Compose 的多容器隔离架构，划分为前端�
 
 所有敏感项与物理凭证严禁硬编码进仓库或构建进 Docker 镜像，通过 `./deploy/secrets/` 目录挂载进容器只读路径 `/run/secrets/`。API、Worker、Orchestrator、迁移、初始化及维护脚本现已支持 `DATABASE_URL_FILE`；与开发用的 `DATABASE_URL` **只能二选一**。PostgreSQL 初始口令仍由独立受保护的文件提供。此项接线不代表完整生产部署已经验收通过。
 
-| 输入项                  | 挂载 / 配置路径                                           | 格式与权限约束                                  | 职责说明                                                                                |
-| :---------------------- | :-------------------------------------------------------- | :---------------------------------------------- | :-------------------------------------------------------------------------------------- |
-| **公司 CA 与 TLS 证书** | `deploy/certs/tls.crt`<br>`deploy/certs/tls.key`          | PEM 编码，私钥权限 `0600`                       | Gateway 入口 HTTPS 证书（生产必须提供有效域名证书，禁止纯 HTTP）                        |
-| **内网 DNS / 代理**     | `deploy/.env` (`PUBLIC_ORIGIN`, `HTTP_PROXY`, `NO_PROXY`) | URI 字符串                                      | 获准内网被测系统域名与可选出网 HTTP 代理                                                |
-| **数据库初始密码**      | `deploy/secrets/postgres_password`                        | 单行纯文本，权限 `0600`                         | PostgreSQL 超级用户与业务用户的初始强随机密码                                           |
-| **应用数据库连接串**    | `deploy/secrets/database_url`                             | 单行完整 PostgreSQL URL，非符号链接；属主为应用运行 UID，权限 `0400` 或 `0600` | 通过 `DATABASE_URL_FILE=/run/secrets/database_url` 加载，不暴露到环境变量 |
-| **主加密密钥 (KEK)**    | `deploy/secrets/kek.json`                                 | JSON，权限 `0400` 或 `0600`，所有者匹配运行 UID | SecretVault AES-256-GCM 主密钥环：`{"activeVersion":1,"keys":{"1":"<base64-32bytes>"}}` |
-| **Worker 内部身份**     | `deploy/secrets/worker_identity.json`                     | JSON，权限 `0400` 或 `0600`                     | Worker 进程向内部协调器/租约端口认证的私有令牌                                          |
-| **初始管理员密码**      | `deploy/secrets/admin_initial_password`                   | 单行纯文本（≥12字符）                           | 仅在系统初次初始化执行 `bootstrap-admin.mjs` 时消费一次，完成后入口关闭                 |
+| 输入项                  | 挂载 / 配置路径                                           | 格式与权限约束                                                                 | 职责说明                                                                                |
+| :---------------------- | :-------------------------------------------------------- | :----------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------- |
+| **公司 CA 与 TLS 证书** | `deploy/certs/tls.crt`<br>`deploy/certs/tls.key`          | PEM 编码，私钥权限 `0600`                                                      | Gateway 入口 HTTPS 证书（生产必须提供有效域名证书，禁止纯 HTTP）                        |
+| **内网 DNS / 代理**     | `deploy/.env` (`PUBLIC_ORIGIN`, `HTTP_PROXY`, `NO_PROXY`) | URI 字符串                                                                     | 获准内网被测系统域名与可选出网 HTTP 代理                                                |
+| **数据库初始密码**      | `deploy/secrets/postgres_password`                        | 单行纯文本，权限 `0600`                                                        | PostgreSQL 超级用户与业务用户的初始强随机密码                                           |
+| **应用数据库连接串**    | `deploy/secrets/database_url`                             | 单行完整 PostgreSQL URL，非符号链接；属主为应用运行 UID，权限 `0400` 或 `0600` | 通过 `DATABASE_URL_FILE=/run/secrets/database_url` 加载，不暴露到环境变量               |
+| **主加密密钥 (KEK)**    | `deploy/secrets/kek.json`                                 | JSON，权限 `0400` 或 `0600`，所有者匹配运行 UID                                | SecretVault AES-256-GCM 主密钥环：`{"activeVersion":1,"keys":{"1":"<base64-32bytes>"}}` |
+| **Worker 内部身份**     | `deploy/secrets/worker_identity.json`                     | JSON，权限 `0400` 或 `0600`                                                    | Worker 进程向内部协调器/租约端口认证的私有令牌                                          |
+| **初始管理员密码**      | `deploy/secrets/admin_initial_password`                   | 单行纯文本（≥12字符）                                                          | 仅在系统初次初始化执行 `bootstrap-admin.mjs` 时消费一次，完成后入口关闭                 |
 
 nginx 仅 `/api/v1/runs/{runId}/events` SSE location 禁用 `proxy_buffering`（API 同时返回 `X-Accel-Buffering: no`；前者已足够，不依赖后者），其他 `/api/` 走普通代理，`/` 到 web:8080。`index.html` 和 SPA 回退路由返回 `Cache-Control: no-cache, no-store, must-revalidate`，带哈希的 `/assets/*` 返回 `public, max-age=31536000, immutable`；否则浏览器会继续用旧 HTML 指向已删除的 bundle（66 实际遇到过）。所有响应头都在 `deploy/config/nginx.conf` 的 http 层用 `map $uri $cache_control` 统一设置，web 容器自身（`deploy/images/web-entry.mjs`）也按同样规则发头。**66 上的 `/data/localqa-test/nginx.conf` 不在仓库里，需同步相同的 map/add_header，或确认该网关直接透传 web 容器的 Cache-Control。** 应用侧 Node 出站 HTTPS 私有 CA 可放 `deploy/ca/company-ca.pem`（只读挂载 `/etc/localqa/ca`），在 `.env` 显式设置 `NODE_EXTRA_CA_CERTS=/etc/localqa/ca/company-ca.pem`。Chromium 独立证书信任链还需目标宿主/镜像验证，不可假设 Node CA 自动生效；入口 TLS 证书和私钥仅挂给 gateway 的 `/etc/nginx/certs`。
 

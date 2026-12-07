@@ -1,20 +1,18 @@
 #!/usr/bin/env bash
-# Idempotent first-time bootstrap for an isolated secondary LocalQA stack:
+# Idempotent first-time bootstrap for the isolated canary LocalQA stack on 66:
 #   - next (default): root@192.168.111.66:/data/localqa-next, port 8490, BROWSER_SLOTS=15
-#   - 34   (host 34): root@192.168.110.34:/data/localqa-34,   port 8490, BROWSER_SLOTS=6
 #
 # Never touches any other stack or tenant on the target host, never hardcodes or
 # prints passwords/keys, and never overwrites existing config or secret files.
 # Once bootstrapped, routine releases use:
-#   deploy/66/deploy.sh --stack next   (or --stack 34)
+#   deploy/66/deploy.sh --stack next
 set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-cd "$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
 
 usage() {
   cat <<'EOF'
-Usage: deploy/66/init-next.sh [--stack next|34] [--dry-run] [--port <port>] [--slots <n>]
-  Env: LQA66_STACK=next|34 (default: next), DEPLOY_HOST, DEPLOY_PROXY, ADMIN_INITIAL_EMAIL
+Usage: deploy/66/init-next.sh [--stack next] [--dry-run] [--port <port>] [--slots <n>]
+  Env: LQA66_STACK=next (default: next), DEPLOY_HOST, DEPLOY_PROXY, ADMIN_INITIAL_EMAIL
 EOF
 }
 
@@ -26,7 +24,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) DRY=1; shift ;;
     --stack)
-      [ "$#" -ge 2 ] || { echo "--stack requires a value (next|34)" >&2; usage >&2; exit 2; }
+      [ "$#" -ge 2 ] || { echo "--stack requires a value (next)" >&2; usage >&2; exit 2; }
       STACK=$2
       shift 2
       ;;
@@ -65,15 +63,9 @@ case "$STACK" in
     DEFAULT_PORT=8490
     DEFAULT_SLOTS=15
     ;;
-  34)
-    DEFAULT_HOST=root@192.168.110.34
-    STACK_PROJECT=localqa-34
-    PEER_PROJECT=""
-    DEFAULT_PORT=8490
-    DEFAULT_SLOTS=6
-    ;;
   *)
-    echo "invalid stack '$STACK' for init-next.sh: expected 'next' or '34'" >&2
+    echo "invalid stack '$STACK' for init-next.sh: expected 'next'" >&2
+    usage >&2
     exit 2
     ;;
 esac
@@ -110,6 +102,7 @@ SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o Serv
 if [ -n "${DEPLOY_PROXY:-}" ]; then SSH+=(-o "ProxyCommand=$DEPLOY_PROXY"); fi
 remote() { "${SSH[@]}" "$HOST" "$@"; }
 
+cd "$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
 if ! git diff --quiet || ! git diff --cached --quiet; then
   echo "tracked files have uncommitted changes; commit them first" >&2
   [ "$DRY" = 1 ] || exit 1
@@ -264,7 +257,7 @@ build_batch() {
 }
 
 init_avail=$(mem_available_mb)
-if [ "$STACK" = 34 ] || { [ -n "$init_avail" ] && [ "$init_avail" -lt 6000 ]; }; then
+if [ -n "$init_avail" ] && [ "$init_avail" -lt 6000 ]; then
   say "serial build mode (MemAvailable=${init_avail:-unknown}M, stack=$STACK)"
   for s in api orchestrator worker web; do
     build_batch "$s"

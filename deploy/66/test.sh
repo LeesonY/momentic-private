@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Run deployed LocalQA tests on 66 or 34 without using the running services.
+# Run deployed LocalQA tests on 66 without using the running services.
 # DEPLOY_HOST and DEPLOY_PROXY have the same meaning as in deploy.sh.
 set -euo pipefail
 
 usage() {
-  printf '%s\n' 'Usage: deploy/66/test.sh [--stack test|next|34] [--suite unit|chromium|pg|all] [--sha <short-sha>]'
+  printf '%s\n' 'Usage: deploy/66/test.sh [--stack test|next] [--suite unit|chromium|pg|all] [--sha <short-sha> | --commit [<rev>] | --head]'
 }
 
 bad_args() {
@@ -13,13 +13,60 @@ bad_args() {
   exit 2
 }
 
+local_fail() {
+  printf 'test66: %s\n' "$*" >&2
+  exit 1
+}
+
+# Files a --commit overlay may add, change or delete: tests, test runners,
+# their data, deploy/66/test.sh itself, docs/** and Markdown. No image build
+# compiles them (every tsconfig compiles only src/**/*.ts), so the deployed
+# artifacts still match. Everything else (sources, migrations, manifests,
+# non-test scripts, deploy scripts and images) needs a deploy first.
+# The REMOTE script below repeats this function verbatim; keep them equal.
+is_overlay_path() {
+  local p=$1
+  local re_pkg_test='^(apps|packages)/[^/]+/(test|tests)/.+'
+  local re_pkg_script_test='^(apps|packages)/[^/]+/scripts/(test-[^/]+|test[A-Z][^/]*|.+\.(test|spec|integration))\.(mjs|cjs|js)$'
+  local re_pkg_root_test='^(apps|packages)/[^/]+/[^/]+\.(test|spec|integration)\.(mjs|cjs|js)$'
+  local re_root_scripts='^scripts/(test-[^/]+|test/.+|[^/]+\.(test|spec|integration)\.(mjs|cjs|js))$'
+
+  [ -n "$p" ] || return 1
+  case "/$p/" in
+    (//*|*/../*|*/./*|*//*) return 1 ;;
+  esac
+  case "$p" in
+    (/*|*/) return 1 ;;
+    (*.ts|*.tsx|*.mts|*.cts) return 1 ;;
+    (package.json|*/package.json|package-lock.json|*/package-lock.json|pnpm-lock.yaml|pnpm-workspace.yaml|.npmrc) return 1 ;;
+    (tsconfig.json|tsconfig.*.json|*/tsconfig.json|*/tsconfig.*.json) return 1 ;;
+    (apps/*/src/*|packages/*/src/*|packages/storage/migrations/*) return 1 ;;
+    (node_modules/*|*/node_modules/*|dist/*|*/dist/*) return 1 ;;
+    (docs/*|*.md) return 0 ;;
+    (deploy/images/*|deploy/scripts/*|deploy/config/*) return 1 ;;
+  esac
+  if [ "$p" = "deploy/66/test.sh" ]; then
+    return 0
+  fi
+  if [[ $p =~ $re_pkg_test ]] ||
+     [[ $p =~ $re_pkg_script_test ]] ||
+     [[ $p =~ $re_pkg_root_test ]] ||
+     [[ $p =~ $re_root_scripts ]]; then
+    return 0
+  fi
+  return 1
+}
+
 stack=${LQA66_STACK:-test}
 suite=all
 sha=current
+sha_explicit=0
+commit_mode=0
+commit_rev=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --stack)
-      [ "$#" -ge 2 ] || bad_args '--stack requires a value (test|next|34)'
+      [ "$#" -ge 2 ] || bad_args '--stack requires a value (test|next)'
       stack=$2
       shift 2
       ;;
@@ -47,11 +94,36 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || bad_args '--sha requires a value'
       [[ $2 =~ ^[0-9a-f]{7,40}$ ]] || bad_args '--sha must be 7–40 lowercase hexadecimal digits'
       sha=$2
+      sha_explicit=1
       shift 2
       ;;
     --sha=*)
       sha=${1#--sha=}
       [[ $sha =~ ^[0-9a-f]{7,40}$ ]] || bad_args '--sha must be 7–40 lowercase hexadecimal digits'
+      sha_explicit=1
+      shift
+      ;;
+    --commit)
+      commit_mode=1
+      if [ "$#" -ge 2 ] && [[ $2 != -* ]]; then
+        [ -n "$2" ] || bad_args '--commit requires a non-empty revision'
+        commit_rev=$2
+        shift 2
+      else
+        commit_rev=HEAD
+        shift
+      fi
+      ;;
+    --commit=*)
+      commit_mode=1
+      commit_rev=${1#--commit=}
+      [ -n "$commit_rev" ] || bad_args '--commit requires a non-empty revision'
+      [[ $commit_rev != -* ]] || bad_args "--commit revision must not start with '-': $commit_rev"
+      shift
+      ;;
+    --head)
+      commit_mode=1
+      commit_rev=HEAD
       shift
       ;;
     -h|--help) usage; exit 0 ;;
@@ -59,15 +131,16 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+if [ "$sha_explicit" = 1 ] && [ "$commit_mode" = 1 ]; then
+  bad_args '--sha and --commit cannot be used together'
+fi
+
 case "$stack" in
   test|next)
     default_host=root@192.168.111.66
     ;;
-  34)
-    default_host=root@192.168.110.34
-    ;;
   *)
-    bad_args "invalid LQA66_STACK '$stack': expected 'test', 'next' or '34'"
+    bad_args "invalid LQA66_STACK '$stack': expected 'test' or 'next'"
     ;;
 esac
 export LQA66_STACK=$stack
@@ -82,6 +155,162 @@ fi
 HOST=${DEPLOY_HOST:-$default_host}
 SSH=(ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=40)
 if [ -n "${DEPLOY_PROXY:-}" ]; then SSH+=(-o "ProxyCommand=$DEPLOY_PROXY"); fi
+
+commit_sha=
+base_sha=
+payload_file=
+ssh_pid=
+cleanup_local() {
+  if [ -n "$ssh_pid" ]; then
+    kill "$ssh_pid" 2>/dev/null || true
+  fi
+  if [ -n "$payload_file" ]; then
+    rm -f -- "$payload_file" 2>/dev/null || true
+  fi
+}
+trap cleanup_local EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [ "$commit_mode" = 1 ]; then
+  if [ -n "${LQA_GIT_REPO:-}" ]; then
+    repo_root=$(git -C "$LQA_GIT_REPO" rev-parse --show-toplevel 2>/dev/null) ||
+      local_fail "LQA_GIT_REPO is not a git repository: $LQA_GIT_REPO"
+  elif repo_root=$(git rev-parse --show-toplevel 2>/dev/null); then
+    :
+  else
+    script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+    repo_root=$(git -C "$script_dir" rev-parse --show-toplevel 2>/dev/null) ||
+      local_fail '--commit requires running inside a git repository'
+  fi
+
+  commit_sha=$(git -C "$repo_root" rev-parse --verify "${commit_rev}^{commit}" 2>/dev/null) ||
+    local_fail "cannot resolve commit '$commit_rev' in $repo_root"
+  head_sha=$(git -C "$repo_root" rev-parse --verify 'HEAD^{commit}' 2>/dev/null || true)
+
+  has_tracked_dirty=0
+  if ! git -C "$repo_root" diff --quiet --ignore-submodules -- ||
+     ! git -C "$repo_root" diff --cached --quiet --ignore-submodules --; then
+    has_tracked_dirty=1
+  fi
+  untracked_files=$(git -C "$repo_root" ls-files --others --exclude-standard)
+  is_clean=1
+  if [ "$has_tracked_dirty" = 1 ] || [ -n "$untracked_files" ]; then
+    is_clean=0
+  fi
+
+  if [ "$commit_rev" = HEAD ] || [ "$commit_sha" = "$head_sha" ]; then
+    if [ "$is_clean" != 1 ]; then
+      local_fail "working tree in $repo_root has uncommitted or untracked changes; commit or clean them before testing HEAD ($commit_sha) with --commit"
+    fi
+  fi
+
+  remote_branches=$(git -C "$repo_root" branch -r --contains "$commit_sha" 2>/dev/null || true)
+  if [ -z "${remote_branches//[[:space:]]/}" ] && [ "$is_clean" != 1 ]; then
+    local_fail "commit $commit_sha ($commit_rev) is not pushed to any remote branch and the working tree is dirty; push the commit or clean the working tree first"
+  fi
+
+  probe_script=$(cat <<'PROBE'
+set -euo pipefail
+stack=${1:-${LQA66_STACK:-test}}
+if [ "$stack" = test ]; then
+  STACK_PROJECT=localqa-test
+elif [ "$stack" = next ]; then
+  STACK_PROJECT=localqa-next
+else
+  printf 'test66: invalid stack: %s\n' "$stack" >&2
+  exit 2
+fi
+ROOT=${LQA_DATA_ROOT:-/data}/$STACK_PROJECT
+target=$(readlink -f -- "$ROOT/src") || {
+  printf 'test66: cannot resolve %s/src on 66\n' "$ROOT" >&2
+  exit 1
+}
+[ "${target%/*}" = "$ROOT/releases" ] && [ -r "$target/.deployment-revision" ] || {
+  printf 'test66: deployed source on 66 is not a valid release: %s\n' "$target" >&2
+  exit 1
+}
+tr -d '[:space:]' < "$target/.deployment-revision"
+printf '\n'
+PROBE
+  )
+  quoted_probe=${probe_script//\'/\'\\\'\'}
+  base_sha=$("${SSH[@]}" -- "$HOST" "$remote_env bash -c '$quoted_probe' bash $stack" </dev/null | tr -d '[:space:]')
+  [[ $base_sha =~ ^[0-9a-f]{40}$ ]] ||
+    local_fail "invalid deployed revision '$base_sha' reported by $HOST [$stack]"
+
+  if ! git -C "$repo_root" cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
+    local_fail "deployed base commit $base_sha ($stack on $HOST) is missing from local git repository $repo_root; run 'git fetch' first"
+  fi
+
+  overlay_paths=()
+  deleted_paths=()
+  rejected_changes=()
+  while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+    meta_body=${meta#:}
+    read -r old_mode new_mode _ _ status_code _ <<<"$meta_body"
+    status_letter=${status_code:0:1}
+    if is_overlay_path "$path"; then
+      case "$status_letter" in
+        D)
+          if [ "$old_mode" = 100644 ] || [ "$old_mode" = 100755 ]; then
+            deleted_paths+=("$path")
+          else
+            rejected_changes+=("$status_letter $path (unsupported git mode $old_mode)")
+          fi
+          ;;
+        A|M)
+          if [ "$new_mode" = 100644 ] || [ "$new_mode" = 100755 ]; then
+            overlay_paths+=("$path")
+          else
+            rejected_changes+=("$status_letter $path (unsupported git mode $new_mode)")
+          fi
+          ;;
+        *)
+          rejected_changes+=("$status_letter $path")
+          ;;
+      esac
+    else
+      rejected_changes+=("$status_letter $path")
+    fi
+  done < <(git -C "$repo_root" diff --raw -z --no-renames "$base_sha" "$commit_sha")
+
+  if [ "${#rejected_changes[@]}" -gt 0 ]; then
+    {
+      printf 'test66: commit %s changes files other than tests, test runners and docs relative to deployed %s release %s:\n' \
+        "$commit_sha" "$stack" "$base_sha"
+      for item in "${rejected_changes[@]}"; do
+        printf '  %s\n' "$item"
+      done
+      printf 'test66: compiled artifacts in the deployed %s images would be inconsistent with these source changes; deploy first with: deploy/66/deploy.sh --stack %s\n' \
+        "$stack" "$stack"
+    } >&2
+    exit 1
+  fi
+
+  payload_file=$(mktemp "${TMPDIR:-/tmp}/localqa-test66-payload.XXXXXXXX")
+  {
+    printf 'LQA66-OVERLAY-V1 gzip\n'
+    if [ "${#deleted_paths[@]}" -gt 0 ]; then
+      for p in "${deleted_paths[@]}"; do
+        printf 'DEL %s\n' "$(printf '%s' "$p" | base64 | tr -d '\r\n')"
+      done
+    fi
+    if [ "${#overlay_paths[@]}" -gt 0 ]; then
+      for p in "${overlay_paths[@]}"; do
+        printf 'ADD %s\n' "$(printf '%s' "$p" | base64 | tr -d '\r\n')"
+      done
+    fi
+    printf 'ARCHIVE-BEGIN\n'
+    if [ "${#overlay_paths[@]}" -gt 0 ]; then
+      git -C "$repo_root" archive --format=tar "$commit_sha" -- "${overlay_paths[@]}" |
+        gzip -9 | base64 | tr -d '\r\n' | fold -w 4096 | awk '{ print }'
+    fi
+    printf 'ARCHIVE-END\n'
+  } > "$payload_file"
+fi
+
 # Send the script as the SSH command, leaving stdin open for connection checks.
 remote_script=$(cat <<'REMOTE'
 set -euo pipefail
@@ -91,18 +320,14 @@ fi
 suite=$1
 sha=$2
 stack=${3:-${LQA66_STACK:-test}}
+commit_sha=${4:-}
+expected_base_sha=${5:-}
 if [ "$stack" = test ]; then
   STACK_PROJECT=localqa-test
   scratch_prefix=localqa-test66
-  host_tag=66
 elif [ "$stack" = next ]; then
   STACK_PROJECT=localqa-next
   scratch_prefix=localqa-next-test66
-  host_tag=66
-elif [ "$stack" = 34 ]; then
-  STACK_PROJECT=localqa-34
-  scratch_prefix=localqa-34-test
-  host_tag=34
 else
   printf 'test66: invalid stack: %s\n' "$stack" >&2
   exit 2
@@ -110,6 +335,45 @@ fi
 ROOT=${LQA_DATA_ROOT:-/data}/$STACK_PROJECT
 
 fail() { printf 'test66: %s\n' "$*" >&2; exit 1; }
+# Files a --commit overlay may add, change or delete: tests, test runners,
+# their data, deploy/66/test.sh itself, docs/** and Markdown. No image build
+# compiles them (every tsconfig compiles only src/**/*.ts), so the deployed
+# artifacts still match. Everything else (sources, migrations, manifests,
+# non-test scripts, deploy scripts and images) needs a deploy first.
+# The REMOTE script below repeats this function verbatim; keep them equal.
+is_overlay_path() {
+  local p=$1
+  local re_pkg_test='^(apps|packages)/[^/]+/(test|tests)/.+'
+  local re_pkg_script_test='^(apps|packages)/[^/]+/scripts/(test-[^/]+|test[A-Z][^/]*|.+\.(test|spec|integration))\.(mjs|cjs|js)$'
+  local re_pkg_root_test='^(apps|packages)/[^/]+/[^/]+\.(test|spec|integration)\.(mjs|cjs|js)$'
+  local re_root_scripts='^scripts/(test-[^/]+|test/.+|[^/]+\.(test|spec|integration)\.(mjs|cjs|js))$'
+
+  [ -n "$p" ] || return 1
+  case "/$p/" in
+    (//*|*/../*|*/./*|*//*) return 1 ;;
+  esac
+  case "$p" in
+    (/*|*/) return 1 ;;
+    (*.ts|*.tsx|*.mts|*.cts) return 1 ;;
+    (package.json|*/package.json|package-lock.json|*/package-lock.json|pnpm-lock.yaml|pnpm-workspace.yaml|.npmrc) return 1 ;;
+    (tsconfig.json|tsconfig.*.json|*/tsconfig.json|*/tsconfig.*.json) return 1 ;;
+    (apps/*/src/*|packages/*/src/*|packages/storage/migrations/*) return 1 ;;
+    (node_modules/*|*/node_modules/*|dist/*|*/dist/*) return 1 ;;
+    (docs/*|*.md) return 0 ;;
+    (deploy/images/*|deploy/scripts/*|deploy/config/*) return 1 ;;
+  esac
+  if [ "$p" = "deploy/66/test.sh" ]; then
+    return 0
+  fi
+  if [[ $p =~ $re_pkg_test ]] ||
+     [[ $p =~ $re_pkg_script_test ]] ||
+     [[ $p =~ $re_pkg_root_test ]] ||
+     [[ $p =~ $re_root_scripts ]]; then
+    return 0
+  fi
+  return 1
+}
+
 release=
 load_release() {
   local candidate=$1 prefix=$2 candidate_tag tag_sha revision
@@ -138,17 +402,20 @@ else
     load_release "$candidate" "$sha" || continue
   done
 fi
-[ -n "$release" ] || fail "no release on $host_tag for revision $sha (under $ROOT/releases)"
+[ -n "$release" ] || fail "no release on 66 for revision $sha (under $ROOT/releases); if this is an undeployed test-only commit, retry with --commit $sha"
+
+if [ -n "$commit_sha" ]; then
+  [[ $commit_sha =~ ^[0-9a-f]{40}$ && $expected_base_sha =~ ^[0-9a-f]{40}$ ]] ||
+    fail 'invalid commit overlay parameters'
+  [ "$release_sha" = "$expected_base_sha" ] ||
+    fail "deployed revision on 66 [$stack] changed from $expected_base_sha to $release_sha; retry test.sh"
+fi
 
 image_id() {
-  docker image inspect --format '{{.Id}}' "$1" || fail "missing/unreadable image on $host_tag: $1"
+  docker image inspect --format '{{.Id}}' "$1" || fail "missing/unreadable image on 66: $1"
 }
 worker_image=$(image_id "${STACK_PROJECT}-worker:$tag")
-if [ "$suite" = unit ] || [ "$suite" = all ]; then
-  [ -r "$release/scripts/test-unit.mjs" ] || fail "missing $release/scripts/test-unit.mjs"
-fi
 if [ "$suite" = pg ] || [ "$suite" = all ]; then
-  [ -r "$release/scripts/test-pg.mjs" ] || fail "missing $release/scripts/test-pg.mjs"
   pg_image=$(image_id postgres:18-alpine)
 fi
 if [ "$suite" != chromium ]; then
@@ -236,6 +503,95 @@ trap 'handle_signal 129' HUP
 trap 'handle_signal 130' INT
 trap 'handle_signal 143' TERM
 
+overlay_summary=
+if [ -n "$commit_sha" ]; then
+  IFS= read -r -t 45 header_line || fail 'timed out or disconnected reading overlay header'
+  [ "$header_line" = 'LQA66-OVERLAY-V1 gzip' ] || fail "unexpected overlay header: $header_line"
+  remote_del_paths=()
+  remote_add_paths=()
+  while :; do
+    IFS= read -r -t 45 meta_line || fail 'timed out or disconnected reading overlay manifest'
+    if [ "$meta_line" = 'ARCHIVE-BEGIN' ]; then
+      break
+    fi
+    case "$meta_line" in
+      ('DEL '*)
+        decoded=$(printf '%s\n' "${meta_line#DEL }" | base64 -d) || fail 'invalid base64 in DEL entry'
+        is_overlay_path "$decoded" || fail "refusing delete outside the overlay allowlist: $decoded"
+        remote_del_paths+=("$decoded")
+        ;;
+      ('ADD '*)
+        decoded=$(printf '%s\n' "${meta_line#ADD }" | base64 -d) || fail 'invalid base64 in ADD entry'
+        is_overlay_path "$decoded" || fail "refusing path outside the overlay allowlist: $decoded"
+        remote_add_paths+=("$decoded")
+        ;;
+      (*)
+        fail "unexpected overlay manifest entry: $meta_line"
+        ;;
+    esac
+  done
+  : > "$scratch/overlay.b64"
+  while :; do
+    IFS= read -r -t 45 b64_line || fail 'timed out or disconnected reading overlay archive'
+    if [ "$b64_line" = 'ARCHIVE-END' ]; then
+      break
+    fi
+    printf '%s\n' "$b64_line" >> "$scratch/overlay.b64"
+  done
+
+  base_release=$release
+  mkdir -p "$scratch/release"
+  cp -a "$base_release/." "$scratch/release/"
+  if [ "${#remote_del_paths[@]}" -gt 0 ]; then
+    for rel_path in "${remote_del_paths[@]}"; do
+      [ ! -d "$scratch/release/$rel_path" ] || fail "refusing to delete directory: $rel_path"
+      rm -f -- "$scratch/release/$rel_path"
+    done
+  fi
+  if [ "${#remote_add_paths[@]}" -gt 0 ]; then
+    for rel_path in "${remote_add_paths[@]}"; do
+      [ ! -d "$scratch/release/$rel_path" ] || fail "refusing to overwrite directory with file: $rel_path"
+      rm -f -- "$scratch/release/$rel_path"
+    done
+    base64 -d < "$scratch/overlay.b64" | gzip -dc > "$scratch/overlay.tar" ||
+      fail 'failed to decode/decompress commit overlay archive'
+    while IFS= read -r tv_line; do
+      case "$tv_line" in
+        ([lhcbps]*) fail "refusing unsafe tar entry in commit overlay: $tv_line" ;;
+      esac
+    done < <(tar -tvf "$scratch/overlay.tar")
+    while IFS= read -r tf_entry; do
+      case "/$tf_entry/" in
+        (//*|*/../*|*/./*) fail "refusing unsafe tar path in commit overlay: $tf_entry" ;;
+      esac
+      case "$tf_entry" in
+        (/*) fail "refusing absolute tar path in commit overlay: $tf_entry" ;;
+        (*/) ;;
+        (*)
+          is_overlay_path "$tf_entry" || fail "refusing tar entry outside the overlay allowlist: $tf_entry"
+          ;;
+      esac
+    done < <(tar -tf "$scratch/overlay.tar")
+    tar -xf "$scratch/overlay.tar" -m -C "$scratch/release" -- "${remote_add_paths[@]}"
+    for rel_path in "${remote_add_paths[@]}"; do
+      [ -f "$scratch/release/$rel_path" ] && [ ! -L "$scratch/release/$rel_path" ] ||
+        fail "overlay path missing or not a regular file after extraction: $rel_path"
+    done
+  fi
+  rm -f -- "$scratch/overlay.b64" "$scratch/overlay.tar"
+  chmod -R a+rX "$scratch/release"
+  release="$scratch/release"
+  overlay_summary=$(printf 'commit overlay: %s (on base %s; +%d overlay, -%d deleted) -> %s' \
+    "$commit_sha" "$release_sha" "${#remote_add_paths[@]}" "${#remote_del_paths[@]}" "$release")
+fi
+
+if [ "$suite" = unit ] || [ "$suite" = all ]; then
+  [ -r "$release/scripts/test-unit.mjs" ] || fail "missing $release/scripts/test-unit.mjs"
+fi
+if [ "$suite" = pg ] || [ "$suite" = all ]; then
+  [ -r "$release/scripts/test-pg.mjs" ] || fail "missing $release/scripts/test-pg.mjs"
+fi
+
 # EOF on disconnect (or a timed-out heartbeat on a half-open connection) must
 # enter cleanup even while the test output is redirected to its temporary log.
 parent=$$
@@ -247,7 +603,11 @@ exec 3<&0
 watchdog=$!
 exec 3<&-
 
-printf '%s [%s] release: %s (%s)\nRun: %s; suite: %s\n' "$host_tag" "$stack" "$release_sha" "$tag" "$run_id" "$suite"
+printf '66 [%s] release: %s (%s)\n' "$stack" "$release_sha" "$tag"
+if [ -n "$overlay_summary" ]; then
+  printf '%s\n' "$overlay_summary"
+fi
+printf 'Run: %s; suite: %s\n' "$run_id" "$suite"
 printf 'worker image: %s\n' "$worker_image"
 common=(--rm --pull=never --init --user 1001:1001 --label "$label")
 
@@ -483,18 +843,26 @@ exit "$failed"
 REMOTE
 )
 
-# Quote the script for the remote login shell; suite and sha are validated above.
+# Quote the script for the remote login shell; arguments are validated above.
 quoted=${remote_script//\'/\'\\\'\'}
 heartbeat() {
   while printf 'heartbeat\n'; do sleep 5; done
 }
+stream_remote_stdin() {
+  exec 2>/dev/null
+  if [ -n "$payload_file" ]; then
+    cat "$payload_file"
+    rm -f -- "$payload_file" 2>/dev/null || true
+  fi
+  heartbeat
+}
 
-ssh_pid=
-trap 'if [ -n "$ssh_pid" ]; then kill "$ssh_pid" 2>/dev/null || true; fi' EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
-"${SSH[@]}" -- "$HOST" "$remote_env bash -c '$quoted' bash $suite $sha $stack" < <(heartbeat) &
+remote_cmd="$remote_env bash -c '$quoted' bash $suite $sha $stack"
+if [ "$commit_mode" = 1 ]; then
+  remote_cmd="$remote_env bash -c '$quoted' bash $suite current $stack $commit_sha $base_sha"
+fi
+
+"${SSH[@]}" -- "$HOST" "$remote_cmd" < <(stream_remote_stdin) &
 ssh_pid=$!
 rc=0
 wait "$ssh_pid" || rc=$?

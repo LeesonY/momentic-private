@@ -21,6 +21,7 @@ import {
 } from './session-planning.js';
 import {
   endedOnPermissionQuestion,
+  preservesPartialProgress,
   sessionTerminalReason,
 } from './run-outcome.js';
 import { mergeSessionFindings } from './session-findings.js';
@@ -2617,9 +2618,9 @@ export class SessionAgent {
         ? await readSessionFindings(client, run)
         : [];
     const needsFallbackSummary =
-      !session.summary?.trim() && reason === 'model_failure';
+      !session.summary?.trim() && preservesPartialProgress(reason);
     const reportFindings =
-      reason === 'model_failure' &&
+      preservesPartialProgress(reason) &&
       !findings.length &&
       stored.caseIds.length &&
       session.status !== 'complete'

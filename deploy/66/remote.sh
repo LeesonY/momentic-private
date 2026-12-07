@@ -1,8 +1,8 @@
 #!/bin/bash
-# Host side of deploy/66/deploy.sh; runs on 66 or 34 for a target LocalQA stack.
-#   LQA66_STACK=test|next|34 remote.sh [--stack test|next|34] <tag> "<services>" <force 0|1>
+# Host side of deploy/66/deploy.sh; runs on 66 for a target LocalQA stack.
+#   LQA66_STACK=test|next remote.sh [--stack test|next] <tag> "<services>" <force 0|1>
 # Builds the services for releases/<tag> (in parallel when MemAvailable >= 6000M,
-# or serially one-by-one on low-memory hosts / stack 34), then swaps them in:
+# or serially one-by-one on low-memory hosts), then swaps them in:
 # refuse while jobs run, pg_dump backup, keep :before-<tag>, migrate, restart,
 # wait until healthy, roll back on failure, record it in README.txt.
 set -euo pipefail
@@ -11,13 +11,13 @@ case ":${PATH:-}:" in
   *) [ -d /usr/local/docker ] && export PATH="/usr/local/docker:${PATH:-}" ;;
 esac
 say() { echo "$(date +%T) $*"; }
-fail() { say "$*"; echo "DEPLOY-FAILED $(date +%T)"; exit "${2:-1}"; }
+fail() { say "$1"; echo "DEPLOY-FAILED $(date +%T)"; exit "${2:-1}"; }
 
 STACK=${LQA66_STACK:-}
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --stack)
-      [ "$#" -ge 2 ] || fail "--stack requires a value (test|next|34)" 2
+      [ "$#" -ge 2 ] || fail "--stack requires a value (test|next)" 2
       STACK=$2
       shift 2
       ;;
@@ -34,9 +34,6 @@ if [ -z "$STACK" ]; then
     /data/localqa-next/*|*/localqa-next/*)
       fail "LQA66_STACK is unset inside $PWD; set LQA66_STACK=next explicitly" 2
       ;;
-    /data/localqa-34/*|*/localqa-34/*)
-      fail "LQA66_STACK is unset inside $PWD; set LQA66_STACK=34 explicitly" 2
-      ;;
   esac
   STACK=test
 fi
@@ -50,19 +47,15 @@ case "$STACK" in
     STACK_PROJECT=localqa-next
     GATEWAY_PORT=8490
     ;;
-  34)
-    STACK_PROJECT=localqa-34
-    GATEWAY_PORT=8490
-    ;;
   *)
-    fail "invalid LQA66_STACK '$STACK': expected 'test', 'next' or '34'" 2
+    fail "invalid LQA66_STACK '$STACK': expected 'test' or 'next'" 2
     ;;
 esac
 export LQA66_STACK="$STACK"
 # Defend against /etc/profile.d/docker.sh exporting COMPOSE_PROJECT_NAME=sscra.
 export COMPOSE_PROJECT_NAME="$STACK_PROJECT"
 
-[ "$#" -ge 2 ] || fail "usage: remote.sh [--stack test|next|34] <tag> \"<services>\" [force 0|1]" 2
+[ "$#" -ge 2 ] || fail "usage: remote.sh [--stack test|next] <tag> \"<services>\" [force 0|1]" 2
 TAG=$1
 read -r -a SVCS <<< "$2"
 FORCE=${3:-0}
@@ -102,7 +95,7 @@ mem_available_mb() {
 }
 
 # 1. Build needed images (parallel when memory >= 6000M, serial on low-memory
-#    hosts or stack 34). Always stop builds if MemAvailable drops below 1500M.
+#    hosts). Always stop builds if MemAvailable drops below 1500M.
 to_build=()
 for s in "${SVCS[@]}"; do
   if docker image inspect "${STACK_PROJECT}-$s:$TAG" >/dev/null 2>&1; then
@@ -119,9 +112,7 @@ if [ -n "${to_build[0]+x}" ]; then
   fi
 
   build_mode=parallel
-  if [ "$STACK" = 34 ]; then
-    build_mode=serial
-  elif [ -n "$init_avail" ] && [ "$init_avail" -lt "$SERIAL_MEM_THRESHOLD_MB" ]; then
+  if [ -n "$init_avail" ] && [ "$init_avail" -lt "$SERIAL_MEM_THRESHOLD_MB" ]; then
     build_mode=serial
   fi
   say "build mode: $build_mode (MemAvailable=${init_avail:-unknown}M, serial_below=${SERIAL_MEM_THRESHOLD_MB}M, abort_below=${LOW_MEM_LIMIT_MB}M)"

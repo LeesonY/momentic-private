@@ -1,40 +1,36 @@
 #!/usr/bin/env bash
-# Deploy the pushed HEAD of this checkout to a LocalQA stack:
+# Deploy the pushed HEAD of this checkout to a LocalQA stack on the 66 host:
 #   - test (default): root@192.168.111.66:/data/localqa-test, http://192.168.111.66:8390
 #   - next (canary):  root@192.168.111.66:/data/localqa-next, http://192.168.111.66:8490
-#   - 34   (host 34): root@192.168.110.34:/data/localqa-34,   http://192.168.110.34:8490
 #
 # Recommended rollout flow for every new commit:
 #   LQA66_STACK=next deploy/66/deploy.sh    # 1) canary on localqa-next (:8490)
 #   deploy/66/deploy.sh                     # 2) promote to localqa-test (:8390)
-#   deploy/66/deploy.sh --stack 34          # 3) roll out to localqa-34 (110.34:8490)
 #
 # Only the services whose code changed since the release running on the target
 # stack are rebuilt (in parallel when memory permits, serially on low-memory
-# hosts such as 34). The host side (deploy/66/remote.sh) refuses to swap while
+# hosts). The host side (deploy/66/remote.sh) refuses to swap while
 # jobs are running, backs up the database, keeps the old images as :before-<tag>,
 # waits for the new containers to be healthy and rolls back on any failure.
 #
 #   deploy/66/deploy.sh                     rebuild what changed, deploy to test
 #   deploy/66/deploy.sh --stack next        rebuild what changed, deploy to next
-#   deploy/66/deploy.sh --stack 34          rebuild what changed, deploy to 34
 #   deploy/66/deploy.sh --dry-run           print the plan only
 #   deploy/66/deploy.sh --all               rebuild all four services
 #   deploy/66/deploy.sh --force             swap even while jobs run (interrupted)
 #
-# Env: LQA66_STACK (test|next|34, default test); DEPLOY_HOST (defaults to
-# root@192.168.111.66 for test/next and root@192.168.110.34 for 34);
+# Env: LQA66_STACK (test|next, default test); DEPLOY_HOST (default
+# root@192.168.111.66);
 # DEPLOY_PROXY, an ssh ProxyCommand such as
 # '/usr/bin/nc -X 5 -x 127.0.0.1:6790 %h %p' when the LAN is only reachable
 # through a SOCKS proxy.
 set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-cd "$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
 
 usage() {
   cat <<'EOF'
-Usage: deploy/66/deploy.sh [--stack test|next|34] [--dry-run] [--all] [--force]
-  Env: LQA66_STACK=test|next|34 (default: test), DEPLOY_HOST, DEPLOY_PROXY
+Usage: deploy/66/deploy.sh [--stack test|next] [--dry-run] [--all] [--force]
+  Env: LQA66_STACK=test|next (default: test), DEPLOY_HOST, DEPLOY_PROXY
 EOF
 }
 
@@ -46,7 +42,7 @@ while [ "$#" -gt 0 ]; do
     --dry-run) DRY=1; shift ;;
     --force) FORCE=1; shift ;;
     --stack)
-      [ "$#" -ge 2 ] || { echo "--stack requires a value (test|next|34)" >&2; usage >&2; exit 2; }
+      [ "$#" -ge 2 ] || { echo "--stack requires a value (test|next)" >&2; usage >&2; exit 2; }
       STACK=$2
       shift 2
       ;;
@@ -72,14 +68,9 @@ case "$STACK" in
     PEER_PROJECT=localqa-test
     GATEWAY_PORT=8490
     ;;
-  34)
-    DEFAULT_HOST=root@192.168.110.34
-    STACK_PROJECT=localqa-34
-    PEER_PROJECT=""
-    GATEWAY_PORT=8490
-    ;;
   *)
-    echo "invalid LQA66_STACK '$STACK': expected 'test', 'next' or '34'" >&2
+    echo "invalid LQA66_STACK '$STACK': expected 'test' or 'next'" >&2
+    usage >&2
     exit 2
     ;;
 esac
@@ -99,6 +90,7 @@ remote() { "${SSH[@]}" "$HOST" "$@"; }
 PNPM=(npx --yes pnpm@10.34.0)
 ALL_SERVICES="api orchestrator worker web"
 
+cd "$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
 # Only committed and pushed code goes to the target host, so local, GitHub and remote match.
 if ! git diff --quiet || ! git diff --cached --quiet; then
   echo "tracked files have uncommitted changes; commit them first" >&2
@@ -169,9 +161,8 @@ fi
 
 # Prepare releases/<tag>:
 #   1) reuse if already in target stack;
-#   2) copy locally on the same host (read-only from a valid sibling stack on
-#      that host, e.g. promoting next -> test on 66 in ~0.1s; disabled when no
-#      same-host sibling stack exists, such as stack 34);
+#   2) copy locally on the same host (read-only from the sibling stack on 66,
+#      e.g. promoting next -> test in ~0.1s);
 #   3) otherwise stream a compressed git archive over SSH with keepalives so slow
 #      SOCKS links do not hit Broken pipe timeouts.
 changes=""
@@ -226,7 +217,6 @@ pid=$(remote "set -e
   cat > $runner
   chmod 755 $runner
   grep -q 'LQA66_STACK' $runner
-  if [ '$STACK' = 34 ]; then grep -q 'localqa-34' $runner; fi
   cd $ROOT
   LQA66_STACK=$STACK setsid nohup bash $runner $TAG '$SERVICES' $FORCE > $log 2>&1 < /dev/null &
   echo \$!" < "$SCRIPT_DIR/remote.sh")

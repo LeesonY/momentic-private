@@ -52,6 +52,8 @@ const files = [
   'packages/orchestrator/test/agent-report.test.mjs',
   'packages/orchestrator/test/reproduction-grace.test.mjs',
   'packages/orchestrator/test/finish-report-consistency.test.mjs',
+  'packages/orchestrator/test/worker-failure-recovery.test.mjs',
+  'scripts/test/test66-commit-overlay.test.mjs',
   'packages/orchestrator/test/finalizer-write-wait.test.mjs',
   'packages/orchestrator/test/step-settlement.test.mjs',
   'packages/orchestrator/test/grant-denial-mapping.test.mjs',

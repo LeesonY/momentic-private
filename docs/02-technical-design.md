@@ -78,9 +78,29 @@ UI 不直接连接模型、数据库、Worker 或裸证据目录。Worker 不直
 | reproducer | 疑似问题、相同 criteria、等价准备 | 全新 context 从头复现并提交复现报告；不能削弱原预期来确认或消除问题 |
 | finalizer | 事实数据、证据状态、清理账本 | 确定性计算统计、生成报告、列出缺口；模型摘要为可选附加 |
 
-终态 completed 表示调度结束，不表示测试通过。`completion` 为 complete/partial/none；`terminationReason` 独立记录 normal/budget_limit/input_timeout/user_cancel/worker_failure/model_failure/setup_failure。清理失败和证据缺失作为报告警告及 cleanupStatus 记录，不能隐藏。
+终态 completed 表示调度结束且产出了可用的测试进展，不表示测试通过；failed 表示运行没有任何测试进展（见下方判定）；cancelled 表示用户取消。`completion` 为 complete/partial/none；`terminationReason` 独立记录 normal/budget_limit/input_timeout/user_cancel/worker_failure/model_failure/setup_failure。清理失败和证据缺失作为报告警告及 cleanupStatus 记录，不能隐藏。
 
-complete 表示正常结束且计划已全部尝试并收尾，不等于全部条件判定成功；预算/取消/等待超限造成未完成为 partial；尚未尝试或入口完全不可达为 none。
+complete 表示正常结束且计划已全部尝试并收尾，不等于全部条件判定成功；预算/取消/等待超限、模型或执行器故障造成未完成为 partial；尚未尝试或入口完全不可达为 none。
+
+收尾判定由 `Coordinator.finalize` 与会话的 `SessionAgent.finishRun` 共用 `packages/orchestrator/src/run-outcome.ts` 的规则。“进展”指至少一条用例有执行尝试；会话运行另把已探索页面和保留的缺陷算作进展。
+
+| terminationReason | 有进展 | 零进展 |
+| --- | --- | --- |
+| normal | 有用例执行尝试：completed，计划全部尝试为 complete，否则 partial；只有可达探索页或缺陷：completed/none | 会话运行（仅规划、因权限提问结束的除外）改判 setup_failure；其他为 completed/none |
+| setup_failure | 有用例执行尝试：completed/partial | 无用例执行尝试：failed/none（预检或登录失败、入口不可达，或会话没有执行用例、没有低于 400 的探索页面、没有缺陷） |
+| model_failure | completed/partial（只有探索页或缺陷时也记 partial） | failed/none |
+| worker_failure | completed/partial（同上） | failed/none |
+| budget_limit、input_timeout | 有用例执行尝试：completed/partial | completed/none |
+| user_cancel | cancelled | cancelled |
+
+worker_failure 只记录未恢复的执行器中断。任务中断后运行先记 worker_failure；之后每接受一个任务结果（本地恢复任务自己的结果除外）以及收尾时，都会重新判定。下列条件同时满足时，运行清除 worker_failure，并按 normal 继续或收尾，零进展时仍适用 setup_failure 规则：
+- 没有待决的本地恢复任务，也没有中断用例待决的执行任务；
+- 每条中断的用例都有最终有效裁决，且该裁决不是 WORKER_INTERRUPTED、不是本地恢复任务写的；
+- 中断任务没有结果未知或未结的业务写；
+- 中断的预检/登录已有后续成功；中断的结案任务已被最新一次成功的结案替代；中断的规划已被同轮或更高轮的成功规划替代；
+- 中断的探索已对同一入口重新探索成功，或者已被后续轮次规划审阅、该轮规划成功并且此后派出的探索或用例执行成功（非会话运行：之后有探索成功）。
+
+只被审阅、之后没有成功工作的探索中断仍记为 worker_failure，不能因此把“入口不可达”的 setup_failure 套到只是执行器崩溃的运行上。
 
 仅当整个运行没有可继续任务、必须等人输入时置 awaiting_input；某个子任务等待而其他任务仍执行时，Run 保持 running，等待的 InputRequest 单独展示。active 预算不能因一个子任务等待而停止统计其他角色工作。
 

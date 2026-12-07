@@ -55,3 +55,12 @@ export function sessionTerminalReason(facts: SessionOutcomeFacts): string {
     ? 'setup_failure'
     : facts.reason;
 }
+
+/**
+ * Model outages and unrecovered worker crashes keep a run that already produced
+ * executed cases, explored pages or findings as completed/partial, and fail a
+ * run with zero progress.
+ */
+export function preservesPartialProgress(reason: string): boolean {
+  return reason === 'model_failure' || reason === 'worker_failure';
+}
