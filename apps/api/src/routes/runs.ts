@@ -16,8 +16,11 @@ import {
   authorize,
   audit,
   caseWriteHoldNote,
+  decorateCreatedRun,
+  decorateRunsWithWaiting,
   readFindingWriteHolds,
   resolveFindingGroups,
+  type RunWaitingSlotLimits,
 } from '@localqa/storage';
 import {
   SESSION_DEFAULT_LIMITS,
@@ -30,6 +33,8 @@ import { selectRunModelBinding } from '../runModelSelection.js';
 import { ApiError } from '../errors.js';
 import { requireAuth } from '../auth.js';
 import { syncZentaoStatuses } from './zentao.js';
+import { parsePagination, paginate, type Router } from '../router.js';
+import type { RequestContext } from '../types.js';
 
 /** A Mo-style session starts from the wider session defaults; a caller may still
  * override any limit explicitly. Regression runs keep DEFAULT_LIMITS. */
@@ -38,8 +43,53 @@ export function resolveSessionBudget(
 ): BudgetLimits {
   return { ...SESSION_DEFAULT_LIMITS, ...(overrides ?? {}) };
 }
-import { parsePagination, paginate, type Router } from '../router.js';
-import type { RequestContext } from '../types.js';
+
+/** The worker capacities used to explain waiting runs (display only). */
+export function slotLimitsOf(
+  ctx: Pick<RequestContext, 'api'>,
+): RunWaitingSlotLimits {
+  if (ctx.api.waitingSlots) return { ...ctx.api.waitingSlots };
+  const platformSlots = ctx.api.coordinator?.platformSlots ?? 4;
+  const projectSlots = ctx.api.coordinator?.projectSlots ?? platformSlots;
+  // The worker's control default (worker-entry.mjs), not the API scheduler's.
+  return { platformSlots, projectSlots, controlSlots: platformSlots };
+}
+
+/**
+ * Adds the waiting state to a run whose write already committed, in its own
+ * read transaction. It can neither undo nor fail the write: on any error the
+ * run is returned without a waiting state.
+ */
+export async function decorateCommittedRun(
+  ctx: Pick<RequestContext, 'api' | 'actor'>,
+  run: Run,
+  created: boolean,
+): Promise<Run> {
+  try {
+    return await ctx.api.db.actor(ctx.actor!, async (client) =>
+      created
+        ? decorateCreatedRun(client, run, slotLimitsOf(ctx))
+        : (
+            await decorateRunsWithWaiting(
+              client,
+              run.projectId,
+              [run],
+              slotLimitsOf(ctx),
+            )
+          )[0]!,
+    );
+  } catch {
+    console.warn(
+      JSON.stringify({
+        event: 'run.waiting.unavailable',
+        code: 'DECORATE_FAILED',
+      }),
+    );
+    return created
+      ? { ...run, waiting: null, startupNotice: null }
+      : { ...run, waiting: null };
+  }
+}
 
 /**
  * Business writes are the default wherever a test environment is chosen, as in
@@ -296,9 +346,10 @@ export async function startTrustedSmokeRun(
     runConfig,
     idempotencyKey,
   );
+  const decorated = await decorateCommittedRun(ctx, run, true);
 
   ctx.res.statusCode = 202;
-  return parseContract('Run', run);
+  return parseContract('Run', decorated);
 }
 
 export function registerRunRoutes(router: Router): void {
@@ -431,7 +482,13 @@ export function registerRunRoutes(router: Router): void {
         (row) => row.id,
       );
       // A run deleted concurrently is skipped instead of failing the list.
-      const items = await runDTOs(client, projectId, ids.slice(0, limit));
+      const rawItems = await runDTOs(client, projectId, ids.slice(0, limit));
+      const items = await decorateRunsWithWaiting(
+        client,
+        projectId,
+        rawItems,
+        slotLimitsOf(ctx),
+      );
       return {
         items,
         nextCursor:
@@ -458,7 +515,14 @@ export function registerRunRoutes(router: Router): void {
         )
       ).rows[0];
       if (!row) throw new StorageError('NOT_FOUND');
-      return runDTO(client, row.project_id, runId);
+      const raw = await runDTO(client, row.project_id, runId);
+      const [decorated] = await decorateRunsWithWaiting(
+        client,
+        row.project_id,
+        [raw],
+        slotLimitsOf(ctx),
+      );
+      return decorated!;
     });
 
     ctx.res.statusCode = 200;
@@ -478,7 +542,12 @@ export function registerRunRoutes(router: Router): void {
         )
       ).rows[0];
       if (!row) throw new StorageError('NOT_FOUND');
-      return ctx.api.coordinator.cancel(ctx.actor!, row.project_id, runId);
+      const cancelled = await ctx.api.coordinator.cancel(
+        ctx.actor!,
+        row.project_id,
+        runId,
+      );
+      return { ...cancelled, waiting: null };
     });
 
     ctx.res.statusCode = 202;
@@ -592,12 +661,13 @@ export function registerRunRoutes(router: Router): void {
 
       const refreshed = await runDTO(client, projectId, runId);
       await appendEvent(client, projectId, runId, 'run.updated', refreshed);
-
       return refreshed;
     });
+    // After the message committed, never inside its transaction.
+    const decorated = await decorateCommittedRun(ctx, updatedRun, false);
 
     ctx.res.statusCode = 202;
-    return parseContract('Run', updatedRun);
+    return parseContract('Run', decorated);
   });
 
   // POST /api/v1/runs/{runId}/inputs/{inputId}/respond

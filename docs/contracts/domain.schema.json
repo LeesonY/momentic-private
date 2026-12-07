@@ -2095,6 +2095,28 @@
               "type": "null"
             }
           ]
+        },
+        "waiting": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunWaiting"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "startupNotice": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -9157,6 +9179,108 @@
         "documentId",
         "stepIndex",
         "modulePath"
+      ],
+      "additionalProperties": false
+    },
+    "RunWaitingReason": {
+      "type": "string",
+      "enum": [
+        "model_outage",
+        "exclusive_run",
+        "concurrency_reservation",
+        "browser_slots_full",
+        "control_slots_full",
+        "retry_backoff"
+      ]
+    },
+    "RunWaiting": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/RunWaitingReason"
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 200,
+          "minLength": 1
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 500,
+          "minLength": 1
+        },
+        "since": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "waitedMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 864000000
+        },
+        "cooldownUntil": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "availableAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "maxWaitMs": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 864000000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "deadlineAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "reason",
+        "summary",
+        "detail",
+        "since",
+        "waitedMs",
+        "cooldownUntil",
+        "availableAt",
+        "maxWaitMs",
+        "deadlineAt"
       ],
       "additionalProperties": false
     },

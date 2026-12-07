@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "sourceHashes": {
-    "domain.schema.json": "2300525b42ff3ea181f80fe1c16487b85af8de96d3ad690b8d79f3e99e36135d",
-    "events.schema.json": "6a76aa28a060c2bd2baecbb7469437b76b9875f2afd3e21ebd9dec0d076e7bcf",
-    "openapi.json": "20f0f1ae4fd15262158415217823c28557a5d78de998c0f44a6614d679896feb",
+    "domain.schema.json": "947e446a32c5f07cdeddb5590cb75f9be8773f24b15816bbeb52856062550922",
+    "events.schema.json": "2d0e3e5f9bf543e66758baf7a7e0280ddf3479db03606c91b5cf69071196beca",
+    "openapi.json": "52fe80c2249ab9935b4327684e742fb3037e20fe09d8210dcd5a891a4e2f2e07",
     "regression.schema.json": "3311ab392986b0253fc833e5eb97eecefd6f612b767ed308fd8edd75a086b39f",
-    "report.schema.json": "59446bafa0bed6e9dd4ebaeaaa99cd28f41e3eb62be50f34eaee9dcc2e2c9eff",
+    "report.schema.json": "a6f7307963bd9ca762545d90aba56ea3719fab6c1aab7b7051085d833ad26bdb",
     "tools.schema.json": "14f040990bb2193e192fe58d06fca654c938bccb5b7ac54d6210f4d8fd213c4e"
   },
   "definitions": [
@@ -145,6 +145,8 @@
     "RunMessage",
     "RunMessagePage",
     "RunPage",
+    "RunWaiting",
+    "RunWaitingReason",
     "SavedCase",
     "SavedCaseArchiveInput",
     "SavedCaseCreate",

@@ -27,6 +27,7 @@ import {
   type RunMessage,
 } from '../api/index.ts';
 import { readAllPages } from '../api/pagination.ts';
+import { isRunWaitingEligibleStatus } from '../components/sessions/runWaiting.ts';
 import { mergeRunEventHistory } from './runEventHistory.ts';
 
 interface RunState {
@@ -160,6 +161,80 @@ export function RunStoreProvider({
     loadSnapshot();
   }, [loadSnapshot]);
 
+  const runRefreshInFlightRef = useRef(false);
+  const runRefreshQueuedRef = useRef(false);
+
+  const refreshRunWaiting = useCallback(async () => {
+    if (!runId || typeof defaultApiClient.getRun !== 'function') return;
+    if (runRefreshInFlightRef.current) {
+      runRefreshQueuedRef.current = true;
+      return;
+    }
+    runRefreshInFlightRef.current = true;
+    try {
+      const freshRun = await defaultApiClient.getRun(runId);
+      if (runIdRef.current !== runId || !freshRun) return;
+      setRun((prev) => {
+        if (!prev) return freshRun;
+        const prevTerminal =
+          prev.status === 'completed' ||
+          prev.status === 'cancelled' ||
+          prev.status === 'failed';
+        const freshTerminal =
+          freshRun.status === 'completed' ||
+          freshRun.status === 'cancelled' ||
+          freshRun.status === 'failed';
+        if (prevTerminal && !freshTerminal) {
+          return prev.waiting == null ? prev : { ...prev, waiting: null };
+        }
+        if (freshRun.version < prev.version) {
+          return {
+            ...prev,
+            waiting: isRunWaitingEligibleStatus(prev.status)
+              ? (freshRun.waiting ?? null)
+              : null,
+          };
+        }
+        return {
+          ...prev,
+          ...freshRun,
+          // Keep live SSE budget counters if they are ahead of the REST read.
+          budgetUsed:
+            prev.budgetUsed.actions > freshRun.budgetUsed.actions ||
+            prev.budgetUsed.modelCalls > freshRun.budgetUsed.modelCalls
+              ? prev.budgetUsed
+              : freshRun.budgetUsed,
+          waiting: isRunWaitingEligibleStatus(freshRun.status)
+            ? (freshRun.waiting ?? null)
+            : null,
+        };
+      });
+    } catch {
+      // Ignore transient background poll errors; SSE and primary snapshot own error state.
+    } finally {
+      runRefreshInFlightRef.current = false;
+      if (runRefreshQueuedRef.current && runIdRef.current === runId) {
+        runRefreshQueuedRef.current = false;
+        void refreshRunWaiting();
+      } else {
+        runRefreshQueuedRef.current = false;
+      }
+    }
+  }, [runId]);
+
+  const waitingPollEligible = Boolean(
+    run && isRunWaitingEligibleStatus(run.status),
+  );
+
+  // Refresh server-computed `run.waiting` while the run is queued or running
+  useEffect(() => {
+    if (!runId || !waitingPollEligible) return;
+    const interval = setInterval(() => {
+      void refreshRunWaiting();
+    }, 5000);
+    return () => clearInterval(interval);
+  }, [runId, waitingPollEligible, refreshRunWaiting]);
+
   // Periodic polling for messages while run is active
   useEffect(() => {
     if (!runId) return;
@@ -194,7 +269,16 @@ export function RunStoreProvider({
       switch (event.type) {
         case 'run.updated': {
           const payload = event.payload as unknown as Partial<Run>;
-          setRun((prev) => (prev ? { ...prev, ...payload } : (payload as Run)));
+          setRun((prev) => {
+            const merged = prev ? { ...prev, ...payload } : (payload as Run);
+            if (!isRunWaitingEligibleStatus(merged.status)) {
+              return { ...merged, waiting: null };
+            }
+            return merged;
+          });
+          if (!payload.status || isRunWaitingEligibleStatus(payload.status)) {
+            void refreshRunWaiting();
+          }
           fetchRunMessages('/api/v1', runId)
             .then((newMsgs) => {
               setMessages(newMsgs);
@@ -267,6 +351,7 @@ export function RunStoreProvider({
             }
             return [...prev, updatedTask];
           });
+          void refreshRunWaiting();
           break;
         }
         case 'input.requested': {
@@ -277,7 +362,9 @@ export function RunStoreProvider({
           // clarification flow and must not project a false awaiting_input run.
           if (request.kind !== 'one_time_code')
             setRun((prev) =>
-              prev ? { ...prev, status: 'awaiting_input' } : null,
+              prev
+                ? { ...prev, status: 'awaiting_input', waiting: null }
+                : null,
             );
           break;
         }
@@ -288,6 +375,7 @@ export function RunStoreProvider({
             resolvedPayload?.id ?? activeInputRequestRef.current?.id;
           setActiveInputRequest(null);
           setRun((prev) => (prev ? { ...prev, status: 'running' } : null));
+          void refreshRunWaiting();
           if (
             typeof window !== 'undefined' &&
             typeof window.dispatchEvent === 'function' &&
@@ -320,12 +408,13 @@ export function RunStoreProvider({
           break;
         }
         case 'run.finished': {
-          setRun(event.payload as unknown as Run);
+          const finished = event.payload as unknown as Run;
+          setRun({ ...finished, waiting: null });
           break;
         }
       }
     },
-    [runId],
+    [runId, refreshRunWaiting],
   );
 
   // 3. Connect SSE Client
@@ -360,7 +449,12 @@ export function RunStoreProvider({
 
   const cancelRun = async () => {
     const updated = await defaultApiClient.cancelRun(runId);
-    setRun((prev) => (prev ? { ...prev, ...updated } : updated));
+    setRun((prev) => {
+      const merged = prev ? { ...prev, ...updated } : updated;
+      return isRunWaitingEligibleStatus(merged.status)
+        ? merged
+        : { ...merged, waiting: null };
+    });
   };
 
   const sendMessage = async (msg: string) => {

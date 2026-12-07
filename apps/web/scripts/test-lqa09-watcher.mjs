@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { test } from 'node:test';
 import { isUnauthenticatedApiError } from '../src/components/session/workbenchState.ts';
+import * as runWaitingModule from '../src/components/sessions/runWaiting.ts';
 
 const require = createRequire(new URL('../package.json', import.meta.url));
 const { transformSync } = createRequire(require.resolve('vite'))('esbuild');
@@ -404,6 +405,7 @@ function setupWatcherAndRunStore({
     '../api/pagination.ts': {
       readAllPages: async () => [],
     },
+    '../components/sessions/runWaiting.ts': runWaitingModule,
     './runEventHistory.ts': {
       mergeRunEventHistory: (_runId, prev, next) => [...prev, ...next],
     },

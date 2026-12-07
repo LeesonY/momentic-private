@@ -137,6 +137,8 @@ export type Contract =
   | RunMessage
   | RunMessagePage
   | RunPage
+  | RunWaiting
+  | RunWaitingReason
   | SavedCase
   | SavedCaseArchiveInput
   | SavedCaseCreate
@@ -490,6 +492,13 @@ export type ModelPart =
  */
 export type ReplayAssetManifest = ReplayAssetEntry[];
 export type TaskIntent = "flow" | "explore" | "reproduce" | "plan" | "changes" | "spec";
+export type RunWaitingReason =
+  | "model_outage"
+  | "exclusive_run"
+  | "concurrency_reservation"
+  | "browser_slots_full"
+  | "control_slots_full"
+  | "retry_backoff";
 export type RunEvent = {
   schemaVersion: 1;
   id: string;
@@ -1723,6 +1732,8 @@ export interface Run {
     blocked: number;
     findings: number;
   } | null;
+  waiting?: RunWaiting | null;
+  startupNotice?: string | null;
 }
 export interface RunConfig {
   /**
@@ -1759,6 +1770,17 @@ export interface RoleModels {
   executor: ModelBinding;
   assertion: ModelBinding;
   reproducer: ModelBinding;
+}
+export interface RunWaiting {
+  reason: RunWaitingReason;
+  summary: string;
+  detail: string;
+  since: string | null;
+  waitedMs: number;
+  cooldownUntil: string | null;
+  availableAt: string | null;
+  maxWaitMs: number | null;
+  deadlineAt: string | null;
 }
 export interface Summary {
   planned: number;
@@ -2552,6 +2574,8 @@ export interface ContractTypes {
   RunMessage: RunMessage;
   RunMessagePage: RunMessagePage;
   RunPage: RunPage;
+  RunWaiting: RunWaiting;
+  RunWaitingReason: RunWaitingReason;
   SavedCase: SavedCase;
   SavedCaseArchiveInput: SavedCaseArchiveInput;
   SavedCaseCreate: SavedCaseCreate;

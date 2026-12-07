@@ -5,6 +5,7 @@ import { Modal } from '../ui/Modal.tsx';
 import { Field } from '../ui/Field.tsx';
 import { Alert } from '../ui/Alert.tsx';
 import { AppIcon } from '../ui/AppIcon.tsx';
+import { recordRunStartupNotice } from '../sessions/sessionMeta.ts';
 
 interface SelectedCaseVersion {
   caseId: string;
@@ -94,6 +95,7 @@ export const RegressionRunModal: React.FC<RegressionRunModalProps> = ({
         budget: maxActiveSeconds ? { maxActiveSeconds } : undefined,
       });
 
+      recordRunStartupNotice(run);
       onStarted(run);
       onClose();
     } catch (err) {

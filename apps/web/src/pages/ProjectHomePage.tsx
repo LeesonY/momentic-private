@@ -7,6 +7,7 @@ import { Page } from '../components/layout/Page.tsx';
 import { Popover } from '../components/ui/Popover.tsx';
 import { Alert } from '../components/ui/Alert.tsx';
 import { ProjectModelPicker } from '../components/models/ProjectModelPicker.tsx';
+import { recordRunStartupNotice } from '../components/sessions/runWaiting.ts';
 import type {
   Environment,
   AuthProfile,
@@ -247,6 +248,7 @@ export const ProjectHomePage: React.FC = () => {
         },
       });
 
+      recordRunStartupNotice(run);
       // Jump to workbench with runId
       setRoute('workbench', { runId: run.id });
     } catch (err) {

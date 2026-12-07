@@ -25,7 +25,10 @@ export * from './errors.js';
 export * from './router.js';
 export * from './auth.js';
 export * from './app.js';
-export { loadServiceIdentity, DEFAULT_SERVICE_IDENTITY_FILE } from './serviceIdentity.js';
+export {
+  loadServiceIdentity,
+  DEFAULT_SERVICE_IDENTITY_FILE,
+} from './serviceIdentity.js';
 export { tickSchedules } from './scheduleService.js';
 export { tickNotifications } from './routes/notifications.js';
 
@@ -42,6 +45,11 @@ export interface CreateApiOptions {
   serviceIdentity?: InternalServiceVerifier | undefined;
   platformSlots?: number | undefined;
   projectSlots?: number | undefined;
+  /**
+   * Worker control-slot capacity, used only to explain waiting runs. Unset
+   * follows the worker default: CONTROL_SLOTS, else platformSlots.
+   */
+  controlSlots?: number | undefined;
   /** Explicit test double. Production entries leave this unset. */
   allowTestStub?: boolean | undefined;
   /** Overrides the process transport. Unset uses the runtime's global fetch. */
@@ -63,6 +71,8 @@ export function createApiContext(options: CreateApiOptions): ApiContext {
     userId: '00000000-0000-0000-0000-000000000001',
   };
 
+  // Scheduling: unchanged. This Coordinator also admits run creation and the
+  // /internal/v1 claim route, so its slots stay exactly what they were.
   const coordinator = new Coordinator({
     db,
     serviceActor: adminActor,
@@ -70,6 +80,19 @@ export function createApiContext(options: CreateApiOptions): ApiContext {
     platformSlots: options.platformSlots ?? 4,
     projectSlots: options.projectSlots ?? 4,
   });
+  // Display only: the capacities the deployed worker claims against
+  // (worker-entry.mjs: BROWSER_SLOTS, CONTROL_SLOTS || BROWSER_SLOTS), used to
+  // explain why a run waits. Never passed to a Coordinator.
+  const envControlSlots = Number(process.env['CONTROL_SLOTS']);
+  const waitingSlots = {
+    platformSlots: coordinator.platformSlots,
+    projectSlots: coordinator.projectSlots,
+    controlSlots:
+      options.controlSlots ??
+      (Number.isSafeInteger(envControlSlots) && envControlSlots >= 1
+        ? envControlSlots
+        : coordinator.platformSlots),
+  };
 
   const modelTransport = resolveModelTransport(options.modelTransport);
   // Frozen profile calls use modelTransport. The context gateway is not a
@@ -125,6 +148,7 @@ export function createApiContext(options: CreateApiOptions): ApiContext {
     modelRepo,
     runRepo,
     adminActor,
+    waitingSlots,
     publicOrigin: options.publicOrigin,
     serviceIdentity: options.serviceIdentity,
     modelTransport,

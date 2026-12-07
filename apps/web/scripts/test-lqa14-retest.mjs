@@ -7,6 +7,7 @@
 // Pure Node test: no browser, no external services, no database.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import * as runWaitingModule from '../src/components/sessions/runWaiting.ts';
 import {
   compileTsxModule,
   createMiniReactRuntime,
@@ -951,6 +952,7 @@ test('6) manual refresh displays loading state, switching findingId guards again
       '../models/ProjectModelPicker.tsx': {
         ProjectModelPicker: () => null,
       },
+      '../sessions/runWaiting.ts': runWaitingModule,
     },
     {
       window: env.window,

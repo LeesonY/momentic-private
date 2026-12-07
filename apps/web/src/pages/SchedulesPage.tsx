@@ -20,6 +20,7 @@ import { Field } from '../components/ui/Field.tsx';
 import { Alert } from '../components/ui/Alert.tsx';
 import { EmptyState } from '../components/ui/EmptyState.tsx';
 import { AppIcon } from '../components/ui/AppIcon.tsx';
+import { recordRunStartupNotice } from '../components/sessions/sessionMeta.ts';
 
 type Kind = 'smoke' | 'regression';
 type Draft = {
@@ -292,6 +293,7 @@ export const SchedulesPage: React.FC = () => {
     setError(null);
     try {
       const run = await defaultApiClient.runScheduleNow(schedule.id);
+      recordRunStartupNotice(run);
       setRoute('workbench', { runId: run.id });
     } catch (e) {
       setError(errorText(e));

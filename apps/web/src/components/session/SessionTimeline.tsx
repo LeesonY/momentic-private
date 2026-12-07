@@ -18,7 +18,10 @@ import {
   type FeedItem,
 } from './sessionFeed.ts';
 import { countFindings } from './findingDedup.ts';
-import { isRunActive } from '../sessions/sessionMeta.ts';
+import {
+  describeRunWaitingDetail,
+  isRunActive,
+} from '../sessions/sessionMeta.ts';
 
 export type PaneTab = 'agents' | 'cases' | 'bugs' | 'screen' | 'report';
 
@@ -137,6 +140,7 @@ export const SessionTimeline: React.FC<{
   onOpenTab,
 }) => {
   const active = isRunActive(run);
+  const waitingDetail = describeRunWaitingDetail(run);
   const lastGroup = [...feed].reverse().find((item) => item.kind === 'actions');
   const verdictOf = (record: CaseRecord) =>
     record.verdict?.status ?? record.outcome;
@@ -303,9 +307,16 @@ export const SessionTimeline: React.FC<{
       )}
 
       {active && !activeInputRequest && (
-        <p className="mo-working" data-testid="mo-working">
+        <p
+          className={`mo-working ${waitingDetail ? 'is-waiting' : ''}`}
+          data-testid="mo-working"
+        >
           <span className="mo-working-dot" />
-          {run.status === 'queued' ? '排队中，等待执行器领取…' : 'AI 正在工作'}
+          {waitingDetail
+            ? waitingDetail.timelineLine
+            : run.status === 'queued'
+              ? '排队中，等待执行器领取…'
+              : 'AI 正在工作'}
         </p>
       )}
     </div>

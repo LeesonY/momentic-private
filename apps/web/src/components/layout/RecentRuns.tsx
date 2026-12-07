@@ -5,6 +5,8 @@ import { useApp } from '../../state/AppContext.tsx';
 import { AppIcon } from '../ui/AppIcon.tsx';
 import { Modal } from '../ui/Modal.tsx';
 import {
+  formatRunWaitingListText,
+  formatRunWaitingShortText,
   isRunActive,
   relativeTime,
   sessionStatusLabel,
@@ -274,6 +276,8 @@ export const RecentRuns: React.FC<{ onNavigate: () => void }> = ({
         <ul>
           {visible.map((run) => {
             const meta = sessionStatusMeta[run.status];
+            const waitingShort = formatRunWaitingShortText(run);
+            const waitingFull = formatRunWaitingListText(run);
             const active = isSelectedRecentRun(
               currentRoute,
               routeParams.runId,
@@ -304,7 +308,11 @@ export const RecentRuns: React.FC<{ onNavigate: () => void }> = ({
                   type="button"
                   className={`lqa-recent-run ${active ? 'is-active' : ''}`}
                   aria-current={active ? 'true' : undefined}
-                  title={`${run.targetUrl}\n${run.id}`}
+                  title={
+                    waitingFull
+                      ? `${run.targetUrl}\n${waitingFull}\n${run.id}`
+                      : `${run.targetUrl}\n${run.id}`
+                  }
                   onClick={() => {
                     onNavigate();
                     setRoute('workbench', { runId: run.id });
@@ -312,17 +320,26 @@ export const RecentRuns: React.FC<{ onNavigate: () => void }> = ({
                   data-testid={`history-item-${run.id}`}
                 >
                   <AppIcon
-                    name={meta.icon}
+                    name={waitingShort ? 'clock' : meta.icon}
                     size={15}
-                    className={`lqa-recent-run-icon is-${meta.tone}`}
+                    className={`lqa-recent-run-icon is-${waitingShort ? 'warning' : meta.tone}`}
                   />
                   <span className="lqa-recent-run-text">
                     <span className="lqa-recent-run-title">
                       {sessionTitle(run)}
                     </span>
                     <span className="lqa-recent-run-meta">
-                      <span className={`is-${meta.tone}`}>
-                        {sessionStatusLabel(run)}
+                      <span
+                        className={`is-${waitingShort ? 'warning' : meta.tone}`}
+                        data-testid={
+                          waitingShort
+                            ? `sidebar-run-waiting-${run.id}`
+                            : undefined
+                        }
+                      >
+                        {waitingShort
+                          ? `${sessionStatusLabel(run)} · ${waitingShort}`
+                          : sessionStatusLabel(run)}
                       </span>
                       <span>{relativeTime(run.createdAt)}</span>
                     </span>

@@ -13,6 +13,7 @@ import {
 import { DEFAULT_LIMITS } from '@localqa/domain';
 import { requireAuth } from '../auth.js';
 import { resolveRunAuth } from '../runAuth.js';
+import { decorateCommittedRun } from './runs.js';
 import { ApiError } from '../errors.js';
 import { parsePagination, paginate, type Router } from '../router.js';
 import type { RequestContext } from '../types.js';
@@ -305,8 +306,10 @@ export async function startTrustedRegressionRun(
     );
     return parseContract('Run', run);
   });
+  // After the creation committed, never inside its transaction.
+  const decorated = await decorateCommittedRun(ctx, result, true);
   ctx.res.statusCode = 202;
-  return result;
+  return parseContract('Run', decorated);
 }
 
 export function registerSavedCaseRoutes(router: Router): void {

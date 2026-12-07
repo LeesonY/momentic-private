@@ -10,6 +10,14 @@ import { Section } from '../ui/Section.tsx';
 import { Alert } from '../ui/Alert.tsx';
 import { AppIcon } from '../ui/AppIcon.tsx';
 import { ProjectModelPicker } from '../models/ProjectModelPicker.tsx';
+import {
+  clearRunStartupNotice,
+  formatRunWaitingListText,
+  isRunWaitingEligibleStatus,
+  recordRunStartupNotice,
+  resolveActiveRunStartupNotice,
+  resolveCreatedRunStartupNotice,
+} from '../sessions/runWaiting.ts';
 
 export const FINDING_RETEST_OUTCOME_LABELS: Record<
   FindingRetestRecord['outcome'],
@@ -241,6 +249,14 @@ export function useFindingRetest(
               if (fetchedRun) {
                 retestNoticeRunRef.current = fetchedRun;
                 setRetestNoticeRun(fetchedRun);
+                if (
+                  !isRunWaitingEligibleStatus(fetchedRun.status) ||
+                  (fetchedRun.waiting === null &&
+                    fetchedRun.phase !== 'preflight' &&
+                    !fetchedRun.startupNotice)
+                ) {
+                  clearRunStartupNotice(fetchedRun.id);
+                }
               } else if (matched) {
                 const derivedStatus: Run['status'] =
                   (matched.runStatus as Run['status']) || noticeRun.status;
@@ -663,6 +679,7 @@ export function useFindingRetest(
           targetId,
           modelProfileId,
         );
+        recordRunStartupNotice(newRun);
         if (mountedRef.current && activeFindingIdRef.current === targetId) {
           retestNoticeRunRef.current = newRun;
           getRunFailuresByRunIdRef.current.delete(newRun.id);
@@ -823,6 +840,16 @@ export const FindingRetestNotice: React.FC<FindingRetestNoticeProps> = ({
     );
   };
 
+  const retestStartupNotice =
+    !isSettled && retestNoticeRun
+      ? (resolveActiveRunStartupNotice(retestNoticeRun.id, retestNoticeRun) ??
+        resolveCreatedRunStartupNotice(retestNoticeRun))
+      : null;
+  const retestWaitingText =
+    !isSettled && retestNoticeRun
+      ? formatRunWaitingListText(retestNoticeRun)
+      : null;
+
   return (
     <>
       {retestNoticeRun && (
@@ -845,6 +872,26 @@ export const FindingRetestNotice: React.FC<FindingRetestNoticeProps> = ({
           }
         >
           {renderNoticeMessage()}
+          {retestWaitingText && !retestStartupNotice && (
+            <div
+              className="text-xs muted"
+              data-testid="finding-retest-waiting-note"
+            >
+              {retestWaitingText}
+            </div>
+          )}
+        </Alert>
+      )}
+      {retestStartupNotice && (
+        <Alert
+          tone="warning"
+          role="status"
+          testId="finding-retest-startup-notice"
+        >
+          <strong>{retestStartupNotice}</strong>
+          {retestWaitingText && (
+            <div className="text-xs">{retestWaitingText}</div>
+          )}
         </Alert>
       )}
       {retestError && (

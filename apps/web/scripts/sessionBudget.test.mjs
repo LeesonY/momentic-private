@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { test } from 'node:test';
 import { SESSION_BUDGET_DEFAULTS } from '../src/pages/sessionBudgetDefaults.ts';
+import * as runWaitingModule from '../src/components/sessions/runWaiting.ts';
 
 const require = createRequire(new URL('../package.json', import.meta.url));
 const { transformSync } = createRequire(require.resolve('vite'))('esbuild');
@@ -110,6 +111,7 @@ const homeHarness = (contextOverrides = {}) => {
     '../components/models/ProjectModelPicker.tsx': {
       ProjectModelPicker: 'ProjectModelPicker',
     },
+    '../components/sessions/runWaiting.ts': runWaitingModule,
     './sessionBudgetDefaults.ts': { SESSION_BUDGET_DEFAULTS },
   };
   return Object.assign(

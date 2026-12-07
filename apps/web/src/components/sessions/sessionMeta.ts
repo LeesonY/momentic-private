@@ -92,3 +92,29 @@ export const relativeTime = (iso: string) => {
     day: 'numeric',
   });
 };
+
+export {
+  MODEL_OUTAGE_STARTUP_NOTICE,
+  RUN_MODEL_OUTAGE_MAX_WAIT_MS,
+  activeRunWaiting,
+  clearAllRunStartupNotices,
+  clearRunStartupNotice,
+  describeRunWaitingDetail,
+  dismissRunStartupNotice,
+  effectiveWaitedMs,
+  formatRunWaitingListText,
+  formatRunWaitingShortText,
+  formatWaitClockTime,
+  formatWaitDuration,
+  getRecordedRunStartupNotice,
+  isRunWaitingEligibleStatus,
+  recordRunStartupNotice,
+  resolveActiveRunStartupNotice,
+  resolveCreatedRunStartupNotice,
+  runWaitingReasonDetail,
+  runWaitingReasonSummary,
+  subscribeRunStartupNotices,
+  type RunLikeForWaiting,
+  type RunWaitingDetailView,
+  type RunWaitingMetric,
+} from './runWaiting.ts';

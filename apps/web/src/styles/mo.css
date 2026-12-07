@@ -1943,3 +1943,120 @@ a.mo-menu-item {
   flex: 0 0 auto;
   color: var(--color-text-muted);
 }
+
+/* ---- Run waiting indicators & model-outage startup notice ----------------- */
+.mo-session-row.is-waiting {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+.mo-session-main-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mo-session-waiting {
+  color: var(--color-warning-text, var(--color-warning));
+  font-size: var(--text-xs);
+  font-weight: 400;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.mo-waiting-chip {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 5px;
+  max-width: 320px;
+  padding: 2px 8px;
+  border: 1px solid var(--color-warning-border);
+  border-radius: var(--radius-full);
+  background: var(--color-warning-bg);
+  color: var(--color-warning-text);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  overflow: hidden;
+}
+
+.mo-waiting-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mo-waiting-chip > svg {
+  flex: 0 0 auto;
+}
+
+.mo-session-loading-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: min(100%, 720px);
+  margin: var(--space-5) auto 0;
+  padding: 0 var(--space-4);
+}
+
+.mo-startup-notice,
+.mo-waiting-banner {
+  width: min(100%, 720px);
+  margin: 0 auto var(--space-3);
+}
+
+.mo-startup-notice-text {
+  font-weight: 600;
+}
+
+.mo-waiting-detail {
+  margin: 2px 0 0;
+  font-size: var(--text-sm);
+  line-height: 1.55;
+}
+
+.mo-waiting-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin: 8px 0 0;
+  padding: 0;
+}
+
+.mo-waiting-metric {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-elevated);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+}
+
+.mo-waiting-metric dt {
+  margin: 0;
+  color: var(--color-text-muted);
+}
+
+.mo-waiting-metric dt::after {
+  content: '：';
+}
+
+.mo-waiting-metric dd {
+  margin: 0;
+  color: var(--color-text-main);
+  font-family: var(--font-mono);
+  font-weight: 500;
+}
+
+.mo-working.is-waiting {
+  color: var(--color-warning-text, var(--color-warning));
+}
+
+.mo-working.is-waiting .mo-working-dot {
+  background: var(--color-warning);
+}

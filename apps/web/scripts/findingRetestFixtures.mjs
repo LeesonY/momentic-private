@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
+import * as runWaitingModule from '../src/components/sessions/runWaiting.ts';
 
 const require = createRequire(new URL('../package.json', import.meta.url));
 const { transformSync } = createRequire(require.resolve('vite'))('esbuild');
@@ -561,6 +562,7 @@ export function createDetailHarness({
       '../ui/Alert.tsx': { Alert },
       '../ui/AppIcon.tsx': { AppIcon },
       '../models/ProjectModelPicker.tsx': modelPickerModule,
+      '../sessions/runWaiting.ts': runWaitingModule,
     },
     vmGlobals,
   );

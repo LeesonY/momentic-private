@@ -23,14 +23,22 @@ import {
   SessionPane,
   type PaneDetail,
 } from '../components/session/SessionPane.tsx';
+import {
+  ConnectedRunStartupNoticeBanner,
+  RunWaitingBanner,
+} from '../components/session/RunWaitingBanner.tsx';
 import { buildSessionFeed } from '../components/session/sessionFeed.ts';
 import {
-  isSelectedRecentRun,
   selectedWorkbenchRunId,
   workbenchComposerControls,
 } from '../components/session/workbenchState.ts';
 import {
+  clearRunStartupNotice,
+  formatRunWaitingListText,
+  formatRunWaitingShortText,
   isRunActive,
+  isRunWaitingEligibleStatus,
+  recordRunStartupNotice,
   sessionStatusLabel,
   sessionStatusMeta,
   sessionTitle,
@@ -282,6 +290,7 @@ const WorkbenchContent: React.FC = () => {
           expectedVersion: run.version,
           text: inputMsg,
         });
+        recordRunStartupNotice(next);
         setRoute('workbench', { runId: next.id });
       } else await sendMessage(inputMsg.trim());
       setInputMsg('');
@@ -302,14 +311,32 @@ const WorkbenchContent: React.FC = () => {
     [run, events, messages, objective],
   );
 
+  useEffect(() => {
+    if (!run) return;
+    if (
+      !isRunWaitingEligibleStatus(run.status) ||
+      (run.waiting === null && run.phase !== 'preflight' && !run.startupNotice)
+    ) {
+      clearRunStartupNotice(run.id);
+    }
+  }, [run]);
+
   if (!run) {
-    return <div className="lqa-session-loading is-inline">加载会话中…</div>;
+    return (
+      <div className="mo-session-loading-wrap">
+        <ConnectedRunStartupNoticeBanner runId={routeParams.runId} run={null} />
+        <div className="lqa-session-loading is-inline">加载会话中…</div>
+      </div>
+    );
   }
 
   const active = isRunActive(run);
+  const waitingShort = formatRunWaitingShortText(run);
+  const waitingFull = formatRunWaitingListText(run);
   const awaitingClarification = activeInputRequest?.kind === 'clarification';
   const composerControls = workbenchComposerControls(active, !!inputMsg.trim());
   const statusMeta = sessionStatusMeta[run.status];
+  const headerTone = waitingShort ? 'warning' : statusMeta.tone;
   const verified = cases.filter(
     (record) => (record.verdict?.status ?? record.outcome) === 'passed',
   ).length;
@@ -325,16 +352,26 @@ const WorkbenchContent: React.FC = () => {
     <div className="mo-session" data-testid="workbench-container">
       <header className="mo-session-head">
         <AppIcon
-          name={statusMeta.icon}
+          name={waitingShort ? 'clock' : statusMeta.icon}
           size={16}
-          className={`mo-status-icon is-${statusMeta.tone}`}
+          className={`mo-status-icon is-${headerTone}`}
         />
         <h1 className="mo-session-name" title={`${run.targetUrl}\n${run.id}`}>
           {sessionTitle(run)}
         </h1>
-        <span className={`mo-session-status is-${statusMeta.tone}`}>
+        <span className={`mo-session-status is-${headerTone}`}>
           {sessionStatusLabel(run)}
         </span>
+        {waitingShort && (
+          <span
+            className="mo-waiting-chip"
+            title={waitingFull ?? waitingShort}
+            data-testid="workbench-header-waiting"
+          >
+            <AppIcon name="clock" size={12} />
+            <span>{waitingShort}</span>
+          </span>
+        )}
         {run.executionMode === 'regression' && (
           <span className="mo-chip" data-testid="badge-execution-mode">
             回归 · {cases.length} 个用例
@@ -433,6 +470,8 @@ const WorkbenchContent: React.FC = () => {
               attempt={reconnectAttempt}
               onRetry={retrySse}
             />
+            <ConnectedRunStartupNoticeBanner runId={run.id} run={run} />
+            <RunWaitingBanner run={run} />
             <SessionTimeline
               run={run}
               feed={feed}

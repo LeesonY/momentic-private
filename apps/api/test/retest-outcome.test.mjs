@@ -221,6 +221,13 @@ function retestFixture({
       if (sql.includes('JOIN model_profile_versions'))
         return { rows: [{ version: 1, status: 'active' }] };
       if (sql.includes('FROM knowledge k')) return { rows: [] };
+      if (
+        sql.includes('FROM run_waiting(') ||
+        /^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT) run_waiting_read$/.test(
+          sql,
+        )
+      )
+        return { rows: [] };
       throw new Error(`Unexpected SQL: ${sql}`);
     },
   };

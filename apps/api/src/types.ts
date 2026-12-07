@@ -18,6 +18,13 @@ export interface ApiContext {
   db: Database;
   vault: SecretVault;
   coordinator: Coordinator;
+  /**
+   * Worker slot capacities used only to explain why a run waits (run_waiting).
+   * Scheduling never reads this.
+   */
+  waitingSlots?:
+    | { platformSlots: number; projectSlots: number; controlSlots: number }
+    | undefined;
   gateway: Gateway;
   artifacts: ArtifactStore;
   accountsRepo: AccountsRepository;

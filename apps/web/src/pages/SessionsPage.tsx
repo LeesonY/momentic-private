@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { Run } from '@localqa/contracts';
 import { defaultApiClient } from '../api/index.ts';
 import { useApp } from '../state/AppContext.tsx';
@@ -7,6 +7,7 @@ import { EmptyState } from '../components/ui/EmptyState.tsx';
 import { Alert } from '../components/ui/Alert.tsx';
 import { AppIcon } from '../components/ui/AppIcon.tsx';
 import {
+  formatRunWaitingListText,
   isRunActive,
   runStats,
   relativeTime,
@@ -81,6 +82,53 @@ const SessionProgress: React.FC<{ run: Run }> = ({ run }) => {
   );
 };
 
+export const SessionListRow: React.FC<{
+  run: Run;
+  onOpen: (runId: string) => void;
+  now?: Date;
+}> = ({ run, onOpen, now }) => {
+  const meta = sessionStatusMeta[run.status];
+  const waitingText = formatRunWaitingListText(run, now);
+  const rowTone = waitingText ? 'warning' : meta.tone;
+  return (
+    <li>
+      <button
+        type="button"
+        className={`mo-session-row ${waitingText ? 'is-waiting' : ''}`}
+        onClick={() => onOpen(run.id)}
+        title={
+          waitingText
+            ? `${run.targetUrl}\n${waitingText}\n${run.id}`
+            : `${run.targetUrl}\n${run.id}`
+        }
+        data-testid={`session-row-${run.id}`}
+      >
+        <AppIcon
+          name={waitingText ? 'clock' : meta.icon}
+          size={16}
+          className={`mo-status-icon is-${rowTone}`}
+        />
+        <span className="mo-session-main-col">
+          <span className="mo-session-title">{sessionTitle(run)}</span>
+          {waitingText && (
+            <span
+              className="mo-session-waiting"
+              data-testid={`session-waiting-${run.id}`}
+            >
+              {waitingText}
+            </span>
+          )}
+        </span>
+        <span className={`mo-session-status is-${rowTone}`}>
+          {sessionStatusLabel(run)}
+        </span>
+        <SessionProgress run={run} />
+        <span className="mo-session-time">{relativeTime(run.createdAt)}</span>
+      </button>
+    </li>
+  );
+};
+
 /** Mo's Sessions page: every run of the project, searchable and filtered by
  * what it needs from you. */
 export const SessionsPage: React.FC = () => {
@@ -93,6 +141,7 @@ export const SessionsPage: React.FC = () => {
   const [owner, setOwner] = useState<'anyone' | 'me'>('anyone');
   const [status, setStatus] = useState<StatusFilter>('all');
   const projectId = currentProject?.id;
+  const anyActive = (runs ?? []).some(isRunActive);
 
   useEffect(() => {
     setRuns(null);
@@ -117,6 +166,44 @@ export const SessionsPage: React.FC = () => {
       cancelled = true;
     };
   }, [projectId]);
+
+  // Refresh the waiting state while some listed run is active. Only the head
+  // of the list up to the last active run is re-read (runs are newest first),
+  // never the whole loaded history; a hidden tab skips the round.
+  const runsRef = useRef<Run[] | null>(runs);
+  runsRef.current = runs;
+  useEffect(() => {
+    if (!projectId || !anyActive || typeof window === 'undefined') return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      const current = runsRef.current ?? [];
+      let lastActive = -1;
+      current.forEach((item, index) => {
+        if (isRunActive(item)) lastActive = index;
+      });
+      if (lastActive < 0) return;
+      const limit = Math.min(100, lastActive + 1);
+      defaultApiClient
+        .listRuns({ projectId, limit })
+        .then((page) => {
+          if (cancelled) return;
+          setRuns((previous) => {
+            if (!previous) return page.items;
+            const fetched = new Set(page.items.map((item) => item.id));
+            return [
+              ...page.items,
+              ...previous.filter((item) => !fetched.has(item.id)),
+            ];
+          });
+        })
+        .catch(() => {});
+    }, 15_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [projectId, anyActive]);
 
   const loadMore = async () => {
     if (!projectId || !cursor || loadingMore) return;
@@ -147,14 +234,17 @@ export const SessionsPage: React.FC = () => {
     [runs, owner, currentUser?.id],
   );
   const needle = query.trim().toLowerCase();
-  const visible = ownerRuns.filter(
-    (run) =>
-      filters.find((item) => item.key === status)!.match(run) &&
-      (!needle ||
-        sessionTitle(run).toLowerCase().includes(needle) ||
-        run.targetUrl.toLowerCase().includes(needle) ||
-        run.id.startsWith(needle)),
-  );
+  const visible = ownerRuns.filter((run) => {
+    if (!filters.find((item) => item.key === status)!.match(run)) return false;
+    if (!needle) return true;
+    const waitingText = formatRunWaitingListText(run);
+    return (
+      sessionTitle(run).toLowerCase().includes(needle) ||
+      run.targetUrl.toLowerCase().includes(needle) ||
+      run.id.startsWith(needle) ||
+      (waitingText ? waitingText.toLowerCase().includes(needle) : false)
+    );
+  });
 
   return (
     <Page testId="sessions-page" title="会话" width="wide">
@@ -229,36 +319,13 @@ export const SessionsPage: React.FC = () => {
           ) : (
             <>
               <ul className="mo-session-list" data-testid="sessions-list">
-                {visible.map((run) => {
-                  const meta = sessionStatusMeta[run.status];
-                  return (
-                    <li key={run.id}>
-                      <button
-                        type="button"
-                        className="mo-session-row"
-                        onClick={() => setRoute('workbench', { runId: run.id })}
-                        title={`${run.targetUrl}\n${run.id}`}
-                        data-testid={`session-row-${run.id}`}
-                      >
-                        <AppIcon
-                          name={meta.icon}
-                          size={16}
-                          className={`mo-status-icon is-${meta.tone}`}
-                        />
-                        <span className="mo-session-title">
-                          {sessionTitle(run)}
-                        </span>
-                        <span className={`mo-session-status is-${meta.tone}`}>
-                          {sessionStatusLabel(run)}
-                        </span>
-                        <SessionProgress run={run} />
-                        <span className="mo-session-time">
-                          {relativeTime(run.createdAt)}
-                        </span>
-                      </button>
-                    </li>
-                  );
-                })}
+                {visible.map((run) => (
+                  <SessionListRow
+                    key={run.id}
+                    run={run}
+                    onOpen={(runId) => setRoute('workbench', { runId })}
+                  />
+                ))}
               </ul>
               <p className="mo-list-count">
                 {visible.length === ownerRuns.length
