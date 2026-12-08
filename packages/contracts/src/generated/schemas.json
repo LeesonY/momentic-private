@@ -7095,6 +7095,14 @@
             },
             "maxItems": 10,
             "minItems": 0
+          },
+          "openPages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/OpenPageSummary"
+            },
+            "maxItems": 20,
+            "minItems": 0
           }
         },
         "required": [
@@ -7152,6 +7160,45 @@
           "url",
           "status",
           "failureReason"
+        ],
+        "additionalProperties": false
+      },
+      "OpenPageSummary": {
+        "type": "object",
+        "properties": {
+          "pageId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "displayUrl": {
+            "type": "string",
+            "maxLength": 8192
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "openedByAction": {
+            "type": "boolean"
+          },
+          "sameOrigin": {
+            "type": "boolean"
+          },
+          "switchable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "pageId",
+          "displayUrl",
+          "title",
+          "active",
+          "openedByAction",
+          "sameOrigin",
+          "switchable"
         ],
         "additionalProperties": false
       },
@@ -7822,6 +7869,40 @@
                   }
                 },
                 "required": [],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "name",
+              "args"
+            ],
+            "additionalProperties": false,
+            "x-roles": [
+              "explorer",
+              "executor",
+              "reproducer"
+            ],
+            "x-result-schema": {
+              "$ref": "#/$defs/BrowserSnapshot"
+            }
+          },
+          {
+            "type": "object",
+            "properties": {
+              "name": {
+                "const": "switch_page"
+              },
+              "args": {
+                "type": "object",
+                "properties": {
+                  "pageId": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                },
+                "required": [
+                  "pageId"
+                ],
                 "additionalProperties": false
               }
             },
@@ -27282,6 +27363,14 @@
               },
               "maxItems": 10,
               "minItems": 0
+            },
+            "openPages": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/OpenPageSummary"
+              },
+              "maxItems": 20,
+              "minItems": 0
             }
           },
           "required": [
@@ -27339,6 +27428,45 @@
             "url",
             "status",
             "failureReason"
+          ],
+          "additionalProperties": false
+        },
+        "OpenPageSummary": {
+          "type": "object",
+          "properties": {
+            "pageId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "displayUrl": {
+              "type": "string",
+              "maxLength": 8192
+            },
+            "title": {
+              "type": "string",
+              "maxLength": 500
+            },
+            "active": {
+              "type": "boolean"
+            },
+            "openedByAction": {
+              "type": "boolean"
+            },
+            "sameOrigin": {
+              "type": "boolean"
+            },
+            "switchable": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "pageId",
+            "displayUrl",
+            "title",
+            "active",
+            "openedByAction",
+            "sameOrigin",
+            "switchable"
           ],
           "additionalProperties": false
         },
@@ -28009,6 +28137,40 @@
                     }
                   },
                   "required": [],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "name",
+                "args"
+              ],
+              "additionalProperties": false,
+              "x-roles": [
+                "explorer",
+                "executor",
+                "reproducer"
+              ],
+              "x-result-schema": {
+                "$ref": "#/components/schemas/BrowserSnapshot"
+              }
+            },
+            {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "const": "switch_page"
+                },
+                "args": {
+                  "type": "object",
+                  "properties": {
+                    "pageId": {
+                      "type": "string",
+                      "format": "uuid"
+                    }
+                  },
+                  "required": [
+                    "pageId"
+                  ],
                   "additionalProperties": false
                 }
               },
@@ -33773,6 +33935,40 @@
             "type": "object",
             "properties": {
               "name": {
+                "const": "switch_page"
+              },
+              "args": {
+                "type": "object",
+                "properties": {
+                  "pageId": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                },
+                "required": [
+                  "pageId"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "name",
+              "args"
+            ],
+            "additionalProperties": false,
+            "x-roles": [
+              "explorer",
+              "executor",
+              "reproducer"
+            ],
+            "x-result-schema": {
+              "$ref": "#/$defs/BrowserSnapshot"
+            }
+          },
+          {
+            "type": "object",
+            "properties": {
+              "name": {
                 "const": "navigate"
               },
               "args": {
@@ -34620,6 +34816,14 @@
             },
             "maxItems": 10,
             "minItems": 0
+          },
+          "openPages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/OpenPageSummary"
+            },
+            "maxItems": 20,
+            "minItems": 0
           }
         },
         "required": [
@@ -34927,6 +35131,45 @@
           "url",
           "status",
           "failureReason"
+        ],
+        "additionalProperties": false
+      },
+      "OpenPageSummary": {
+        "type": "object",
+        "properties": {
+          "pageId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "displayUrl": {
+            "type": "string",
+            "maxLength": 8192
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "openedByAction": {
+            "type": "boolean"
+          },
+          "sameOrigin": {
+            "type": "boolean"
+          },
+          "switchable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "pageId",
+          "displayUrl",
+          "title",
+          "active",
+          "openedByAction",
+          "sameOrigin",
+          "switchable"
         ],
         "additionalProperties": false
       },

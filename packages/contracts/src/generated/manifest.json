@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "sourceHashes": {
-    "domain.schema.json": "a10a40dffc285f0ace861407a8452e76690581c7df27c18b1d763b656f37b93d",
+    "domain.schema.json": "c29dbc9e5160ce9f8b5db92b6bd1af21d28ba510bdab959713a98e7068e54f76",
     "events.schema.json": "1b529f33aa564c38be63f5c7e79e4a0ceb7c123a83d18a7228e211e45f62d93b",
-    "openapi.json": "536f6d7c386bcefec001e609bbe18dae8e75db47f872bba0cddb431492fa2567",
+    "openapi.json": "8fd413aaef5acaee1e293f30e591461d127e331a8f65cdde8e46632009672b7d",
     "regression.schema.json": "3311ab392986b0253fc833e5eb97eecefd6f612b767ed308fd8edd75a086b39f",
     "report.schema.json": "0f6c5616327c101d843f86dc0425c6ced066edfa6285246a3f725d897b760536",
-    "tools.schema.json": "14f040990bb2193e192fe58d06fca654c938bccb5b7ac54d6210f4d8fd213c4e"
+    "tools.schema.json": "b911a258333b3221e9906c27d52f18fcaed96150e9d4147db01e7deb1dce8e57"
   },
   "definitions": [
     "ActionPermit",
@@ -99,6 +99,7 @@
     "NotificationSettings",
     "NotificationSettingsUpdate",
     "NotificationTestResult",
+    "OpenPageSummary",
     "Project",
     "ProjectCreate",
     "ProjectDeleteConfirm",

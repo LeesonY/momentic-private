@@ -91,6 +91,7 @@ export type Contract =
   | NotificationSettings
   | NotificationSettingsUpdate
   | NotificationTestResult
+  | OpenPageSummary
   | Project
   | ProjectCreate
   | ProjectDeleteConfirm
@@ -198,6 +199,12 @@ export type ToolCall =
       name: "observe";
       args: {
         pageId?: string;
+      };
+    }
+  | {
+      name: "switch_page";
+      args: {
+        pageId: string;
       };
     }
   | {
@@ -762,6 +769,11 @@ export interface BrowserSnapshot {
    * @maxItems 10
    */
   downloads?: DownloadNote[];
+  /**
+   * @minItems 0
+   * @maxItems 20
+   */
+  openPages?: OpenPageSummary[];
 }
 export interface SnapshotNode {
   nodeId: string;
@@ -814,6 +826,15 @@ export interface DownloadNote {
   url: string;
   status: "started" | "completed" | "failed";
   failureReason: string | null;
+}
+export interface OpenPageSummary {
+  pageId: string;
+  displayUrl: string;
+  title: string;
+  active: boolean;
+  openedByAction: boolean;
+  sameOrigin: boolean;
+  switchable: boolean;
 }
 export interface BudgetLimits {
   maxCases: number;
@@ -2529,6 +2550,7 @@ export interface ContractTypes {
   NotificationSettings: NotificationSettings;
   NotificationSettingsUpdate: NotificationSettingsUpdate;
   NotificationTestResult: NotificationTestResult;
+  OpenPageSummary: OpenPageSummary;
   Project: Project;
   ProjectCreate: ProjectCreate;
   ProjectDeleteConfirm: ProjectDeleteConfirm;
