@@ -93,6 +93,8 @@ complete 表示正常结束且计划已全部尝试并收尾，不等于全部�
 | budget_limit、input_timeout | 有用例执行尝试：completed/partial | completed/none |
 | user_cancel | cancelled | cancelled |
 
+补充（零用例多页探索收尾复核）：对非 `plan` 意图的会话，若尚无任何用例、也没有进行中的任务或待结算写入，主 AI 返回 `action=finish` 时平台先判断是否复核。用户明确要求“只探索不生成/执行用例”、复测/复现运行（`taskIntent=reproduce` 或点名复测缺陷）、因冻结权限提问结束，或本会话已向用户提问（clarification）过的，不复核，按原规则收尾。其余会话若已探索到可达页面（响应低于 400 或无状态码），其中有表单、按钮、输入控件或可交互导航（标签页、菜单项或尚未探索的同源链接），且用例预算与规划轮次仍有余量，则不直接收尾，而是附带已探索页面的可测控件摘要（`sessionState.zeroCaseFinishReview`）要求复核一次；每个会话至多复核一次，之后再返回零用例的 `action=finish` 即放行。放行后（含可达页面没有可测控件、或预算/轮次已用尽而未复核的情况）终态按上表保持 `completed/normal/none`（不复用表示入口不可达或登录/预检失败的 `setup_failure`），并在 `coverageGaps`（及无模型总结时的兜底摘要）写明“已探索 N 个页面但未生成可执行用例”、放行原因与规划器给出的理由，不视为通过。
+
 worker_failure 只记录未恢复的执行器中断。任务中断后运行先记 worker_failure；之后每接受一个任务结果（本地恢复任务自己的结果除外）以及收尾时，都会重新判定。下列条件同时满足时，运行清除 worker_failure，并按 normal 继续或收尾，零进展时仍适用 setup_failure 规则：
 - 没有待决的本地恢复任务，也没有中断用例待决的执行任务；
 - 每条中断的用例都有最终有效裁决，且该裁决不是 WORKER_INTERRUPTED、不是本地恢复任务写的；

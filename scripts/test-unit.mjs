@@ -199,6 +199,7 @@ const files = [
   'packages/agents/test/prompts-write-scope.test.mjs',
   'packages/browser/test/snapshot-href.test.mjs',
   'packages/orchestrator/test/session-zero-case-p1.test.mjs',
+  'packages/orchestrator/test/session-zero-case-finish-review.test.mjs',
   'packages/storage/test/run-waiting-migration.test.mjs',
   'apps/api/test/run-waiting.test.mjs',
   'apps/web/scripts/runWaiting.test.mjs',

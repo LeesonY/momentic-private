@@ -183,16 +183,16 @@ test('browser role prompts explain onDialog, promptText, and hover, while non-br
   assert.equal(renderPrompt('assertion').text.includes('hover'), false);
 });
 
-test('prompt version is mo.22 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.22');
+test('prompt version is mo.23 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.23');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.22', `${role} version is mo.22`);
-    assert.match(rendered.text, /^promptVersion=mo\.22$/m);
+    assert.equal(rendered.version, 'mo.23', `${role} version is mo.23`);
+    assert.match(rendered.text, /^promptVersion=mo\.23$/m);
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.22');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.22$/m);
+  assert.equal(assertionPrompt.version, 'mo.23');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.23$/m);
 });
 
 test('the session planner splits independent pages and budgets individual actions', () => {
@@ -275,5 +275,13 @@ test('planner and explorer prompts guide same-origin href reuse, deduped explore
   assert.match(
     renderPrompt('explorer').text,
     /sessionObjective（会话测试目标摘要）.*优先围绕该目标展开对应的导航菜单/,
+  );
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /sessionState\.zeroCaseFinishReview.*已探索页面的可测控件摘要/,
+  );
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /确无可测项时再次 action=finish 并在 rationale 与 coverageGaps 写清具体原因/,
   );
 });

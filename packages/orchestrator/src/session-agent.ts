@@ -81,6 +81,194 @@ export const INVALID_PLAN_STREAK_LIMIT = 3;
 export const KNOWN_FINDING_LIMIT = 30;
 /** Assumptions kept on the session report, newest last. */
 const SESSION_ASSUMPTION_LIMIT = 30;
+/** Persisted marker while waiting for a one-time zero-case finish review. */
+export const ZERO_CASE_FINISH_REVIEW_PENDING_NOTE =
+  '主 AI 在已探索页面且尚无用例时首次请求收尾，平台已附已探索页面的可测控件摘要要求复核一次。';
+/** Persisted marker once the one-time review round was consumed without cases. */
+export const ZERO_CASE_FINISH_REVIEW_CONSUMED_NOTE =
+  '主 AI 已完成零用例收尾复核，仍未生成可执行用例。';
+const MAX_ZERO_CASE_REVIEW_PAGES = 8;
+const MAX_ZERO_CASE_REVIEW_BYTES = 2200;
+const REVIEW_INPUT_ROLES = new Set([
+  'textbox',
+  'searchbox',
+  'textarea',
+  'text',
+  'email',
+  'password',
+  'number',
+  'search',
+  'tel',
+  'url',
+  'date',
+  'datetime-local',
+  'time',
+  'month',
+  'week',
+  'file',
+  'color',
+  'range',
+  'combobox',
+  'select',
+  'listbox',
+  'checkbox',
+  'radio',
+  'switch',
+  'spinbutton',
+  'slider',
+  'form',
+]);
+const REVIEW_BUTTON_ROLES = new Set(['button', 'submit', 'reset']);
+const REVIEW_BUTTON_INPUT_TYPES = new Set([
+  'button',
+  'submit',
+  'reset',
+  'image',
+]);
+const REVIEW_NON_INPUT_TYPES = new Set([
+  'hidden',
+  'button',
+  'submit',
+  'reset',
+  'image',
+]);
+const EXPLICIT_NO_CASE_PATTERNS: readonly RegExp[] = [
+  /(?:不|不要|别|无需|不用|不必|暂不|先不|不需)(?:需要)?(?:生成|编写|创建|设计|派发|派出|运行|执行|跑)(?:任何)?(?:测试)?(?:用例|测试|cases?)/iu,
+  /\b(?:do\s+not|don't|no|without|skip)\s+(?:generat(?:e|ing)|creat(?:e|ing)|writ(?:e|ing)|run(?:ning)?|execut(?:e|ing)|dispatch(?:ing)?)\s+(?:any\s+)?(?:test\s+)?cases?\b/i,
+];
+const EXPLICIT_EXPLORE_ONLY_PATTERNS: readonly RegExp[] = [
+  /(?<!(?:不|不要|别|并非|不是))(?:仅|只|仅仅|只需|仅需|只需要|仅需要|只要|单纯)(?:做|进行)?(?:页面|站点|菜单|路由|结构)?(?:探索|探查|踩点|盘点|梳理|摸底|浏览页面|查看页面|观察页面)/u,
+  /\b(?:explore[- ]?only|(?:only|just)\s+(?:explore|browse|inspect|crawl|map|survey))\b/i,
+];
+const POSITIVE_TEST_OR_CASE_PATTERNS: readonly RegExp[] = [
+  /(?:生成|编写|创建|设计|派发|派出|执行|运行)(?:并(?:生成|编写|创建|设计|派发|派出|执行|运行))?[^\n。；;，,]{0,16}(?:测试)?用例/u,
+  /找(?:出)?(?:缺陷|bug|问题)|(?:回归|冒烟|验证|校验)[^\n。；;，,]{0,12}(?:功能|流程|表单|用例|测试)/iu,
+  /\b(?:generat(?:e|ing)|creat(?:e|ing)|writ(?:e|ing)|run(?:ning)?|execut(?:e|ing)|dispatch(?:ing)?)\s+(?:(?:some|more|the|core|smoke|regression)\s+)*(?:test\s+)?cases?\b|\bfind\s+bugs?\b|\b(?:verify|validate|smoke[- ]?test|regression[- ]?test)\b/i,
+];
+const NEGATED_EXPLORE_ONLY_PATTERNS: readonly RegExp[] = [
+  /(?:不|不要|别|并非|不是)(?:仅仅|只是|只|仅)(?:做|进行)?(?:页面|站点|菜单|路由|结构)?(?:探索|探查|踩点|盘点|梳理|摸底)/u,
+  /\b(?:not|don't|do\s+not)\s+(?:only|just)\s+(?:explore|browse|inspect|crawl|map|survey)\b/i,
+];
+
+export interface ZeroCaseFinishReviewPage {
+  url: string;
+  title: string;
+  inputs: number;
+  buttons: number;
+  navControls: number;
+  sampleControls: string[];
+}
+
+export interface ZeroCaseFinishReview {
+  exploredPageCount: number;
+  omittedPages?: number;
+  pages: ZeroCaseFinishReviewPage[];
+  instruction: string;
+}
+
+type SessionWithTransientReview = SessionReport & {
+  zeroCaseFinishReview?: ZeroCaseFinishReview;
+};
+
+function stripTransientSessionFields(
+  session: SessionWithTransientReview,
+): SessionReport {
+  if (!('zeroCaseFinishReview' in session)) return session;
+  const { zeroCaseFinishReview: _ignored, ...persisted } = session;
+  return persisted;
+}
+
+export type ZeroCaseExploredGapMode =
+  'reviewed' | 'no_testable_controls' | 'limit_reached';
+
+export function formatZeroCaseExploredGap(
+  exploredPageCount: number,
+  rationale: string,
+  mode: ZeroCaseExploredGapMode,
+): string {
+  const reason = limitPublicText(
+    clean(rationale).replace(/\s+/gu, ' ').trim(),
+    300,
+  ).replace(/[。.]+$/u, '');
+  const detail =
+    mode === 'reviewed'
+      ? '经复核提醒后仍确认收尾；未完成业务功能验证，不能视为通过'
+      : mode === 'limit_reached'
+        ? '已达用例预算或规划轮次上限，未再复核；未完成业务功能验证，不能视为通过'
+        : '已探索页面未发现可交互表单、按钮、输入或同源导航控件；未完成业务功能验证，不能视为通过';
+  return `已探索 ${exploredPageCount} 个页面但未生成可执行用例（${detail}）。规划器理由：${reason || '未给出具体理由'}。`;
+}
+
+export function isZeroCaseExploredGap(gap: string): boolean {
+  return /^\s*已探索 \d+ 个页面但未生成可执行用例/u.test(gap);
+}
+
+function hasPendingZeroCaseFinishReviewNote(
+  session: Pick<SessionReport, 'coverageGaps'>,
+): boolean {
+  return session.coverageGaps.some((gap) =>
+    gap.includes(ZERO_CASE_FINISH_REVIEW_PENDING_NOTE),
+  );
+}
+
+function hasZeroCaseFinishReviewOccurred(
+  session: Pick<SessionReport, 'coverageGaps'>,
+): boolean {
+  return session.coverageGaps.some(
+    (gap) =>
+      gap.includes(ZERO_CASE_FINISH_REVIEW_PENDING_NOTE) ||
+      gap.includes(ZERO_CASE_FINISH_REVIEW_CONSUMED_NOTE) ||
+      isZeroCaseExploredGap(gap),
+  );
+}
+
+/**
+ * True only when the user's own objective/messages explicitly ask for an
+ * explore-only session (no case generation/execution). Never scans project
+ * knowledge, page observations, or planner rationale.
+ * Note: `sources` carries `message:*` entries newest-first (from
+ * `ORDER BY created_at DESC`), so reversing restores chronological override.
+ */
+export function isExplicitExploreOnlySession(
+  objective: string,
+  sources: readonly SessionSource[] = [],
+): boolean {
+  const userMessages = sources
+    .filter(
+      (source) =>
+        source.kind === 'user_spec' && source.ref.startsWith('message:'),
+    )
+    .map((source) => source.text)
+    .reverse();
+  const utterances = [objective, ...userMessages]
+    .map((text) => text.trim())
+    .filter(Boolean);
+  let exploreOnly = false;
+  for (const text of utterances) {
+    const explicitNoCases = EXPLICIT_NO_CASE_PATTERNS.some((pattern) =>
+      pattern.test(text),
+    );
+    if (explicitNoCases) {
+      exploreOnly = true;
+      continue;
+    }
+    const positiveTest = POSITIVE_TEST_OR_CASE_PATTERNS.some((pattern) =>
+      pattern.test(text),
+    );
+    const negatedExploreOnly = NEGATED_EXPLORE_ONLY_PATTERNS.some((pattern) =>
+      pattern.test(text),
+    );
+    const explicitExploreOnly =
+      !negatedExploreOnly &&
+      EXPLICIT_EXPLORE_ONLY_PATTERNS.some((pattern) => pattern.test(text));
+    if (explicitExploreOnly && !positiveTest) {
+      exploreOnly = true;
+    } else if (positiveTest || negatedExploreOnly) {
+      exploreOnly = false;
+    }
+  }
+  return exploreOnly;
+}
 type PlanFailureCode =
   | 'MODEL_OUTPUT_TRUNCATED'
   | 'VALIDATION_ERROR'
@@ -822,7 +1010,7 @@ function observationUrlsInPlanContext(context: SessionContext): string[] {
 }
 
 export interface SessionContext {
-  session: SessionReport;
+  session: SessionWithTransientReview;
   targetUrl: string;
   sources: SessionSource[];
   observations: Array<
@@ -1078,6 +1266,375 @@ export function loginReportText(report: {
   return `登录没有完成（${code}）。`;
 }
 
+type ControlSnapshotNode = {
+  role?: unknown;
+  name?: unknown;
+  text?: unknown;
+  href?: unknown;
+  placeholder?: unknown;
+  inputType?: unknown;
+  visible?: unknown;
+  enabled?: unknown;
+  sensitive?: unknown;
+};
+
+type ControlSnapshot = {
+  displayUrl?: unknown;
+  title?: unknown;
+  responseStatus?: unknown;
+  redacted?: unknown;
+  nodes?: unknown;
+};
+
+interface ExploredPageControlSummary {
+  exploredPageCount: number;
+  testablePageCount: number;
+  hasTestableControls: boolean;
+  pages: ZeroCaseFinishReviewPage[];
+  omittedPages: number;
+}
+
+function isReachableSnapshotStatus(status: unknown): boolean {
+  return (
+    status === null ||
+    status === undefined ||
+    (typeof status === 'number' && Number.isFinite(status) && status < 400)
+  );
+}
+
+function addDistinctControlSample(target: string[], item: string): void {
+  if (!target.includes(item)) target.push(item);
+}
+
+function collectExploredPageControls(
+  snapshots: readonly ControlSnapshot[],
+  exploredUrls: readonly string[],
+): ExploredPageControlSummary {
+  const reachable: Array<{
+    pageUrl: string;
+    title: string;
+    nodes: readonly ControlSnapshotNode[];
+    order: number;
+  }> = [];
+  const exploredUrlSet = new Set(
+    exploredUrls.map(plannerDisplayUrl).filter(Boolean),
+  );
+  snapshots.forEach((snapshot, index) => {
+    if (
+      !snapshot ||
+      typeof snapshot !== 'object' ||
+      snapshot.redacted === false ||
+      typeof snapshot.displayUrl !== 'string' ||
+      !Array.isArray(snapshot.nodes) ||
+      !isReachableSnapshotStatus(snapshot.responseStatus)
+    )
+      return;
+    const pageUrl = plannerDisplayUrl(snapshot.displayUrl);
+    if (!pageUrl) return;
+    exploredUrlSet.add(pageUrl);
+    reachable.push({
+      pageUrl,
+      title:
+        typeof snapshot.title === 'string'
+          ? safeWriteText(clean(snapshot.title), 48)
+              .replace(/\s+/gu, ' ')
+              .trim()
+          : '',
+      nodes: snapshot.nodes as readonly ControlSnapshotNode[],
+      order: index,
+    });
+  });
+
+  type PageAggregate = ZeroCaseFinishReviewPage & {
+    hasInteractiveNav: boolean;
+    order: number;
+  };
+  const byUrl = new Map<string, PageAggregate>();
+  for (const entry of reachable) {
+    let inputs = 0;
+    let buttons = 0;
+    let navControls = 0;
+    let hasInteractiveNav = false;
+    const inputSamples: string[] = [];
+    const buttonSamples: string[] = [];
+    const navSamples: string[] = [];
+
+    for (const node of entry.nodes) {
+      if (!node || typeof node !== 'object') continue;
+      if (node.visible === false || node.enabled === false) continue;
+      const role =
+        typeof node.role === 'string' ? node.role.trim().toLowerCase() : '';
+      const inputType =
+        typeof node.inputType === 'string'
+          ? node.inputType.trim().toLowerCase()
+          : '';
+      const sensitive = node.sensitive === true;
+      const nameText = typeof node.name === 'string' ? node.name.trim() : '';
+      const placeholderText =
+        typeof node.placeholder === 'string' ? node.placeholder.trim() : '';
+      const bodyText = typeof node.text === 'string' ? node.text.trim() : '';
+      const rawLabel = sensitive
+        ? nameText || placeholderText || '敏感输入框'
+        : nameText || placeholderText || bodyText;
+      const cleanedLabel = safeWriteText(clean(rawLabel), 32)
+        .replace(/\s+/gu, ' ')
+        .trim();
+
+      const isButton =
+        REVIEW_BUTTON_ROLES.has(role) ||
+        REVIEW_BUTTON_INPUT_TYPES.has(inputType);
+      const isInput =
+        !isButton &&
+        (REVIEW_INPUT_ROLES.has(role) ||
+          (inputType.length > 0 && !REVIEW_NON_INPUT_TYPES.has(inputType)));
+
+      if (isButton) {
+        buttons += 1;
+        addDistinctControlSample(
+          buttonSamples,
+          `按钮:${cleanedLabel || '按钮'}`,
+        );
+        continue;
+      }
+      if (isInput) {
+        inputs += 1;
+        const prefix = role === 'form' ? '表单' : '输入';
+        const fallback = role === 'form' ? '表单' : '输入项';
+        addDistinctControlSample(
+          inputSamples,
+          `${prefix}:${cleanedLabel || fallback}`,
+        );
+        continue;
+      }
+      if (role === 'tab' || role === 'menuitem') {
+        navControls += 1;
+        hasInteractiveNav = true;
+        const prefix = role === 'tab' ? '标签' : '菜单';
+        const fallback = role === 'tab' ? '标签页' : '菜单项';
+        addDistinctControlSample(
+          navSamples,
+          `${prefix}:${cleanedLabel || fallback}`,
+        );
+        continue;
+      }
+      if (role === 'link' && !sensitive && typeof node.href === 'string') {
+        const sameOriginHref = plannerSameOriginHref(node.href, entry.pageUrl);
+        if (sameOriginHref) {
+          navControls += 1;
+          if (
+            sameOriginHref !== entry.pageUrl &&
+            !exploredUrlSet.has(sameOriginHref)
+          )
+            hasInteractiveNav = true;
+          addDistinctControlSample(
+            navSamples,
+            `链接:${cleanedLabel || '页面链接'}`,
+          );
+        }
+      }
+    }
+
+    const interleavedFormSamples: string[] = [];
+    const maxFormPairs = Math.max(inputSamples.length, buttonSamples.length);
+    for (let index = 0; index < maxFormPairs; index += 1) {
+      if (index < inputSamples.length)
+        interleavedFormSamples.push(inputSamples[index]!);
+      if (index < buttonSamples.length)
+        interleavedFormSamples.push(buttonSamples[index]!);
+    }
+    const sampleControls = [...interleavedFormSamples, ...navSamples].slice(
+      0,
+      6,
+    );
+    const candidate: PageAggregate = {
+      url: entry.pageUrl.slice(0, 160),
+      title: entry.title,
+      inputs,
+      buttons,
+      navControls,
+      sampleControls,
+      hasInteractiveNav,
+      order: entry.order,
+    };
+    const existing = byUrl.get(entry.pageUrl);
+    if (!existing) {
+      byUrl.set(entry.pageUrl, candidate);
+    } else {
+      const existingActionable = existing.inputs + existing.buttons;
+      const candidateActionable = candidate.inputs + candidate.buttons;
+      const takeCandidate =
+        candidateActionable > existingActionable ||
+        (candidateActionable === existingActionable &&
+          candidate.navControls > existing.navControls);
+      const mergedNav =
+        existing.hasInteractiveNav || candidate.hasInteractiveNav;
+      byUrl.set(
+        entry.pageUrl,
+        takeCandidate
+          ? { ...candidate, hasInteractiveNav: mergedNav }
+          : { ...existing, hasInteractiveNav: mergedNav },
+      );
+    }
+  }
+
+  const allPages = [...byUrl.values()].sort((a, b) => {
+    const aHasFormOrButton = a.inputs + a.buttons > 0 ? 1 : 0;
+    const bHasFormOrButton = b.inputs + b.buttons > 0 ? 1 : 0;
+    if (bHasFormOrButton !== aHasFormOrButton)
+      return bHasFormOrButton - aHasFormOrButton;
+    const actionableDiff = b.inputs + b.buttons - (a.inputs + a.buttons);
+    if (actionableDiff !== 0) return actionableDiff;
+    if (b.navControls !== a.navControls) return b.navControls - a.navControls;
+    return a.order - b.order;
+  });
+  const testablePageCount = allPages.filter(
+    (page) => page.inputs > 0 || page.buttons > 0 || page.hasInteractiveNav,
+  ).length;
+  const hasTestableControls = testablePageCount > 0;
+  const kept = allPages
+    .slice(0, MAX_ZERO_CASE_REVIEW_PAGES)
+    .map(({ hasInteractiveNav: _nav, order: _order, ...page }) => page);
+  return {
+    exploredPageCount: allPages.length,
+    testablePageCount,
+    hasTestableControls,
+    pages: kept,
+    omittedPages: Math.max(0, allPages.length - kept.length),
+  };
+}
+
+function buildZeroCaseFinishReview(
+  summary: ExploredPageControlSummary,
+): ZeroCaseFinishReview {
+  const instruction =
+    `上一轮 action=finish，但本会话尚无用例（cases=0），探索已到达 ${summary.exploredPageCount} 个可达页面（其中 ${summary.testablePageCount} 个含表单/按钮/输入或可交互导航控件，见 pages）。` +
+    '请结合目标与已冻结的 actionPolicy/writeScope 逐页复核（探索期 BUSINESS_WRITE_REQUIRES_CASE 是因未绑定用例而非缺少 writeScope；signIn.failed=0 时勿误判需登录）：' +
+    '有可测项请用 action=dispatch 派发 cases，确无可测项再 action=finish 并在 rationale 与 coverageGaps 写清理由（第二次将直接放行收尾）。';
+  const makeReview = (
+    pages: ZeroCaseFinishReviewPage[],
+    sampleLimit: number,
+  ): ZeroCaseFinishReview => {
+    const omitted = Math.max(0, summary.exploredPageCount - pages.length);
+    return {
+      exploredPageCount: summary.exploredPageCount,
+      ...(omitted > 0 ? { omittedPages: omitted } : {}),
+      pages: pages.map((page) => ({
+        ...page,
+        sampleControls: page.sampleControls.slice(0, sampleLimit),
+      })),
+      instruction,
+    };
+  };
+  for (const sampleLimit of [6, 3, 2, 1, 0]) {
+    const review = makeReview(summary.pages, sampleLimit);
+    if (
+      Buffer.byteLength(JSON.stringify(review), 'utf8') <=
+      MAX_ZERO_CASE_REVIEW_BYTES
+    )
+      return review;
+  }
+  for (let count = summary.pages.length - 1; count >= 1; count -= 1) {
+    const review = makeReview(summary.pages.slice(0, count), 0);
+    if (
+      Buffer.byteLength(JSON.stringify(review), 'utf8') <=
+      MAX_ZERO_CASE_REVIEW_BYTES
+    )
+      return review;
+  }
+  return makeReview(summary.pages.slice(0, 1), 0);
+}
+
+/** Did this session already ask the user a question (a planner
+ * clarification)? The user's answer, not a platform re-check, then decides
+ * whether a zero-case session may stop. */
+async function sessionAskedUser(
+  client: PoolClient,
+  run: Pick<Run, 'projectId' | 'id'>,
+): Promise<boolean> {
+  return Boolean(
+    (
+      await client.query(
+        "SELECT 1 FROM input_requests WHERE project_id=$1 AND run_id=$2 AND document->>'kind'='clarification' LIMIT 1",
+        [run.projectId, run.id],
+      )
+    ).rowCount,
+  );
+}
+
+async function readExploredPageControlSummary(
+  client: PoolClient,
+  run: Run,
+  session: Pick<SessionReport, 'exploredUrls' | 'signedOutExploredUrls'>,
+  fallbackObservations: SessionContext['observations'],
+  hasSignInOnlyExplorers?: boolean,
+): Promise<ExploredPageControlSummary> {
+  const exploredUrls = [
+    ...(session.exploredUrls ?? []),
+    ...(session.signedOutExploredUrls ?? []),
+  ];
+  const rows = (
+    await client.query<{ document?: unknown; reachable?: boolean | null }>(
+      `SELECT p.document,
+              (p.auth_session_id IS NULL
+               AND (p.document->>'redacted')::boolean IS TRUE
+               AND (p.document->>'responseStatus' IS NULL
+                    OR (p.document->>'responseStatus')::integer < 400)) AS reachable
+       FROM page_snapshots p
+       JOIN jobs j ON j.project_id=p.project_id AND j.run_id=p.run_id AND j.id=p.task_id
+       WHERE p.project_id=$1 AND p.run_id=$2 AND j.role='explorer'
+       ORDER BY (p.auth_session_id IS NULL) DESC, p.document->>'capturedAt' DESC, p.id DESC
+       LIMIT 120`,
+      [run.projectId, run.id],
+    )
+  ).rows;
+  const snapshotRows = rows.filter(
+    (row) =>
+      row &&
+      typeof row.document === 'object' &&
+      row.document !== null &&
+      Array.isArray((row.document as ControlSnapshot).nodes),
+  );
+  if (snapshotRows.length > 0) {
+    const reachableDocs = snapshotRows
+      .filter((row) => row.reachable !== false)
+      .map((row) => row.document as ControlSnapshot);
+    return collectExploredPageControls(reachableDocs, exploredUrls);
+  }
+  if (fallbackObservations.length > 0) {
+    let signInOnly = hasSignInOnlyExplorers;
+    if (signInOnly === undefined) {
+      const explorerJobs = (
+        await client.query<JobRow>(
+          "SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2 AND role='explorer' ORDER BY finished_at DESC NULLS LAST,id",
+          [run.projectId, run.id],
+        )
+      ).rows;
+      const hasCompletedExplorers = explorerJobs.some(
+        (job) => !['queued', 'running', 'waiting'].includes(job.status),
+      );
+      if (hasCompletedExplorers) {
+        const observed = await observedExplorationUrls(
+          client,
+          run,
+          explorerJobs,
+        );
+        signInOnly = observed.byTask.size === 0;
+      } else {
+        signInOnly = false;
+      }
+    }
+    if (!signInOnly)
+      return collectExploredPageControls(fallbackObservations, exploredUrls);
+  }
+  return {
+    exploredPageCount: 0,
+    testablePageCount: 0,
+    hasTestableControls: false,
+    pages: [],
+    omittedPages: 0,
+  };
+}
+
 /** Did any explorer page of this run, other than the platform's sign-in
  * steps, answer below 400 (or without a status, e.g. a route change)? An
  * entry that only answered 4xx/5xx is not a reached page. Without an answer
@@ -1165,9 +1722,10 @@ export class SessionAgent {
   ): Promise<void> {
     // Old task results stored raw labels disguised as gaps. Do not publish
     // them again after upgrade; only the typed, bounded planner lane remains.
+    const persisted = stripTransientSessionFields(document);
     const checked = parseContract('SessionReport', {
-      ...document,
-      coverageGaps: document.coverageGaps.filter(
+      ...persisted,
+      coverageGaps: persisted.coverageGaps.filter(
         (gap) => !isLegacyExploreWriteNote(gap),
       ),
     });
@@ -1526,8 +2084,35 @@ export class SessionAgent {
       signInProfile?.sharing_policy === 'shared_state'
         ? signInProfile.sharing_policy
         : null;
+    const hasCompletedExplorers = explorerJobs.some(
+      (job) => !['queued', 'running', 'waiting'].includes(job.status),
+    );
+    const hasSignInOnlyExplorers =
+      hasCompletedExplorers && observed.byTask.size === 0;
+    const isZeroCaseFinishReviewRound =
+      run.phase !== 'finalize' &&
+      session.status === 'reviewing' &&
+      !session.planningStopped &&
+      cases.length === 0 &&
+      hasPendingZeroCaseFinishReviewNote(session);
+    let sessionWithReview: SessionWithTransientReview = session;
+    if (isZeroCaseFinishReviewRound) {
+      const controlSummary = await readExploredPageControlSummary(
+        client,
+        run,
+        session,
+        observations,
+        hasSignInOnlyExplorers,
+      );
+      if (controlSummary.exploredPageCount > 0) {
+        sessionWithReview = {
+          ...session,
+          zeroCaseFinishReview: buildZeroCaseFinishReview(controlSummary),
+        };
+      }
+    }
     return {
-      session,
+      session: sessionWithReview,
       targetUrl: run.targetUrl,
       sources,
       observations,
@@ -1606,6 +2191,8 @@ export class SessionAgent {
     const context = await this.context(client, run);
     if (!context || context.session.round !== job.result['sessionRound'])
       throw new StorageError('VERSION_CONFLICT');
+    const incomingZeroCaseFinishReview = context.session.zeroCaseFinishReview;
+    context.session = stripTransientSessionFields(context.session);
     const planningOnly = run.effectiveConfig.taskIntent === 'plan';
     const mayWrite = context.actionPolicy === 'approved_workflows';
     let accepted: ReturnType<typeof reviewSessionProposal>;
@@ -1954,10 +2541,120 @@ export class SessionAgent {
       : 0;
     const planExhausted =
       invalidPlan !== null && invalidPlanStreak >= INVALID_PLAN_STREAK_LIMIT;
+    const persistedSession = stripTransientSessionFields(context.session);
+    const exploredCount =
+      (persistedSession.exploredUrls?.length ?? 0) +
+      (persistedSession.signedOutExploredUrls?.length ?? 0);
+    const hadPendingZeroCaseFinishReview =
+      hasPendingZeroCaseFinishReviewNote(persistedSession);
+    const alreadyReviewedZeroCaseFinish =
+      hasZeroCaseFinishReviewOccurred(persistedSession);
+    const permissionEnded = endedOnPermissionQuestion([
+      ...persistedSession.coverageGaps,
+      ...(persistedSession.plannerGaps ?? []),
+      ...accepted.coverageGaps,
+    ]);
+    const exploreOnlySession = isExplicitExploreOnlySession(
+      persistedSession.objective,
+      context.sources,
+    );
+    // A retest or reproduction run is scoped to the problems it was started
+    // for; a generic "test the explored controls" re-check would widen it.
+    const retestOrReproduceRun =
+      run.effectiveConfig.taskIntent === 'reproduce' ||
+      (run.effectiveConfig.retestFindingIds?.length ?? 0) > 0;
+    const isZeroCaseFinishCandidate =
+      !hasWork &&
+      !waiting &&
+      !invalidPlan &&
+      accepted.action === 'finish' &&
+      !planningOnly &&
+      !retestOrReproduceRun &&
+      !exploreOnlySession &&
+      !permissionEnded &&
+      context.cases.length === 0 &&
+      !context.activeTasks?.length &&
+      exploredCount > 0;
+    let zeroCaseFinishReviewTriggered = false;
+    let zeroCaseExploredGap: string | null = null;
+    if (isZeroCaseFinishCandidate) {
+      if (
+        !alreadyReviewedZeroCaseFinish &&
+        // Asked and answered: keep the pre-review behavior.
+        !(await sessionAskedUser(client, run))
+      ) {
+        const controlSummary = await readExploredPageControlSummary(
+          client,
+          run,
+          persistedSession,
+          context.observations,
+        );
+        if (
+          controlSummary.exploredPageCount > 0 &&
+          controlSummary.hasTestableControls &&
+          context.remainingCases > 0 &&
+          persistedSession.round < SESSION_ROUND_LIMIT
+        ) {
+          zeroCaseFinishReviewTriggered = true;
+        } else if (controlSummary.exploredPageCount > 0) {
+          zeroCaseExploredGap = formatZeroCaseExploredGap(
+            controlSummary.exploredPageCount,
+            accepted.rationale,
+            controlSummary.hasTestableControls
+              ? 'limit_reached'
+              : 'no_testable_controls',
+          );
+        }
+      } else if (alreadyReviewedZeroCaseFinish) {
+        const reviewedPageCount =
+          incomingZeroCaseFinishReview?.exploredPageCount ??
+          (
+            await readExploredPageControlSummary(
+              client,
+              run,
+              persistedSession,
+              context.observations,
+            )
+          ).exploredPageCount;
+        const distinctExploredUrlCount = new Set(
+          [
+            ...(persistedSession.exploredUrls ?? []),
+            ...(persistedSession.signedOutExploredUrls ?? []),
+          ]
+            .map(plannerDisplayUrl)
+            .filter(Boolean),
+        ).size;
+        const reportedPageCount = reviewedPageCount || distinctExploredUrlCount;
+        if (reportedPageCount > 0) {
+          zeroCaseExploredGap = formatZeroCaseExploredGap(
+            reportedPageCount,
+            accepted.rationale,
+            'reviewed',
+          );
+        }
+      }
+    }
+    const baseSessionGaps = persistedSession.coverageGaps.filter((gap) => {
+      if (
+        hadPendingZeroCaseFinishReview &&
+        gap.includes(ZERO_CASE_FINISH_REVIEW_PENDING_NOTE)
+      )
+        return false;
+      if (
+        (caseIds.length > 0 ||
+          zeroCaseExploredGap !== null ||
+          permissionEnded ||
+          planningOnly ||
+          exploreOnlySession) &&
+        gap.includes(ZERO_CASE_FINISH_REVIEW_CONSUMED_NOTE)
+      )
+        return false;
+      return true;
+    });
     // The planner's gaps are its current view and replace the last round's;
     // an invalid round's gaps are platform notes and are kept.
     const gaps = [
-      ...context.session.coverageGaps,
+      ...baseSessionGaps,
       ...(invalidPlan ? accepted.coverageGaps : (accepted.platformNotes ?? [])),
       ...reviewNotes,
       ...retries.notes,
@@ -1971,6 +2668,19 @@ export class SessionAgent {
             : `主 AI 本轮规划输出不合格（${invalidPlan.reasonCode}），未采用其业务用例，稍后重试规划。`,
       );
     }
+    if (zeroCaseFinishReviewTriggered) {
+      gaps.push(ZERO_CASE_FINISH_REVIEW_PENDING_NOTE);
+    } else if (zeroCaseExploredGap) {
+      gaps.push(zeroCaseExploredGap);
+    } else if (
+      hadPendingZeroCaseFinishReview &&
+      caseIds.length === 0 &&
+      !permissionEnded &&
+      !planningOnly &&
+      !exploreOnlySession
+    ) {
+      gaps.push(ZERO_CASE_FINISH_REVIEW_CONSUMED_NOTE);
+    }
     if (
       !hasWork &&
       !waiting &&
@@ -1979,10 +2689,16 @@ export class SessionAgent {
       !invalidPlan
     )
       gaps.push('主 AI 未提出可执行的新任务，已停止重复派工。');
-    if (!hasWork && !waiting && !context.cases.length)
+    if (
+      !hasWork &&
+      !waiting &&
+      !context.cases.length &&
+      !zeroCaseFinishReviewTriggered &&
+      !zeroCaseExploredGap
+    )
       gaps.push('本次没有可执行用例，不能据此认为目标系统通过测试。');
     const document: SessionReport = {
-      ...context.session,
+      ...persistedSession,
       // An invalid round keeps the session reviewable so the planner gets
       // another chance; only the streak limit (or an explicit plan-only run)
       // stops planning. The fixed technical smoke is dispatched without
@@ -1994,7 +2710,7 @@ export class SessionAgent {
             ? 'finalizing'
             : hasWork || waiting
               ? 'working'
-              : invalidPlan
+              : invalidPlan || zeroCaseFinishReviewTriggered
                 ? 'reviewing'
                 : 'finalizing',
       planningStopped: planningOnly || planExhausted,
@@ -2078,7 +2794,9 @@ export class SessionAgent {
     const ids = new Set(context.cases.map((c) => c.definition.id));
     if (conclusion.caseComments.some((comment) => !ids.has(comment.caseId)))
       throw new StorageError('VALIDATION_ERROR');
-    const { writeWait, ...session } = context.session;
+    const { writeWait, ...session } = stripTransientSessionFields(
+      context.session,
+    );
     const aliases = context.retestFindingAliases ?? {};
     const canonical = (id: string) => canonicalFindingId(id, aliases);
     const linked = new Set(
@@ -2371,6 +3089,14 @@ export class SessionAgent {
       !session.planningStopped &&
       !waitingForWrites(session.writeWait) &&
       !children.some(pending);
+    const pendingZeroCaseFinishReview =
+      session.status === 'reviewing' &&
+      !session.planningStopped &&
+      session.caseIds.length === 0 &&
+      hasPendingZeroCaseFinishReviewNote(session) &&
+      session.history.at(-1)?.round === session.round &&
+      !waitingForWrites(session.writeWait) &&
+      !children.some(pending);
     const reviewDue =
       run.phase !== 'finalize' &&
       session.status !== 'complete' &&
@@ -2380,7 +3106,8 @@ export class SessionAgent {
         hasNewResult ||
         hasNewMessage ||
         settledDecision ||
-        retryInvalidPlan);
+        retryInvalidPlan ||
+        pendingZeroCaseFinishReview);
     const pendingReproductions = new Set<string>();
     const reproduced =
       run.phase !== 'finalize' && !reviewDue
@@ -2737,6 +3464,15 @@ export class SessionAgent {
         `运行因 ${reason} 提前收尾，未生成 AI 总结；以下为服务端实测记录汇总：已执行用例 ${attemptedCount}/${plannedCount} 条（通过 ${passedCount}、发现问题 ${issueCount}、受阻 ${blockedCount}、未定论 ${inconclusiveCount}、未执行 ${notRunCount}），记录缺陷 ${uniqueFindingsCount} 项，已探索页面 ${exploredCount} 个。请以服务端记录的执行用例、判定和证据为准；未覆盖的业务功能不得视为通过。`,
         4000,
       );
+    } else if (
+      effectiveReason === 'normal' &&
+      attemptedCount === 0 &&
+      plannedCount === 0 &&
+      exploredCount > 0 &&
+      !session.summary?.trim()
+    ) {
+      const zeroCaseGap = session.coverageGaps.find(isZeroCaseExploredGap);
+      if (zeroCaseGap) fallbackSummary = safeWriteText(zeroCaseGap, 4000);
     }
     const candidateSummary = session.summary?.trim()
       ? session.summary

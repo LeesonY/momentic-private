@@ -643,6 +643,16 @@ export function sessionFixture(extra = {}, options = {}) {
           [...state.jobs.values()].filter((j) => j.unique_key === params[0]),
         );
       if (sql.startsWith('UPDATE input_requests i')) return rows();
+      if (
+        sql.startsWith('SELECT 1 FROM input_requests') &&
+        sql.includes("'clarification'")
+      )
+        return rows(
+          state.inputs
+            .filter((input) => input.kind === 'clarification')
+            .slice(0, 1)
+            .map(() => ({})),
+        );
       if (sql.includes("UPDATE jobs SET status='waiting'")) {
         const job = state.jobs.get(params[0]);
         job.status = 'waiting';
