@@ -7,6 +7,7 @@ import { after, before, test } from 'node:test';
 import pg from 'pg';
 import {
   MODEL_OUTAGE_STARTUP_NOTICE,
+  RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
   RUN_MODEL_OUTAGE_MAX_WAIT_MS,
   parseContract,
 } from '@localqa/contracts';
@@ -71,6 +72,7 @@ let projectB;
 let envA;
 let modelA;
 let exclusiveAuthA;
+let sharedAuthA;
 
 const asActor = (u) => ({ userId: u.id });
 
@@ -112,6 +114,8 @@ async function insertSeededRun({
   concurrency = 2,
   withSession = true,
   sessionDoc = { title: 'P15 会话测试', objective: 'check waiting' },
+  createdOffsetSec = 0,
+  updatedOffsetSec = 0,
 } = {}) {
   const runId = randomUUID();
   const effective = makeEffectiveConfig({
@@ -124,12 +128,14 @@ async function insertSeededRun({
        id, project_id, creator_id, display_url, status, phase, completion,
        termination_reason, context_version, version, effective_config,
        budget_used, execution_mode, environment_id, environment_version,
-       auth_profile_id, auth_profile_version
+       auth_profile_id, auth_profile_version, created_at, updated_at
      ) VALUES (
        $1, $2, $3, $4, $5, $6, 'none',
        $7, 1, 1, $8,
        $9, $10, $11, $12,
-       $13, $14
+       $13, $14,
+       clock_timestamp() + ($15::int * interval '1 second'),
+       clock_timestamp() + ($16::int * interval '1 second')
      )`,
     [
       runId,
@@ -146,6 +152,8 @@ async function insertSeededRun({
       projectId === projectA.id ? 1 : null,
       authProfileId,
       authProfileId ? (authProfileVersion ?? 1) : null,
+      createdOffsetSec,
+      updatedOffsetSec,
     ],
   );
   await root.query(
@@ -215,6 +223,8 @@ async function insertSeededJob({
   status = 'queued',
   summary = 'execute',
   availableOffsetSec = -30,
+  fencingToken = 0,
+  finishedOffsetSec = -5,
   result = null,
   reserveConcurrency = false,
 } = {}) {
@@ -232,13 +242,13 @@ async function insertSeededJob({
   await root.query(
     `INSERT INTO jobs (
        id, project_id, run_id, case_id, unique_key, role, status, attempt,
-       document, result, available_at, started_at, finished_at
+       fencing_token, document, result, available_at, started_at, finished_at
      ) VALUES (
        $1, $2, $3, $4, $5, $6, $7, 1,
-       $8, $9,
-       clock_timestamp() + ($10::int * interval '1 second'),
+       $8, $9, $10,
+       clock_timestamp() + ($11::int * interval '1 second'),
        CASE WHEN $7 = 'running' THEN clock_timestamp() - interval '10 seconds' ELSE NULL END,
-       CASE WHEN $7 IN ('succeeded','failed','cancelled','interrupted') THEN clock_timestamp() - interval '5 seconds' ELSE NULL END
+       CASE WHEN $7 IN ('succeeded','failed','cancelled','interrupted') THEN clock_timestamp() + ($12::int * interval '1 second') ELSE NULL END
      )`,
     [
       jobId,
@@ -248,9 +258,11 @@ async function insertSeededJob({
       `p15:${runId}:${jobId}`,
       role,
       status,
+      fencingToken,
       doc,
       result,
       availableOffsetSec,
+      finishedOffsetSec,
     ],
   );
   if (reserveConcurrency) {
@@ -262,6 +274,78 @@ async function insertSeededJob({
     );
   }
   return jobId;
+}
+
+async function pgClockText(offsetSec) {
+  return (
+    await root.query(
+      "SELECT (clock_timestamp() + ($1::int * interval '1 second'))::text AS ts",
+      [offsetSec],
+    )
+  ).rows[0].ts;
+}
+
+async function insertReleasedLease({
+  projectId = projectA.id,
+  taskId,
+  fencingToken = 1,
+  releasedOffsetSec = -5,
+} = {}) {
+  await root.query(
+    `INSERT INTO task_leases (
+       id, project_id, task_id, worker_id, fencing_token, token_hash, lease_until, released_at
+     ) VALUES (
+       $1, $2, $3, 'p19-worker', $4, $5,
+       clock_timestamp() + interval '45 seconds',
+       clock_timestamp() + ($6::int * interval '1 second')
+     )`,
+    [
+      randomUUID(),
+      projectId,
+      taskId,
+      fencingToken,
+      'b'.repeat(64),
+      releasedOffsetSec,
+    ],
+  );
+}
+
+async function insertEndedAuthSession({
+  projectId = projectA.id,
+  runId,
+  taskId,
+  fencingToken = 1,
+  authProfile = sharedAuthA,
+} = {}) {
+  await root.query(
+    `INSERT INTO run_auth_scopes (
+       project_id, run_id, auth_profile_id, auth_profile_version, context_version, auth_epoch, status
+     ) VALUES ($1, $2, $3, $4, 1, 1, 'initializing')
+     ON CONFLICT (project_id, run_id) DO NOTHING`,
+    [projectId, runId, authProfile.id, authProfile.version],
+  );
+  await root.query(
+    `INSERT INTO auth_execution_sessions (
+       id, project_id, run_id, task_id, worker_id, fencing_token, context_version,
+       context_id, auth_profile_id, auth_profile_version, auth_epoch, purpose,
+       status, ended_at, end_reason, expires_at
+     ) VALUES (
+       $1, $2, $3, $4, 'p19-worker', $5, 1,
+       $6, $7, $8, 1, 'initializer',
+       'ended', clock_timestamp() - interval '5 seconds', 'interrupted',
+       clock_timestamp() + interval '5 minutes'
+     )`,
+    [
+      randomUUID(),
+      projectId,
+      runId,
+      taskId,
+      fencingToken,
+      randomUUID(),
+      authProfile.id,
+      authProfile.version,
+    ],
+  );
 }
 
 before(async () => {
@@ -368,6 +452,30 @@ before(async () => {
       },
       secretInput: {
         USERNAME: 'qa_user',
+        PASSWORD: randomPass(),
+      },
+    },
+  );
+
+  sharedAuthA = await configs.createAuthProfile(
+    asActor(ownerUser),
+    projectA.id,
+    {
+      environmentId: envA.id,
+      name: 'P19 Shared Agent Login',
+      mode: 'agent',
+      sharingPolicy: 'shared_state',
+      allowedOrigins: [ORIGIN],
+      agentConfig: {
+        loginUrl: `${ORIGIN}/login`,
+        instructions: '使用 USERNAME 与 PASSWORD 登录',
+        variables: [
+          { name: 'USERNAME', sensitive: false },
+          { name: 'PASSWORD', sensitive: true },
+        ],
+      },
+      secretInput: {
+        USERNAME: 'qa_shared',
         PASSWORD: randomPass(),
       },
     },
@@ -1362,6 +1470,41 @@ test('every shown waiting reason agrees with what claimTask would do', async () 
       },
     },
     {
+      name: 'sign-in contention 15 s later: auth_sign_in_busy, claim holds back',
+      expect: 'auth_sign_in_busy',
+      claims: false,
+      summary: /同一账号正被其他任务使用/,
+      setup: async () => {
+        const runId = await insertSeededRun({
+          phase: 'explore',
+          authProfileId: sharedAuthA.id,
+          authProfileVersion: sharedAuthA.version,
+        });
+        const contentionSince = await pgClockText(-90);
+        const jobId = await insertSeededJob({
+          runId,
+          role: 'explorer',
+          status: 'queued',
+          summary: 'explore',
+          availableOffsetSec: 15,
+          fencingToken: 1,
+          result: {
+            signInRetry: {
+              lastCode: 'RATE_LIMITED',
+              contentionSince,
+              providerRetries: 0,
+            },
+          },
+        });
+        await insertReleasedLease({
+          taskId: jobId,
+          fencingToken: 1,
+          releasedOffsetSec: -1,
+        });
+        return { runId, jobId };
+      },
+    },
+    {
       name: 'a stale reserved concurrency row of a finished task is ignored',
       expect: null,
       claims: true,
@@ -1537,4 +1680,717 @@ test('run_waiting keeps its plan across repeated calls on one pooled connection'
   // The quadratic generic plan read ~100x the buffers (299k against ~3k).
   assert.ok(early > 0, JSON.stringify(hits));
   assert.ok(late <= early * 3, 'buffer hits per call: ' + JSON.stringify(hits));
+});
+
+test('P19: auth_sign_in_busy distinguishes same-account sign-in contention from provider retry_backoff and separates backoff vs queueing since/waitedMs', async () => {
+  await resetRuntimeState();
+  const freeSlots = { platformSlots: 10, projectSlots: 10, controlSlots: 10 };
+
+  // (a1) Same-account sign-in contention on shared_state profile:
+  // Run was created/updated 50 minutes ago, but contentionSince started 2 minutes ago.
+  const contentionRunId = await insertSeededRun({
+    phase: 'explore',
+    authProfileId: sharedAuthA.id,
+    authProfileVersion: sharedAuthA.version,
+    createdOffsetSec: -3000,
+    updatedOffsetSec: -3000,
+  });
+  const contentionSince2m = await pgClockText(-120);
+  const contentionJobId = await insertSeededJob({
+    runId: contentionRunId,
+    role: 'explorer',
+    status: 'queued',
+    summary: 'explore',
+    availableOffsetSec: 15,
+    fencingToken: 1,
+    result: {
+      signInRetry: {
+        lastCode: 'RATE_LIMITED',
+        contentionSince: contentionSince2m,
+        providerRetries: 0,
+      },
+    },
+  });
+  await insertReleasedLease({
+    taskId: contentionJobId,
+    fencingToken: 1,
+    releasedOffsetSec: -2,
+  });
+
+  // (a2) Contention already past 10-minute cap -> waitedMs clamped to 600_000
+  const cappedRunId = await insertSeededRun({
+    phase: 'explore',
+    authProfileId: sharedAuthA.id,
+    authProfileVersion: sharedAuthA.version,
+    createdOffsetSec: -3000,
+    updatedOffsetSec: -3000,
+  });
+  const contentionSince11m = await pgClockText(-660);
+  await insertSeededJob({
+    runId: cappedRunId,
+    role: 'explorer',
+    status: 'queued',
+    summary: 'explore',
+    availableOffsetSec: 15,
+    fencingToken: 1,
+    result: {
+      signInRetry: {
+        lastCode: 'RATE_LIMITED',
+        contentionSince: contentionSince11m,
+        providerRetries: 0,
+      },
+    },
+  });
+
+  // (b1) Provider transient failure (SERVICE_UNAVAILABLE) carrying an older non-null contentionSince
+  // (exact eff52eb7 / c7986860 production trap) plus an old interrupted job 40m ago.
+  const providerWithOldContentionRunId = await insertSeededRun({
+    phase: 'execute',
+    authProfileId: sharedAuthA.id,
+    authProfileVersion: sharedAuthA.version,
+    createdOffsetSec: -3000,
+    updatedOffsetSec: -3000,
+  });
+  await insertSeededJob({
+    runId: providerWithOldContentionRunId,
+    role: 'explorer',
+    status: 'interrupted',
+    summary: 'explore',
+    availableOffsetSec: -2500,
+    finishedOffsetSec: -2400,
+  });
+  const providerCase1 = await insertSeededCase({
+    runId: providerWithOldContentionRunId,
+  });
+  const providerJob1 = await insertSeededJob({
+    runId: providerWithOldContentionRunId,
+    caseId: providerCase1,
+    role: 'executor',
+    status: 'queued',
+    summary: 'execute',
+    availableOffsetSec: 15,
+    fencingToken: 2,
+    result: {
+      signInRetry: {
+        lastCode: 'SERVICE_UNAVAILABLE',
+        contentionSince: await pgClockText(-480),
+        providerRetries: 1,
+      },
+    },
+  });
+  await insertReleasedLease({
+    taskId: providerJob1,
+    fencingToken: 2,
+    releasedOffsetSec: -5,
+  });
+
+  // (b2) Provider transient failure (MODEL_TIMEOUT) without a task_leases row ->
+  // falls back to available_at - delaySeconds (providerRetries=2 -> 60s, available=+45s -> waited ~15s).
+  const providerFallbackRunId = await insertSeededRun({
+    phase: 'execute',
+    authProfileId: sharedAuthA.id,
+    authProfileVersion: sharedAuthA.version,
+    createdOffsetSec: -3000,
+    updatedOffsetSec: -3000,
+  });
+  const providerCase2 = await insertSeededCase({
+    runId: providerFallbackRunId,
+  });
+  await insertSeededJob({
+    runId: providerFallbackRunId,
+    caseId: providerCase2,
+    role: 'executor',
+    status: 'queued',
+    summary: 'execute',
+    availableOffsetSec: 45,
+    fencingToken: 0,
+    result: {
+      signInRetry: {
+        lastCode: 'MODEL_TIMEOUT',
+        contentionSince: null,
+        providerRetries: 2,
+      },
+    },
+  });
+
+  // (b3) Model-side RATE_LIMITED AFTER allocating auth_execution_sessions for the same fencing_token
+  // (even with historical contentionSince preserved): MUST classify as retry_backoff, NOT auth_sign_in_busy.
+  const modelRateLimitedRunId = await insertSeededRun({
+    phase: 'execute',
+    authProfileId: sharedAuthA.id,
+    authProfileVersion: sharedAuthA.version,
+    createdOffsetSec: -3000,
+    updatedOffsetSec: -3000,
+  });
+  const modelRateCase = await insertSeededCase({
+    runId: modelRateLimitedRunId,
+  });
+  const modelRateJobId = await insertSeededJob({
+    runId: modelRateLimitedRunId,
+    caseId: modelRateCase,
+    role: 'executor',
+    status: 'queued',
+    summary: 'execute',
+    availableOffsetSec: 12,
+    fencingToken: 3,
+    result: {
+      signInRetry: {
+        lastCode: 'RATE_LIMITED',
+        contentionSince: await pgClockText(-360),
+        providerRetries: 1,
+      },
+    },
+  });
+  await insertReleasedLease({
+    taskId: modelRateJobId,
+    fencingToken: 3,
+    releasedOffsetSec: -8,
+  });
+  await insertEndedAuthSession({
+    runId: modelRateLimitedRunId,
+    taskId: modelRateJobId,
+    fencingToken: 3,
+    authProfile: sharedAuthA,
+  });
+
+  // (c1) controlRetry (coordinator/plan) with delaySeconds=60, available=+50s (waited ~10s)
+  // despite an old interrupted job 40 minutes ago and run created 50 minutes ago.
+  const controlRetryRunId = await insertSeededRun({
+    phase: 'plan',
+    createdOffsetSec: -3000,
+    updatedOffsetSec: -3000,
+  });
+  const oldInterruptedId = await insertSeededJob({
+    runId: controlRetryRunId,
+    role: 'coordinator',
+    status: 'interrupted',
+    summary: 'plan',
+    availableOffsetSec: -2500,
+    finishedOffsetSec: -2400,
+  });
+  await insertSeededJob({
+    runId: controlRetryRunId,
+    role: 'coordinator',
+    status: 'queued',
+    summary: 'plan',
+    availableOffsetSec: 50,
+    fencingToken: 0,
+    result: {
+      stage: 'plan',
+      controlRetry: {
+        failedTaskId: oldInterruptedId,
+        failedAttempt: 2,
+        retryAttempt: 3,
+        maxAttempts: 4,
+        reasonCode: 'SERVICE_UNAVAILABLE',
+        delaySeconds: 60,
+      },
+    },
+  });
+
+  // (c2) Expired signInRetry contention (available_at in the past: -90s):
+  // must NOT report auth_sign_in_busy.
+  const expiredContentionRunId = await insertSeededRun({
+    phase: 'explore',
+    authProfileId: sharedAuthA.id,
+    authProfileVersion: sharedAuthA.version,
+    createdOffsetSec: -3000,
+    updatedOffsetSec: -3000,
+  });
+  const expiredContentionJobId = await insertSeededJob({
+    runId: expiredContentionRunId,
+    role: 'explorer',
+    status: 'queued',
+    summary: 'explore',
+    availableOffsetSec: -90,
+    fencingToken: 1,
+    result: {
+      signInRetry: {
+        lastCode: 'RATE_LIMITED',
+        contentionSince: await pgClockText(-180),
+        providerRetries: 0,
+      },
+    },
+  });
+
+  // (c3a) Mixed future jobs: contention (+15s) wakes before backoff (+50s) -> auth_sign_in_busy wins
+  const mixedContentionWinsRunId = await insertSeededRun({
+    phase: 'execute',
+    authProfileId: sharedAuthA.id,
+    authProfileVersion: sharedAuthA.version,
+    createdOffsetSec: -3000,
+    updatedOffsetSec: -3000,
+  });
+  await insertSeededJob({
+    runId: mixedContentionWinsRunId,
+    role: 'explorer',
+    status: 'queued',
+    summary: 'explore',
+    availableOffsetSec: 15,
+    fencingToken: 1,
+    result: {
+      signInRetry: {
+        lastCode: 'RATE_LIMITED',
+        contentionSince: await pgClockText(-100),
+        providerRetries: 0,
+      },
+    },
+  });
+  await insertSeededJob({
+    runId: mixedContentionWinsRunId,
+    role: 'coordinator',
+    status: 'queued',
+    summary: 'plan',
+    availableOffsetSec: 50,
+    fencingToken: 0,
+    result: {
+      stage: 'plan',
+      controlRetry: {
+        failedTaskId: randomUUID(),
+        failedAttempt: 2,
+        retryAttempt: 3,
+        maxAttempts: 4,
+        reasonCode: 'MODEL_TIMEOUT',
+        delaySeconds: 60,
+      },
+    },
+  });
+
+  // (c3b) Mixed future jobs: backoff (+10s, delay=20s -> waited ~10s) wakes before contention (+25s) -> retry_backoff wins
+  const mixedBackoffWinsRunId = await insertSeededRun({
+    phase: 'execute',
+    authProfileId: sharedAuthA.id,
+    authProfileVersion: sharedAuthA.version,
+    createdOffsetSec: -3000,
+    updatedOffsetSec: -3000,
+  });
+  await insertSeededJob({
+    runId: mixedBackoffWinsRunId,
+    role: 'explorer',
+    status: 'queued',
+    summary: 'explore',
+    availableOffsetSec: 25,
+    fencingToken: 1,
+    result: {
+      signInRetry: {
+        lastCode: 'RATE_LIMITED',
+        contentionSince: await pgClockText(-100),
+        providerRetries: 0,
+      },
+    },
+  });
+  await insertSeededJob({
+    runId: mixedBackoffWinsRunId,
+    role: 'coordinator',
+    status: 'queued',
+    summary: 'plan',
+    availableOffsetSec: 10,
+    fencingToken: 0,
+    result: {
+      stage: 'plan',
+      controlRetry: {
+        failedTaskId: randomUUID(),
+        failedAttempt: 1,
+        retryAttempt: 2,
+        maxAttempts: 4,
+        reasonCode: 'MODEL_TIMEOUT',
+        delaySeconds: 20,
+      },
+    },
+  });
+
+  // (c3c) Contention job with a running sibling -> waiting is null
+  const runningSiblingRunId = await insertSeededRun({
+    phase: 'execute',
+    authProfileId: sharedAuthA.id,
+    authProfileVersion: sharedAuthA.version,
+  });
+  await insertSeededJob({
+    runId: runningSiblingRunId,
+    role: 'explorer',
+    status: 'queued',
+    summary: 'explore',
+    availableOffsetSec: 15,
+    fencingToken: 1,
+    result: {
+      signInRetry: {
+        lastCode: 'RATE_LIMITED',
+        contentionSince: await pgClockText(-60),
+        providerRetries: 0,
+      },
+    },
+  });
+  await insertSeededJob({
+    runId: runningSiblingRunId,
+    role: 'executor',
+    status: 'running',
+    summary: 'execute',
+  });
+
+  // (d) Unreadable contentionSince (impossible date, garbage): the account is
+  // still busy, its start is unknown for that run only, and the batch call
+  // for the whole page does not fail.
+  const badDateRunIds = [];
+  for (const contentionSince of ['2026-02-30 08:00:00+00', 'not-a-date']) {
+    const runId = await insertSeededRun({
+      phase: 'explore',
+      authProfileId: sharedAuthA.id,
+      authProfileVersion: sharedAuthA.version,
+      createdOffsetSec: -3000,
+      updatedOffsetSec: -3000,
+    });
+    await insertSeededJob({
+      runId,
+      role: 'explorer',
+      status: 'queued',
+      summary: 'explore',
+      availableOffsetSec: 15,
+      fencingToken: 1,
+      result: {
+        signInRetry: {
+          lastCode: 'RATE_LIMITED',
+          contentionSince,
+          providerRetries: 0,
+        },
+      },
+    });
+    badDateRunIds.push(runId);
+  }
+
+  const allRunIds = [
+    ...badDateRunIds,
+    contentionRunId,
+    cappedRunId,
+    providerWithOldContentionRunId,
+    providerFallbackRunId,
+    modelRateLimitedRunId,
+    controlRetryRunId,
+    expiredContentionRunId,
+    mixedContentionWinsRunId,
+    mixedBackoffWinsRunId,
+    runningSiblingRunId,
+  ];
+
+  // Raw SQL subreason + viewer RLS check
+  const rawRows = await db.actor(asActor(viewerUser), (client) =>
+    client.query(
+      'SELECT run_id, reason, subreason, since, waited_ms, cooldown_until, available_at, max_wait_ms, deadline_at FROM run_waiting($1::uuid, $2::uuid[], 10, 10, 10)',
+      [projectA.id, allRunIds],
+    ),
+  );
+  const rawByRun = new Map(rawRows.rows.map((row) => [row.run_id, row]));
+  assert.equal(rawByRun.get(contentionRunId)?.reason, 'auth_sign_in_busy');
+  assert.equal(rawByRun.get(contentionRunId)?.subreason, 'sign_in_contention');
+  assert.equal(
+    rawByRun.get(providerWithOldContentionRunId)?.reason,
+    'retry_backoff',
+  );
+  assert.equal(
+    rawByRun.get(providerWithOldContentionRunId)?.subreason,
+    'transient_retry',
+  );
+  assert.equal(rawByRun.get(modelRateLimitedRunId)?.reason, 'retry_backoff');
+  for (const runId of badDateRunIds) {
+    const row = rawByRun.get(runId);
+    assert.equal(row?.reason, 'auth_sign_in_busy');
+    assert.equal(row?.since, null);
+    assert.equal(row?.deadline_at, null);
+    assert.equal(Number(row?.waited_ms), 0);
+    assert.ok(row?.available_at);
+  }
+
+  // Batch DTO projection as localqa_app viewer
+  const map = await db.actor(asActor(viewerUser), (client) =>
+    readRunWaitingMap(client, projectA.id, allRunIds, freeSlots),
+  );
+
+  // Assert (a1)
+  const wContention = map.get(contentionRunId)?.waiting;
+  assert.equal(wContention?.reason, 'auth_sign_in_busy');
+  assert.equal(wContention?.maxWaitMs, RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS);
+  assert.equal(wContention?.cooldownUntil, null);
+  assert.ok(wContention?.since, 'contention since must be set');
+  assert.ok(wContention?.availableAt, 'contention availableAt must be set');
+  assert.ok(wContention?.deadlineAt, 'contention deadlineAt must be set');
+  assert.equal(
+    Date.parse(wContention.deadlineAt) - Date.parse(wContention.since),
+    RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+  );
+  assert.ok(
+    wContention.waitedMs >= 105_000 && wContention.waitedMs <= 140_000,
+    `expected ~2m contention wait, got ${wContention.waitedMs}ms`,
+  );
+  assert.equal(wContention.summary, '同一账号正被其他任务使用');
+  assert.match(
+    wContention.detail,
+    /正在登录，或独占运行占用.*每个任务最多累计等待 10 分钟，超时后按登录未成功处理（已累计等待/,
+  );
+
+  // Assert (d)
+  for (const runId of badDateRunIds) {
+    const w = map.get(runId)?.waiting;
+    assert.equal(w?.reason, 'auth_sign_in_busy');
+    assert.equal(w?.since, null);
+    assert.equal(w?.deadlineAt, null);
+    assert.equal(w?.waitedMs, 0);
+    assert.match(
+      w?.detail ?? '',
+      /每个任务最多累计等待 10 分钟，超时后按登录未成功处理。$/,
+    );
+    assert.doesNotMatch(w?.detail ?? '', /已累计等待/);
+  }
+
+  // Assert (a2)
+  const wCapped = map.get(cappedRunId)?.waiting;
+  assert.equal(wCapped?.reason, 'auth_sign_in_busy');
+  assert.equal(wCapped?.waitedMs, RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS);
+  assert.equal(wCapped?.maxWaitMs, RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS);
+
+  // Assert (b1)
+  const wProvider1 = map.get(providerWithOldContentionRunId)?.waiting;
+  assert.equal(wProvider1?.reason, 'retry_backoff');
+  assert.equal(wProvider1?.maxWaitMs, null);
+  assert.equal(wProvider1?.deadlineAt, null);
+  assert.ok(
+    wProvider1.waitedMs >= 1_000 && wProvider1.waitedMs <= 20_000,
+    `expected ~5s backoff wait from lease release, got ${wProvider1.waitedMs}ms`,
+  );
+  assert.match(wProvider1.detail, /本次退避已等/);
+
+  // Assert (b2)
+  const wProvider2 = map.get(providerFallbackRunId)?.waiting;
+  assert.equal(wProvider2?.reason, 'retry_backoff');
+  assert.equal(wProvider2?.maxWaitMs, null);
+  assert.equal(wProvider2?.deadlineAt, null);
+  assert.ok(
+    wProvider2.waitedMs >= 5_000 && wProvider2.waitedMs <= 30_000,
+    `expected ~15s backoff wait from available_at - 60s, got ${wProvider2.waitedMs}ms`,
+  );
+
+  // Assert (b3)
+  const wModel429 = map.get(modelRateLimitedRunId)?.waiting;
+  assert.equal(wModel429?.reason, 'retry_backoff');
+  assert.equal(wModel429?.maxWaitMs, null);
+  assert.equal(wModel429?.deadlineAt, null);
+  assert.ok(
+    wModel429.waitedMs >= 3_000 && wModel429.waitedMs <= 25_000,
+    `expected ~8s backoff wait for model-side 429, got ${wModel429.waitedMs}ms`,
+  );
+
+  // Assert (c1)
+  const wControl = map.get(controlRetryRunId)?.waiting;
+  assert.equal(wControl?.reason, 'retry_backoff');
+  assert.ok(
+    wControl.waitedMs >= 3_000 && wControl.waitedMs <= 25_000,
+    `expected ~10s controlRetry wait, got ${wControl.waitedMs}ms`,
+  );
+
+  // Assert (c2) expired contention: free slots -> null (claimable)
+  assert.equal(map.get(expiredContentionRunId)?.waiting, null);
+  const claimedExpired = await claimCandidate(projectA.id, freeSlots);
+  assert.equal(claimedExpired?.id, expiredContentionJobId);
+
+  // Assert (c3a/b/c)
+  assert.equal(
+    map.get(mixedContentionWinsRunId)?.waiting?.reason,
+    'auth_sign_in_busy',
+  );
+  const wMixedBackoff = map.get(mixedBackoffWinsRunId)?.waiting;
+  assert.equal(wMixedBackoff?.reason, 'retry_backoff');
+  assert.ok(
+    wMixedBackoff.waitedMs >= 3_000 && wMixedBackoff.waitedMs <= 25_000,
+    `expected ~10s backoff wait, got ${wMixedBackoff.waitedMs}ms`,
+  );
+  assert.equal(map.get(runningSiblingRunId)?.waiting, null);
+
+  // Outsider RLS check
+  const outsiderMap = await db.actor(asActor(outsiderUser), (client) =>
+    readRunWaitingMap(client, projectA.id, allRunIds, freeSlots),
+  );
+  assert.equal(outsiderMap.size, 0);
+
+  // (c2b + c4) Queueing reasons measure from task available_at (~120s / ~90s),
+  // NOT from 50-minute-old runs.created_at / updated_at!
+  await resetRuntimeState();
+  await fillProjectBSlots('executor', 'execute');
+  await fillProjectBSlots('coordinator', 'plan');
+
+  // Expired signInRetry job under saturated browser slots -> browser_slots_full with ~90s queue wait
+  const expiredQueuedRunId = await insertSeededRun({
+    phase: 'explore',
+    authProfileId: sharedAuthA.id,
+    authProfileVersion: sharedAuthA.version,
+    createdOffsetSec: -3000,
+    updatedOffsetSec: -3000,
+  });
+  await insertSeededJob({
+    runId: expiredQueuedRunId,
+    role: 'explorer',
+    status: 'queued',
+    summary: 'explore',
+    availableOffsetSec: -90,
+    fencingToken: 1,
+    result: {
+      signInRetry: {
+        lastCode: 'RATE_LIMITED',
+        contentionSince: await pgClockText(-180),
+        providerRetries: 0,
+      },
+    },
+  });
+
+  // Control slots full on 50m-old run with ready job available 120s ago
+  const queuedControlRunId = await insertSeededRun({
+    phase: 'plan',
+    createdOffsetSec: -3000,
+    updatedOffsetSec: -3000,
+  });
+  await insertSeededJob({
+    runId: queuedControlRunId,
+    role: 'coordinator',
+    status: 'queued',
+    summary: 'plan',
+    availableOffsetSec: -120,
+  });
+
+  const queueMap = await db.actor(asActor(viewerUser), (client) =>
+    readRunWaitingMap(
+      client,
+      projectA.id,
+      [expiredQueuedRunId, queuedControlRunId],
+      { platformSlots: 2, projectSlots: 2, controlSlots: 2 },
+    ),
+  );
+  const wExpiredBrowser = queueMap.get(expiredQueuedRunId)?.waiting;
+  assert.equal(wExpiredBrowser?.reason, 'browser_slots_full');
+  assert.ok(
+    wExpiredBrowser.waitedMs >= 75_000 && wExpiredBrowser.waitedMs <= 115_000,
+    `expected ~90s queueing wait from available_at, got ${wExpiredBrowser.waitedMs}ms`,
+  );
+  const wQueuedControl = queueMap.get(queuedControlRunId)?.waiting;
+  assert.equal(wQueuedControl?.reason, 'control_slots_full');
+  assert.ok(
+    wQueuedControl.waitedMs >= 105_000 && wQueuedControl.waitedMs <= 145_000,
+    `expected ~120s control queueing wait from available_at, got ${wQueuedControl.waitedMs}ms`,
+  );
+
+  // Project-slots concurrency_reservation and exclusive_run also measure from available_at (~120s)
+  await resetRuntimeState();
+  const holderRunId = await insertSeededRun({
+    phase: 'execute',
+    authProfileId: exclusiveAuthA.id,
+    authProfileVersion: exclusiveAuthA.version,
+  });
+  const holderCaseId = await insertSeededCase({ runId: holderRunId });
+  await insertSeededJob({
+    runId: holderRunId,
+    caseId: holderCaseId,
+    role: 'executor',
+    status: 'running',
+    summary: 'execute',
+    reserveConcurrency: true,
+  });
+
+  const projectSlotRunId = await insertSeededRun({
+    phase: 'execute',
+    createdOffsetSec: -3000,
+    updatedOffsetSec: -3000,
+  });
+  const projectSlotCaseId = await insertSeededCase({
+    runId: projectSlotRunId,
+    requiresLogin: false,
+  });
+  await insertSeededJob({
+    runId: projectSlotRunId,
+    caseId: projectSlotCaseId,
+    role: 'executor',
+    status: 'queued',
+    summary: 'execute',
+    availableOffsetSec: -120,
+  });
+
+  const exclusiveQueueRunId = await insertSeededRun({
+    phase: 'execute',
+    authProfileId: exclusiveAuthA.id,
+    authProfileVersion: exclusiveAuthA.version,
+    createdOffsetSec: -3000,
+    updatedOffsetSec: -3000,
+  });
+  const exclusiveCaseId = await insertSeededCase({
+    runId: exclusiveQueueRunId,
+  });
+  await insertSeededJob({
+    runId: exclusiveQueueRunId,
+    caseId: exclusiveCaseId,
+    role: 'executor',
+    status: 'queued',
+    summary: 'execute',
+    availableOffsetSec: -120,
+  });
+
+  const projQuotaMap = await db.actor(asActor(viewerUser), (client) =>
+    readRunWaitingMap(client, projectA.id, [projectSlotRunId], {
+      platformSlots: 10,
+      projectSlots: 1,
+      controlSlots: 10,
+    }),
+  );
+  const wProjQuota = projQuotaMap.get(projectSlotRunId)?.waiting;
+  assert.equal(wProjQuota?.reason, 'concurrency_reservation');
+  assert.ok(
+    wProjQuota.waitedMs >= 105_000 && wProjQuota.waitedMs <= 145_000,
+    `expected ~120s project_slots wait, got ${wProjQuota.waitedMs}ms`,
+  );
+
+  const exclMap = await db.actor(asActor(viewerUser), (client) =>
+    readRunWaitingMap(client, projectA.id, [exclusiveQueueRunId], freeSlots),
+  );
+  const wExcl = exclMap.get(exclusiveQueueRunId)?.waiting;
+  assert.equal(wExcl?.reason, 'exclusive_run');
+  assert.ok(
+    wExcl.waitedMs >= 105_000 && wExcl.waitedMs <= 145_000,
+    `expected ~120s exclusive_run wait, got ${wExcl.waitedMs}ms`,
+  );
+});
+
+test('P19: 055_run_waiting_sign_in_busy.sql applies cleanly after 001-053, is idempotent, and preserves localqa_app privileges and signature', async () => {
+  const applied = (
+    await root.query('SELECT name FROM storage_migrations ORDER BY name')
+  ).rows.map((row) => row.name);
+  assert.ok(applied.includes('051_run_waiting.sql'));
+  assert.ok(applied.includes('053_project_claim_probe_index.sql'));
+  assert.ok(applied.includes('055_run_waiting_sign_in_busy.sql'));
+
+  // Re-applying 055 directly is idempotent
+  const sql055 = readFileSync(
+    new URL('055_run_waiting_sign_in_busy.sql', MIGRATIONS),
+    'utf8',
+  );
+  await root.query(sql055);
+
+  const fnMeta = (
+    await root.query(
+      `SELECT
+         pg_get_function_identity_arguments(p.oid) AS args,
+         p.prosecdef,
+         p.provolatile,
+         p.proconfig,
+         has_function_privilege('localqa_app', p.oid, 'EXECUTE') AS app_exec,
+         has_function_privilege('public', p.oid, 'EXECUTE') AS pub_exec
+       FROM pg_proc p
+       JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'public' AND p.proname = 'run_waiting'`,
+    )
+  ).rows;
+  assert.equal(fnMeta.length, 1);
+  assert.equal(
+    fnMeta[0].args,
+    'pid uuid, rids uuid[], platform_slots integer, project_slots integer, control_slots integer',
+  );
+  assert.equal(fnMeta[0].prosecdef, true);
+  assert.equal(fnMeta[0].provolatile, 's');
+  assert.ok(fnMeta[0].proconfig.includes('plan_cache_mode=force_custom_plan'));
+  assert.ok(fnMeta[0].proconfig.includes('search_path=pg_catalog, public'));
+  assert.equal(fnMeta[0].app_exec, true);
+  assert.equal(fnMeta[0].pub_exec, false);
 });

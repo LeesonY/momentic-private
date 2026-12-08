@@ -95,6 +95,7 @@ export const relativeTime = (iso: string) => {
 
 export {
   MODEL_OUTAGE_STARTUP_NOTICE,
+  RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
   RUN_MODEL_OUTAGE_MAX_WAIT_MS,
   activeRunWaiting,
   clearAllRunStartupNotices,
@@ -111,10 +112,12 @@ export {
   recordRunStartupNotice,
   resolveActiveRunStartupNotice,
   resolveCreatedRunStartupNotice,
+  runWaitingDurationKind,
   runWaitingReasonDetail,
   runWaitingReasonSummary,
   subscribeRunStartupNotices,
   type RunLikeForWaiting,
   type RunWaitingDetailView,
+  type RunWaitingDurationKind,
   type RunWaitingMetric,
 } from './runWaiting.ts';

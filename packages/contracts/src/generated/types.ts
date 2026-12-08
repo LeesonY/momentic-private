@@ -494,6 +494,7 @@ export type ReplayAssetManifest = ReplayAssetEntry[];
 export type TaskIntent = "flow" | "explore" | "reproduce" | "plan" | "changes" | "spec";
 export type RunWaitingReason =
   | "model_outage"
+  | "auth_sign_in_busy"
   | "exclusive_run"
   | "concurrency_reservation"
   | "browser_slots_full"

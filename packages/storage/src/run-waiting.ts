@@ -1,6 +1,10 @@
 import type { PoolClient } from 'pg';
 import {
   MODEL_OUTAGE_STARTUP_NOTICE,
+  RUN_AUTH_SIGN_IN_BUSY_CAP_NOTICE,
+  RUN_AUTH_SIGN_IN_BUSY_HOLDER,
+  RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+  RUN_AUTH_SIGN_IN_BUSY_SUMMARY,
   RUN_MODEL_OUTAGE_MAX_WAIT_MS,
   parseContract,
   type Run,
@@ -34,6 +38,7 @@ export interface RunWaitingProjection {
 
 const VALID_REASONS: ReadonlySet<RunWaitingReason> = new Set([
   'model_outage',
+  'auth_sign_in_busy',
   'exclusive_run',
   'concurrency_reservation',
   'browser_slots_full',
@@ -92,10 +97,12 @@ function describeRunWaiting(
     waitedMs: number;
     cooldownUntil: string | null;
     availableAt: string | null;
+    maxWaitMs: number | null;
+    deadlineAt: string | null;
     nowMs: number;
   },
 ): { summary: string; detail: string } {
-  const { waitedMs, cooldownUntil, availableAt, nowMs } = input;
+  const { waitedMs, cooldownUntil, availableAt, deadlineAt, nowMs } = input;
   switch (reason) {
     case 'model_outage': {
       const waitedLabel = formatRunWaitingDurationZh(waitedMs);
@@ -120,6 +127,28 @@ function describeRunWaiting(
         detail: `模型服务熔断冷却已到期，等待下一次恢复探测（已等待 ${waitedLabel} / 最长 60 分钟）。`,
       };
     }
+    case 'auth_sign_in_busy': {
+      // since/deadline are unknown (null) when the task's contentionSince
+      // could not be read; then no elapsed time is claimed.
+      const retryMs =
+        availableAt !== null ? Date.parse(availableAt) - nowMs : 0;
+      const untilDeadlineMs =
+        deadlineAt !== null ? Date.parse(deadlineAt) - nowMs : Number.NaN;
+      const next =
+        Number.isFinite(retryMs) && retryMs > 0
+          ? `本任务预计 ${formatRunWaitingDurationZh(retryMs)}后重试登录`
+          : '本任务即将重试登录';
+      const waited =
+        deadlineAt === null
+          ? ''
+          : Number.isFinite(untilDeadlineMs) && untilDeadlineMs > 0
+            ? `（已累计等待 ${formatRunWaitingDurationZh(waitedMs)}，最多再等 ${formatRunWaitingDurationZh(untilDeadlineMs)}）`
+            : `（已累计等待 ${formatRunWaitingDurationZh(waitedMs)}）`;
+      return {
+        summary: RUN_AUTH_SIGN_IN_BUSY_SUMMARY,
+        detail: `${RUN_AUTH_SIGN_IN_BUSY_HOLDER}，${next}；${RUN_AUTH_SIGN_IN_BUSY_CAP_NOTICE}${waited}。`,
+      };
+    }
     case 'exclusive_run':
       return {
         summary: '等待独占登录账号释放',
@@ -127,17 +156,18 @@ function describeRunWaiting(
           '所选登录配置为独占运行模式，另一个会话正在用该账号执行需要登录的任务，本会话需要登录的任务排队等它结束后再领取。',
       };
     case 'retry_backoff': {
+      const waitedLabel = formatRunWaitingDurationZh(waitedMs);
       const remainingMs =
         availableAt !== null ? Date.parse(availableAt) - nowMs : 0;
       if (Number.isFinite(remainingMs) && remainingMs > 0) {
         return {
           summary: '瞬态错误重试退避等待中',
-          detail: `上一轮请求遇到瞬态异常，任务正在退避等待，预计 ${formatRunWaitingDurationZh(remainingMs)}后自动重试。`,
+          detail: `上一轮请求遇到瞬态异常，任务正在退避等待，预计 ${formatRunWaitingDurationZh(remainingMs)}后自动重试（本次退避已等 ${waitedLabel}）。`,
         };
       }
       return {
         summary: '瞬态错误重试退避等待中',
-        detail: '上一轮请求遇到瞬态异常，退避时间已到，即将自动重试。',
+        detail: `上一轮请求遇到瞬态异常，退避时间已到，即将自动重试（本次退避已等 ${waitedLabel}）。`,
       };
     }
     case 'control_slots_full':
@@ -189,15 +219,27 @@ export function buildRunWaitingDto(
   const availableAt = toIsoString(row.available_at);
   const rawMax =
     row.max_wait_ms !== null && row.max_wait_ms !== undefined
-      ? Math.max(1, toSafeInt(row.max_wait_ms, RUN_MODEL_OUTAGE_MAX_WAIT_MS))
+      ? Math.max(
+          1,
+          toSafeInt(
+            row.max_wait_ms,
+            reason === 'auth_sign_in_busy'
+              ? RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS
+              : RUN_MODEL_OUTAGE_MAX_WAIT_MS,
+          ),
+        )
       : reason === 'model_outage'
         ? RUN_MODEL_OUTAGE_MAX_WAIT_MS
-        : null;
+        : reason === 'auth_sign_in_busy'
+          ? RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS
+          : null;
   const deadlineAt = toIsoString(row.deadline_at);
   const { summary, detail } = describeRunWaiting(reason, row.subreason, {
     waitedMs,
     cooldownUntil,
     availableAt,
+    maxWaitMs: rawMax,
+    deadlineAt,
     nowMs,
   });
   return parseContract('RunWaiting', {

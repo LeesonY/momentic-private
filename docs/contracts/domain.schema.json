@@ -9186,6 +9186,7 @@
       "type": "string",
       "enum": [
         "model_outage",
+        "auth_sign_in_busy",
         "exclusive_run",
         "concurrency_reservation",
         "browser_slots_full",

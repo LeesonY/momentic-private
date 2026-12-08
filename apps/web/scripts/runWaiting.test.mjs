@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   MODEL_OUTAGE_STARTUP_NOTICE,
+  RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
   RUN_MODEL_OUTAGE_MAX_WAIT_MS,
   activeRunWaiting,
   clearAllRunStartupNotices,
@@ -21,6 +22,7 @@ import {
   recordRunStartupNotice,
   resolveActiveRunStartupNotice,
   resolveCreatedRunStartupNotice,
+  runWaitingDurationKind,
 } from '../src/components/sessions/runWaiting.ts';
 
 const webDir = fileURLToPath(new URL('..', import.meta.url));
@@ -101,6 +103,10 @@ test('formatWaitDuration and formatWaitClockTime cover 60-minute cap, cross-day 
   assert.equal(formatWaitDuration(Number.NaN), '不足 1 分钟');
   assert.equal(formatWaitDuration(45_000), '45 秒');
   assert.equal(formatWaitDuration(4 * 60_000), '4 分钟');
+  assert.equal(
+    formatWaitDuration(RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS),
+    '10 分钟',
+  );
   assert.equal(formatWaitDuration(RUN_MODEL_OUTAGE_MAX_WAIT_MS), '60 分钟');
   assert.equal(formatWaitDuration(75 * 60_000), '1 小时 15 分钟');
   assert.equal(formatWaitDuration(120 * 60_000), '2 小时');
@@ -204,48 +210,214 @@ test('model_outage never shows an expired cooldown: it reads as waiting for the 
   assert.match(detail.timelineLine, /等待探测恢复/);
 });
 
-test('all remaining waiting reasons format clear Chinese summaries and metrics', () => {
+test('auth_sign_in_busy says the account is in use by another task, with a cumulative 10m cap per task, deadline, and unknown since', () => {
+  const retryAtIso = new Date(NOW.getTime() + 15_000).toISOString();
+  const signInDeadlineIso = new Date(NOW.getTime() + 8 * 60_000).toISOString();
+  const retryClock = formatWaitClockTime(retryAtIso, NOW);
+  const deadlineClock = formatWaitClockTime(signInDeadlineIso, NOW);
+
+  const run = makeRun({
+    status: 'running',
+    waiting: makeWaiting({
+      reason: 'auth_sign_in_busy',
+      summary: '同一账号正被其他任务使用',
+      detail:
+        '同一账号正被其他任务使用（正在登录，或独占运行占用），本任务预计 15 秒后重试登录；每个任务最多累计等待 10 分钟，超时后按登录未成功处理（已累计等待 2 分钟，最多再等 8 分钟）。',
+      since: new Date(NOW.getTime() - 2 * 60_000).toISOString(),
+      waitedMs: 2 * 60_000,
+      cooldownUntil: null,
+      availableAt: retryAtIso,
+      maxWaitMs: RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+      deadlineAt: signInDeadlineIso,
+    }),
+  });
+
+  const short = formatRunWaitingShortText(run, NOW);
+  const list = formatRunWaitingListText(run, NOW);
+  const detail = describeRunWaitingDetail(run, NOW);
+
+  assert.equal(runWaitingDurationKind('auth_sign_in_busy'), 'backoff');
+  assert.equal(short, '同账号被占用（已累计等 2 分钟）');
+  assert.equal(
+    list,
+    `等待原因：同一账号正被其他任务使用（预计 ${retryClock} 重试 · 已累计等 2 分钟 / 上限 10 分钟 · 最多等至 ${deadlineClock}）`,
+  );
+  assert.ok(detail);
+  assert.equal(detail.reason, 'auth_sign_in_busy');
+  assert.equal(detail.tone, 'warning');
+  assert.equal(detail.shortLabel, '同账号被占用');
+  assert.equal(detail.headline, '当前等待原因：同一账号正被其他任务使用');
+  assert.equal(
+    detail.timelineLine,
+    `同一账号正被其他任务使用（预计 ${retryClock} 重试 · 已累计等 2 分钟 / 上限 10 分钟 · 最多等至 ${deadlineClock}）`,
+  );
+  assert.deepEqual(detail.metrics, [
+    { label: '累计等待 / 上限', value: '2 分钟 / 最长 10 分钟' },
+    { label: '预计下次重试', value: retryClock },
+    { label: '最多等到', value: deadlineClock },
+  ]);
+
+  // Never mislabels same-account sign-in contention as transient retry backoff or queue wait
+  for (const text of [
+    short,
+    list,
+    detail.headline,
+    detail.description,
+    detail.timelineLine,
+    ...detail.metrics.map((m) => m.label),
+  ]) {
+    assert.doesNotMatch(text, /重试退避|瞬态错误|已排队/);
+  }
+
+  // Under 1 minute shows deadline directly in short chip when available
+  const freshRun = makeRun({
+    status: 'running',
+    waiting: makeWaiting({
+      reason: 'auth_sign_in_busy',
+      summary: '同一账号正被其他任务使用',
+      detail: '',
+      since: new Date(NOW.getTime() - 15_000).toISOString(),
+      waitedMs: 15_000,
+      cooldownUntil: null,
+      availableAt: retryAtIso,
+      maxWaitMs: RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+      deadlineAt: signInDeadlineIso,
+    }),
+  });
+  assert.equal(
+    formatRunWaitingShortText(freshRun, NOW),
+    `同账号被占用（最多等至 ${deadlineClock}）`,
+  );
+  assert.equal(
+    formatRunWaitingListText(freshRun, NOW),
+    `等待原因：同一账号正被其他任务使用（预计 ${retryClock} 重试 · 已累计等 15 秒 / 上限 10 分钟 · 最多等至 ${deadlineClock}）`,
+  );
+
+  // Graceful fallback when optional timestamps/summary/detail/maxWaitMs are absent
+  const fallbackRun = makeRun({
+    status: 'queued',
+    waiting: makeWaiting({
+      reason: 'auth_sign_in_busy',
+      summary: '',
+      detail: '',
+      since: null,
+      waitedMs: 0,
+      cooldownUntil: null,
+      availableAt: null,
+      maxWaitMs: null,
+      deadlineAt: null,
+    }),
+  });
+  assert.equal(formatRunWaitingShortText(fallbackRun, NOW), '同账号被占用');
+  assert.equal(
+    formatRunWaitingListText(fallbackRun, NOW),
+    '等待原因：同一账号正被其他任务使用（上限 10 分钟）',
+  );
+  const fallbackDetail = describeRunWaitingDetail(fallbackRun, NOW);
+  assert.ok(fallbackDetail);
+  assert.doesNotMatch(fallbackDetail.description, /单次/);
+  assert.equal(
+    fallbackDetail.timelineLine,
+    '同一账号正被其他任务使用（上限 10 分钟）',
+  );
+  assert.equal(
+    fallbackDetail.description,
+    '同一账号正被其他任务使用（正在登录，或独占运行占用），本任务每 15 秒重试一次；每个任务最多累计等待 10 分钟，超时后按登录未成功处理。',
+  );
+  assert.deepEqual(fallbackDetail.metrics, [
+    { label: '累计等待 / 上限', value: '未知 / 最长 10 分钟' },
+  ]);
+
+  // Same-account sign-in contention never triggers model-outage startup banner
+  assert.equal(resolveCreatedRunStartupNotice(run), null);
+  assert.equal(recordRunStartupNotice(run), null);
+});
+
+test('all remaining waiting reasons distinguish backoff vs queue duration semantics', () => {
   const retryAtIso = new Date(NOW.getTime() + 20_000).toISOString();
   const retryClock = formatWaitClockTime(retryAtIso, NOW);
+  const writeHoldDeadlineIso = new Date(NOW.getTime() + 10_000).toISOString();
+  const writeHoldDeadlineClock = formatWaitClockTime(writeHoldDeadlineIso, NOW);
+
+  assert.equal(runWaitingDurationKind('model_outage'), 'outage');
+  assert.equal(runWaitingDurationKind('auth_sign_in_busy'), 'backoff');
+  assert.equal(runWaitingDurationKind('retry_backoff'), 'backoff');
+  assert.equal(runWaitingDurationKind('exclusive_run'), 'queue');
+  assert.equal(runWaitingDurationKind('concurrency_reservation'), 'queue');
+  assert.equal(runWaitingDurationKind('browser_slots_full'), 'queue');
+  assert.equal(runWaitingDurationKind('control_slots_full'), 'queue');
 
   const cases = [
     {
       reason: 'exclusive_run',
       summary: '等待独占登录账号释放',
       waitedMs: 2 * 60_000,
-      expectedList: '等待原因：等待独占登录账号释放（已等 2 分钟）',
+      expectedShort: '等待独占登录账号释放（已排队 2 分钟）',
+      expectedList: '等待原因：等待独占登录账号释放（已排队 2 分钟）',
       expectedTimeline: '等待独占登录账号释放（已排队 2 分钟）',
+      expectedDurationLabel: '已排队时长',
     },
     {
       reason: 'concurrency_reservation',
       summary: '等待并发配额释放',
       waitedMs: 5_000,
       maxWaitMs: 15_000,
-      expectedList: '等待原因：等待并发配额释放（已等 5 秒 / 上限 15 秒）',
-      expectedTimeline: '等待并发配额释放（已排队 5 秒）',
+      deadlineAt: writeHoldDeadlineIso,
+      expectedShort: '等待并发配额释放',
+      // write_hold counts from the hold (051 semantics), not from a queue.
+      expectedList: `等待原因：等待并发配额释放（已等 5 秒 / 上限 15 秒 · 最多等至 ${writeHoldDeadlineClock}）`,
+      expectedTimeline: '等待并发配额释放（已等 5 秒）',
+      expectedDurationLabel: '已等待时长',
+    },
+    {
+      // project_slots: uncapped, counts from when the task became claimable.
+      reason: 'concurrency_reservation',
+      summary: '等待并发配额释放',
+      waitedMs: 2 * 60_000,
+      expectedShort: '等待并发配额释放（已排队 2 分钟）',
+      expectedList: '等待原因：等待并发配额释放（已排队 2 分钟）',
+      expectedTimeline: '等待并发配额释放（已排队 2 分钟）',
+      expectedDurationLabel: '已排队时长',
     },
     {
       reason: 'browser_slots_full',
       summary: '浏览器槽位已满，排队等待空闲槽位',
       waitedMs: 60_000,
-      expectedList: '等待原因：浏览器槽位已满，排队等待空闲槽位（已等 1 分钟）',
+      expectedShort: '浏览器槽位已满（已排队 1 分钟）',
+      expectedList:
+        '等待原因：浏览器槽位已满，排队等待空闲槽位（已排队 1 分钟）',
       expectedTimeline: '浏览器槽位已满，排队等待空闲槽位（已排队 1 分钟）',
+      expectedDurationLabel: '已排队时长',
     },
     {
       reason: 'control_slots_full',
       summary: '控制槽位已满，排队等待规划槽位',
       waitedMs: 0,
       since: null,
+      expectedShort: '控制槽位已满',
       expectedList: '等待原因：控制槽位已满，排队等待规划槽位',
       expectedTimeline: '控制槽位已满，排队等待规划槽位',
+      expectedDurationLabel: '已排队时长',
     },
     {
       reason: 'retry_backoff',
       summary: '任务重试退避等待中',
       waitedMs: 12_000,
       availableAt: retryAtIso,
-      expectedList: `等待原因：任务重试退避等待中（预计 ${retryClock} 重试 · 已等 12 秒）`,
-      expectedTimeline: `任务重试退避等待中（预计 ${retryClock} 重试 · 已排队 12 秒）`,
+      expectedShort: '重试退避等待中',
+      expectedList: `等待原因：任务重试退避等待中（预计 ${retryClock} 重试 · 本次退避已等 12 秒）`,
+      expectedTimeline: `任务重试退避等待中（预计 ${retryClock} 重试 · 本次退避已等 12 秒）`,
+      expectedDurationLabel: '本次退避时长',
+    },
+    {
+      reason: 'retry_backoff',
+      summary: '瞬态错误重试退避等待中',
+      waitedMs: 2 * 60_000,
+      availableAt: retryAtIso,
+      expectedShort: '重试退避等待中（本次退避 2 分钟）',
+      expectedList: `等待原因：瞬态错误重试退避等待中（预计 ${retryClock} 重试 · 本次退避已等 2 分钟）`,
+      expectedTimeline: `瞬态错误重试退避等待中（预计 ${retryClock} 重试 · 本次退避已等 2 分钟）`,
+      expectedDurationLabel: '本次退避时长',
     },
   ];
 
@@ -262,14 +434,16 @@ test('all remaining waiting reasons format clear Chinese summaries and metrics',
         cooldownUntil: null,
         availableAt: item.availableAt ?? null,
         maxWaitMs: item.maxWaitMs ?? null,
-        deadlineAt: null,
+        deadlineAt: item.deadlineAt ?? null,
       }),
     });
+    assert.equal(formatRunWaitingShortText(run, NOW), item.expectedShort);
     assert.equal(formatRunWaitingListText(run, NOW), item.expectedList);
     const detail = describeRunWaitingDetail(run, NOW);
     assert.ok(detail);
     assert.equal(detail.reason, item.reason);
     assert.equal(detail.timelineLine, item.expectedTimeline);
+    assert.equal(detail.metrics[0]?.label, item.expectedDurationLabel);
     assert.ok(detail.description.length > 0);
   }
 });
@@ -630,6 +804,91 @@ export const useRunStore = () => ({
       NOW,
     );
     assert.doesNotMatch(rowCompletedHtml, /session-waiting-/);
+
+    // 1b. SessionListRow + WorkbenchPage + SessionTimeline render auth_sign_in_busy with 10m cap and deadline
+    const signInRetryIso = new Date(NOW.getTime() + 15_000).toISOString();
+    const signInDeadlineIso = new Date(
+      NOW.getTime() + 8 * 60_000,
+    ).toISOString();
+    const signInRetryClock = formatWaitClockTime(signInRetryIso, NOW);
+    const signInDeadlineClock = formatWaitClockTime(signInDeadlineIso, NOW);
+    const signInBusyRun = makeRun({
+      id: 'run-list-signin-busy',
+      status: 'running',
+      phase: 'explore',
+      waiting: makeWaiting({
+        reason: 'auth_sign_in_busy',
+        summary: '同一账号正被其他任务使用',
+        detail:
+          '同一账号正被其他任务使用（正在登录，或独占运行占用），本任务每 15 秒重试一次；每个任务最多累计等待 10 分钟，超时后按登录未成功处理。',
+        since: new Date(NOW.getTime() - 2 * 60_000).toISOString(),
+        waitedMs: 2 * 60_000,
+        cooldownUntil: null,
+        availableAt: signInRetryIso,
+        maxWaitMs: RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+        deadlineAt: signInDeadlineIso,
+      }),
+    });
+    const rowSignInBusyHtml = harness.renderSessionRow(signInBusyRun, NOW);
+    assert.match(
+      rowSignInBusyHtml,
+      /data-testid="session-waiting-run-list-signin-busy"/,
+    );
+    assert.ok(
+      rowSignInBusyHtml.includes(
+        `等待原因：同一账号正被其他任务使用（预计 ${signInRetryClock} 重试 · 已累计等 2 分钟 / 上限 10 分钟 · 最多等至 ${signInDeadlineClock}）`,
+      ),
+    );
+
+    const liveSignInRetryIso = new Date(Date.now() + 15_000).toISOString();
+    const liveSignInDeadlineIso = new Date(
+      Date.now() + 8 * 60_000,
+    ).toISOString();
+    const signInBusyWorkbenchHtml = harness.renderWorkbench({
+      runId: 'run-signin-busy-wb',
+      storeRun: makeRun({
+        id: 'run-signin-busy-wb',
+        status: 'running',
+        phase: 'explore',
+        startupNotice: null,
+        waiting: makeWaiting({
+          reason: 'auth_sign_in_busy',
+          summary: '同一账号正被其他任务使用',
+          detail:
+            '同一账号正被其他任务使用（正在登录，或独占运行占用），本任务每 15 秒重试一次；每个任务最多累计等待 10 分钟，超时后按登录未成功处理。',
+          since: new Date(Date.now() - 2 * 60_000).toISOString(),
+          waitedMs: 2 * 60_000,
+          cooldownUntil: null,
+          availableAt: liveSignInRetryIso,
+          maxWaitMs: RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+          deadlineAt: liveSignInDeadlineIso,
+        }),
+      }),
+    });
+    assert.doesNotMatch(
+      signInBusyWorkbenchHtml,
+      /data-testid="run-startup-notice"/,
+    );
+    assert.match(
+      signInBusyWorkbenchHtml,
+      /data-testid="workbench-header-waiting"/,
+    );
+    assert.ok(
+      signInBusyWorkbenchHtml.includes('同账号被占用（已累计等 2 分钟）'),
+    );
+    assert.match(signInBusyWorkbenchHtml, /data-testid="run-waiting-banner"/);
+    assert.match(
+      signInBusyWorkbenchHtml,
+      /data-waiting-reason="auth_sign_in_busy"/,
+    );
+    assert.ok(signInBusyWorkbenchHtml.includes('同一账号正被其他任务使用'));
+    assert.ok(signInBusyWorkbenchHtml.includes('累计等待 / 上限'));
+    assert.ok(signInBusyWorkbenchHtml.includes('2 分钟 / 最长 10 分钟'));
+    assert.ok(signInBusyWorkbenchHtml.includes('最多等到'));
+    assert.doesNotMatch(
+      signInBusyWorkbenchHtml,
+      /重试退避|瞬态错误|AI 正在工作/,
+    );
 
     // 2. WorkbenchPage frame 1 right after creation with model circuit breaker open (before getRun finishes)
     const createdWithOutage = makeRun({

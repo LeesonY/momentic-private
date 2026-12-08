@@ -1,12 +1,20 @@
 import {
   MODEL_OUTAGE_STARTUP_NOTICE,
+  RUN_AUTH_SIGN_IN_BUSY_CAP_NOTICE,
+  RUN_AUTH_SIGN_IN_BUSY_HOLDER,
+  RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+  RUN_AUTH_SIGN_IN_BUSY_SUMMARY,
   RUN_MODEL_OUTAGE_MAX_WAIT_MS,
   type Run,
   type RunWaiting,
   type RunWaitingReason,
 } from '@localqa/contracts';
 
-export { MODEL_OUTAGE_STARTUP_NOTICE, RUN_MODEL_OUTAGE_MAX_WAIT_MS };
+export {
+  MODEL_OUTAGE_STARTUP_NOTICE,
+  RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+  RUN_MODEL_OUTAGE_MAX_WAIT_MS,
+};
 
 export type RunLikeForWaiting = Pick<Run, 'status'> & {
   id?: string;
@@ -30,6 +38,49 @@ export interface RunWaitingDetailView {
   metrics: RunWaitingMetric[];
 }
 
+/**
+ * Duration-clock semantics for `RunWaiting.since` / `RunWaiting.waitedMs`,
+ * matching `055_run_waiting_sign_in_busy.sql`:
+ * - `backoff`: retry_backoff from the start of the current backoff; auth_sign_in_busy
+ *   from the task's first contention (cumulative, at most 10 minutes per task;
+ *   unknown when `since` is null).
+ * - `queue`: measured from when the task became claimable in the queue.
+ * - `outage`: cumulative circuit-breaker outage wait across the run (up to 60 minutes).
+ */
+export type RunWaitingDurationKind = 'backoff' | 'queue' | 'outage';
+
+export function runWaitingDurationKind(
+  reason: RunWaitingReason,
+): RunWaitingDurationKind {
+  if (reason === 'model_outage') return 'outage';
+  if (reason === 'auth_sign_in_busy' || reason === 'retry_backoff') {
+    return 'backoff';
+  }
+  return 'queue';
+}
+
+/** auth_sign_in_busy without a readable contention start: no elapsed time. */
+function authBusySinceKnown(
+  waiting: Pick<RunWaiting, 'since' | 'waitedMs'>,
+): boolean {
+  return waiting.since != null || waiting.waitedMs > 0;
+}
+
+/**
+ * The write-confirmation hold (concurrency_reservation/write_hold) is the only
+ * capped concurrency_reservation: it counts from the hold, not from when a task
+ * became claimable, so it is never labelled as queueing.
+ */
+function isWriteHold(
+  waiting: Pick<RunWaiting, 'reason' | 'maxWaitMs'>,
+): boolean {
+  return (
+    waiting.reason === 'concurrency_reservation' &&
+    waiting.maxWaitMs != null &&
+    waiting.maxWaitMs > 0
+  );
+}
+
 const DEFAULT_WAITING_COPY: Record<
   RunWaitingReason,
   { summary: string; short: string; detail: string }
@@ -39,6 +90,11 @@ const DEFAULT_WAITING_COPY: Record<
     short: '模型服务暂不可用',
     detail:
       '所选模型档案当前处于熔断保护冷却期，系统将在冷却到期后自动探测并恢复执行，累计最长等待 60 分钟。',
+  },
+  auth_sign_in_busy: {
+    summary: RUN_AUTH_SIGN_IN_BUSY_SUMMARY,
+    short: '同账号被占用',
+    detail: `${RUN_AUTH_SIGN_IN_BUSY_HOLDER}，本任务每 15 秒重试一次；${RUN_AUTH_SIGN_IN_BUSY_CAP_NOTICE}。`,
   },
   exclusive_run: {
     summary: '等待独占登录账号释放',
@@ -205,8 +261,20 @@ export function formatRunWaitingShortText(
       : `${short}（${AWAITING_PROBE_LABEL}）`;
   }
   const waitedMs = effectiveWaitedMs(waiting, now);
+  if (waiting.reason === 'auth_sign_in_busy') {
+    if (waitedMs >= 60_000) {
+      return `${short}（已累计等 ${formatWaitDuration(waitedMs)}）`;
+    }
+    const deadline = formatWaitClockTime(waiting.deadlineAt, now);
+    return deadline ? `${short}（最多等至 ${deadline}）` : short;
+  }
+  if (waiting.reason === 'retry_backoff') {
+    return waitedMs >= 60_000
+      ? `${short}（本次退避 ${formatWaitDuration(waitedMs)}）`
+      : short;
+  }
   return waitedMs >= 60_000
-    ? `${short}（已等 ${formatWaitDuration(waitedMs)}）`
+    ? `${short}（${isWriteHold(waiting) ? '已等' : '已排队'} ${formatWaitDuration(waitedMs)}）`
     : short;
 }
 
@@ -240,6 +308,35 @@ export function formatRunWaitingListText(
   }
 
   const summary = runWaitingReasonSummary(waiting);
+  if (waiting.reason === 'auth_sign_in_busy') {
+    const nextTry = formatWaitClockTime(waiting.availableAt, now);
+    const limit = formatWaitDuration(
+      waiting.maxWaitMs != null && waiting.maxWaitMs > 0
+        ? waiting.maxWaitMs
+        : RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+    );
+    const deadline = formatWaitClockTime(waiting.deadlineAt, now);
+    const metaParts: string[] = [];
+    if (nextTry) {
+      metaParts.push(`预计 ${nextTry} 重试`);
+    }
+    metaParts.push(
+      authBusySinceKnown(waiting)
+        ? `已累计等 ${formatWaitDuration(waitedMs)} / 上限 ${limit}`
+        : `上限 ${limit}`,
+    );
+    if (deadline) {
+      metaParts.push(`最多等至 ${deadline}`);
+    }
+    return `等待原因：${summary}（${metaParts.join(' · ')}）`;
+  }
+
+  const isBackoff = runWaitingDurationKind(waiting.reason) === 'backoff';
+  const durationPrefix = isBackoff
+    ? '本次退避已等'
+    : isWriteHold(waiting)
+      ? '已等'
+      : '已排队';
   const nextTry =
     waiting.reason === 'retry_backoff'
       ? formatWaitClockTime(waiting.availableAt, now)
@@ -248,14 +345,20 @@ export function formatRunWaitingListText(
     waiting.maxWaitMs != null && waiting.maxWaitMs > 0
       ? formatWaitDuration(waiting.maxWaitMs)
       : '';
+  const deadline = formatWaitClockTime(waiting.deadlineAt, now);
   const metaParts: string[] = [];
   if (nextTry) {
     metaParts.push(`预计 ${nextTry} 重试`);
   }
   if (maxLimit) {
-    metaParts.push(`已等 ${formatWaitDuration(waitedMs)} / 上限 ${maxLimit}`);
+    metaParts.push(
+      `${durationPrefix} ${formatWaitDuration(waitedMs)} / 上限 ${maxLimit}`,
+    );
   } else if (waitedMs > 0) {
-    metaParts.push(`已等 ${formatWaitDuration(waitedMs)}`);
+    metaParts.push(`${durationPrefix} ${formatWaitDuration(waitedMs)}`);
+  }
+  if (deadline) {
+    metaParts.push(`最多等至 ${deadline}`);
   }
 
   return metaParts.length > 0
@@ -321,7 +424,55 @@ export function describeRunWaitingDetail(
     };
   }
 
-  metrics.push({ label: '已排队时长', value: waitedLabel });
+  if (waiting.reason === 'auth_sign_in_busy') {
+    const availableAt = formatWaitClockTime(waiting.availableAt, now);
+    const deadline = formatWaitClockTime(waiting.deadlineAt, now);
+    const limit = formatWaitDuration(
+      waiting.maxWaitMs != null && waiting.maxWaitMs > 0
+        ? waiting.maxWaitMs
+        : RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+    );
+
+    const sinceKnown = authBusySinceKnown(waiting);
+    metrics.push({
+      label: '累计等待 / 上限',
+      value: `${sinceKnown ? waitedLabel : '未知'} / 最长 ${limit}`,
+    });
+    if (availableAt) {
+      metrics.push({ label: '预计下次重试', value: availableAt });
+    }
+    if (deadline) {
+      metrics.push({ label: '最多等到', value: deadline });
+    }
+
+    const timelineParts: string[] = [];
+    if (availableAt) {
+      timelineParts.push(`预计 ${availableAt} 重试`);
+    }
+    timelineParts.push(
+      sinceKnown ? `已累计等 ${waitedLabel} / 上限 ${limit}` : `上限 ${limit}`,
+    );
+    if (deadline) {
+      timelineParts.push(`最多等至 ${deadline}`);
+    }
+
+    return {
+      reason: waiting.reason,
+      tone: 'warning',
+      shortLabel,
+      headline: `当前等待原因：${summary}`,
+      description,
+      timelineLine: `${summary}（${timelineParts.join(' · ')}）`,
+      metrics,
+    };
+  }
+
+  const isBackoff = runWaitingDurationKind(waiting.reason) === 'backoff';
+  const writeHold = isWriteHold(waiting);
+  metrics.push({
+    label: isBackoff ? '本次退避时长' : writeHold ? '已等待时长' : '已排队时长',
+    value: waitedLabel,
+  });
   const availableAt = formatWaitClockTime(waiting.availableAt, now);
   if (availableAt) {
     metrics.push({
@@ -341,12 +492,21 @@ export function describeRunWaitingDetail(
     metrics.push({ label: '超时截止时间', value: deadline });
   }
 
-  const timelineSuffix =
-    waiting.reason === 'retry_backoff' && availableAt
-      ? `（预计 ${availableAt} 重试 · 已排队 ${waitedLabel}）`
-      : waitedMs > 0
-        ? `（已排队 ${waitedLabel}）`
-        : '';
+  let timelineSuffix = '';
+  if (isBackoff) {
+    const backoffParts: string[] = [];
+    if (availableAt) {
+      backoffParts.push(`预计 ${availableAt} 重试`);
+    }
+    if (waitedMs > 0) {
+      backoffParts.push(`本次退避已等 ${waitedLabel}`);
+    }
+    if (backoffParts.length > 0) {
+      timelineSuffix = `（${backoffParts.join(' · ')}）`;
+    }
+  } else if (waitedMs > 0) {
+    timelineSuffix = `（${writeHold ? '已等' : '已排队'} ${waitedLabel}）`;
+  }
 
   return {
     reason: waiting.reason,

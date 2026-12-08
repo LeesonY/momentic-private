@@ -456,7 +456,7 @@ D["RegressionBinding"] = obj({"sourceVersionId": UUID, "sourceDocumentSha256": t
 D["RegressionBinding"]["properties"]["snapshotDocumentSha256"] = text(64, pattern="^[0-9a-f]{64}$")
 D["RegressionStepSource"] = obj({"documentId": copy.deepcopy(D["RegressionDocument"]["properties"]["id"]), "stepIndex": integer(0, 99), "modulePath": arr(obj({"ref": text(131, pattern="^[a-zA-Z0-9_./-]+@[1-9][0-9]*$"), "sha256": text(64, pattern="^[0-9a-f]{64}$"), "invocationStepIndex": integer(0, 99)}), 8)})
 D["CaseDefinition"]["properties"]["regression"] = ref("RegressionBinding")
-D["RunWaitingReason"] = enum("model_outage", "exclusive_run", "concurrency_reservation", "browser_slots_full", "control_slots_full", "retry_backoff")
+D["RunWaitingReason"] = enum("model_outage", "auth_sign_in_busy", "exclusive_run", "concurrency_reservation", "browser_slots_full", "control_slots_full", "retry_backoff")
 D["RunWaiting"] = obj({"reason": ref("RunWaitingReason"), "summary": text(200, minLength=1), "detail": text(500, minLength=1), "since": nullable(DATE), "waitedMs": integer(0, 864000000), "cooldownUntil": nullable(DATE), "availableAt": nullable(DATE), "maxWaitMs": nullable(integer(1, 864000000)), "deadlineAt": nullable(DATE)})
 D["Run"]["properties"]["executionMode"] = enum("smoke", "regression")
 D["Run"]["properties"]["title"] = nullable(text(60))
