@@ -1043,3 +1043,447 @@ test('an Element Plus multiple select without tags is refused: before opening wh
     assert.equal(popper.style.display, 'none');
   }
 });
+
+test('Element Plus 2.0-2.4 (.select-trigger / .el-input without .el-select__wrapper) supports aria-describedby, teleported body delta matching, pagination sizes, and rejects multiselect/disabled', async (t) => {
+  // 1. aria-describedby linked teleported popper + pre-existing decoy + disabled option/input
+  {
+    const { el, body, select, clicks } = dom();
+    const input = el('input', {
+      classes: 'el-input__inner',
+      attrs: { readonly: '', placeholder: '请选择' },
+      value: '',
+    });
+    const innerWrapper = el('div', { classes: 'el-input__wrapper' }, input);
+    const elInput = el(
+      'div',
+      { classes: 'el-input el-input--suffix' },
+      innerWrapper,
+    );
+    const trigger = el(
+      'div',
+      { classes: 'select-trigger el-tooltip__trigger' },
+      elInput,
+    );
+    const owner = el('div', { classes: 'el-select' }, trigger);
+    const agent = option(el, 'Agent', {
+      onClick: () => {
+        input.value = 'Agent';
+        popper.style.display = 'none';
+        popper.attrs['aria-hidden'] = 'true';
+        elInput.classes.delete('is-focus');
+        delete trigger.attrs['aria-describedby'];
+      },
+    });
+    const disabledItem = option(el, '已归档', { classes: 'is-disabled' });
+    const popper = el(
+      'div',
+      {
+        classes: 'el-popper is-pure is-light el-select__popper',
+        attrs: { id: 'el-id-24-task', role: 'tooltip', 'aria-hidden': 'true' },
+        style: { display: 'none' },
+      },
+      el(
+        'div',
+        { classes: 'el-select-dropdown' },
+        el(
+          'ul',
+          { classes: 'el-select-dropdown__list' },
+          agent,
+          option(el, 'Workflow'),
+          disabledItem,
+        ),
+      ),
+    );
+    let decoyClicks = 0;
+    const decoy = el(
+      'div',
+      { classes: 'el-popper el-select__popper' },
+      el(
+        'div',
+        { classes: 'el-select-dropdown' },
+        option(el, 'Agent', {
+          onClick: () => {
+            decoyClicks++;
+          },
+        }),
+      ),
+    );
+    trigger.onClick = () => {
+      delete popper.style.display;
+      popper.attrs['aria-hidden'] = 'false';
+      elInput.classes.add('is-focus');
+      trigger.attrs['aria-describedby'] = 'el-id-24-task';
+    };
+    body.append(owner);
+    body.append(decoy);
+    body.append(popper);
+
+    assert.deepEqual(await select(trigger, 'Agent'), { status: 'succeeded' });
+    assert.deepEqual(clicks, [trigger, agent]);
+    assert.equal(input.value, 'Agent');
+    assert.equal(decoyClicks, 0);
+
+    // Disabled option returns TARGET_DISABLED without clicking it.
+    noWait(t);
+    clicks.length = 0;
+    assert.equal(
+      (await select(trigger, '已归档')).reasonCode,
+      'TARGET_DISABLED',
+    );
+    assert.deepEqual(clicks, [trigger]);
+
+    // Disabled .el-input prevents even opening the select.
+    clicks.length = 0;
+    elInput.classes.add('is-disabled');
+    assert.equal(
+      (await select(trigger, 'Workflow')).reasonCode,
+      'TARGET_DISABLED',
+    );
+    assert.deepEqual(clicks, []);
+  }
+
+  // 2. Unlinked Element Plus 2.0-2.4 pagination .el-pagination__sizes (teleported body delta matching)
+  {
+    const { el, body, select, clicks } = dom();
+    const input = el('input', {
+      classes: 'el-input__inner',
+      attrs: { readonly: '', placeholder: '请选择' },
+      value: '10条/页',
+    });
+    const elInput = el(
+      'div',
+      { classes: 'el-input el-input--small el-input--suffix' },
+      el('div', { classes: 'el-input__wrapper' }, input),
+    );
+    const trigger = el(
+      'div',
+      { classes: 'select-trigger el-tooltip__trigger' },
+      elInput,
+    );
+    const page20 = option(el, '20条/页', {
+      onClick: () => {
+        input.value = '20条/页';
+        popper.style.display = 'none';
+        popper.attrs['aria-hidden'] = 'true';
+        elInput.classes.delete('is-focus');
+      },
+    });
+    const popper = el(
+      'div',
+      {
+        classes: 'el-popper el-select__popper',
+        attrs: { role: 'tooltip', 'aria-hidden': 'true' },
+        style: { display: 'none' },
+      },
+      el(
+        'div',
+        { classes: 'el-select-dropdown' },
+        option(el, '10条/页'),
+        page20,
+        option(el, '50条/页'),
+      ),
+    );
+    // Pre-existing visible unrelated dropdown in body must be ignored even after is-focus is added.
+    const preexistingDecoy = el(
+      'div',
+      { classes: 'el-popper el-select__popper' },
+      el('div', { classes: 'el-select-dropdown' }, option(el, '20条/页')),
+    );
+    trigger.onClick = () => {
+      elInput.classes.add('is-focus');
+      delete popper.style.display;
+      popper.attrs['aria-hidden'] = 'false';
+    };
+    body.append(
+      el(
+        'div',
+        { classes: 'el-pagination' },
+        el(
+          'span',
+          { classes: 'el-pagination__sizes' },
+          el('div', { classes: 'el-select el-select--small' }, trigger),
+        ),
+      ),
+    );
+    body.append(preexistingDecoy);
+    body.append(popper);
+
+    assert.deepEqual(await select(trigger, '20条/页'), { status: 'succeeded' });
+    assert.deepEqual(clicks, [trigger, page20]);
+    assert.equal(input.value, '20条/页');
+  }
+
+  // 3. Already-open Element Plus 2.0-2.4 select (.is-focus on the .el-input
+  //    root, which el-select binds to its visible state) skips opener click
+  {
+    const { el, body, select, clicks } = dom();
+    const input = el('input', {
+      classes: 'el-input__inner',
+      attrs: { readonly: '' },
+      value: '',
+    });
+    const innerWrapper = el('div', { classes: 'el-input__wrapper' }, input);
+    const trigger = el(
+      'div',
+      { classes: 'select-trigger' },
+      el('div', { classes: 'el-input is-focus' }, innerWrapper),
+    );
+    const workflow = option(el, 'Workflow', {
+      onClick: () => {
+        input.value = 'Workflow';
+      },
+    });
+    body.append(el('div', { classes: 'el-select' }, trigger));
+    body.append(
+      el(
+        'div',
+        { classes: 'el-popper el-select__popper' },
+        el('div', { classes: 'el-select-dropdown' }, workflow),
+      ),
+    );
+    assert.deepEqual(await select(trigger, 'Workflow'), {
+      status: 'succeeded',
+    });
+    assert.deepEqual(clicks, [workflow]);
+  }
+
+  // 3b. A focused but closed Element Plus 2.0-2.4 select: el-input marks
+  //     keyboard focus on .el-input__wrapper (it keeps it right after a pick).
+  //     That is not an open list, so the opener is still clicked.
+  {
+    const { el, body, select, clicks } = dom();
+    const input = el('input', {
+      classes: 'el-input__inner',
+      attrs: { readonly: '' },
+      value: 'Agent',
+    });
+    const elInput = el(
+      'div',
+      { classes: 'el-input' },
+      el('div', { classes: 'el-input__wrapper is-focus' }, input),
+    );
+    const trigger = el('div', { classes: 'select-trigger' }, elInput);
+    const workflow = option(el, 'Workflow', {
+      onClick: () => {
+        input.value = 'Workflow';
+        popper.style.display = 'none';
+        elInput.classes.delete('is-focus');
+      },
+    });
+    const popper = el(
+      'div',
+      { classes: 'el-popper el-select__popper', style: { display: 'none' } },
+      el('div', { classes: 'el-select-dropdown' }, workflow),
+    );
+    trigger.onClick = () => {
+      delete popper.style.display;
+      elInput.classes.add('is-focus');
+    };
+    body.append(el('div', { classes: 'el-select' }, trigger));
+    body.append(popper);
+    assert.deepEqual(await select(trigger, 'Workflow'), {
+      status: 'succeeded',
+    });
+    assert.deepEqual(clicks, [trigger, workflow]);
+  }
+
+  // 4. Direct .el-select > .el-input > .el-input__wrapper (without .select-trigger)
+  {
+    const { el, body, select, clicks } = dom();
+    const input = el('input', {
+      classes: 'el-input__inner',
+      attrs: { readonly: '' },
+      value: '',
+    });
+    const innerWrapper = el('div', { classes: 'el-input__wrapper' }, input);
+    const elInput = el('div', { classes: 'el-input' }, innerWrapper);
+    const picked = option(el, 'P1 高优', {
+      onClick: () => {
+        input.value = 'P1 高优';
+      },
+    });
+    const popper = el(
+      'div',
+      { classes: 'el-popper el-select__popper', style: { display: 'none' } },
+      el('div', { classes: 'el-select-dropdown' }, picked),
+    );
+    innerWrapper.onClick = () => {
+      delete popper.style.display;
+    };
+    body.append(el('div', { classes: 'el-select' }, elInput));
+    body.append(popper);
+    assert.deepEqual(await select(elInput, 'P1 高优'), { status: 'succeeded' });
+    assert.deepEqual(clicks, [innerWrapper, picked]);
+  }
+
+  // 5. Element Plus 2.0-2.4 empty multi-select without tags:
+  //    refused before opening when linked via aria-describedby, else dismissed with Escape on input.el-input__inner
+  for (const linked of [true, false]) {
+    const { el, body, select, clicks, presses } = dom();
+    const input = el('input', {
+      classes: 'el-input__inner',
+      attrs: { readonly: '' },
+      value: '',
+    });
+    const trigger = el(
+      'div',
+      {
+        classes: 'select-trigger el-tooltip__trigger',
+        attrs: linked ? { 'aria-describedby': 'ep24-multi-popper' } : {},
+      },
+      el('div', { classes: 'el-input' }, input),
+    );
+    const popper = el(
+      'div',
+      {
+        classes: 'el-popper el-select__popper',
+        attrs: { id: 'ep24-multi-popper', 'aria-hidden': 'true' },
+        style: { display: 'none' },
+      },
+      el(
+        'div',
+        { classes: 'el-select-dropdown is-multiple' },
+        option(el, '高危'),
+      ),
+    );
+    trigger.onClick = () => {
+      delete popper.style.display;
+      popper.attrs['aria-hidden'] = 'false';
+    };
+    input.onKey = (key) => {
+      if (key !== 'Escape') return;
+      popper.style.display = 'none';
+      popper.attrs['aria-hidden'] = 'true';
+    };
+    body.append(el('div', { classes: 'el-select' }, trigger));
+    body.append(popper);
+    const result = await select(trigger, '高危');
+    assert.equal(result.reasonCode, 'SELECT_TARGET_UNSUPPORTED');
+    if (linked) {
+      assert.deepEqual(clicks, []);
+      assert.deepEqual(presses, []);
+    } else {
+      assert.deepEqual(clicks, [trigger]);
+      assert.deepEqual(presses, [[input, 'Escape']]);
+      assert.equal(popper.style.display, 'none');
+    }
+  }
+});
+
+test('a failed select_option closes only the list it opened, with Escape on the select input', async () => {
+  function build(el, body, { open, escapeCloses }) {
+    const input = el('input', {
+      classes: 'el-input__inner',
+      attrs: { readonly: '', placeholder: '请选择' },
+      value: '',
+    });
+    const elInput = el(
+      'div',
+      { classes: open ? 'el-input is-focus' : 'el-input' },
+      el('div', { classes: 'el-input__wrapper' }, input),
+    );
+    const trigger = el('div', { classes: 'select-trigger' }, elInput);
+    const popper = el(
+      'div',
+      {
+        classes: 'el-popper el-select__popper',
+        style: open ? {} : { display: 'none' },
+      },
+      el(
+        'div',
+        { classes: 'el-select-dropdown' },
+        option(el, 'Agent'),
+        option(el, '已归档', { classes: 'is-disabled' }),
+      ),
+    );
+    trigger.onClick = () => {
+      delete popper.style.display;
+      elInput.classes.add('is-focus');
+    };
+    input.onKey = (key) => {
+      if (key !== 'Escape' || !escapeCloses) return;
+      popper.style.display = 'none';
+      elInput.classes.delete('is-focus');
+    };
+    body.append(el('div', { classes: 'el-select' }, trigger));
+    body.append(popper);
+    return { trigger, input, popper };
+  }
+
+  // Not found and disabled: the list this call opened is closed again.
+  for (const [label, code] of [
+    ['不存在', 'OPTION_NOT_FOUND'],
+    ['已归档', 'TARGET_DISABLED'],
+  ]) {
+    const { el, body, select, clicks, presses } = dom();
+    const { trigger, input, popper } = build(el, body, {
+      open: false,
+      escapeCloses: true,
+    });
+    const result = await select(trigger, label);
+    assert.equal(result.reasonCode, code);
+    assert.deepEqual(clicks, [trigger], 'nothing else on the page is clicked');
+    assert.deepEqual(presses, [[input, 'Escape']]);
+    assert.equal(popper.style.display, 'none');
+  }
+
+  // A list that was open before the call stays open.
+  {
+    const { el, body, select, clicks, presses } = dom();
+    const { trigger, popper } = build(el, body, {
+      open: true,
+      escapeCloses: true,
+    });
+    const result = await select(trigger, '不存在');
+    assert.equal(result.reasonCode, 'OPTION_NOT_FOUND');
+    assert.deepEqual(clicks, []);
+    assert.deepEqual(presses, []);
+    assert.notEqual(popper.style.display, 'none');
+  }
+
+  // Escape that does not close the list: reported, never clicked away.
+  {
+    const { el, body, select, clicks, presses } = dom();
+    const { trigger, input, popper } = build(el, body, {
+      open: false,
+      escapeCloses: false,
+    });
+    const result = await select(trigger, '不存在');
+    assert.equal(result.reasonCode, 'OPTION_NOT_FOUND');
+    assert.match(result.reason, /未能用 Escape 关闭/);
+    assert.deepEqual(clicks, [trigger]);
+    assert.deepEqual(presses, [[input, 'Escape']]);
+    assert.notEqual(popper.style.display, 'none');
+  }
+});
+
+test('el-cascader is cleanly refused by select_option with guidance to use click step-by-step', async () => {
+  const { el, body, select, clicks } = dom();
+  const input = el('input', {
+    classes: 'el-input__inner',
+    attrs: { readonly: '', placeholder: '请选择业务分类' },
+    value: '',
+  });
+  const cascader = el(
+    'div',
+    {
+      classes: 'el-cascader el-tooltip__trigger',
+      attrs: { role: 'combobox', 'aria-owns': 'cascader-panel' },
+    },
+    el('div', { classes: 'el-input' }, input),
+  );
+  body.append(cascader);
+  body.append(
+    el('div', {
+      classes: 'el-popper el-cascader__dropdown',
+      attrs: { id: 'cascader-panel', role: 'listbox' },
+    }),
+  );
+
+  const result = await select(cascader, '安全运营');
+  assert.equal(result.status, 'failed');
+  assert.equal(result.reasonCode, 'SELECT_TARGET_UNSUPPORTED');
+  assert.match(result.reason, /el-cascader/);
+  assert.match(result.reason, /click/);
+  assert.deepEqual(clicks, []);
+});

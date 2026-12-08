@@ -22,6 +22,7 @@ import {
   actionObservation,
   buildMilestoneObservation,
   compactObservation,
+  normalizeDocumentStatusOrigin,
   normalizeDocumentStatusUrl,
   REPORT_INPUT_TOKENS,
   REPORT_MILESTONE_CHAR_LIMIT,
@@ -2028,13 +2029,27 @@ test('milestone budget enforces per-milestone caps (8 keyframes / 16 items / 120
   assert.equal(extremePayload.inputTruncated, true);
 });
 
-test('same-document responseStatus fallback preserves HTTP 200 across hash changes, final observe, and generic_smoke while clearing on cross-document or failed navigate', async () => {
+test('same-document responseStatus fallback preserves HTTP 200 across hash changes, same-origin SPA pushState/replaceState, final observe, and generic_smoke while updating on new document status and clearing on cross-origin, non-HTTP, or failed navigate', async () => {
   assert.equal(
     normalizeDocumentStatusUrl('http://fixture.local/login#section-2'),
     'http://fixture.local/login',
   );
   assert.equal(normalizeDocumentStatusUrl('about:blank'), null);
   assert.equal(normalizeDocumentStatusUrl('data:text/html,hi'), null);
+  assert.equal(
+    normalizeDocumentStatusOrigin('http://fixture.local/warRoom/task?page=2#s'),
+    'http://fixture.local',
+  );
+  assert.equal(
+    normalizeDocumentStatusOrigin('https://fixture.local:8443/app'),
+    'https://fixture.local:8443',
+  );
+  assert.equal(normalizeDocumentStatusOrigin('about:blank'), null);
+  assert.equal(
+    normalizeDocumentStatusOrigin('chrome-error://chromewebdata/'),
+    null,
+  );
+  assert.equal(normalizeDocumentStatusOrigin('data:text/html,hi'), null);
 
   // 1. Smoke executor: navigate returns 200, click (#tab-2) and final observe return null -> finalObservation.status stays 200!
   const entry = snapshot([account]);
@@ -2065,22 +2080,88 @@ test('same-document responseStatus fallback preserves HTTP 200 across hash chang
   ).observation;
   assert.equal(toolObs.status, 200);
 
-  // 2. Cross-document URL change without responseStatus does NOT leak the previous page's 200!
-  const crossDocAfter = {
+  // 1b. Same-pageId same-origin SPA pushState/replaceState route & query changes inherit 200!
+  const afterSpaPush = {
     ...snapshot([account]),
-    displayUrl: 'http://fixture.local/other-page',
+    displayUrl: 'http://fixture.local/warRoom/application/task?page=2',
     responseStatus: null,
   };
-  const crossDocResult = await runExecutor({
+  const afterSpaReplace = {
+    ...snapshot([account]),
+    displayUrl: 'http://fixture.local/warRoom/detail/99?tab=info',
+    responseStatus: null,
+  };
+  const spaResult = await runExecutor({
     proposedCalls: [clickOn(entry)],
     executeTool(call) {
       if (call.name === 'navigate') return success(entry);
-      if (call.name === 'click') return success(crossDocAfter);
-      if (call.name === 'observe') return success(crossDocAfter);
+      if (call.name === 'click') return success(afterSpaPush);
+      if (call.name === 'observe') return success(afterSpaReplace);
       assert.fail(`unexpected tool: ${call.name}`);
     },
   });
-  assert.equal(reportInput(crossDocResult).finalObservation.status, null);
+  assert.equal(reportInput(spaResult).finalObservation.status, 200);
+  const spaToolObs = JSON.parse(
+    spaResult.modelPayloads[1].messages.find(({ role }) => role === 'tool')
+      .content[1].text,
+  ).observation;
+  assert.equal(spaToolObs.status, 200);
+
+  // 1c. Real new document status on same origin (404) updates cached status and subsequent null observe keeps 404!
+  const real404After = {
+    ...snapshot([account]),
+    displayUrl: 'http://fixture.local/missing',
+    responseStatus: 404,
+  };
+  const real404Observe = {
+    ...snapshot([account]),
+    displayUrl: 'http://fixture.local/missing',
+    responseStatus: null,
+  };
+  const updatedStatusResult = await runExecutor({
+    proposedCalls: [clickOn(entry)],
+    executeTool(call) {
+      if (call.name === 'navigate') return success(entry);
+      if (call.name === 'click') return success(real404After);
+      if (call.name === 'observe') return success(real404Observe);
+      assert.fail(`unexpected tool: ${call.name}`);
+    },
+  });
+  assert.equal(reportInput(updatedStatusResult).finalObservation.status, 404);
+
+  // 2. Cross-origin URL change without responseStatus does NOT leak the previous origin's 200!
+  const crossOriginAfter = {
+    ...snapshot([account]),
+    displayUrl: 'http://other.local/other-page',
+    responseStatus: null,
+  };
+  const crossOriginResult = await runExecutor({
+    proposedCalls: [clickOn(entry)],
+    executeTool(call) {
+      if (call.name === 'navigate') return success(entry);
+      if (call.name === 'click') return success(crossOriginAfter);
+      if (call.name === 'observe') return success(crossOriginAfter);
+      assert.fail(`unexpected tool: ${call.name}`);
+    },
+  });
+  assert.equal(reportInput(crossOriginResult).finalObservation.status, null);
+
+  // 2b. Non-HTTP error/blank document (chrome-error://) clears cached status!
+  const chromeErrorAfter = {
+    ...snapshot([account]),
+    displayUrl: 'chrome-error://chromewebdata/',
+    responseStatus: null,
+  };
+  const chromeErrorResult = await runExecutor({
+    proposedCalls: [clickOn(entry)],
+    executeTool(call) {
+      if (call.name === 'navigate') return success(entry);
+      if (call.name === 'click') return success(chromeErrorAfter);
+      if (call.name === 'observe') return success(chromeErrorAfter);
+      assert.fail(`unexpected tool: ${call.name}`);
+    },
+  });
+  assert.equal(reportInput(chromeErrorResult).finalObservation.status, null);
 
   // 3. Failed navigate clears cached document status so subsequent observe does not inherit stale 200!
   let seenInitial = false;
@@ -2102,7 +2183,7 @@ test('same-document responseStatus fallback preserves HTTP 200 across hash chang
   });
   assert.equal(reportInput(failedNavResult).finalObservation.status, null);
 
-  // 4. Regression generic_smoke (smoke.http 200-399 + smoke.visible): final observe with responseStatus=null inherits 200 and passes!
+  // 4. Regression generic_smoke (smoke.http 200-399 + smoke.visible): final observe on SPA pushState route with responseStatus=null inherits 200 and passes!
   const ids = {
     project: randomUUID(),
     run: randomUUID(),
@@ -2227,6 +2308,7 @@ test('same-document responseStatus fallback preserves HTTP 200 across hash chang
         async createSession() {
           const observedNullStatus = {
             ...snapshot([account]),
+            displayUrl: 'http://fixture.local/operateCenter/dashboard?tab=1',
             responseStatus: null,
           };
           return {

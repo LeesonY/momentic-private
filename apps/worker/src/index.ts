@@ -182,6 +182,19 @@ export function normalizeDocumentStatusUrl(rawUrl: string): string | null {
   }
 }
 
+/** Normalize an HTTP(S) main-document origin for same-tab SPA status inheritance. */
+export function normalizeDocumentStatusOrigin(rawUrl: string): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+      return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 // A provider outage (HTTP 5xx or a failed connection) may pause a task. The
 // server only pauses it once the model's breaker is open; a single 503, a
 // timeout or a rate limit keeps the ordinary retry/failure path.
@@ -2187,12 +2200,14 @@ export class Worker {
         signal.addEventListener('abort', cancel, { once: true });
         let snapshot: BrowserSnapshot | null = null;
         let navigationStatus: number | null = null;
-        // The last main-document status per page (tab). A later observation
-        // inherits it only on the same page and document URL: another tab can
-        // show the same URL from a different response.
+        // The last main-document status per page (tab). A later non-navigate
+        // observation inherits it on the same page and origin (covering SPA
+        // pushState/replaceState route changes), while a real new document
+        // response updates it and cross-origin, non-HTTP, tab switches, or
+        // failed navigations clear it.
         const documentStatus = new Map<
           string,
-          { url: string; status: number }
+          { origin: string; status: number }
         >();
         // An imported auth state may expire at the target independently of
         // its encrypted storage lifetime. Do not treat 401/403 as a product
@@ -2487,19 +2502,21 @@ export class Worker {
             }
             const previousObservation = snapshot;
             snapshot = parseContract('BrowserSnapshot', result.data);
-            const docUrl = normalizeDocumentStatusUrl(snapshot.displayUrl);
+            const docOrigin = normalizeDocumentStatusOrigin(
+              snapshot.displayUrl,
+            );
             const knownStatus = documentStatus.get(snapshot.pageId);
             if (snapshot.responseStatus !== null) {
-              if (docUrl !== null)
+              if (docOrigin !== null)
                 documentStatus.set(snapshot.pageId, {
-                  url: docUrl,
+                  origin: docOrigin,
                   status: snapshot.responseStatus,
                 });
               else documentStatus.delete(snapshot.pageId);
             } else if (
               actual.name !== 'navigate' &&
-              docUrl !== null &&
-              knownStatus?.url === docUrl
+              docOrigin !== null &&
+              knownStatus?.origin === docOrigin
             ) {
               snapshot = { ...snapshot, responseStatus: knownStatus.status };
             } else documentStatus.delete(snapshot.pageId);

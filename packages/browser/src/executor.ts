@@ -28,9 +28,12 @@ import { resolveTarget } from './resolver.js';
 import { selectCustomOption } from './custom-select.js';
 import {
   captureBrowserSnapshot,
-  getTrackedMainDocumentStatus,
+  clearTrackedMainDocumentStatus,
+  getTrackedMainDocumentGeneration,
   isSameOriginOwnedFrame,
   normalizeMainDocumentUrl,
+  recordTrackedMainDocumentStatus,
+  resolveFallbackMainDocumentStatus,
   snapshotEnterButton,
   snapshotNodeElement,
   type SnapshotOptions,
@@ -273,22 +276,12 @@ function inheritedResponseStatusOptions(
   page: Page,
   pageId: string | undefined,
 ): Pick<SnapshotOptions, 'lastResponseStatus'> {
-  if (getTrackedMainDocumentStatus(page) !== null) {
-    return {};
-  }
-  if (!currentSnapshot || typeof currentSnapshot.responseStatus !== 'number') {
-    return {};
-  }
-  // Another tab can show the same URL from a different response (a popup's
-  // first response can arrive before its listener): never borrow across pages.
-  if (!pageId || currentSnapshot.pageId !== pageId) {
-    return {};
-  }
-  const prevDoc = normalizeMainDocumentUrl(currentSnapshot.displayUrl);
-  const nextDoc = normalizeMainDocumentUrl(page.url());
-  return prevDoc !== null && prevDoc === nextDoc
-    ? { lastResponseStatus: currentSnapshot.responseStatus }
-    : {};
+  const fallback = resolveFallbackMainDocumentStatus(
+    page,
+    currentSnapshot,
+    pageId,
+  );
+  return fallback !== undefined ? { lastResponseStatus: fallback } : {};
 }
 
 async function captureSettledSnapshot(
@@ -734,16 +727,35 @@ export class ToolExecutor {
           // click. The cap is longer than an action's because first paint
           // legitimately takes 1–2 s.
           const network = ctx.waiter.watchNetwork(ctx.page);
+          const previousUrl = ctx.page.url();
+          const navGenBefore = getTrackedMainDocumentGeneration(ctx.page);
+          let navGenAfterGoto = navGenBefore;
           let responseStatus: number | null;
           let settled: { stable: boolean; waitedMs: number };
           try {
-            const response = await dispatchWithDialogAnswer(
-              ctx,
-              ctx.page,
-              { kind: 'navigate' },
-              () => ctx.waiter.navigate(ctx.page, url, { signal: ctx.signal }),
-            );
+            let response;
+            try {
+              response = await dispatchWithDialogAnswer(
+                ctx,
+                ctx.page,
+                { kind: 'navigate' },
+                () =>
+                  ctx.waiter.navigate(ctx.page, url, { signal: ctx.signal }),
+              );
+            } catch (navErr) {
+              clearTrackedMainDocumentStatus(ctx.page);
+              throw navErr;
+            }
             responseStatus = response ? response.status() : null;
+            navGenAfterGoto = getTrackedMainDocumentGeneration(ctx.page);
+            if (responseStatus !== null && navGenAfterGoto === navGenBefore) {
+              recordTrackedMainDocumentStatus(
+                ctx.page,
+                ctx.page.url(),
+                responseStatus,
+              );
+              navGenAfterGoto = getTrackedMainDocumentGeneration(ctx.page);
+            }
             const domSettle = await ctx.waiter.beginDomSettle(ctx.page, {
               quietMs: 300,
               maxMs: 3000,
@@ -762,13 +774,22 @@ export class ToolExecutor {
           // loaded so a redirect cannot move the session onto a disallowed or
           // restricted origin.
           const finalUrl = ctx.page.url();
+          const navigatedDuringSettle =
+            getTrackedMainDocumentGeneration(ctx.page) > navGenAfterGoto;
+          const sameDocumentHashNav =
+            responseStatus === null &&
+            url.includes('#') &&
+            normalizeMainDocumentUrl(previousUrl) !== null &&
+            normalizeMainDocumentUrl(previousUrl) ===
+              normalizeMainDocumentUrl(finalUrl);
           const navigationStatusOptions: Pick<
             SnapshotOptions,
             'lastResponseStatus'
-          > =
-            responseStatus !== null
+          > = navigatedDuringSettle
+            ? {}
+            : responseStatus !== null
               ? { lastResponseStatus: responseStatus }
-              : url.includes('#')
+              : sameDocumentHashNav
                 ? inheritedResponseStatusOptions(
                     ctx.currentSnapshot,
                     ctx.page,
@@ -1100,6 +1121,30 @@ export class ToolExecutor {
                 data: ctx.currentSnapshot as unknown as JsonValue,
                 reasonCode:
                   policyCheck.reasonCode || STABLE_REASON_CODES.POLICY_DENIED,
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot!,
+            );
+          }
+
+          // A read-only or disabled field never takes typed text; fill would
+          // wait its whole timeout for it to become editable. Refuse at once.
+          // An element fill cannot type into at all (isEditable throws) is
+          // left to fill, as before.
+          const editable = await Promise.resolve()
+            .then(() => resolved.elementHandle.isEditable())
+            .catch(() => null);
+          if (editable === false) {
+            await resolved.elementHandle.dispose().catch(() => undefined);
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'failed',
+                // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode: STABLE_REASON_CODES.TARGET_DISABLED,
                 evidenceRefs: [],
               },
               toolCall,

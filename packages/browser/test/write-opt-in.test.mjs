@@ -3,7 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
 import { test } from 'node:test';
-import { BrowserSessionImpl, normalizeMainDocumentUrl } from '../dist/index.js';
+import {
+  BrowserSessionImpl,
+  normalizeMainDocumentOrigin,
+  normalizeMainDocumentUrl,
+} from '../dist/index.js';
 
 const origin = 'https://fixture.test';
 const scope = `${origin}/approved`;
@@ -107,6 +111,7 @@ async function fixture(t, tag = 'button') {
   });
   const surface = Object.assign(new Handle(element), {
     isEnabled: async () => true,
+    isEditable: async () => state.editable ?? true,
     isVisible: async () => true,
     getAttribute: async () => null,
     async click(options) {
@@ -451,6 +456,23 @@ for (const [label, headersAfter, networkMs, requestTrace] of [
   });
 }
 
+test('type_text refuses a read-only or disabled field at once instead of waiting for fill', async (t) => {
+  const { execute, target, trace, state, clock } = await fixture(t, 'input');
+  state.editable = false;
+  const result = await execute({
+    name: 'type_text',
+    args: { target, text: 'typed' },
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.reasonCode, 'TARGET_DISABLED');
+  assert.ok(
+    !trace.some(([, event]) => event === 'driver:fill'),
+    'fill is never dispatched',
+  );
+  assert.equal(state.value, '');
+  assert.ok(clock.now() < 100, `refused without waiting (${clock.now()} ms)`);
+});
+
 const domOnly = [
   [
     'type_text',
@@ -785,4 +807,341 @@ test('same-document snapshots inherit the latest main-document responseStatus ac
   page.emit('framenavigated', page.mainFrame());
   const blankSnap = await session.getSnapshot({ forceFresh: true });
   assert.equal(blankSnap.responseStatus, null);
+});
+
+test('main-document lifecycle retains responseStatus across SPA pushState/replaceState while updating on full navigation and clearing on failure, cross-origin, or tab switch', async (t) => {
+  assert.equal(normalizeMainDocumentOrigin('about:blank'), null);
+  assert.equal(
+    normalizeMainDocumentOrigin('chrome-error://chromewebdata/'),
+    null,
+  );
+  assert.equal(normalizeMainDocumentOrigin('data:text/html,hi'), null);
+  assert.equal(
+    normalizeMainDocumentOrigin(
+      'https://user:pw@fixture.test:8443/app/sub?token=secret#hash',
+    ),
+    'https://fixture.test:8443',
+  );
+
+  const { execute, state, session, page } = await fixture(t);
+  const context = page.context();
+  const entryUrl = `${scope}/login`;
+  const nav = await execute({ name: 'navigate', args: { url: entryUrl } });
+  assertSucceeded(nav);
+  assert.equal(nav.data.responseStatus, 200);
+
+  // 1. SPA history.pushState / history.replaceState: framenavigated on same origin
+  //    without a main-frame navigation request/response retains 200.
+  state.effect = () => {
+    state.url = `${scope}/warRoom/application/task?page=2&sort=desc`;
+    page.emit('framenavigated', page.mainFrame());
+  };
+  const afterPush = await execute({
+    name: 'click',
+    args: {
+      target: {
+        snapshotId: nav.data.snapshotId,
+        pageId: nav.data.pageId,
+        nodeId: 'testid_surface',
+      },
+    },
+  });
+  assertSucceeded(afterPush);
+  assert.equal(
+    afterPush.data.displayUrl,
+    `${scope}/warRoom/application/task?page=2&sort=desc`,
+  );
+  assert.equal(afterPush.data.responseStatus, 200);
+
+  state.effect = () => {
+    state.url = `${scope}/warRoom/application/task/detail/42?tab=logs`;
+    page.emit('framenavigated', page.mainFrame());
+  };
+  const afterReplace = await execute({
+    name: 'click',
+    args: {
+      target: {
+        snapshotId: afterPush.data.snapshotId,
+        pageId: afterPush.data.pageId,
+        nodeId: 'testid_surface',
+      },
+    },
+  });
+  assertSucceeded(afterReplace);
+  assert.equal(afterReplace.data.responseStatus, 200);
+  state.effect = () => {};
+
+  const freshAfterSpa = await session.getSnapshot({ forceFresh: true });
+  assert.equal(freshAfterSpa.responseStatus, 200);
+
+  // 2. Subframe navigation & non-navigation subresource 500/failure never clobber main-document 200.
+  const subFrame = { url: () => `${origin}/iframe-404` };
+  const subNavReq = {
+    method: () => 'GET',
+    url: () => `${origin}/iframe-404`,
+    isNavigationRequest: () => true,
+    frame: () => subFrame,
+  };
+  page.emit('request', subNavReq);
+  page.emit('requestfailed', subNavReq);
+  page.emit('framenavigated', subFrame);
+  const xhrReq = {
+    method: () => 'GET',
+    url: () => `${origin}/api/boom`,
+    isNavigationRequest: () => false,
+    frame: () => page.mainFrame(),
+  };
+  page.emit('response', {
+    url: () => `${origin}/api/boom`,
+    status: () => 500,
+    frame: () => page.mainFrame(),
+    request: () => xhrReq,
+  });
+  page.emit('requestfailed', xhrReq);
+  const afterSubNoise = await execute({
+    name: 'observe',
+    args: { pageId: nav.data.pageId },
+  });
+  assertSucceeded(afterSubNoise);
+  assert.equal(afterSubNoise.data.responseStatus, 200);
+
+  // 3. Real full-page navigation (request -> response -> framenavigated) updates status to 404,
+  //    and a same-URL reload updates 404 -> 500.
+  const real404Url = `${scope}/missing`;
+  const req404 = {
+    method: () => 'GET',
+    url: () => real404Url,
+    isNavigationRequest: () => true,
+    frame: () => page.mainFrame(),
+  };
+  page.emit('request', req404);
+  assert.equal(
+    (await session.getSnapshot({ forceFresh: true })).responseStatus,
+    200,
+    'until the new document commits, the shown document keeps its status',
+  );
+  state.url = real404Url;
+  page.emit('response', {
+    url: () => real404Url,
+    status: () => 404,
+    frame: () => page.mainFrame(),
+    request: () => req404,
+  });
+  page.emit('framenavigated', page.mainFrame());
+  assert.equal(
+    (await session.getSnapshot({ forceFresh: true })).responseStatus,
+    404,
+  );
+
+  // Stale superseded requestfailed must not overwrite a newer navigation's response.
+  const reqSuperseded = {
+    method: () => 'GET',
+    url: () => `${scope}/slow`,
+    isNavigationRequest: () => true,
+    frame: () => page.mainFrame(),
+  };
+  const reqReload500 = {
+    method: () => 'GET',
+    url: () => real404Url,
+    isNavigationRequest: () => true,
+    frame: () => page.mainFrame(),
+  };
+  page.emit('request', reqSuperseded);
+  page.emit('request', reqReload500);
+  page.emit('response', {
+    url: () => real404Url,
+    status: () => 500,
+    frame: () => page.mainFrame(),
+    request: () => reqReload500,
+  });
+  page.emit('requestfailed', reqSuperseded);
+  page.emit('framenavigated', page.mainFrame());
+  assert.equal(
+    (await session.getSnapshot({ forceFresh: true })).responseStatus,
+    500,
+  );
+
+  // 4. A main-frame navigation that commits no new document keeps the shown
+  //    document's status: an aborted request (download), a 204 answer, and a
+  //    download whose response arrives before the abort.
+  const reqFail = {
+    method: () => 'GET',
+    url: () => `${scope}/reset`,
+    isNavigationRequest: () => true,
+    frame: () => page.mainFrame(),
+  };
+  page.emit('request', reqFail);
+  page.emit('requestfailed', reqFail);
+  const obsAfterReqFailed = await execute({
+    name: 'observe',
+    args: { pageId: nav.data.pageId },
+  });
+  assertSucceeded(obsAfterReqFailed);
+  assert.equal(obsAfterReqFailed.data.responseStatus, 500);
+  const req204 = {
+    method: () => 'GET',
+    url: () => `${scope}/no-content`,
+    isNavigationRequest: () => true,
+    frame: () => page.mainFrame(),
+  };
+  page.emit('request', req204);
+  page.emit('response', {
+    url: () => `${scope}/no-content`,
+    status: () => 204,
+    frame: () => page.mainFrame(),
+    request: () => req204,
+  });
+  assert.equal(
+    (await session.getSnapshot({ forceFresh: true })).responseStatus,
+    500,
+  );
+  const reqDownload = {
+    method: () => 'GET',
+    url: () => `${scope}/export.bin`,
+    isNavigationRequest: () => true,
+    frame: () => page.mainFrame(),
+  };
+  page.emit('request', reqDownload);
+  page.emit('response', {
+    url: () => `${scope}/export.bin`,
+    status: () => 200,
+    frame: () => page.mainFrame(),
+    request: () => reqDownload,
+  });
+  page.emit('requestfailed', reqDownload);
+  assert.equal(
+    (await session.getSnapshot({ forceFresh: true })).responseStatus,
+    500,
+  );
+  // A failure that shows Chromium's error page clears the status.
+  const reqReset = {
+    method: () => 'GET',
+    url: () => `${scope}/reset`,
+    isNavigationRequest: () => true,
+    frame: () => page.mainFrame(),
+  };
+  page.emit('request', reqReset);
+  page.emit('requestfailed', reqReset);
+  const shownUrl = state.url;
+  state.url = 'chrome-error://chromewebdata/';
+  page.emit('framenavigated', page.mainFrame());
+  state.url = shownUrl;
+  assert.equal(
+    (await session.getSnapshot({ forceFresh: true })).responseStatus,
+    null,
+  );
+
+  // 5. Failed navigate tool (page.goto throws while URL stays on old page) clears status without resurrecting 200.
+  const navOk = await execute({ name: 'navigate', args: { url: entryUrl } });
+  assertSucceeded(navOk);
+  assert.equal(navOk.data.responseStatus, 200);
+  const origGoto = page.goto;
+  page.goto = async () => {
+    throw new Error('net::ERR_CONNECTION_REFUSED');
+  };
+  const navFailed = await execute({
+    name: 'navigate',
+    args: { url: `${scope}/dead` },
+  });
+  page.goto = origGoto;
+  assert.equal(navFailed.status, 'failed');
+  assert.equal(
+    (await session.getSnapshot({ forceFresh: true })).responseStatus,
+    null,
+  );
+  const obsAfterGotoFail = await execute({
+    name: 'observe',
+    args: { pageId: navOk.data.pageId },
+  });
+  assertSucceeded(obsAfterGotoFail);
+  assert.equal(obsAfterGotoFail.data.responseStatus, null);
+
+  // 6. Cross-origin jump without matching response clears status; chrome-error:// clears status.
+  const navAgain = await execute({ name: 'navigate', args: { url: entryUrl } });
+  assertSucceeded(navAgain);
+  assert.equal(navAgain.data.responseStatus, 200);
+  state.url = 'https://other-origin.test/landing';
+  page.emit('framenavigated', page.mainFrame());
+  assert.equal(
+    (await session.getSnapshot({ forceFresh: true })).responseStatus,
+    null,
+  );
+
+  // 7. Tab isolation: a new tab emitted on context tracks status independently and never borrows tab 1's 200.
+  state.url = entryUrl;
+  const navTab1 = await execute({ name: 'navigate', args: { url: entryUrl } });
+  assertSucceeded(navTab1);
+  assert.equal(navTab1.data.responseStatus, 200);
+
+  let tab2Url = `${scope}/popup`;
+  const tab2Frame = {
+    url: () => tab2Url,
+    page: () => tab2Page,
+    isDetached: () => false,
+    evaluateHandle: async () => ({
+      evaluate: async () => ({
+        results: [],
+        truncated: false,
+        byNodeId: new Map(),
+      }),
+      dispose: async () => {},
+    }),
+  };
+  const tab2Page = Object.assign(new EventEmitter(), {
+    url: () => tab2Url,
+    context: () => context,
+    title: async () => 'Popup',
+    viewportSize: () => null,
+    frames: () => [tab2Frame],
+    mainFrame: () => tab2Frame,
+  });
+  context.emit('page', tab2Page);
+  const tab2Id = session.getPageId(tab2Page);
+  assert.ok(tab2Id && tab2Id !== navTab1.data.pageId);
+  const tab2Unrecorded = await execute({
+    name: 'observe',
+    args: { pageId: tab2Id },
+  });
+  assertSucceeded(tab2Unrecorded);
+  assert.equal(
+    tab2Unrecorded.data.responseStatus,
+    null,
+    'second tab must not borrow first tab status',
+  );
+  // First tab still retains 200!
+  const tab1Still200 = await execute({
+    name: 'observe',
+    args: { pageId: navTab1.data.pageId },
+  });
+  assertSucceeded(tab1Still200);
+  assert.equal(tab1Still200.data.responseStatus, 200);
+  // Second tab gets its own 404 without affecting first tab.
+  const tab2Req = {
+    method: () => 'GET',
+    url: () => tab2Url,
+    isNavigationRequest: () => true,
+    frame: () => tab2Frame,
+  };
+  tab2Page.emit('request', tab2Req);
+  tab2Page.emit('response', {
+    url: () => tab2Url,
+    status: () => 404,
+    frame: () => tab2Frame,
+    request: () => tab2Req,
+  });
+  tab2Page.emit('framenavigated', tab2Frame);
+  tab2Url = `${scope}/popup/step-2`;
+  tab2Page.emit('framenavigated', tab2Frame);
+  const tab2Observed = await execute({
+    name: 'observe',
+    args: { pageId: tab2Id },
+  });
+  assertSucceeded(tab2Observed);
+  assert.equal(tab2Observed.data.responseStatus, 404);
+  const tab1AfterTab2 = await execute({
+    name: 'observe',
+    args: { pageId: navTab1.data.pageId },
+  });
+  assertSucceeded(tab1AfterTab2);
+  assert.equal(tab1AfterTab2.data.responseStatus, 200);
 });

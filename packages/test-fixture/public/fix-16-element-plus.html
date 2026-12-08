@@ -1,0 +1,971 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FIX-16：Element Plus 2.0–2.4 下拉与三级级联</title>
+    <link rel="stylesheet" href="/style.css" />
+    <style>
+      .ep-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+        gap: 16px;
+        margin-top: 16px;
+      }
+      .ep-field {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        margin-top: 10px;
+      }
+      .ep-result {
+        min-height: 24px;
+        font-size: 0.9rem;
+        color: var(--text-muted);
+      }
+
+      /* Element Plus 2.0-2.4 select & cascader realistic DOM/CSS layout */
+      .el-select,
+      .el-cascader {
+        display: inline-block;
+        position: relative;
+        width: 240px;
+        line-height: 32px;
+        cursor: pointer;
+      }
+      .el-select--small {
+        width: 120px;
+        line-height: 26px;
+      }
+      .select-trigger {
+        position: relative;
+        display: block;
+        width: 100%;
+      }
+      .el-input {
+        position: relative;
+        display: inline-flex;
+        width: 100%;
+        box-sizing: border-box;
+      }
+      .el-input__wrapper {
+        position: relative;
+        display: inline-flex;
+        flex-grow: 1;
+        align-items: center;
+        width: 100%;
+        padding: 1px 11px;
+        background-color: #ffffff;
+        border: 1px solid #dcdfe6;
+        border-radius: 4px;
+        box-sizing: border-box;
+      }
+      .el-input.is-focus .el-input__wrapper,
+      .el-input__wrapper.is-focus {
+        border-color: #409eff;
+      }
+      .el-input__inner {
+        width: 100%;
+        height: 30px;
+        line-height: 30px;
+        padding: 0;
+        border: none;
+        outline: none;
+        background: transparent;
+        color: #303133;
+        font-size: 14px;
+        cursor: pointer;
+      }
+      .el-select--small .el-input__inner {
+        height: 24px;
+        line-height: 24px;
+        font-size: 12px;
+      }
+      /*
+       * Synthetic stress layer, not Element Plus CSS: real Element Plus 2.1.10
+       * (the version 114 ships) renders .el-input__suffix as a narrow flex item
+       * with pointer-events:none, so it never covers the input. This full
+       * overlay only exercises the obscured-input fallback: raw clicks aimed at
+       * input.el-input__inner get intercepted, whereas clicking .select-trigger
+       * / .el-input / .el-cascader succeeds.
+       */
+      .el-input__suffix {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        padding-right: 8px;
+        z-index: 2;
+        color: #a8abb2;
+        cursor: pointer;
+      }
+      .el-input__suffix-inner {
+        display: inline-flex;
+        align-items: center;
+      }
+      .el-select__caret {
+        display: inline-flex;
+        transition: transform 0.2s;
+      }
+      .el-select__caret.is-reverse {
+        transform: rotate(180deg);
+      }
+
+      /* Direct .el-select > .el-input without .el-input__wrapper */
+      .el-select > .el-input > .el-input__inner {
+        border: 1px solid #dcdfe6;
+        border-radius: 4px;
+        padding: 0 28px 0 11px;
+        background: #ffffff;
+      }
+
+      /* Pagination bar */
+      .el-pagination {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-top: 10px;
+      }
+      .el-pagination__total {
+        font-size: 13px;
+        color: #606266;
+      }
+
+      /* Teleported Element Plus poppers */
+      .el-popper {
+        position: fixed;
+        z-index: 2040;
+        background: #ffffff;
+        border: 1px solid #e4e7ed;
+        border-radius: 4px;
+        box-shadow: 0 2px 12px rgba(0, 0, 0, 0.12);
+      }
+      .el-popper.is-dark {
+        position: static;
+        display: inline-block;
+        margin-top: 8px;
+        padding: 4px 10px;
+        background: #303133;
+        color: #ffffff;
+        border-color: #303133;
+        font-size: 12px;
+      }
+      .el-select-dropdown {
+        min-width: 180px;
+        padding: 6px 0;
+      }
+      .el-select-dropdown__list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+      .el-select-dropdown__item {
+        font-size: 14px;
+        padding: 0 20px;
+        height: 34px;
+        line-height: 34px;
+        color: #606266;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .el-select-dropdown__item:hover {
+        background: #f5f7fa;
+      }
+      .el-select-dropdown__item.selected {
+        color: #409eff;
+        font-weight: 600;
+      }
+      .el-select-dropdown__item.is-disabled {
+        color: #c0c4cc;
+        cursor: not-allowed;
+      }
+
+      /* Cascader panel & 3-level menus */
+      .el-cascader-panel {
+        display: flex;
+        font-size: 14px;
+      }
+      .el-cascader-menu {
+        min-width: 160px;
+        border-right: 1px solid #e4e7ed;
+        padding: 6px 0;
+      }
+      .el-cascader-menu:last-child {
+        border-right: none;
+      }
+      .el-cascader-menu__list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+      .el-cascader-node {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        height: 34px;
+        padding: 0 16px;
+        color: #606266;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .el-cascader-node:hover {
+        background: #f5f7fa;
+      }
+      .el-cascader-node.in-active-path,
+      .el-cascader-node.is-active {
+        color: #409eff;
+        font-weight: 600;
+      }
+      .el-cascader-node.is-disabled {
+        color: #c0c4cc;
+        cursor: not-allowed;
+      }
+      .el-cascader-node__postfix {
+        margin-left: 8px;
+        color: #a8abb2;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>FIX-16：Element Plus 2.0–2.4 下拉与三级级联</h1>
+      <nav class="main-nav">
+        <a href="/">← 返回首页</a>
+      </nav>
+    </header>
+
+    <main role="main" data-testid="main-content">
+      <h2>Element Plus 2.0–2.4 控件交互测试（无 .el-select__wrapper）</h2>
+      <div class="notice" data-testid="fixture-oracle">
+        <strong>期望行为：</strong>
+        单选下拉与分页器每页条数均支持 <code>select_option</code> 与直接点击展开；展开后选项在快照中逐条可见（非折叠 <code>tooltip</code>）；三级级联可点击展开、逐级点选到第三层并正确回显；多选下拉被安全拒绝。
+      </div>
+
+      <div class="ep-grid">
+        <!-- 1a. Standard Element Plus 2.0-2.4 single-select (aria-describedby linked) -->
+        <section class="card" aria-labelledby="single-select-title">
+          <h3 id="single-select-title">1. 单选下拉（aria-describedby 关联）</h3>
+          <div class="ep-field">
+            <label for="ep24-task-type-input">任务类型</label>
+            <div class="el-select" id="ep24-task-type">
+              <div
+                class="select-trigger el-tooltip__trigger"
+                data-testid="ep24-task-type-trigger"
+              >
+                <div class="el-input el-input--suffix">
+                  <div class="el-input__wrapper">
+                    <input
+                      id="ep24-task-type-input"
+                      class="el-input__inner"
+                      type="text"
+                      readonly
+                      autocomplete="off"
+                      tabindex="0"
+                      placeholder="请选择"
+                      value=""
+                    />
+                    <span class="el-input__suffix">
+                      <span class="el-input__suffix-inner">
+                        <i class="el-icon el-select__caret el-select__icon">
+                          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                            <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5"></path>
+                          </svg>
+                        </i>
+                      </span>
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="ep-result" id="task-type-result" data-testid="task-type-result">
+              当前任务类型：未选择
+            </div>
+          </div>
+
+          <!-- 1b. Second single-select without data-testid / label[for] / aria-describedby (exact 114 shape) -->
+          <div class="ep-field">
+            <div class="el-form-item__label">执行环境（无 aria-describedby / 无 data-testid）</div>
+            <div class="el-select" id="ep24-env-select">
+              <div class="select-trigger el-tooltip__trigger">
+                <div class="el-input el-input--suffix">
+                  <div class="el-input__wrapper">
+                    <input
+                      id="ep24-env-input"
+                      class="el-input__inner"
+                      type="text"
+                      readonly
+                      autocomplete="off"
+                      tabindex="0"
+                      placeholder="请选择"
+                      value=""
+                    />
+                    <span class="el-input__suffix">
+                      <span class="el-input__suffix-inner">
+                        <i class="el-icon el-select__caret">
+                          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                            <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5"></path>
+                          </svg>
+                        </i>
+                      </span>
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="ep-result" id="env-result" data-testid="env-result">
+              当前环境：未选择
+            </div>
+          </div>
+
+          <!-- 1c. Legacy .el-select > .el-input without .select-trigger -->
+          <div class="ep-field">
+            <label for="ep24-priority-input">优先级（直挂 .el-input）</label>
+            <div class="el-select" id="ep24-priority-select">
+              <div class="el-input el-input--suffix" data-testid="ep24-priority-trigger">
+                <input
+                  id="ep24-priority-input"
+                  class="el-input__inner"
+                  type="text"
+                  readonly
+                  autocomplete="off"
+                  tabindex="0"
+                  placeholder="请选择优先级"
+                  value=""
+                />
+                <span class="el-input__suffix">
+                  <span class="el-input__suffix-inner">
+                    <i class="el-icon el-select__caret">
+                      <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                        <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5"></path>
+                      </svg>
+                    </i>
+                  </span>
+                </span>
+              </div>
+            </div>
+            <div class="ep-result" id="priority-result" data-testid="priority-result">
+              当前优先级：未选择
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. Pagination .el-pagination__sizes Element Plus 2.0-2.4 select -->
+        <section class="card" aria-labelledby="pager-select-title">
+          <h3 id="pager-select-title">2. 分页器每页条数（.el-pagination__sizes）</h3>
+          <div class="el-pagination">
+            <span class="el-pagination__total">共 120 条</span>
+            <span class="el-pagination__sizes">
+              <div class="el-select el-select--small" id="ep24-pager-select">
+                <div
+                  class="select-trigger el-tooltip__trigger"
+                  data-testid="ep24-pager-trigger"
+                >
+                  <div class="el-input el-input--small el-input--suffix">
+                    <div class="el-input__wrapper">
+                      <input
+                        class="el-input__inner"
+                        type="text"
+                        readonly
+                        autocomplete="off"
+                        tabindex="0"
+                        placeholder="请选择"
+                        aria-label="每页条数"
+                        value="10条/页"
+                      />
+                      <span class="el-input__suffix">
+                        <span class="el-input__suffix-inner">
+                          <i class="el-icon el-select__caret">
+                            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                              <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5"></path>
+                            </svg>
+                          </i>
+                        </span>
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </span>
+          </div>
+          <div class="ep-result" id="pager-result" data-testid="pager-result">
+            每页显示：10条/页
+          </div>
+
+          <!-- 4. Multi-select Element Plus 2.0-2.4 (must be refused by select_option) -->
+          <div class="ep-field" style="margin-top: 20px">
+            <label for="ep24-multi-input">关联标签（多选，select_option 须拒绝）</label>
+            <div class="el-select" id="ep24-multi-select">
+              <div
+                class="select-trigger el-tooltip__trigger"
+                data-testid="ep24-multi-trigger"
+                aria-describedby="el-id-2401-multi"
+              >
+                <div class="el-input el-input--suffix">
+                  <div class="el-input__wrapper">
+                    <input
+                      id="ep24-multi-input"
+                      class="el-input__inner"
+                      type="text"
+                      readonly
+                      autocomplete="off"
+                      tabindex="0"
+                      placeholder="请选择标签"
+                      value=""
+                    />
+                    <span class="el-input__suffix">
+                      <span class="el-input__suffix-inner">
+                        <i class="el-icon el-select__caret">
+                          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                            <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5"></path>
+                          </svg>
+                        </i>
+                      </span>
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Ordinary tooltip (non-dropdown) to confirm LIVE_REGION still works -->
+          <div class="ep-field" style="margin-top: 16px">
+            <div id="plain-tooltip" class="el-popper is-dark" role="tooltip">
+              普通提示信息
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. 3-level Element Plus 2.0-2.4 el-cascader -->
+        <section class="card" aria-labelledby="cascader-title">
+          <h3 id="cascader-title">3. 三级级联选择（el-cascader）</h3>
+          <div class="ep-field">
+            <label for="ep24-cascader-input">业务分类</label>
+            <div
+              class="el-cascader el-tooltip__trigger"
+              id="ep24-cascader"
+              data-testid="ep24-cascader-trigger"
+            >
+              <div class="el-input el-input--suffix">
+                <div class="el-input__wrapper">
+                  <input
+                    id="ep24-cascader-input"
+                    class="el-input__inner"
+                    type="text"
+                    readonly
+                    autocomplete="off"
+                    tabindex="0"
+                    placeholder="请选择业务分类"
+                    value=""
+                  />
+                  <span class="el-input__suffix">
+                    <span class="el-input__suffix-inner">
+                      <i class="el-icon el-select__caret">
+                        <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                          <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5"></path>
+                        </svg>
+                      </i>
+                    </span>
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div class="ep-result" id="cascader-result" data-testid="cascader-result">
+              当前业务分类：未选择
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Teleported Element Plus 2.0-2.4 popper container under body -->
+    <div id="el-popper-container-2401">
+      <!-- 1a popper: aria-describedby linked, role="tooltip", li without role="option" -->
+      <div
+        id="el-id-2401-task"
+        class="el-popper is-pure is-light el-select__popper"
+        role="tooltip"
+        aria-hidden="true"
+        style="display: none"
+      >
+        <div class="el-select-dropdown">
+          <div class="el-scrollbar">
+            <div class="el-select-dropdown__wrap el-scrollbar__wrap">
+              <ul class="el-scrollbar__view el-select-dropdown__list">
+                <li class="el-select-dropdown__item"><span>Agent</span></li>
+                <li class="el-select-dropdown__item"><span>Workflow</span></li>
+                <li class="el-select-dropdown__item"><span>脚本任务</span></li>
+                <li class="el-select-dropdown__item is-disabled">
+                  <span>已归档类型</span>
+                </li>
+              </ul>
+            </div>
+          </div>
+        </div>
+        <span class="el-popper__arrow"></span>
+      </div>
+
+      <!-- 1b popper: unlinked teleported popper -->
+      <div
+        id="el-id-2401-env"
+        class="el-popper is-pure is-light el-select__popper"
+        role="tooltip"
+        aria-hidden="true"
+        style="display: none"
+      >
+        <div class="el-select-dropdown">
+          <div class="el-scrollbar">
+            <div class="el-select-dropdown__wrap el-scrollbar__wrap">
+              <ul class="el-scrollbar__view el-select-dropdown__list">
+                <li class="el-select-dropdown__item"><span>灰度环境</span></li>
+                <li class="el-select-dropdown__item"><span>测试环境</span></li>
+                <li class="el-select-dropdown__item"><span>预发环境</span></li>
+              </ul>
+            </div>
+          </div>
+        </div>
+        <span class="el-popper__arrow"></span>
+      </div>
+
+      <!-- 1c popper: direct .el-select > .el-input without .select-trigger -->
+      <div
+        id="el-id-2401-priority"
+        class="el-popper is-pure is-light el-select__popper"
+        role="tooltip"
+        aria-hidden="true"
+        style="display: none"
+      >
+        <div class="el-select-dropdown">
+          <div class="el-scrollbar">
+            <div class="el-select-dropdown__wrap el-scrollbar__wrap">
+              <ul class="el-scrollbar__view el-select-dropdown__list">
+                <li class="el-select-dropdown__item"><span>P0 紧急</span></li>
+                <li class="el-select-dropdown__item"><span>P1 高优</span></li>
+                <li class="el-select-dropdown__item"><span>P2 普通</span></li>
+              </ul>
+            </div>
+          </div>
+        </div>
+        <span class="el-popper__arrow"></span>
+      </div>
+
+      <!-- 2 popper: pagination sizes -->
+      <div
+        id="el-id-2401-pager"
+        class="el-popper is-pure is-light el-select__popper"
+        role="tooltip"
+        aria-hidden="true"
+        style="display: none"
+      >
+        <div class="el-select-dropdown">
+          <div class="el-scrollbar">
+            <div class="el-select-dropdown__wrap el-scrollbar__wrap">
+              <ul class="el-scrollbar__view el-select-dropdown__list">
+                <li class="el-select-dropdown__item selected"><span>10条/页</span></li>
+                <li class="el-select-dropdown__item"><span>20条/页</span></li>
+                <li class="el-select-dropdown__item"><span>50条/页</span></li>
+                <li class="el-select-dropdown__item"><span>100条/页</span></li>
+              </ul>
+            </div>
+          </div>
+        </div>
+        <span class="el-popper__arrow"></span>
+      </div>
+
+      <!-- 4 popper: empty multi-select (.is-multiple) -->
+      <div
+        id="el-id-2401-multi"
+        class="el-popper is-pure is-light el-select__popper"
+        role="tooltip"
+        aria-hidden="true"
+        style="display: none"
+      >
+        <div class="el-select-dropdown is-multiple">
+          <div class="el-scrollbar">
+            <div class="el-select-dropdown__wrap el-scrollbar__wrap">
+              <ul class="el-scrollbar__view el-select-dropdown__list">
+                <li class="el-select-dropdown__item"><span>高危</span></li>
+                <li class="el-select-dropdown__item"><span>核心业务</span></li>
+              </ul>
+            </div>
+          </div>
+        </div>
+        <span class="el-popper__arrow"></span>
+      </div>
+
+      <!-- 3 popper: 3-level el-cascader dropdown -->
+      <div
+        id="el-id-2401-cascader"
+        class="el-popper is-pure is-light el-cascader__dropdown"
+        role="tooltip"
+        aria-hidden="true"
+        style="display: none"
+      >
+        <div class="el-cascader-panel" id="ep24-cascader-panel"></div>
+        <span class="el-popper__arrow"></span>
+      </div>
+    </div>
+
+    <script>
+      window.ep24Fixture = {
+        taskOpened: 0,
+        taskPicked: 0,
+        envOpened: 0,
+        envPicked: 0,
+        priorityOpened: 0,
+        priorityPicked: 0,
+        pagerOpened: 0,
+        pagerPicked: 0,
+        multiClicked: 0,
+        cascaderOpened: 0,
+        cascaderLevelClicks: 0,
+        cascaderPicked: 0,
+      };
+
+      const openPoppers = new Set();
+
+      function positionPopper(triggerEl, popperEl) {
+        const rect = triggerEl.getBoundingClientRect();
+        const estimatedWidth = popperEl.classList.contains('el-cascader__dropdown')
+          ? 520
+          : Math.max(200, Math.round(rect.width));
+        const maxLeft = Math.max(8, window.innerWidth - estimatedWidth - 8);
+        popperEl.style.left = Math.max(8, Math.min(Math.round(rect.left), maxLeft)) + 'px';
+        popperEl.style.top = Math.round(rect.bottom + 6) + 'px';
+        popperEl.style.minWidth = Math.max(160, Math.round(rect.width)) + 'px';
+      }
+
+      function closeAllExcept(keepPopper) {
+        for (const entry of Array.from(openPoppers)) {
+          if (entry.popper === keepPopper) continue;
+          entry.close();
+        }
+      }
+
+      function bindElementPlus24Select({
+        rootId,
+        popperId,
+        resultId,
+        resultPrefix,
+        openKey,
+        pickKey,
+        linkDescribedBy,
+      }) {
+        const root = document.getElementById(rootId);
+        const trigger =
+          root.querySelector('.select-trigger') || root.querySelector('.el-input');
+        const inputWrap = root.querySelector('.el-input');
+        const innerWrap = root.querySelector('.el-input__wrapper');
+        const input = root.querySelector('input.el-input__inner');
+        const caret = root.querySelector('.el-select__caret');
+        const popper = document.getElementById(popperId);
+        const resultEl = resultId ? document.getElementById(resultId) : null;
+
+        const entry = {
+          popper,
+          close() {
+            popper.style.display = 'none';
+            popper.setAttribute('aria-hidden', 'true');
+            // Like el-select: .el-input.is-focus follows the open list, while
+            // .el-input__wrapper.is-focus follows keyboard focus (below).
+            inputWrap?.classList.remove('is-focus');
+            caret?.classList.remove('is-reverse');
+            if (linkDescribedBy) {
+              trigger.removeAttribute('aria-describedby');
+            }
+            openPoppers.delete(entry);
+          },
+          open() {
+            closeAllExcept(popper);
+            positionPopper(trigger, popper);
+            popper.style.display = 'block';
+            popper.setAttribute('aria-hidden', 'false');
+            inputWrap?.classList.add('is-focus');
+            caret?.classList.add('is-reverse');
+            input.focus();
+            if (linkDescribedBy) {
+              trigger.setAttribute('aria-describedby', popperId);
+            }
+            openPoppers.add(entry);
+            window.ep24Fixture[openKey]++;
+          },
+        };
+
+        trigger.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (popper.style.display === 'none') {
+            entry.open();
+          } else {
+            entry.close();
+          }
+        });
+
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && popper.style.display !== 'none') {
+            event.stopPropagation();
+            event.preventDefault();
+            entry.close();
+          }
+        });
+        input.addEventListener('focus', () => innerWrap?.classList.add('is-focus'));
+        input.addEventListener('blur', () =>
+          innerWrap?.classList.remove('is-focus'),
+        );
+
+        popper.addEventListener('click', (event) => {
+          event.stopPropagation();
+          const item = event.target.closest('.el-select-dropdown__item');
+          if (!item || item.classList.contains('is-disabled')) return;
+          const label = item.innerText.trim();
+          popper
+            .querySelectorAll('.el-select-dropdown__item')
+            .forEach((li) => li.classList.remove('selected'));
+          item.classList.add('selected');
+          input.value = label;
+          if (resultEl) resultEl.textContent = resultPrefix + label;
+          window.ep24Fixture[pickKey]++;
+          entry.close();
+          // Element Plus keeps focus on the input after a pick.
+          input.focus();
+        });
+      }
+
+      bindElementPlus24Select({
+        rootId: 'ep24-task-type',
+        popperId: 'el-id-2401-task',
+        resultId: 'task-type-result',
+        resultPrefix: '当前任务类型：',
+        openKey: 'taskOpened',
+        pickKey: 'taskPicked',
+        linkDescribedBy: true,
+      });
+
+      bindElementPlus24Select({
+        rootId: 'ep24-env-select',
+        popperId: 'el-id-2401-env',
+        resultId: 'env-result',
+        resultPrefix: '当前环境：',
+        openKey: 'envOpened',
+        pickKey: 'envPicked',
+        linkDescribedBy: false,
+      });
+
+      bindElementPlus24Select({
+        rootId: 'ep24-priority-select',
+        popperId: 'el-id-2401-priority',
+        resultId: 'priority-result',
+        resultPrefix: '当前优先级：',
+        openKey: 'priorityOpened',
+        pickKey: 'priorityPicked',
+        linkDescribedBy: false,
+      });
+
+      bindElementPlus24Select({
+        rootId: 'ep24-pager-select',
+        popperId: 'el-id-2401-pager',
+        resultId: 'pager-result',
+        resultPrefix: '每页显示：',
+        openKey: 'pagerOpened',
+        pickKey: 'pagerPicked',
+        linkDescribedBy: false,
+      });
+
+      document
+        .querySelector('[data-testid="ep24-multi-trigger"]')
+        .addEventListener('click', () => {
+          window.ep24Fixture.multiClicked++;
+        });
+
+      // 3-level el-cascader implementation
+      const CASCADER_TREE = [
+        {
+          value: 'secops',
+          label: '安全运营',
+          children: [
+            {
+              value: 'detect',
+              label: '威胁检测',
+              children: [
+                { value: 'triage', label: '告警研判' },
+                { value: 'pcap', label: '流量回溯' },
+                { value: 'legacy', label: '已下线场景', disabled: true },
+              ],
+            },
+            {
+              value: 'vuln',
+              label: '漏洞治理',
+              children: [
+                { value: 'host', label: '主机漏洞' },
+                { value: 'web', label: 'Web漏洞' },
+              ],
+            },
+          ],
+        },
+        {
+          value: 'platform',
+          label: '平台能力',
+          children: [
+            {
+              value: 'qa',
+              label: '自动化测试',
+              children: [
+                { value: 'locator', label: '元素定位' },
+                { value: 'replay', label: '回归回放' },
+              ],
+            },
+            {
+              value: 'obs',
+              label: '观测审计',
+              children: [
+                { value: 'trace', label: '链路追踪' },
+                { value: 'logs', label: '日志检索' },
+              ],
+            },
+          ],
+        },
+      ];
+
+      (function bindElementPlus24Cascader() {
+        const root = document.getElementById('ep24-cascader');
+        const inputWrap = root.querySelector('.el-input');
+        const innerWrap = root.querySelector('.el-input__wrapper');
+        const input = root.querySelector('input.el-input__inner');
+        const caret = root.querySelector('.el-select__caret');
+        const popper = document.getElementById('el-id-2401-cascader');
+        const panel = document.getElementById('ep24-cascader-panel');
+        const resultEl = document.getElementById('cascader-result');
+
+        let activePath = [];
+        let committedPath = [];
+
+        function renderMenus() {
+          panel.innerHTML = '';
+          const levels = [CASCADER_TREE];
+          let cursor = CASCADER_TREE;
+          for (const selected of activePath) {
+            const match = cursor.find((item) => item.value === selected.value);
+            if (match && Array.isArray(match.children) && match.children.length) {
+              levels.push(match.children);
+              cursor = match.children;
+            } else {
+              break;
+            }
+          }
+
+          levels.forEach((items, levelIndex) => {
+            const menu = document.createElement('div');
+            menu.className = 'el-scrollbar el-cascader-menu';
+            menu.setAttribute('role', 'menu');
+            const wrap = document.createElement('div');
+            wrap.className = 'el-cascader-menu__wrap el-scrollbar__wrap';
+            const list = document.createElement('ul');
+            list.className = 'el-scrollbar__view el-cascader-menu__list';
+
+            items.forEach((item) => {
+              const li = document.createElement('li');
+              const isLeaf = !Array.isArray(item.children) || item.children.length === 0;
+              const isActive =
+                activePath[levelIndex]?.value === item.value ||
+                committedPath[levelIndex]?.value === item.value;
+              li.className =
+                'el-cascader-node' +
+                (item.disabled ? ' is-disabled' : '') +
+                (isActive ? (isLeaf ? ' is-active' : ' in-active-path') : '');
+              li.setAttribute('role', 'menuitem');
+              li.setAttribute('tabindex', '-1');
+              if (item.disabled) {
+                li.setAttribute('aria-disabled', 'true');
+              }
+
+              const labelSpan = document.createElement('span');
+              labelSpan.className = 'el-cascader-node__label';
+              labelSpan.textContent = item.label;
+              li.appendChild(labelSpan);
+
+              if (!isLeaf) {
+                const arrow = document.createElement('i');
+                arrow.className = 'el-icon el-cascader-node__postfix';
+                arrow.innerHTML =
+                  '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6 4l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5"></path></svg>';
+                li.appendChild(arrow);
+              }
+
+              li.addEventListener('click', (event) => {
+                event.stopPropagation();
+                if (item.disabled) return;
+                window.ep24Fixture.cascaderLevelClicks++;
+                const nextPath = activePath.slice(0, levelIndex);
+                nextPath.push(item);
+                activePath = nextPath;
+                if (isLeaf) {
+                  committedPath = nextPath.slice();
+                  const fullLabel = committedPath.map((n) => n.label).join(' / ');
+                  input.value = fullLabel;
+                  resultEl.textContent = '当前业务分类：' + fullLabel;
+                  window.ep24Fixture.cascaderPicked++;
+                  cascaderEntry.close();
+                } else {
+                  renderMenus();
+                }
+              });
+
+              list.appendChild(li);
+            });
+
+            wrap.appendChild(list);
+            menu.appendChild(wrap);
+            panel.appendChild(menu);
+          });
+        }
+
+        const cascaderEntry = {
+          popper,
+          close() {
+            popper.style.display = 'none';
+            popper.setAttribute('aria-hidden', 'true');
+            inputWrap?.classList.remove('is-focus');
+            innerWrap?.classList.remove('is-focus');
+            caret?.classList.remove('is-reverse');
+            root.removeAttribute('aria-describedby');
+            openPoppers.delete(cascaderEntry);
+          },
+          open() {
+            closeAllExcept(popper);
+            activePath = committedPath.slice();
+            renderMenus();
+            positionPopper(root, popper);
+            popper.style.display = 'block';
+            popper.setAttribute('aria-hidden', 'false');
+            inputWrap?.classList.add('is-focus');
+            innerWrap?.classList.add('is-focus');
+            caret?.classList.add('is-reverse');
+            root.setAttribute('aria-describedby', 'el-id-2401-cascader');
+            openPoppers.add(cascaderEntry);
+            window.ep24Fixture.cascaderOpened++;
+          },
+        };
+
+        root.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (popper.style.display === 'none') {
+            cascaderEntry.open();
+          } else {
+            cascaderEntry.close();
+          }
+        });
+
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && popper.style.display !== 'none') {
+            event.stopPropagation();
+            event.preventDefault();
+            cascaderEntry.close();
+          }
+        });
+      })();
+
+      document.addEventListener('click', () => {
+        closeAllExcept(null);
+      });
+    </script>
+  </body>
+</html>

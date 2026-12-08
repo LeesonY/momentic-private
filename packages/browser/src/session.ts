@@ -28,8 +28,7 @@ import { watchWriteEvidence } from './write-evidence.js';
 import { ToolExecutor } from './executor.js';
 import {
   captureBrowserSnapshot,
-  getTrackedMainDocumentStatus,
-  normalizeMainDocumentUrl,
+  resolveFallbackMainDocumentStatus,
   scrubSnapshotNodeCaptions,
   trackPageMainDocumentResponses,
 } from './snapshot.js';
@@ -513,18 +512,11 @@ export class BrowserSessionImpl implements BrowserSession {
   }): Promise<BrowserSnapshot> {
     return this.withSessionLock(async () => {
       if (!this.currentSnapshot || options?.forceFresh) {
-        const trackedStatus = getTrackedMainDocumentStatus(this.page);
-        const sameDocFallback =
-          trackedStatus === null &&
-          this.currentSnapshot &&
-          // Never borrow another tab's status for a same-URL document.
-          this.currentSnapshot.pageId === this.activePageId &&
-          typeof this.currentSnapshot.responseStatus === 'number' &&
-          normalizeMainDocumentUrl(this.currentSnapshot.displayUrl) !== null &&
-          normalizeMainDocumentUrl(this.currentSnapshot.displayUrl) ===
-            normalizeMainDocumentUrl(this.page.url())
-            ? this.currentSnapshot.responseStatus
-            : undefined;
+        const sameDocFallback = resolveFallbackMainDocumentStatus(
+          this.page,
+          this.currentSnapshot,
+          this.activePageId,
+        );
         this.currentSnapshot = await captureBrowserSnapshot(this.page, {
           pageId: this.activePageId,
           stateVersion: ++this.stateVersion,

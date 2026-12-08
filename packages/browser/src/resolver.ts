@@ -7,6 +7,7 @@ import type {
 import { STABLE_REASON_CODES, type StableReasonCode } from './types.js';
 import {
   ANT_SELECT_TRIGGER,
+  ELEMENT_PLUS_DROPDOWN_OPTION,
   ELEMENT_PLUS_SELECT_TRIGGER,
   isSameOriginOwnedFrame,
   snapshotFrameUnchanged,
@@ -397,6 +398,11 @@ async function pinnedLocatorFor(
     const locator = frame.locator(
       `${ANT_SELECT_TRIGGER},${ELEMENT_PLUS_SELECT_TRIGGER}`,
     );
+    const index = await indexIn(locator);
+    if (index >= 0) return locator.nth(index);
+  }
+  if (node.role === 'option' || node.role === 'menuitem') {
+    const locator = frame.locator(ELEMENT_PLUS_DROPDOWN_OPTION);
     const index = await indexIn(locator);
     if (index >= 0) return locator.nth(index);
   }

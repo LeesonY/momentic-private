@@ -209,11 +209,16 @@ export function normalizeSameOriginHref(
 }
 
 // Ant's searchable input can have opacity:0; this is the visible click surface.
-// Element Plus renders the visible single-select surface on .el-select__wrapper.
+// Element Plus renders the visible select surface on .el-select__wrapper (>=2.5),
+// .select-trigger (2.0-2.4), or .el-select > .el-input (Element UI / legacy),
+// and renders cascader triggers on .el-cascader.
 // The resolver uses these only to locate the exact element pinned by a snapshot.
 export const ANT_SELECT_TRIGGER =
   '.ant-select div.ant-select-selector,.ant-select div.ant-select-selection';
-export const ELEMENT_PLUS_SELECT_TRIGGER = '.el-select .el-select__wrapper';
+export const ELEMENT_PLUS_SELECT_TRIGGER =
+  '.el-select .el-select__wrapper,.el-select .select-trigger,.el-select > .el-input,.el-cascader';
+export const ELEMENT_PLUS_DROPDOWN_OPTION =
+  '.el-select-dropdown__item,.el-cascader-node';
 
 /**
  * Normalizes an HTTP(S) document URL for same-document status inheritance,
@@ -236,16 +241,142 @@ export function normalizeMainDocumentUrl(rawUrl: string): string | null {
   }
 }
 
-const pageMainDocumentResponses = new WeakMap<
-  object,
-  { normalizedUrl: string; status: number }
->();
+/**
+ * Returns the HTTP(S) origin (`protocol + host + port`) of `rawUrl`, or `null`
+ * for non-HTTP(S) documents (`about:blank`, `chrome-error://`, `data:`, etc.).
+ */
+export function normalizeMainDocumentOrigin(rawUrl: string): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(sanitizeUrl(rawUrl));
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+interface MainDocumentStatus {
+  status: number;
+  origin: string;
+  normalizedUrl: string;
+}
+
+interface MainDocumentTrackState {
+  generation: number;
+  /** The document the main frame shows now; null when unknown. */
+  status: number | null;
+  origin: string | null;
+  normalizedUrl: string | null;
+  /** Set when the shown document's status is unknown on purpose (failed
+   * goto, non-HTTP document, cross-origin move without a response). */
+  invalidated: boolean;
+  /** A main-frame navigation in flight. Its response only becomes the
+   * document status when the main frame commits its URL: a download, a
+   * 204/205 answer or an aborted request commits nothing, so the shown
+   * document keeps its status. */
+  pending: { request: object; response: MainDocumentStatus | null } | null;
+}
+
+const pageMainDocumentStates = new WeakMap<object, MainDocumentTrackState>();
+const seenNavigationRequests = new WeakSet<object>();
 const trackedResponsePages = new WeakSet<object>();
 
+function updateMainDocumentState(
+  page: object,
+  next: Partial<Omit<MainDocumentTrackState, 'generation'>>,
+  bump: boolean,
+): void {
+  const prev = pageMainDocumentStates.get(page);
+  pageMainDocumentStates.set(page, {
+    generation: (prev?.generation ?? 0) + (bump ? 1 : 0),
+    status: prev?.status ?? null,
+    origin: prev?.origin ?? null,
+    normalizedUrl: prev?.normalizedUrl ?? null,
+    invalidated: prev?.invalidated ?? false,
+    pending: prev?.pending ?? null,
+    ...next,
+  });
+}
+
 /**
- * Tracks main-frame HTTP document navigation responses on `page` so subsequent
+ * Explicitly invalidates the tracked main-document HTTP status for `page`
+ * (e.g. when a navigation throws, or lands on a non-HTTP/cross-origin URL).
+ */
+export function clearTrackedMainDocumentStatus(page: Page): void {
+  if (!page || typeof page !== 'object') return;
+  updateMainDocumentState(
+    page,
+    {
+      status: null,
+      origin: null,
+      normalizedUrl: null,
+      invalidated: true,
+      pending: null,
+    },
+    true,
+  );
+}
+
+/**
+ * Records a known main-document HTTP status for `page` at `rawUrl`.
+ * Non-HTTP URLs invalidate tracked status instead of caching it.
+ */
+export function recordTrackedMainDocumentStatus(
+  page: Page,
+  rawUrl: string,
+  status: number,
+): void {
+  if (!page || typeof page !== 'object') return;
+  const normalizedUrl = normalizeMainDocumentUrl(rawUrl);
+  const origin = normalizeMainDocumentOrigin(rawUrl);
+  if (!normalizedUrl || !origin) {
+    clearTrackedMainDocumentStatus(page);
+    return;
+  }
+  updateMainDocumentState(
+    page,
+    { status, origin, normalizedUrl, invalidated: false },
+    true,
+  );
+}
+
+/**
+ * Monotonic generation counter for main-document status transitions on `page`.
+ * Incremented when a main-frame navigation starts, when a new document
+ * commits, and on explicit records and clears; unchanged across same-document
+ * SPA `history.pushState`/`replaceState`/`#hash` transitions.
+ */
+export function getTrackedMainDocumentGeneration(page: Page): number {
+  if (!page || typeof page !== 'object') return 0;
+  return pageMainDocumentStates.get(page)?.generation ?? 0;
+}
+
+/**
+ * True when the tracker explicitly invalidated main-document status on `page`
+ * (e.g. `goto` error, non-HTTP URL, cross-origin jump without a response).
+ * Callers must not resurrect a stale `currentSnapshot.responseStatus` when true.
+ */
+export function isTrackedMainDocumentStatusInvalidated(page: Page): boolean {
+  if (!page || typeof page !== 'object') return false;
+  return pageMainDocumentStates.get(page)?.invalidated === true;
+}
+
+/**
+ * Tracks main-frame HTTP document lifecycle on `page` so subsequent
  * non-navigating snapshots (`observe`, `click`, `scroll`, `getSnapshot({ forceFresh: true })`)
- * on the same normalized document URL retain the latest main-document `responseStatus`.
+ * and same-document History-API SPA transitions (`history.pushState` / `replaceState` / `#hash`)
+ * retain the current main-document `responseStatus`.
+ *
+ * The status changes only when:
+ * - the main frame commits a new document (its URL matches the response of
+ *   the navigation in flight),
+ * - the main frame moves cross-origin without a matching response, or
+ * - the main frame moves to a non-HTTP document (`about:blank`, `chrome-error://`, `data:`).
+ * A navigation that commits nothing (download, 204/205, aborted or failed
+ * request without an error page) leaves the shown document's status as is.
  */
 export function trackPageMainDocumentResponses(page: Page): void {
   if (
@@ -256,17 +387,63 @@ export function trackPageMainDocumentResponses(page: Page): void {
     return;
   }
   trackedResponsePages.add(page);
+  page.on('request', (req) => {
+    try {
+      if (req.isNavigationRequest() && req.frame() === page.mainFrame()) {
+        seenNavigationRequests.add(req);
+        updateMainDocumentState(
+          page,
+          { pending: { request: req, response: null } },
+          true,
+        );
+      }
+    } catch {
+      // Ignore detached frames or non-standard mock objects
+    }
+  });
   page.on('response', (res) => {
     try {
       const req = res.request();
       if (req.isNavigationRequest() && res.frame() === page.mainFrame()) {
+        const prev = pageMainDocumentStates.get(page);
+        // A response for a superseded request never describes the document
+        // that will commit. One whose request we did not see (listener
+        // attached late) or whose navigation was given up on (pending
+        // cleared) may still commit.
+        if (
+          prev?.pending &&
+          prev.pending.request !== req &&
+          seenNavigationRequests.has(req)
+        )
+          return;
         const normalizedUrl = normalizeMainDocumentUrl(res.url());
-        if (normalizedUrl) {
-          pageMainDocumentResponses.set(page, {
-            normalizedUrl,
-            status: res.status(),
-          });
-        }
+        const origin = normalizeMainDocumentOrigin(res.url());
+        updateMainDocumentState(
+          page,
+          {
+            pending: {
+              request: req,
+              response:
+                normalizedUrl && origin
+                  ? { status: res.status(), origin, normalizedUrl }
+                  : null,
+            },
+          },
+          false,
+        );
+      }
+    } catch {
+      // Ignore detached frames or non-standard mock objects
+    }
+  });
+  page.on('requestfailed', (req) => {
+    try {
+      if (req.isNavigationRequest() && req.frame() === page.mainFrame()) {
+        // The navigation commits nothing (a download, an aborted request).
+        // When Chromium shows an error page instead, framenavigated to
+        // chrome-error:// clears the status.
+        if (pageMainDocumentStates.get(page)?.pending?.request === req)
+          updateMainDocumentState(page, { pending: null }, false);
       }
     } catch {
       // Ignore detached frames or non-standard mock objects
@@ -275,14 +452,54 @@ export function trackPageMainDocumentResponses(page: Page): void {
   page.on('framenavigated', (frame) => {
     try {
       if (frame === page.mainFrame()) {
-        const normalizedUrl = normalizeMainDocumentUrl(frame.url());
-        const cached = pageMainDocumentResponses.get(page);
-        if (
-          !normalizedUrl ||
-          (cached && cached.normalizedUrl !== normalizedUrl)
-        ) {
-          pageMainDocumentResponses.delete(page);
+        const frameUrl = frame.url();
+        const normalizedUrl = normalizeMainDocumentUrl(frameUrl);
+        const origin = normalizeMainDocumentOrigin(frameUrl);
+        if (!normalizedUrl || !origin) {
+          clearTrackedMainDocumentStatus(page);
+          return;
         }
+        const cached = pageMainDocumentStates.get(page);
+        const pending = cached?.pending;
+        if (pending?.response?.normalizedUrl === normalizedUrl) {
+          // The navigation in flight committed its document.
+          updateMainDocumentState(
+            page,
+            { ...pending.response, invalidated: false, pending: null },
+            true,
+          );
+          return;
+        }
+        if (
+          pending &&
+          !pending.response &&
+          normalizeMainDocumentUrl(
+            (pending.request as { url(): string }).url(),
+          ) === normalizedUrl
+        ) {
+          // A new document committed without an observed response: its
+          // status is unknown, never the previous document's.
+          updateMainDocumentState(
+            page,
+            {
+              status: null,
+              origin,
+              normalizedUrl,
+              invalidated: true,
+              pending: null,
+            },
+            true,
+          );
+          return;
+        }
+        if (!cached || cached.status === null) return;
+        if (cached.origin !== origin) {
+          clearTrackedMainDocumentStatus(page);
+          return;
+        }
+        // Same-origin same-document transition (SPA pushState/replaceState/
+        // hash/popstate): keep the current document's status.
+        updateMainDocumentState(page, { normalizedUrl }, false);
       }
     } catch {
       // Ignore detached frames
@@ -295,12 +512,46 @@ export function getTrackedMainDocumentStatus(
   rawUrl?: string,
 ): number | null {
   if (!page || typeof page !== 'object') return null;
-  const normalizedUrl = normalizeMainDocumentUrl(rawUrl ?? page.url());
-  if (!normalizedUrl) return null;
-  const cached = pageMainDocumentResponses.get(page);
-  return cached && cached.normalizedUrl === normalizedUrl
+  const origin = normalizeMainDocumentOrigin(rawUrl ?? page.url());
+  if (!origin) return null;
+  const cached = pageMainDocumentStates.get(page);
+  return cached && cached.status !== null && cached.origin === origin
     ? cached.status
     : null;
+}
+
+/**
+ * Fallback same-tab/same-origin status inheritance when `page` has no tracked
+ * main-document status yet (and was not explicitly invalidated by a new or failed
+ * navigation). Never borrows status across tabs (`pageId`) or across origins.
+ */
+export function resolveFallbackMainDocumentStatus(
+  page: Page,
+  currentSnapshot: Pick<
+    BrowserSnapshot,
+    'pageId' | 'displayUrl' | 'responseStatus'
+  > | null,
+  pageId: string | undefined,
+): number | undefined {
+  if (
+    getTrackedMainDocumentStatus(page) !== null ||
+    isTrackedMainDocumentStatusInvalidated(page)
+  ) {
+    return undefined;
+  }
+  if (!currentSnapshot || typeof currentSnapshot.responseStatus !== 'number') {
+    return undefined;
+  }
+  // Another tab can show the same URL from a different response (a popup's
+  // first response can arrive before its listener): never borrow across pages.
+  if (!pageId || currentSnapshot.pageId !== pageId) {
+    return undefined;
+  }
+  const prevOrigin = normalizeMainDocumentOrigin(currentSnapshot.displayUrl);
+  const nextOrigin = normalizeMainDocumentOrigin(page.url());
+  return prevOrigin !== null && prevOrigin === nextOrigin
+    ? currentSnapshot.responseStatus
+    : undefined;
 }
 
 export interface SnapshotPublication {
@@ -785,16 +1036,14 @@ export async function captureBrowserSnapshot(
   if (typeof options.lastResponseStatus === 'number') {
     resolvedResponseStatus = options.lastResponseStatus;
     if (normalizedDocUrl) {
-      pageMainDocumentResponses.set(page, {
-        normalizedUrl: normalizedDocUrl,
-        status: options.lastResponseStatus,
-      });
+      recordTrackedMainDocumentStatus(page, rawUrl, options.lastResponseStatus);
     }
   } else if (
     'lastResponseStatus' in options &&
     options.lastResponseStatus === null
   ) {
     resolvedResponseStatus = null;
+    clearTrackedMainDocumentStatus(page);
   } else {
     resolvedResponseStatus = getTrackedMainDocumentStatus(page, rawUrl);
   }
@@ -1130,8 +1379,9 @@ async function extractNodesFromFrame(
     fId: frameId,
     ant: ANT_SELECT_TRIGGER,
     elPlus: ELEMENT_PLUS_SELECT_TRIGGER,
+    elOpt: ELEMENT_PLUS_DROPDOWN_OPTION,
   };
-  const handle = await frame.evaluateHandle(({ fId, ant, elPlus }) => {
+  const handle = await frame.evaluateHandle(({ fId, ant, elPlus, elOpt }) => {
     const selector = [
       'button',
       'a[href]',
@@ -1159,10 +1409,14 @@ async function extractNodesFromFrame(
     ].join(',');
     // Controls whose own text already covers everything inside them. A text run
     // nested in one of these would only duplicate the control's text.
-    const CONTROL_TEXT_OWNER = `button,a[href],select,textarea,input,option,optgroup,summary,canvas,${ant},${elPlus}`;
+    const CONTROL_TEXT_OWNER = `button,a[href],select,textarea,input,option,optgroup,summary,canvas,${ant},${elPlus},${elOpt}`;
+    const ELEMENT_DROPDOWN_POPPER =
+      '.el-select__popper,.el-select-dropdown,.el-cascader__dropdown,.el-cascader-panel';
     // Live regions that already become a control node carrying their text.
+    // Element Plus select/cascader poppers reuse role="tooltip"; exclude them
+    // so dropdown and cascader options stay individually visible in snapshots.
     const LIVE_REGION =
-      '[role="alert"],[role="status"],[role="log"],[role="tooltip"]';
+      '[role="alert"],[role="status"],[role="log"],[role="tooltip"]:not(.el-select__popper):not(.el-select-dropdown):not(.el-cascader__dropdown):not(.el-cascader-panel)';
     // How far above a text run its form item may sit.
     const GROUP_DEPTH = 6;
     // Page-level containers are never "the form item" a text belongs to: their
@@ -1346,14 +1600,21 @@ async function extractNodesFromFrame(
       HTMLFormElement,
       {
         blockers: number;
-        first?: { element: Element; nodeId?: string; implicitPostOnly?: true };
+        first?: {
+          element: Element;
+          nodeId?: string;
+          implicitPostOnly?: true;
+        };
       }
     >();
     const scan = (root: Document | ShadowRoot): void => {
       if (scanned >= MAX_SCAN || elements.length >= MAX_CONTROLS) return;
       for (const el of root.querySelectorAll('*')) {
         if (scanned++ >= MAX_SCAN || elements.length >= MAX_CONTROLS) return;
-        if (el.matches(selector)) {
+        if (
+          el.matches(selector) ||
+          (el.matches(elOpt) && checkVisibility(el))
+        ) {
           elements.push(el);
           const submitter = isNativeSubmitter(el);
           const blocker =
@@ -1415,18 +1676,49 @@ async function extractNodesFromFrame(
         el instanceof HTMLInputElement ? el.type.toLowerCase() : '';
       const isPassword = inputType === 'password';
       const isHiddenInput = inputType === 'hidden';
+      const isElementDropdownPopperTooltip =
+        el.getAttribute('role') === 'tooltip' &&
+        (el.matches(ELEMENT_DROPDOWN_POPPER) ||
+          Boolean(
+            el.matches('.el-popper') &&
+            el.querySelector(
+              ':scope > .el-select-dropdown, :scope > .el-cascader-panel',
+            ),
+          ));
+      if (isElementDropdownPopperTooltip) continue;
+
+      const promotedElTrigger =
+        el instanceof HTMLInputElement &&
+        el.matches('.el-input__inner') &&
+        el.readOnly
+          ? el.closest(
+              '.el-select .select-trigger,.el-select > .el-input,.el-cascader',
+            )
+          : null;
+      if (promotedElTrigger && nodeIdByElement.has(promotedElTrigger)) continue;
+
       const antSelect = el.matches(ant) ? el.closest('.ant-select') : null;
       const antField = antSelect
         ? el.querySelector<HTMLInputElement>(
             'input[role="combobox"],input.ant-select-selection-search-input',
           )
         : null;
-      const elPlusSelect = el.matches(elPlus) ? el.closest('.el-select') : null;
-      const elPlusField = elPlusSelect
-        ? el.querySelector<HTMLInputElement>(
-            'input[role="combobox"],input.el-select__input',
-          )
+      const elPlusControl = el.matches(elPlus)
+        ? el.closest('.el-select,.el-cascader')
         : null;
+      const elPlusWrapper =
+        elPlusControl && el.matches('.el-select__wrapper') ? el : null;
+      const elPlusField = elPlusControl
+        ? elPlusWrapper
+          ? el.querySelector<HTMLInputElement>(
+              'input[role="combobox"],input.el-select__input',
+            )
+          : (el.querySelector<HTMLInputElement>('input.el-input__inner') ??
+            el.querySelector<HTMLInputElement>(
+              'input[role="combobox"],input.el-select__input',
+            ))
+        : null;
+      const elPlusOptionItem = el.matches(elOpt);
       const elPlusHiddenInput =
         el instanceof HTMLInputElement &&
         el.matches('.el-select__input') &&
@@ -1438,7 +1730,7 @@ async function extractNodesFromFrame(
         el.getAttribute('autocomplete') === 'current-password' ||
         el.getAttribute('autocomplete') === 'new-password' ||
         Boolean(
-          (antSelect || elPlusSelect) &&
+          (antSelect || elPlusControl || elPlusOptionItem) &&
           (el.closest(PRIVATE_CONTROL) || el.querySelector(PRIVATE_CONTROL)),
         );
       const isSensitive = isPassword || isHiddenInput || isSensitiveAttr;
@@ -1447,7 +1739,12 @@ async function extractNodesFromFrame(
       const style = window.getComputedStyle(el);
       const isVisible =
         !isHiddenInput &&
-        (!(antSelect || elPlusSelect || elPlusHiddenInput) ||
+        (!(
+          antSelect ||
+          elPlusControl ||
+          elPlusOptionItem ||
+          elPlusHiddenInput
+        ) ||
           checkVisibility(el)) &&
         style.display !== 'none' &&
         style.visibility !== 'hidden' &&
@@ -1461,21 +1758,32 @@ async function extractNodesFromFrame(
         !el.matches('.is-disabled') &&
         !antSelect?.matches('.ant-select-disabled,[aria-disabled="true"]') &&
         !antField?.disabled &&
-        !elPlusSelect?.matches('.is-disabled,[aria-disabled="true"]') &&
-        !elPlusField?.disabled;
+        !elPlusControl?.matches('.is-disabled,[aria-disabled="true"]') &&
+        !elPlusField?.disabled &&
+        !elPlusField?.closest('.el-input.is-disabled,[aria-disabled="true"]');
 
       const role =
         el.getAttribute('role') ||
-        (antSelect || elPlusSelect
+        (antSelect || elPlusControl
           ? 'combobox'
-          : tag === 'a'
-            ? 'link'
-            : tag === 'input'
-              ? inputType || 'textbox'
-              : tag);
+          : elPlusOptionItem
+            ? el.matches('.el-cascader-node')
+              ? 'menuitem'
+              : 'option'
+            : tag === 'a'
+              ? 'link'
+              : tag === 'input'
+                ? inputType || 'textbox'
+                : tag);
 
       const testId =
-        el.getAttribute('data-testid') || el.getAttribute('data-test') || '';
+        el.getAttribute('data-testid') ||
+        el.getAttribute('data-test') ||
+        (elPlusControl && !elPlusWrapper && !isSensitive
+          ? elPlusField?.getAttribute('data-testid') ||
+            elPlusField?.getAttribute('data-test') ||
+            ''
+          : '');
       const explicitAriaLabel = el.getAttribute('aria-label');
       const ariaLabel =
         explicitAriaLabel ||
@@ -1495,7 +1803,12 @@ async function extractNodesFromFrame(
                 .join(' ')
                 .trim()
             : '';
-      const fieldName = el instanceof HTMLInputElement ? el.name : '';
+      const fieldName =
+        el instanceof HTMLInputElement
+          ? el.name
+          : elPlusControl && !elPlusWrapper && !isSensitive
+            ? (elPlusField?.name ?? '')
+            : '';
       const placeholder =
         (el as HTMLInputElement).placeholder ||
         (antSelect && !isSensitive
@@ -1503,12 +1816,14 @@ async function extractNodesFromFrame(
               .querySelector('.ant-select-selection-placeholder')
               ?.textContent?.trim()
           : '') ||
-        (elPlusSelect && !isSensitive
-          ? el
-              .querySelector(
-                '.el-select__selected-item.is-transparent,.el-select__placeholder.is-transparent',
-              )
-              ?.textContent?.trim()
+        (elPlusControl && !isSensitive
+          ? elPlusWrapper
+            ? el
+                .querySelector(
+                  '.el-select__selected-item.is-transparent,.el-select__placeholder.is-transparent',
+                )
+                ?.textContent?.trim()
+            : elPlusField?.placeholder
           : '') ||
         '';
       const titleAttr = el.getAttribute('title') || '';
@@ -1516,13 +1831,17 @@ async function extractNodesFromFrame(
       // Text and Name calculation
       let text: string;
       if (!isSensitive) {
-        text = (
-          (antSelect || elPlusSelect
-            ? (el as HTMLElement).innerText
-            : el.textContent) || ''
-        )
-          .trim()
-          .replace(/\s+/g, ' ');
+        const rawText =
+          elPlusControl && !elPlusWrapper && el.querySelector('.el-popper')
+            ? (el.querySelector<HTMLElement>(
+                '.el-select__tags,.el-cascader__tags',
+              )?.innerText ?? '')
+            : antSelect || elPlusControl
+              ? (el as HTMLElement).innerText
+              : elPlusOptionItem
+                ? (el as HTMLElement).innerText || el.textContent
+                : el.textContent;
+        text = (rawText || '').trim().replace(/\s+/g, ' ');
       } else {
         text = '[redacted]';
       }
@@ -1554,30 +1873,39 @@ async function extractNodesFromFrame(
               .trim()
               .slice(0, VALUE_LIMIT);
       } else if (
-        elPlusSelect &&
-        !elPlusSelect.matches('.is-multiple,.el-select--multiple') &&
-        !elPlusSelect.querySelector(
-          '.is-multiple,.el-select__tags,.el-select__tags-text,.el-tag,[aria-multiselectable="true"]',
+        elPlusControl &&
+        !elPlusControl.matches('.is-multiple,.el-select--multiple') &&
+        !elPlusControl.querySelector(
+          '.is-multiple,.el-select__tags,.el-select__tags-text,.el-cascader__tags,.el-tag,[aria-multiselectable="true"]',
         )
       ) {
-        const label = Array.from(
-          el.querySelectorAll<HTMLElement>(
-            '.el-select__selected-item:not(.el-select__input-wrapper)',
-          ),
-        ).find(
-          (item) =>
-            !item.classList.contains('is-transparent') &&
-            !item.classList.contains('is-hidden') &&
-            checkVisibility(item),
-        );
-        value = isSensitiveAttr
-          ? label
-            ? '[redacted]'
-            : ''
-          : (label?.innerText ?? '')
-              .replace(/\s+/g, ' ')
-              .trim()
-              .slice(0, VALUE_LIMIT);
+        if (elPlusWrapper) {
+          const label = Array.from(
+            el.querySelectorAll<HTMLElement>(
+              '.el-select__selected-item:not(.el-select__input-wrapper)',
+            ),
+          ).find(
+            (item) =>
+              !item.classList.contains('is-transparent') &&
+              !item.classList.contains('is-hidden') &&
+              checkVisibility(item),
+          );
+          value = isSensitiveAttr
+            ? label
+              ? '[redacted]'
+              : ''
+            : (label?.innerText ?? '')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(0, VALUE_LIMIT);
+        } else if (elPlusField) {
+          const raw = elPlusField.value ?? '';
+          value = isSensitiveAttr
+            ? raw
+              ? '[redacted]'
+              : ''
+            : raw.replace(/\s+/g, ' ').trim().slice(0, VALUE_LIMIT);
+        }
       } else if (
         isVisible &&
         !isSensitive &&
@@ -1694,6 +2022,14 @@ async function extractNodesFromFrame(
       ).slice(0, 120);
       byNodeId.set(nodeId, el);
       nodeIdByElement.set(el, nodeId);
+      if (
+        elPlusControl &&
+        !elPlusWrapper &&
+        elPlusField?.readOnly &&
+        !nodeIdByElement.has(elPlusField)
+      ) {
+        nodeIdByElement.set(elPlusField, nodeId);
+      }
       let nativeMethod: string | undefined;
       let formActionEvidence: SnapshotNode['formActionEvidence'];
       if (isNativeSubmitter(el) && el.form && !el.matches(':disabled')) {
@@ -1784,7 +2120,13 @@ async function extractNodesFromFrame(
         ...(el.getAttribute('aria-invalid') === 'true'
           ? { invalid: true }
           : {}),
-        ...(el === focusedElement ? { focused: true } : {}),
+        ...(el === focusedElement ||
+        (elPlusControl &&
+          !elPlusWrapper &&
+          elPlusField?.readOnly &&
+          elPlusField === focusedElement)
+          ? { focused: true }
+          : {}),
         ...(isSelected(el) ? { selected: true } : {}),
         visible: isVisible,
         enabled: isEnabled,
@@ -1902,7 +2244,16 @@ async function extractNodesFromFrame(
       if (nodeIdByElement.has(el)) continue;
       if (el.closest(CONTROL_TEXT_OWNER)) continue;
       if (el.closest('svg')) continue;
-      if (el.closest(LIVE_REGION)) continue;
+      const liveRegion = el.closest(LIVE_REGION);
+      if (
+        liveRegion &&
+        !(
+          liveRegion.getAttribute('role') === 'tooltip' &&
+          (liveRegion.matches(ELEMENT_DROPDOWN_POPPER) ||
+            Boolean(el.closest(ELEMENT_DROPDOWN_POPPER)))
+        )
+      )
+        continue;
       const text = directText(el);
       if (!text) continue;
       const related = relatedControl(el);

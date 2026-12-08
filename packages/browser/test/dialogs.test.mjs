@@ -707,7 +707,8 @@ test('a session replies once to dialogs from existing pages and popups without s
     for (const observed of [page, popup]) {
       assert.equal(observed.listenerCount('dialog'), 0);
       assert.equal(observed.listenerCount('console'), 1);
-      assert.equal(observed.listenerCount('request'), 1);
+      // SessionRecorder.attachToPage + trackPageMainDocumentResponses (1 each).
+      assert.equal(observed.listenerCount('request'), 2);
     }
     assert.equal(session.getPageId(popup), undefined);
     const snapshot = await session.getSnapshot({ forceFresh: true });
