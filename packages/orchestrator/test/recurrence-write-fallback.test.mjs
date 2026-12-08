@@ -90,9 +90,9 @@ function recurrenceLedger(t) {
           /=ANY\((\$[234])::uuid\[\]\)/g,
           ' IN (SELECT value FROM json_each($1))',
         )
-        .replace(
-          /=ANY\(ARRAY\(([\s\S]*?\n[ \t]*)\)\)(?=\n[ \t]*\), sources AS)/g,
-          ' IN ($1)',
+        .replaceAll(
+          "document ? 'retestOf'",
+          "json_type(document,'$.retestOf') IS NOT NULL",
         )
         .replaceAll('::uuid[]', '')
         .replaceAll('::text', '')

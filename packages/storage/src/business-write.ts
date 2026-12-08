@@ -145,6 +145,18 @@ const normalizedIds = (ids: readonly string[]) => [
   ...new Set(ids.map((id) => id.toLowerCase())),
 ];
 
+// Every visible Finding of the project, read once per query. Joining the base
+// table inside the recursions below re-ran its plpgsql row policy
+// (can_project, run_visible) for every probe of every step (b3d709a, 051);
+// the materialized set pays it once per row. `gate` skips the read entirely
+// when nothing requested can reach a Finding, which is the common case.
+const projectFindings = (gate: string) => `project_findings AS MATERIALIZED (
+       SELECT id,project_id,run_id,case_id,original_attempt_id,document,
+              lower(document->>'duplicateOf') AS duplicate_of
+       FROM findings WHERE project_id=$1 AND ${gate}
+     )`;
+const requestedFindingsGate = 'EXISTS (SELECT 1 FROM requested_findings)';
+
 // Expand only exact same-run duplicateOf links, from the requested findings
 // to their ancestors and then down to all members. UNION deduplicates each
 // visited node, so even corrupt cyclic chains terminate. A chain ending in a
@@ -153,15 +165,14 @@ const normalizedIds = (ids: readonly string[]) => [
 const findingGroups = `finding_ancestors AS (
        SELECT subject_id,run_id,finding_id,duplicate_of FROM requested_findings
        UNION
-       SELECT a.subject_id,f.run_id,f.id,lower(f.document->>'duplicateOf')
+       SELECT a.subject_id,f.run_id,f.id,f.duplicate_of
        FROM finding_ancestors a
-       JOIN findings f ON f.project_id=$1 AND f.run_id=a.run_id AND f.id::text=a.duplicate_of
+       JOIN project_findings f ON f.project_id=$1 AND f.run_id=a.run_id AND f.id::text=a.duplicate_of
      ), finding_members AS (
        SELECT subject_id,run_id,finding_id AS member_id FROM finding_ancestors
        UNION
        SELECT m.subject_id,f.run_id,f.id FROM finding_members m
-       JOIN findings f ON f.project_id=$1 AND f.run_id=m.run_id
-         AND lower(f.document->>'duplicateOf')=m.member_id::text
+       JOIN project_findings f ON f.project_id=$1 AND f.run_id=m.run_id AND f.duplicate_of=m.member_id::text
      )`;
 
 const requestedFindings = `requested_findings AS (
@@ -184,7 +195,7 @@ export async function resolveFindingGroups(
     finding_id: string;
     member_id: string;
   }>(
-    `WITH RECURSIVE ${requestedFindings}, ${findingGroups}
+    `WITH RECURSIVE ${requestedFindings}, ${projectFindings(requestedFindingsGate)}, ${findingGroups}
      SELECT a.subject_id,a.finding_id,m.member_id FROM finding_ancestors a
      JOIN finding_members m ON m.subject_id=a.subject_id AND m.run_id=a.run_id
      WHERE a.duplicate_of IS NULL ORDER BY a.subject_id,m.member_id`,
@@ -216,108 +227,115 @@ const ownedRecurrenceCase = (occurrence: string) =>
 // association. Keep the original session.updated publication as live evidence
 // and the current session as a fallback for older runs without event history.
 // All three IDs must still match on one row; triage links are not aliases.
-const publishedRecurrence = (occurrence: string, prior: string) => `EXISTS (
-           SELECT 1 FROM (
-             SELECT s.document->'retests' AS retests FROM run_sessions s
-             WHERE s.project_id=${occurrence}.project_id AND s.run_id=${occurrence}.run_id
-             UNION ALL
-             SELECT e.payload->'retests' FROM run_events e
-             WHERE e.project_id=${occurrence}.project_id AND e.run_id=${occurrence}.run_id AND e.type='session.updated'
-           ) published
-           CROSS JOIN jsonb_array_elements(
-             CASE WHEN jsonb_typeof(published.retests)='array'
-               THEN published.retests ELSE '[]'::jsonb END
-           ) ret
-           JOIN recurrence_members prior ON prior.run_id=${prior}.run_id
-             AND prior.finding_id::text=lower(ret.value->>'findingId')
-           JOIN recurrence_members occurrence ON occurrence.run_id=${occurrence}.run_id
-             AND occurrence.finding_id::text=lower(ret.value->>'recurrenceFindingId')
-           WHERE ret.value->>'outcome'='recurred' AND lower(ret.value->>'caseId')=c.id::text
-         )`;
-
-// The case's exact retestOf identifies the prior member. Both endpoints must
-// have valid same-run duplicate roots. Keep document IDs as text so malformed
-// links cannot abort a ledger read.
-function recurrenceProof(
-  occurrence: string,
-  prior: string,
-  direction: 'backward' | 'forward',
-): string {
-  // The Finding binds the exact originating attempt; neither a later task's
-  // role/status nor the current Finding version can undo that provenance.
-  const origin =
-    direction === 'backward'
-      ? `(c.id=${occurrence}.case_id AND c.frozen AND EXISTS (
-             SELECT 1 FROM case_attempts a
-             WHERE a.id=${occurrence}.original_attempt_id AND a.project_id=c.project_id
-               AND a.run_id=c.run_id AND a.case_id=c.id AND a.status='completed'
-               AND a.started_at IS NOT NULL AND a.finished_at IS NOT NULL
-           )) OR `
-      : '';
-  // Reverse a document link only against a frozen case. The exact published
-  // triple remains verified independently of this check for legacy rows.
-  const frozenForReverse = direction === 'forward' ? 'c.frozen AND ' : '';
-  return `EXISTS (
-         WITH RECURSIVE recurrence_ancestors(run_id,finding_id,duplicate_of) AS (
-           SELECT ${occurrence}.run_id,${occurrence}.id,lower(${occurrence}.document->>'duplicateOf')
-           UNION
-           SELECT ${prior}.run_id,${prior}.id,lower(${prior}.document->>'duplicateOf')
-           UNION
-           SELECT a.run_id,a.id,lower(a.document->>'duplicateOf')
-           FROM recurrence_ancestors r JOIN findings a
-             ON a.project_id=${occurrence}.project_id AND a.run_id=r.run_id AND a.id::text=r.duplicate_of
-         ), recurrence_members AS (
-           SELECT run_id,finding_id FROM recurrence_ancestors WHERE duplicate_of IS NULL
-           UNION
-           SELECT a.run_id,a.id FROM recurrence_members m JOIN findings a
-             ON a.project_id=${occurrence}.project_id AND a.run_id=m.run_id AND lower(a.document->>'duplicateOf')=m.finding_id::text
-         )
-         SELECT 1
-         WHERE EXISTS (SELECT 1 FROM recurrence_ancestors WHERE run_id=${occurrence}.run_id AND duplicate_of IS NULL)
-           AND EXISTS (SELECT 1 FROM recurrence_ancestors WHERE run_id=${prior}.run_id AND duplicate_of IS NULL)
-           AND (${origin}(${frozenForReverse}EXISTS (
-             SELECT 1 FROM recurrence_members cited WHERE cited.run_id=${prior}.run_id
-               AND cited.finding_id::text=lower(${occurrence}.document->>'recurrenceOf')
-           )) OR ${publishedRecurrence(occurrence, prior)})
+// The published prior and occurrence may be any member of the link's groups.
+const publishedRecurrence = `EXISTS (
+         SELECT 1 FROM (
+           SELECT s.document->'retests' AS retests FROM run_sessions s
+           WHERE s.project_id=$1 AND s.run_id=l.occurrence_run
+           UNION ALL
+           SELECT e.payload->'retests' FROM run_events e
+           WHERE e.project_id=$1 AND e.run_id=l.occurrence_run AND e.type='session.updated'
+         ) published
+         CROSS JOIN jsonb_array_elements(
+           CASE WHEN jsonb_typeof(published.retests)='array'
+             THEN published.retests ELSE '[]'::jsonb END
+         ) ret
+         JOIN finding_roots prior ON prior.root_id=l.prior_root
+           AND prior.finding_id::text=lower(ret.value->>'findingId')
+         JOIN finding_roots occurrence ON occurrence.root_id=l.occurrence_root
+           AND occurrence.finding_id::text=lower(ret.value->>'recurrenceFindingId')
+         WHERE ret.value->>'outcome'='recurred' AND lower(ret.value->>'caseId')=l.case_id::text
        )`;
-}
 
-// Start each lookup at the visited Finding: same-run duplicates, then exact
-// retestOf targets of its source cases, or source Findings of its retest cases.
-// An unpublished original attempt can only go backward. Verified recurrence
-// is bidirectional. UNION visits each member once per subject, even in cycles.
-const liveFindingGroups = `finding_members AS (
+// Live scopes follow same-run duplicates, then exact retestOf targets of a
+// visited Finding's source cases, or source Findings of its retest cases. An
+// unpublished original attempt can only go backward. Verified recurrence is
+// bidirectional. UNION visits each member once per subject, even in cycles.
+//
+// Every relation is computed once per query as a materialized edge list, so
+// each recursion step is a join with the visited set. (The former correlated
+// proof per visited pair re-scanned run_cases and findings under RLS for every
+// Finding of the project in every step: quadratic in Findings, 46 s for 18.)
+// - duplicate_links: exact same-run duplicateOf (child -> parent).
+// - finding_roots: a Finding whose chain ends at a Finding without duplicateOf
+//   has that root; cycles, dangling and cross-run links have none. Two Findings
+//   are in the same duplicate group iff they share a root.
+// - retest_cases: visible cases carrying retestOf, via the partial index of
+//   054 (`?` keeps the estimate small without statistics, so the policy only
+//   runs on these rows; a JSON null retestOf never matches below).
+// - recurrence_links: occurrence f owns retest case c, whose exact retestOf
+//   is a prior Finding p of another run; both endpoints have valid roots.
+//   Document IDs stay text so malformed links cannot abort a ledger read.
+// - live_edges: duplicates in both directions; a link backward (f -> p) when
+//   f's frozen origin attempt completed, f.recurrenceOf cites p's group, or the
+//   triple was published; forward (p -> f) only on a frozen case's citation or
+//   a publication. Neither a later task's role/status nor the current Finding
+//   version can undo the origin's provenance.
+const liveFindingGroups = `duplicate_links AS MATERIALIZED (
+       SELECT f.id AS finding_id,p.id AS parent_id,p.run_id FROM project_findings f
+       JOIN project_findings p ON p.run_id=f.run_id AND p.id::text=f.duplicate_of
+     ), finding_roots AS (
+       SELECT id AS root_id,id AS finding_id FROM project_findings WHERE duplicate_of IS NULL
+       UNION
+       SELECT r.root_id,d.finding_id FROM finding_roots r
+       JOIN duplicate_links d ON d.parent_id=r.finding_id
+     ), retest_cases AS MATERIALIZED (
+       SELECT id,project_id,run_id,frozen,document FROM run_cases
+       WHERE project_id=$1 AND document ? 'retestOf'
+         AND EXISTS (SELECT 1 FROM project_findings)
+     ), recurrence_links AS MATERIALIZED (
+       SELECT f.id AS occurrence_id,f.run_id AS occurrence_run,fr.root_id AS occurrence_root,
+              p.id AS prior_id,p.run_id AS prior_run,pr.root_id AS prior_root,
+              c.id AS case_id,c.frozen,
+              (c.id=f.case_id AND c.frozen AND EXISTS (
+                SELECT 1 FROM case_attempts a
+                WHERE a.id=f.original_attempt_id AND a.project_id=c.project_id
+                  AND a.run_id=c.run_id AND a.case_id=c.id AND a.status='completed'
+                  AND a.started_at IS NOT NULL AND a.finished_at IS NOT NULL
+              )) AS origin,
+              EXISTS (
+                SELECT 1 FROM finding_roots cited WHERE cited.root_id=pr.root_id
+                  AND cited.finding_id::text=lower(f.document->>'recurrenceOf')
+              ) AS cited
+       FROM retest_cases c
+       JOIN project_findings f ON ${ownedRecurrenceCase('f')}
+       JOIN finding_roots fr ON fr.finding_id=f.id
+       JOIN project_findings p ON p.id::text=lower(c.document->>'retestOf') AND p.run_id<>f.run_id
+       JOIN finding_roots pr ON pr.finding_id=p.id
+     ), live_edges AS MATERIALIZED (
+       SELECT finding_id AS from_id,run_id AS to_run,parent_id AS to_id FROM duplicate_links
+       UNION ALL
+       SELECT parent_id,run_id,finding_id FROM duplicate_links
+       UNION ALL
+       SELECT occurrence_id,prior_run,prior_id FROM recurrence_links l
+       WHERE origin OR cited OR ${publishedRecurrence}
+       UNION ALL
+       SELECT prior_id,occurrence_run,occurrence_id FROM recurrence_links l
+       WHERE (frozen AND cited) OR ${publishedRecurrence}
+     ), finding_members AS (
        SELECT subject_id,run_id,finding_id AS member_id FROM requested_findings
        UNION
-       SELECT m.subject_id,n.run_id,n.id FROM finding_members m
-       JOIN findings f ON f.project_id=$1 AND f.run_id=m.run_id AND f.id=m.member_id
-       JOIN findings n ON n.project_id=f.project_id AND n.id=ANY(ARRAY(
-         SELECT d.id FROM findings d WHERE d.project_id=f.project_id AND d.run_id=f.run_id
-           AND (d.id::text=lower(f.document->>'duplicateOf') OR f.id::text=lower(d.document->>'duplicateOf'))
-         UNION ALL
-         SELECT p.id FROM run_cases c JOIN findings p
-           ON p.project_id=c.project_id AND p.id::text=lower(c.document->>'retestOf')
-         WHERE ${ownedRecurrenceCase('f')} AND p.run_id<>f.run_id
-           AND ${recurrenceProof('f', 'p', 'backward')}
-         UNION ALL
-         SELECT child.id FROM run_cases c JOIN findings child ON ${ownedRecurrenceCase('child')}
-         WHERE c.project_id=f.project_id AND c.run_id<>f.run_id AND lower(c.document->>'retestOf')=f.id::text
-           AND ${recurrenceProof('child', 'f', 'forward')}
-       ))
+       SELECT m.subject_id,e.to_run,e.to_id FROM finding_members m
+       JOIN live_edges e ON e.from_id=m.member_id
      )`;
 
 function findingSources(includePeers: boolean): string {
   return `SELECT m.subject_id,c.run_id,c.id AS case_id FROM finding_members m
-       JOIN findings f ON f.project_id=$1 AND f.run_id=m.run_id AND f.id=m.member_id
+       JOIN project_findings f ON f.run_id=m.run_id AND f.id=m.member_id
        JOIN run_cases c ON c.project_id=f.project_id AND c.run_id=f.run_id AND ${findingReferencesCase}${
          includePeers
            ? `
        UNION
        SELECT m.subject_id,c.run_id,c.id FROM finding_members m
-       JOIN run_cases c ON c.project_id=$1 AND lower(c.document->>'retestOf')=m.member_id::text`
+       JOIN retest_cases c ON lower(c.document->>'retestOf')=m.member_id::text`
            : ''
        }`;
 }
+
+// Only a requested case with retestOf, or a dedicated reproduce run's
+// requested Findings, can reach a Finding.
+const requestedCasesGate = `(EXISTS (SELECT 1 FROM requested WHERE retest_of IS NOT NULL)
+         OR EXISTS (SELECT 1 FROM findings WHERE project_id=$1 AND id=ANY($4::uuid[])))`;
 
 /** Report only the case's own writes and its persisted retest source group.
  * Live decisions also consider exact retest peers, originating retests, and
@@ -340,9 +358,9 @@ export async function readCaseWriteHolds(
     `requested AS (
        SELECT id,run_id,lower(document->>'retestOf') AS retest_of FROM run_cases
        WHERE project_id=$1 AND run_id=$2 AND ($3::uuid[] IS NULL OR id=ANY($3::uuid[]))
-     ), requested_findings AS (
-       SELECT r.id AS subject_id,f.run_id,f.id AS finding_id,lower(f.document->>'duplicateOf') AS duplicate_of
-       FROM requested r JOIN findings f ON f.project_id=$1 AND f.id::text=r.retest_of
+     ), ${projectFindings(requestedCasesGate)}, requested_findings AS (
+       SELECT r.id AS subject_id,f.run_id,f.id AS finding_id,f.duplicate_of
+       FROM requested r JOIN project_findings f ON f.id::text=r.retest_of
        UNION
        SELECT r.id,f.run_id,f.id,lower(f.document->>'duplicateOf')
        FROM requested r JOIN findings f ON f.project_id=$1 AND f.id=ANY($4::uuid[])
@@ -373,7 +391,7 @@ async function readFindingHolds(
   if (!findingIds.length) return new Map();
   return readHolds(
     client,
-    `${requestedFindings}, ${includePeers ? liveFindingGroups : findingGroups}, sources AS (
+    `${requestedFindings}, ${projectFindings(requestedFindingsGate)}, ${includePeers ? liveFindingGroups : findingGroups}, sources AS (
        ${findingSources(includePeers)}
      )`,
     [projectId, normalizedIds(findingIds)],
