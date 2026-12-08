@@ -393,6 +393,7 @@ async function resetRuntimeState() {
   await root.query(
     `TRUNCATE TABLE
        model_profile_circuit_breakers,
+       auth_profile_login_breakers,
        run_model_outage_waits,
        auth_profile_run_locks,
        auth_execution_sessions,
@@ -1417,6 +1418,39 @@ test('every shown waiting reason agrees with what claimTask would do', async () 
     const candidate = await claimCandidate(projectA.id, SLOTS2);
     assert.equal(candidate?.id === jobId, scenario.claims, scenario.name);
   }
+});
+
+test('credential breakers are persisted once for the exact auth-profile version', async () => {
+  await resetRuntimeState();
+  const sourceSessionId = randomUUID();
+  const insert = `INSERT INTO auth_profile_login_breakers(
+       project_id,auth_profile_id,auth_profile_version,reason_code,source_session_id
+     ) VALUES($1,$2,$3,'invalid_credentials',$4) ON CONFLICT DO NOTHING`;
+  await root.query(insert, [
+    projectA.id,
+    exclusiveAuthA.id,
+    exclusiveAuthA.version,
+    sourceSessionId,
+  ]);
+  await root.query(insert, [
+    projectA.id,
+    exclusiveAuthA.id,
+    exclusiveAuthA.version,
+    randomUUID(),
+  ]);
+  const rows = await root.query(
+    `SELECT auth_profile_version,reason_code,source_session_id
+     FROM auth_profile_login_breakers
+     WHERE project_id=$1 AND auth_profile_id=$2`,
+    [projectA.id, exclusiveAuthA.id],
+  );
+  assert.deepEqual(rows.rows, [
+    {
+      auth_profile_version: exclusiveAuthA.version,
+      reason_code: 'invalid_credentials',
+      source_session_id: sourceSessionId,
+    },
+  ]);
 });
 
 test('run_waiting keeps its plan across repeated calls on one pooled connection', async () => {

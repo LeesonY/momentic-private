@@ -8,7 +8,7 @@ import {
   type LeaseProof,
 } from '@localqa/storage';
 import type { Coordinator, JobRow } from './core.js';
-import type { Run } from '@localqa/contracts';
+import type { AuthProfile, Run } from '@localqa/contracts';
 import { readRunAuthProfile } from './auth-profile.js';
 
 /**
@@ -145,6 +145,69 @@ function verifySessionCaller(
   }
 }
 
+export const AUTH_PROFILE_BREAKER_MESSAGE =
+  '该认证配置登录失败（疑似密码错误），已暂停使用以免锁定账号，请在环境与认证中更新。';
+
+/** Reuse the agent driver's explicit blocked signal and its password/lockout
+ * vocabulary. Network, browser and provider failures have other reason codes
+ * and never open this circuit. The free-form detail is tested only in memory. */
+export function isInvalidCredentialLoginFailure(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const failure = value as {
+    reasonCode?: unknown;
+    text?: unknown;
+    detail?: unknown;
+    credentialRisk?: unknown;
+    category?: unknown;
+  };
+  if (failure.credentialRisk === true || failure.category === 'locked')
+    return failure.reasonCode === 'AGENT_LOGIN_BLOCKED';
+  const text =
+    typeof failure.text === 'string'
+      ? failure.text
+      : typeof failure.detail === 'string'
+        ? failure.detail
+        : null;
+  if (failure.reasonCode !== 'AGENT_LOGIN_BLOCKED' || text === null)
+    return false;
+  return /账[号户](?:已|被|即将|可能)?(?:锁定|冻结)|密码(?:错误|不正确|无效|过期)|用户名或密码(?:错误|不正确)|(?:账号|账户)(?:或密码)?错误|账号不存在|锁住|account (?:is )?locked|locked account|lockout|invalid[ ._-]?password|password (?:is )?(?:invalid|expired|incorrect|wrong)|expired password|invalid[ ._-]?credentials|invalid (?:username|user name|account)(?: or)? password/i.test(
+    text.slice(0, 400),
+  );
+}
+
+export async function authProfileLoginBreakerOpen(
+  client: PoolClient,
+  projectId: string,
+  profileId: string,
+  version: number,
+): Promise<boolean> {
+  const row = (
+    await client.query(
+      `SELECT 1 FROM auth_profile_login_breakers
+       WHERE project_id=$1 AND auth_profile_id=$2 AND auth_profile_version=$3`,
+      [projectId, profileId, version],
+    )
+  ).rows[0];
+  return Boolean(row);
+}
+
+export async function openAuthProfileLoginBreaker(
+  client: PoolClient,
+  input: {
+    projectId: string;
+    profileId: string;
+    version: number;
+    sessionId: string;
+  },
+): Promise<void> {
+  await client.query(
+    `INSERT INTO auth_profile_login_breakers(
+       project_id,auth_profile_id,auth_profile_version,reason_code,source_session_id
+     ) VALUES($1,$2,$3,'invalid_credentials',$4) ON CONFLICT DO NOTHING`,
+    [input.projectId, input.profileId, input.version, input.sessionId],
+  );
+}
+
 async function verifyLeaseNotExpired(
   client: PoolClient,
   proof: LeaseProof,
@@ -255,6 +318,26 @@ export class AuthExecutionManager {
       );
   }
 
+  private async assertNoOtherCredentialLogin(
+    client: PoolClient,
+    scope: WorkerScope,
+    profileId: string,
+    sessionId: string,
+  ): Promise<void> {
+    const active = (
+      await client.query(
+        `SELECT 1 FROM auth_execution_sessions s JOIN jobs j
+           ON j.project_id=s.project_id AND j.run_id=s.run_id
+          AND j.id=s.task_id AND j.fencing_token=s.fencing_token
+         WHERE s.project_id=$1 AND s.auth_profile_id=$2 AND s.purpose='initializer'
+           AND s.status IN ('allocated','active') AND s.id<>$3
+           AND j.status='running' LIMIT 1`,
+        [scope.projectId, profileId, sessionId],
+      )
+    ).rowCount;
+    if (active) throw new StorageError('RATE_LIMITED');
+  }
+
   private async validateImporterCaller(
     client: PoolClient,
     scope: WorkerScope,
@@ -318,6 +401,20 @@ export class AuthExecutionManager {
     );
     if (!profileDoc) throw new StorageError('AUTH_FAILED');
     if (profileDoc.mode === 'none') throw new StorageError('POLICY_DENIED');
+    const credentialLogin =
+      profileDoc.mode === 'agent' || profileDoc.mode === 'form';
+    const serializeLogin =
+      profileDoc.sharingPolicy === 'exclusive_run' || credentialLogin;
+    if (
+      credentialLogin &&
+      (await authProfileLoginBreakerOpen(
+        client,
+        scope.projectId,
+        profileDoc.id,
+        profileDoc.version,
+      ))
+    )
+      throw new StorageError('RATE_LIMITED', AUTH_PROFILE_BREAKER_MESSAGE);
 
     // 3. Lock scope FOR UPDATE
     let scopeRow = (
@@ -434,6 +531,23 @@ export class AuthExecutionManager {
         throw new StorageError('LEASE_EXPIRED');
       }
       if (existing.status === 'allocated') {
+        if (
+          credentialLogin &&
+          (await authProfileLoginBreakerOpen(
+            client,
+            scope.projectId,
+            profileDoc.id,
+            profileDoc.version,
+          ))
+        )
+          throw new StorageError('RATE_LIMITED', AUTH_PROFILE_BREAKER_MESSAGE);
+        if (credentialLogin)
+          await this.assertNoOtherCredentialLogin(
+            client,
+            scope,
+            profileDoc.id,
+            existing.id,
+          );
         return toBinding(existing);
       }
       throw new StorageError('VERSION_CONFLICT');
@@ -479,8 +593,29 @@ export class AuthExecutionManager {
       )
     ).rows[0]!;
 
-    if (kind === 'self' && profileDoc.sharingPolicy === 'exclusive_run')
+    if (serializeLogin) {
       await this.holdCredential(client, scope, run.id, inserted);
+      // Recheck after taking the per-profile in-flight lock. A prior attempt
+      // may have opened the breaker while this transaction waited on the
+      // unique profile lock; rollback releases this lock/session without login.
+      if (credentialLogin) {
+        await this.assertNoOtherCredentialLogin(
+          client,
+          scope,
+          profileDoc.id,
+          inserted.id,
+        );
+        if (
+          await authProfileLoginBreakerOpen(
+            client,
+            scope.projectId,
+            profileDoc.id,
+            profileDoc.version,
+          )
+        )
+          throw new StorageError('RATE_LIMITED', AUTH_PROFILE_BREAKER_MESSAGE);
+      }
+    }
     if (
       kind === 'self' &&
       profileDoc.version !== run.effectiveConfig.authProfileVersion
@@ -517,14 +652,18 @@ export class AuthExecutionManager {
       await client.query<{
         id: string;
         run_id: string;
+        phase: string;
         holder_running: boolean;
       }>(
-        `SELECT l.id,l.run_id,
-           (j.status='running' AND j.fencing_token=s.fencing_token
-             AND j.document->>'summary'<>'auth') AS holder_running
+        `SELECT l.id,l.run_id,l.phase,
+           ((j.status='running' AND j.fencing_token=s.fencing_token
+              AND (s.status IN ('allocated','active') OR j.document->>'summary'<>'auth'))
+             OR (l.phase='granted' AND r.status IN ('queued','running','awaiting_input','cancelling'))) AS holder_running
          FROM auth_profile_run_locks l
-         JOIN auth_execution_sessions s ON s.id=l.auth_session_id
+         JOIN auth_execution_sessions s ON s.project_id=l.project_id AND s.run_id=l.run_id
+           AND s.id=l.auth_session_id
          JOIN jobs j ON j.project_id=s.project_id AND j.run_id=s.run_id AND j.id=s.task_id
+         JOIN runs r ON r.project_id=j.project_id AND r.id=j.run_id
          WHERE l.project_id=$1 AND l.auth_profile_id=$2 AND l.status='held'
          FOR UPDATE OF l`,
         [scope.projectId, session.auth_profile_id],
@@ -854,6 +993,27 @@ export class AuthExecutionManager {
     if (row.status === 'ended' || row.status === 'revoked') {
       return toBinding(row);
     }
+    if (reason === 'credentials_invalid') {
+      if (
+        row.purpose !== 'initializer' ||
+        !['allocated', 'active'].includes(row.status)
+      )
+        throw new StorageError('POLICY_DENIED');
+      const profile = (
+        await client.query<{ document: AuthProfile }>(
+          'SELECT document FROM auth_profile_versions WHERE project_id=$1 AND auth_profile_id=$2 AND version=$3',
+          [scope.projectId, row.auth_profile_id, row.auth_profile_version],
+        )
+      ).rows[0]?.document;
+      if (!profile || !['agent', 'form'].includes(profile.mode))
+        throw new StorageError('POLICY_DENIED');
+      await openAuthProfileLoginBreaker(client, {
+        projectId: scope.projectId,
+        profileId: row.auth_profile_id,
+        version: row.auth_profile_version,
+        sessionId: row.id,
+      });
+    }
 
     // 5. Post-lock clock re-check
     await verifyLeaseNotExpired(client, proof);
@@ -896,6 +1056,26 @@ export class AuthExecutionManager {
       )
     ).rows[0]!;
 
+    if (row.purpose === 'initializer' && reason !== 'signed_in')
+      await client.query(
+        "UPDATE auth_profile_run_locks SET status='released',released_at=clock_timestamp(),release_reason=$4 WHERE project_id=$1 AND run_id=$2 AND auth_session_id=$3 AND status='held'",
+        [scope.projectId, run.id, row.id, reason],
+      );
+    else if (row.purpose === 'initializer' && reason === 'signed_in') {
+      const sharingPolicy = (
+        await client.query<{ sharing_policy: string }>(
+          `SELECT document->>'sharingPolicy' AS sharing_policy
+           FROM auth_profile_versions
+           WHERE project_id=$1 AND auth_profile_id=$2 AND version=$3`,
+          [scope.projectId, row.auth_profile_id, row.auth_profile_version],
+        )
+      ).rows[0]?.sharing_policy;
+      if (sharingPolicy === 'shared_state')
+        await client.query(
+          "UPDATE auth_profile_run_locks SET status='released',released_at=clock_timestamp(),release_reason='shared_state_signed_in' WHERE project_id=$1 AND run_id=$2 AND auth_session_id=$3 AND status='held'",
+          [scope.projectId, run.id, row.id],
+        );
+    }
     if (row.purpose === 'importer') {
       await verifyLeaseNotExpired(client, proof);
       await verifySessionNotExpired(client, sessionId);
@@ -958,12 +1138,25 @@ export class AuthExecutionManager {
       );
     if (reason === 'signed_in' && !signedIn)
       throw new StorageError('POLICY_DENIED');
-    await client.query(
-      signedIn
-        ? "UPDATE auth_profile_run_locks SET phase='granted' WHERE project_id=$1 AND auth_session_id=$2 AND status='held'"
-        : "UPDATE auth_profile_run_locks SET status='released',released_at=clock_timestamp(),release_reason='sign_in_ended' WHERE project_id=$1 AND auth_session_id=$2 AND status='held'",
-      [scope.projectId, row.id],
-    );
+    const sharing = (
+      await client.query<{ sharing_policy: string }>(
+        `SELECT document->>'sharingPolicy' AS sharing_policy
+         FROM auth_profile_versions WHERE project_id=$1 AND auth_profile_id=$2 AND version=$3`,
+        [scope.projectId, row.auth_profile_id, row.auth_profile_version],
+      )
+    ).rows[0]?.sharing_policy;
+    if (signedIn && sharing === 'exclusive_run')
+      await client.query(
+        "UPDATE auth_profile_run_locks SET phase='granted' WHERE project_id=$1 AND auth_session_id=$2 AND status='held'",
+        [scope.projectId, row.id],
+      );
+    else if (signedIn && sharing === 'shared_state')
+      await client.query(
+        "UPDATE auth_profile_run_locks SET status='released',released_at=clock_timestamp(),release_reason='shared_state_signed_in' WHERE project_id=$1 AND auth_session_id=$2 AND status='held'",
+        [scope.projectId, row.id],
+      );
+    // Failed/cancelled attempts keep the in-flight row until the durable
+    // result/interrupt transaction records its outcome and releases it.
     return reason;
   }
 

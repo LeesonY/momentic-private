@@ -44,6 +44,7 @@ import {
   explorerWriteRefusalKey,
   readExplorerWriteRefusal,
   redactWriteControlLabel,
+  SIGN_IN_RETRY_CODES,
   type ExplorerWriteRefusal,
   type ActionGrant,
   type AgentReport,
@@ -73,7 +74,10 @@ import { suggestSemanticLocatorRepairs } from './ai-locator-suggestions.js';
 import { startLiveFrameCapture, type LiveFrameCapture } from './live-frame.js';
 import { startLiveDiagnostics } from './live-diagnostics.js';
 import { createRegressionAiAction } from './regression-ai.js';
-import { initializeBrowserAuthentication } from './auth-initialize-task.js';
+import {
+  initializeBrowserAuthentication,
+  signInRetryable,
+} from './auth-initialize-task.js';
 import {
   createActionDenialCounter,
   createExploreWriteDenialGuard,
@@ -1666,6 +1670,21 @@ export class Worker {
         return false;
       }
     };
+    // A transient task-local sign-in failure before any submit: the server
+    // requeues the same task behind a bounded backoff instead of a blocked case.
+    const deferSignIn = async (failure: { code: string }): Promise<boolean> => {
+      if (!this.runtime.deferSignInRetry) return false;
+      settling = true;
+      try {
+        const deferred = await this.runtime.deferSignInRetry(proof, failure);
+        if (deferred) clearHeartbeat();
+        else settling = false;
+        return deferred;
+      } catch {
+        settling = false;
+        return false;
+      }
+    };
     try {
       const work = await this.runtime.work(proof);
       if (signal.aborted) throw new DomainError('CANCELLED');
@@ -1752,6 +1771,7 @@ export class Worker {
             this.runtime.failAuth(proof, {
               reasonCode: code,
               detail: outcome.detail ?? null,
+              ...(outcome.credentialRisk ? { credentialRisk: true } : {}),
             }),
           );
         }
@@ -3706,6 +3726,15 @@ export class Worker {
               reported = true;
               return true;
             }
+            if (
+              !signal.aborted &&
+              work.task.role !== 'reproducer' &&
+              signInRetryable(outcome) &&
+              (await deferSignIn({ code: outcome.reasonCode }))
+            ) {
+              reported = true;
+              return true;
+            }
             reported = true;
             // reportBlocked already knows how an explore task ends: pages=[]
             // plus a warning, so the session continues and the main AI decides
@@ -3723,7 +3752,11 @@ export class Worker {
                 ? outcome.reasonCode
                 : 'AUTH_FAILED',
               `登录未成功，没有执行：${reason}`,
-              { reasonCode: outcome.reasonCode, text: reason },
+              {
+                reasonCode: outcome.reasonCode,
+                text: reason,
+                ...(outcome.credentialRisk ? { credentialRisk: true } : {}),
+              },
               signInBlockedRecording,
               work.task.role === 'reproducer' &&
                 TRANSIENT_REPRODUCTION_FAILURES.has(outcome.reasonCode)
@@ -3743,6 +3776,14 @@ export class Worker {
           if (
             MODEL_OUTAGE_DEFER_CODES.has(code) &&
             (await deferOutage({ code }))
+          ) {
+            reported = true;
+            return true;
+          }
+          if (
+            work.task.role !== 'reproducer' &&
+            SIGN_IN_RETRY_CODES.has(code) &&
+            (await deferSignIn({ code }))
           ) {
             reported = true;
             return true;
@@ -4124,7 +4165,11 @@ export class Worker {
     work: Work,
     code: string,
     detail: string,
-    signInFailure?: { reasonCode: string; text: string },
+    signInFailure?: {
+      reasonCode: string;
+      text: string;
+      credentialRisk?: true;
+    },
     taskRecording?: TaskRecording,
     failure?: { code: string; detail: string },
   ): Promise<void> {

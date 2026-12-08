@@ -1,5 +1,5 @@
 import type { PoolClient } from 'pg';
-import { parseContract } from '@localqa/contracts';
+import { parseContract, type Run } from '@localqa/contracts';
 import { TERMINAL } from '@localqa/domain';
 import type { CallRecord, GatewayProfile } from '@localqa/model-gateway';
 import {
@@ -9,7 +9,7 @@ import {
   type LeaseProof,
   type WorkerScope,
 } from '@localqa/storage';
-import { isRunStopping, type Coordinator } from './core.js';
+import { isRunStopping, type Coordinator, type JobRow } from './core.js';
 
 /**
  * The only code that counts toward a profile breaker: an HTTP 5xx from the
@@ -360,6 +360,130 @@ function profilesForRole(models: FrozenModels, role: string): string[] {
 }
 
 /**
+ * Ends everything a leased task holds (OTP challenges, pending intents and
+ * their steps, auth sessions and locks, budget reservations, slots, model
+ * requests and the lease) so the same job can be claimed again later. The
+ * caller requeues the job row itself in the same transaction.
+ */
+export async function releaseTaskForRequeue(
+  coordinator: Coordinator,
+  client: PoolClient,
+  run: Run,
+  job: JobRow,
+  options: { stepSummary: string; releaseRunInitializingLocks: boolean },
+): Promise<void> {
+  // Settle active runtime up to this moment before pausing the job.
+  await coordinator.pulse(client, run.projectId, run.id);
+
+  await client.query(
+    `UPDATE auth_otp_challenges SET status='expired',
+     ciphertext=NULL,nonce=NULL,auth_tag=NULL,key_version=NULL
+     WHERE project_id=$1 AND task_id=$2 AND status IN ('pending','submitted')`,
+    [run.projectId, job.id],
+  );
+  await reconcileExpiredOtpInputs(client, run.projectId, run.id, job.id);
+
+  await client.query(
+    "UPDATE action_intents SET outcome='cancelled', execution_state='completed' WHERE project_id=$1 AND run_id=$2 AND task_id=$3 AND outcome='pending'",
+    [run.projectId, run.id, job.id],
+  );
+  const cancelledSteps = (
+    await client.query<{ document: unknown }>(
+      "UPDATE steps s SET document=s.document||$3::jsonb FROM action_intents i WHERE s.project_id=$1 AND s.run_id=$4 AND s.task_id=$2 AND i.project_id=s.project_id AND i.run_id=s.run_id AND i.task_id=s.task_id AND s.action_id=i.id AND i.outcome='cancelled' AND s.document->>'status'='running' RETURNING s.document",
+      [
+        run.projectId,
+        job.id,
+        JSON.stringify({
+          status: 'cancelled',
+          finishedAt: new Date().toISOString(),
+          summary: options.stepSummary,
+        }),
+        run.id,
+      ],
+    )
+  ).rows;
+  for (const row of cancelledSteps) {
+    await appendEvent(
+      client,
+      run.projectId,
+      run.id,
+      'step.recorded',
+      parseContract('Step', row.document),
+    );
+  }
+
+  await client.query(
+    "UPDATE auth_execution_sessions SET status='ended', ended_at=clock_timestamp(), end_reason='interrupted' WHERE project_id=$1 AND task_id=$2 AND status IN ('allocated','active')",
+    [run.projectId, job.id],
+  );
+  if (options.releaseRunInitializingLocks) {
+    await client.query(
+      "UPDATE auth_profile_run_locks SET status='released', released_at=clock_timestamp(), release_reason='interrupted' WHERE project_id=$1 AND run_id=$2 AND phase='initializing' AND status='held'",
+      [run.projectId, run.id],
+    );
+  }
+  if (coordinator.authExecution?.endTaskSignIn) {
+    await coordinator.authExecution.endTaskSignIn(
+      client,
+      run.projectId,
+      job.id,
+      'interrupted',
+    );
+  }
+
+  const pendingReservations = (
+    await client.query<{
+      id: string;
+      kind: string;
+      reserved: Record<string, number>;
+    }>(
+      "SELECT id,kind,reserved FROM budget_reservations WHERE project_id=$1 AND task_id=$2 AND status='reserved' FOR UPDATE",
+      [run.projectId, job.id],
+    )
+  ).rows;
+  for (const reservation of pendingReservations) {
+    if (reservation.kind === 'concurrency') {
+      await coordinator.releaseSlots(client, run.projectId, job.id);
+      continue;
+    }
+    if (reservation.kind === 'reproduction') continue;
+    const budget = (
+      await client.query<{
+        used: Record<string, number>;
+        reserved: Record<string, number>;
+      }>('SELECT * FROM run_budgets WHERE run_id=$1 FOR UPDATE', [run.id])
+    ).rows[0];
+    if (budget) {
+      for (const [key, value] of Object.entries(reservation.reserved)) {
+        budget.used[key] = (budget.used[key] ?? 0) + Number(value);
+        budget.reserved[key] = Math.max(
+          0,
+          (budget.reserved[key] ?? 0) - Number(value),
+        );
+      }
+      await client.query(
+        'UPDATE run_budgets SET used=$2,reserved=$3 WHERE run_id=$1',
+        [run.id, budget.used, budget.reserved],
+      );
+    }
+    await client.query(
+      "UPDATE budget_reservations SET status='unknown',charged=reserved WHERE id=$1",
+      [reservation.id],
+    );
+  }
+  await coordinator.releaseSlots(client, run.projectId, job.id);
+
+  await client.query(
+    "UPDATE model_requests SET status='unknown',redacted_diagnostic=redacted_diagnostic||'{\"usageSource\":\"unknown\"}'::jsonb WHERE project_id=$1 AND task_id=$2 AND status='reserved'",
+    [run.projectId, job.id],
+  );
+  await client.query(
+    'UPDATE task_leases SET released_at=clock_timestamp() WHERE task_id=$1 AND released_at IS NULL',
+    [job.id],
+  );
+}
+
+/**
  * Pauses a leased task only after a provider outage is confirmed (its model's
  * breaker is open or half-open), requeuing it behind the cooldown and freeing
  * its lease and slot. Returns false, for the ordinary failure path, when the
@@ -462,115 +586,10 @@ export async function deferTaskForModelOutage(
         Math.min(deferCount, TASK_OUTAGE_DEFER_BACKOFF_SECONDS.length) - 1
       ] ?? 60;
 
-    // Settle active runtime up to this moment before pausing the job.
-    await coordinator.pulse(client, run.projectId, run.id);
-
-    await client.query(
-      `UPDATE auth_otp_challenges SET status='expired',
-       ciphertext=NULL,nonce=NULL,auth_tag=NULL,key_version=NULL
-       WHERE project_id=$1 AND task_id=$2 AND status IN ('pending','submitted')`,
-      [run.projectId, job.id],
-    );
-    await reconcileExpiredOtpInputs(client, run.projectId, run.id, job.id);
-
-    await client.query(
-      "UPDATE action_intents SET outcome='cancelled', execution_state='completed' WHERE project_id=$1 AND run_id=$2 AND task_id=$3 AND outcome='pending'",
-      [run.projectId, run.id, job.id],
-    );
-    const cancelledSteps = (
-      await client.query<{ document: unknown }>(
-        "UPDATE steps s SET document=s.document||$3::jsonb FROM action_intents i WHERE s.project_id=$1 AND s.run_id=$4 AND s.task_id=$2 AND i.project_id=s.project_id AND i.run_id=s.run_id AND i.task_id=s.task_id AND s.action_id=i.id AND i.outcome='cancelled' AND s.document->>'status'='running' RETURNING s.document",
-        [
-          run.projectId,
-          job.id,
-          JSON.stringify({
-            status: 'cancelled',
-            finishedAt: new Date().toISOString(),
-            summary: 'Task paused due to model provider outage',
-          }),
-          run.id,
-        ],
-      )
-    ).rows;
-    for (const row of cancelledSteps) {
-      await appendEvent(
-        client,
-        run.projectId,
-        run.id,
-        'step.recorded',
-        parseContract('Step', row.document),
-      );
-    }
-
-    await client.query(
-      "UPDATE auth_execution_sessions SET status='ended', ended_at=clock_timestamp(), end_reason='interrupted' WHERE project_id=$1 AND task_id=$2 AND status IN ('allocated','active')",
-      [run.projectId, job.id],
-    );
-    if (job.role !== 'reproducer') {
-      await client.query(
-        "UPDATE auth_profile_run_locks SET status='released', released_at=clock_timestamp(), release_reason='interrupted' WHERE project_id=$1 AND run_id=$2 AND phase='initializing' AND status='held'",
-        [run.projectId, run.id],
-      );
-    }
-    if (coordinator.authExecution?.endTaskSignIn) {
-      await coordinator.authExecution.endTaskSignIn(
-        client,
-        run.projectId,
-        job.id,
-        'interrupted',
-      );
-    }
-
-    const pendingReservations = (
-      await client.query<{
-        id: string;
-        kind: string;
-        reserved: Record<string, number>;
-      }>(
-        "SELECT id,kind,reserved FROM budget_reservations WHERE project_id=$1 AND task_id=$2 AND status='reserved' FOR UPDATE",
-        [run.projectId, job.id],
-      )
-    ).rows;
-    for (const reservation of pendingReservations) {
-      if (reservation.kind === 'concurrency') {
-        await coordinator.releaseSlots(client, run.projectId, job.id);
-        continue;
-      }
-      if (reservation.kind === 'reproduction') continue;
-      const budget = (
-        await client.query<{
-          used: Record<string, number>;
-          reserved: Record<string, number>;
-        }>('SELECT * FROM run_budgets WHERE run_id=$1 FOR UPDATE', [run.id])
-      ).rows[0];
-      if (budget) {
-        for (const [key, value] of Object.entries(reservation.reserved)) {
-          budget.used[key] = (budget.used[key] ?? 0) + Number(value);
-          budget.reserved[key] = Math.max(
-            0,
-            (budget.reserved[key] ?? 0) - Number(value),
-          );
-        }
-        await client.query(
-          'UPDATE run_budgets SET used=$2,reserved=$3 WHERE run_id=$1',
-          [run.id, budget.used, budget.reserved],
-        );
-      }
-      await client.query(
-        "UPDATE budget_reservations SET status='unknown',charged=reserved WHERE id=$1",
-        [reservation.id],
-      );
-    }
-    await coordinator.releaseSlots(client, run.projectId, job.id);
-
-    await client.query(
-      "UPDATE model_requests SET status='unknown',redacted_diagnostic=redacted_diagnostic||'{\"usageSource\":\"unknown\"}'::jsonb WHERE project_id=$1 AND task_id=$2 AND status='reserved'",
-      [run.projectId, job.id],
-    );
-    await client.query(
-      'UPDATE task_leases SET released_at=clock_timestamp() WHERE task_id=$1 AND released_at IS NULL',
-      [job.id],
-    );
+    await releaseTaskForRequeue(coordinator, client, run, job, {
+      stepSummary: 'Task paused due to model provider outage',
+      releaseRunInitializingLocks: job.role !== 'reproducer',
+    });
 
     // The run's outage wait starts now unless it is already running; the
     // breaker closing ends it (markModelCircuitAlive).

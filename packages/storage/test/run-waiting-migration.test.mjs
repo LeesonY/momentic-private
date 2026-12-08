@@ -13,6 +13,10 @@ const migrationSql = readFileSync(
   new URL('051_run_waiting.sql', migrationsDir),
   'utf8',
 );
+const breakerMigrationSql = readFileSync(
+  new URL('052_auth_profile_login_breakers.sql', migrationsDir),
+  'utf8',
+);
 
 test('051_run_waiting.sql defines partial slot index, SECURITY DEFINER batch function, and b3d709a ownership joins', () => {
   assert.ok(readdirSync(migrationsDir).includes('051_run_waiting.sql'));
@@ -57,6 +61,23 @@ test('051_run_waiting.sql defines partial slot index, SECURITY DEFINER batch fun
     migrationSql,
     /platform_secrets|secret_versions|ciphertext/,
   );
+});
+
+test('052 stores version-scoped credential breakers without changing run_waiting claim reasons', () => {
+  assert.match(
+    breakerMigrationSql,
+    /CREATE TABLE auth_profile_login_breakers[\s\S]*?PRIMARY KEY \(project_id, auth_profile_id, auth_profile_version\)/,
+  );
+  assert.match(
+    breakerMigrationSql,
+    /FOREIGN KEY \(project_id, auth_profile_id, auth_profile_version\)\s+REFERENCES auth_profile_versions\(project_id, auth_profile_id, version\)/,
+  );
+  assert.match(breakerMigrationSql, /reason_code text NOT NULL CHECK/);
+  assert.doesNotMatch(
+    breakerMigrationSql,
+    /CREATE OR REPLACE FUNCTION run_waiting/,
+  );
+  assert.doesNotMatch(migrationSql, /auth_profile_login_breakers/);
 });
 
 test('readRunWaitingMap deduplicates IDs, normalizes slot limits, and skips empty batches', async () => {

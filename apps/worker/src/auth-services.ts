@@ -6,6 +6,7 @@ import type {
 } from '@localqa/contracts';
 import type { ApprovedAuthState, AuthExportGrant } from '@localqa/browser';
 import type { LeaseProof } from '@localqa/storage';
+import { AUTH_PROFILE_BREAKER_MESSAGE } from '@localqa/orchestrator';
 import type { AuthStateRef, RuntimeClient } from '@localqa/orchestrator';
 import type { AuthSessionBinding } from '@localqa/browser';
 import type { AuthFlowServices } from './auth-runtime.js';
@@ -75,7 +76,10 @@ export interface AuthServiceOptions {
 }
 
 class AuthServiceError extends Error {
-  constructor(readonly code: string) {
+  constructor(
+    readonly code: string,
+    readonly credentialRisk = false,
+  ) {
     super(code);
     this.name = 'AuthServiceError';
   }
@@ -100,7 +104,9 @@ async function call<T>(action: () => Promise<T>, fallback: string): Promise<T> {
   try {
     return await action();
   } catch (error) {
-    throw new AuthServiceError(serviceCode(error) ?? fallback);
+    const credentialRisk =
+      error instanceof Error && error.message === AUTH_PROFILE_BREAKER_MESSAGE;
+    throw new AuthServiceError(serviceCode(error) ?? fallback, credentialRisk);
   }
 }
 

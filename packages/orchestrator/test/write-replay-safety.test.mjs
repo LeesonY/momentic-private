@@ -1265,6 +1265,7 @@ function reproductionRetryFixture(
     CREATE UNIQUE INDEX one_fixture_lock ON auth_profile_run_locks(project_id,auth_profile_id) WHERE status='held';
     CREATE TABLE auth_profiles(id,project_id,version,deleted_at,revoked INTEGER);
     CREATE TABLE auth_profile_versions(auth_profile_id,project_id,version,document);
+    CREATE TABLE auth_profile_login_breakers(project_id,auth_profile_id,auth_profile_version,reason_code,source_session_id,opened_at);
     CREATE TABLE verdicts(attempt_id,project_id,case_id);
     CREATE TABLE model_requests(project_id,task_id,reservation_id,status,redacted_diagnostic);
     CREATE TABLE model_profile_circuit_breakers(profile_id PRIMARY KEY,state DEFAULT 'closed',consecutive_failures INTEGER DEFAULT 0,trip_count INTEGER DEFAULT 0,opened_at,cooldown_until,probe_task_id,probe_lease_until,last_error_code,last_http_status,updated_at);

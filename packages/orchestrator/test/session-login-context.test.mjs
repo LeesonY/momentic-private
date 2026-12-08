@@ -29,31 +29,18 @@ test('session and model contexts have no run-level login, even with an old auth 
   assert.match(SESSION_AGENT_PROMPT, /执行代理开工前由平台用该账号自动登录/);
   assert.match(SESSION_AGENT_PROMPT, /actionPolicy=non_submitting/);
   assert.match(SESSION_AGENT_PROMPT, /requiresLogin 设为 false/);
-  assert.match(SESSION_AGENT_PROMPT, /账号被占用.*不要反复重跑/);
-  assert.match(SESSION_AGENT_PROMPT, /action=ask/);
-  assert.match(SESSION_AGENT_PROMPT, /环境与认证/);
-  assert.match(SESSION_AGENT_PROMPT, /retryCaseIds/);
-  assert.match(
-    SESSION_AGENT_PROMPT,
-    /signIn\.configured=true 时不要向用户要账号/,
-  );
-  assert.match(SESSION_AGENT_PROMPT, /至少一条 requiresLogin=true 的用例/);
-  assert.match(SESSION_AGENT_PROMPT, /本轮已有 requiresLogin=true 的用例时/);
-  assert.match(SESSION_AGENT_PROMPT, /如果本轮用例全是 requiresLogin=false/);
-  assert.match(
-    SESSION_AGENT_PROMPT,
-    /至少补一条最小的 requiresLogin=true 用例/,
-  );
-  assert.match(SESSION_AGENT_PROMPT, /反向焦点顺序用 press key=Shift\+Tab/);
-  assert.match(SESSION_AGENT_PROMPT, /signIn\.configured=false/);
-  assert.match(SESSION_AGENT_PROMPT, /signIn\.succeeded\/failed/);
-  assert.match(SESSION_AGENT_PROMPT, /sharingPolicy=exclusive_run/);
-  assert.match(
-    SESSION_AGENT_PROMPT,
-    /sharingPolicy=exclusive_run 时平台会让需要登录的任务排队依次执行/,
-  );
   assert.doesNotMatch(SESSION_AGENT_PROMPT, /不要同时安排多条需要登录的用例/);
   assert.doesNotMatch(SESSION_AGENT_PROMPT, /login 是本次账号的登录结果/);
+  assert.match(SESSION_AGENT_PROMPT, /登录资源暂时占用等故障.*不触发账号提问/);
+  // An account question carries no retries; retries follow the user's update.
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /用 action=ask 请用户在“环境与认证”里更新登录配置或确认账号可用（此时 retryCaseIds=\[\]）/,
+  );
+  assert.doesNotMatch(
+    SESSION_AGENT_PROMPT,
+    /才用 retryCaseIds 重跑这些用例并询问用户/,
+  );
 });
 
 test('signIn context exposes the bound profile and self sign-in summary without secrets', async () => {
@@ -70,7 +57,11 @@ test('signIn context exposes the bound profile and self sign-in summary without 
         secret,
         formConfig: { loginUrl: 'https://fixture.test/login' },
       },
-      authSessions: [{ endReason: 'signed_in' }, { endReason: 'signed_in' }],
+      authSessions: [
+        { endReason: 'signed_in' },
+        { endReason: 'signed_in' },
+        { endReason: 'failed' },
+      ],
       signInFailures: ['登录代理调用模型超时，没能完成登录。'],
     },
   );
@@ -80,8 +71,8 @@ test('signIn context exposes the bound profile and self sign-in summary without 
     profileName: '114 本地测试账号 localqa-mo01',
     sharingPolicy: 'exclusive_run',
     succeeded: 2,
-    failed: 1,
-    lastFailure: '登录代理调用模型超时，没能完成登录。',
+    failed: 0,
+    lastFailure: null,
   });
   const serialized = JSON.stringify(context);
   assert.equal(serialized.includes(secret), false);
@@ -128,6 +119,92 @@ test('signIn context stays unconfigured without a usable profile', async () => {
   }
 });
 
+test('only refused sign-ins (credentials_invalid or an explicit agent block) count toward account questions', async () => {
+  const failure =
+    '该认证配置登录失败（疑似密码错误），已暂停使用以免锁定账号，请在环境与认证中更新。';
+  const fixture = sessionFixture(
+    {},
+    {
+      authProfile: {
+        name: '本地认证账号',
+        sharingPolicy: 'shared_state',
+        mode: 'agent',
+        status: 'active',
+        version: 1,
+      },
+      authSessions: [{ endReason: 'credentials_invalid' }],
+      credentialSignInFailures: [failure],
+    },
+  );
+  const context = await fixture.agent.context(fixture.client, fixture.run);
+  assert.equal(context.signIn.failed, 1);
+  assert.equal(context.signIn.lastFailure, failure);
+  assert.match(SESSION_AGENT_PROMPT, /signIn\.failed>0/);
+  assert.match(SESSION_AGENT_PROMPT, /signIn\.succeeded=0/);
+});
+
+test('transient login provider failures are retained as coverage gaps without account questions', async () => {
+  const fixture = sessionFixture();
+  const failures = ['MODEL_TIMEOUT', 'SERVICE_UNAVAILABLE', 'RATE_LIMITED'].map(
+    (reasonCode) =>
+      fixture.addJob(null, {
+        status: 'succeeded',
+        result: {
+          stage: 'execute',
+          signInFailure: {
+            reasonCode,
+            text: `登录代理调用失败（${reasonCode}），没能完成登录。`,
+          },
+        },
+      }),
+  );
+  fixture.manager.status = 'succeeded';
+  await fixture.agent.advance(fixture.client, fixture.run, [
+    ...failures,
+    fixture.manager,
+  ]);
+  for (const code of ['MODEL_TIMEOUT', 'SERVICE_UNAVAILABLE', 'RATE_LIMITED'])
+    assert.ok(
+      fixture.state.session.coverageGaps.some((gap) =>
+        gap.includes(`暂时性异常（${code}）`),
+      ),
+      `missing coverage gap for ${code}`,
+    );
+  assert.ok(
+    fixture.state.enqueued.some((task) => task.role === 'coordinator'),
+    'the session moves on to planning other work rather than waiting for account input',
+  );
+});
+
+test('a later login block after any successful sign-in is a coverage gap, not an account question', async () => {
+  const fixture = sessionFixture(
+    {},
+    { authSessions: [{ endReason: 'signed_in' }] },
+  );
+  const record = fixture.addCase('not_run');
+  const job = fixture.addJob(record.definition.id, {
+    status: 'succeeded',
+    result: {
+      stage: 'execute',
+      signInFailure: {
+        reasonCode: 'AUTH_FAILED',
+        text: '登录没有完成（AUTH_FAILED）。',
+      },
+    },
+  });
+  fixture.manager.status = 'succeeded';
+  await fixture.agent.advance(fixture.client, fixture.run, [
+    job,
+    fixture.manager,
+  ]);
+  assert.ok(
+    fixture.state.session.coverageGaps.some(
+      (gap) =>
+        gap.includes('本会话已有成功登录记录') && gap.includes('AUTH_FAILED'),
+    ),
+  );
+});
+
 test('Worker login blocking is persisted as a case report visible to the session AI', async () => {
   const fixture = sessionFixture();
   const record = fixture.addCase('not_run');
@@ -139,6 +216,7 @@ test('Worker login blocking is persisted as a case report visible to the session
   fixture.coordinator.sessions.advance = async () => true;
   const query = fixture.client.query.bind(fixture.client);
   fixture.client.query = async (sql, params = []) => {
+    if (sql.includes('FROM auth_profile_login_breakers')) return { rows: [] };
     if (sql.includes('SELECT j.* FROM jobs j JOIN task_leases'))
       return { rows: [job] };
     if (sql.includes('SELECT document FROM run_cases WHERE id='))

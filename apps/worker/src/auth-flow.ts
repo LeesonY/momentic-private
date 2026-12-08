@@ -13,6 +13,7 @@ import type {
   NodeTarget,
 } from '@localqa/contracts';
 import { STABLE_REASON_CODES } from '@localqa/browser';
+import { AUTH_PROFILE_BREAKER_MESSAGE } from '@localqa/orchestrator';
 import type {
   ApprovedAuthState,
   AuthEffect,
@@ -246,10 +247,9 @@ export interface AuthFlowOutcome {
   steps: readonly AuthFlowStep[];
   /** Private capture handle, present only after finish. Not a model value. */
   stateRef: string | null;
-  /**
-   * The sign-in agent's own short account of why it stopped (agent mode),
-   * shown to the user and the session agent. Never a variable value.
-   */
+  /** Trusted, fixed classifier signal used only by the server breaker. */
+  credentialRisk?: true;
+  /** The sign-in agent's own short account, shown to the user/session AI. */
   detail?: string | null;
 }
 
@@ -258,6 +258,7 @@ class Stop extends Error {
     readonly status: AuthFlowStatus,
     readonly code: string,
     readonly detail: string | null = null,
+    readonly credentialRisk = false,
   ) {
     super(code);
   }
@@ -302,6 +303,24 @@ function knownCode(error: unknown): string | null {
 
 function failure(error: unknown, fallback: string): Stop {
   if (error instanceof Stop) return error;
+  const credentialRisk =
+    error &&
+    typeof error === 'object' &&
+    (error as { credentialRisk?: unknown }).credentialRisk === true;
+  if (credentialRisk)
+    return new Stop(
+      'blocked',
+      'AGENT_LOGIN_BLOCKED',
+      AUTH_PROFILE_BREAKER_MESSAGE,
+      true,
+    );
+  if (error instanceof Error && error.message === AUTH_PROFILE_BREAKER_MESSAGE)
+    return new Stop(
+      'blocked',
+      'AUTH_FAILED',
+      AUTH_PROFILE_BREAKER_MESSAGE,
+      true,
+    );
   const code = knownCode(error);
   if (code === 'CANCELLED' || code === 'USER_CANCELLED') {
     return new Stop('cancelled', 'CANCELLED');
@@ -339,6 +358,33 @@ function technicalDetail(error: unknown): string | null {
 const NOTICE_ROLES = new Set(['alert', 'status', 'dialog', 'tooltip', 'log']);
 const NOTICE_LIMIT = 200;
 const MAX_NOTICES = 3;
+const CREDENTIAL_FAILURE_EVIDENCE =
+  /账[号户](?:已|被|即将|可能)?(?:锁定|冻结)|密码(?:错误|不正确|无效|过期)|用户名或密码(?:错误|不正确)|(?:账号|账户)(?:或密码)?错误|账号不存在|锁住|account (?:is )?locked|locked account|lockout|invalid[ ._-]?password|password (?:is )?(?:invalid|expired|incorrect|wrong)|expired password|invalid[ ._-]?credentials|invalid (?:username|user name|account)(?: or)? password/i;
+
+/**
+ * Page evidence of a rejected credential after this flow's own submit: a
+ * notice that appeared while a submit settled, or visible text that was not on
+ * the login page when the flow began. A static hint such as "密码错误5次将锁定"
+ * shown before any attempt is not evidence.
+ */
+function hasObservedCredentialFailure(
+  snapshot: BrowserSnapshot,
+  notices: readonly string[],
+  loginPageText: ReadonlySet<string>,
+): boolean {
+  if (notices.some((notice) => CREDENTIAL_FAILURE_EVIDENCE.test(notice)))
+    return true;
+  return snapshot.nodes.some((node) => {
+    if (!node.visible) return false;
+    if (
+      !NOTICE_ROLES.has(node.role) &&
+      !['statictext', 'paragraph'].includes(node.role)
+    )
+      return false;
+    if (loginPageText.has(noticeKey(node))) return false;
+    return CREDENTIAL_FAILURE_EVIDENCE.test(`${node.name} ${node.text}`);
+  });
+}
 
 function noticeKey(node: BrowserSnapshot['nodes'][number]): string {
   return `${node.role}\u0000${node.name}\u0000${node.text}`;
@@ -429,6 +475,7 @@ export async function runAuthFlow(
     reasonCode: string,
     stateRef: string | null = null,
     detail: string | null = null,
+    credentialRisk = false,
   ): AuthFlowOutcome => {
     let frozen: readonly AuthFlowStep[];
     try {
@@ -441,6 +488,7 @@ export async function runAuthFlow(
       reasonCode,
       steps: frozen,
       stateRef,
+      ...(credentialRisk ? { credentialRisk: true as const } : {}),
       ...(detail ? { detail } : {}),
     });
   };
@@ -997,6 +1045,10 @@ export async function runAuthFlow(
     // Observe after the initial settle instead of letting the model act on the
     // navigation-time snapshot. The first snapshot still records navigation.
     let current = await observeFresh();
+    // Text already on the login page before any attempt (hints, banners).
+    const loginPageText = new Set(
+      current.nodes.filter((node) => node.visible).map(noticeKey),
+    );
     // Login URL can be frozen on the auth profile rather than agentConfig.
     // Bind the baseline to the actually navigated browser observation.
     const loginLocation = new URL(current.displayUrl);
@@ -1081,6 +1133,19 @@ export async function runAuthFlow(
             snapshotTruncated: current.truncated,
           }),
         );
+        // Only a submit made by this flow can be rejected for its
+        // credentials; the breaker never opens on a pre-submit page.
+        if (
+          decision.category === 'locked' &&
+          history.some((entry) => entry.action === 'click') &&
+          hasObservedCredentialFailure(current, notices, loginPageText)
+        )
+          throw new Stop(
+            'blocked',
+            'AGENT_LOGIN_BLOCKED',
+            AUTH_PROFILE_BREAKER_MESSAGE,
+            true,
+          );
         let detail = decision.reason ?? '';
         for (const value of privateValues) {
           detail = detail.split(value).join('•');
@@ -1249,7 +1314,13 @@ export async function runAuthFlow(
     return finish('succeeded', 'AUTH_SUCCEEDED', stateRef);
   } catch (error) {
     const stop = failure(error, 'AUTH_FLOW_ERROR');
-    return finish(stop.status, stop.code, null, stop.detail);
+    return finish(
+      stop.status,
+      stop.code,
+      null,
+      stop.detail,
+      stop.credentialRisk,
+    );
   } finally {
     // The private authority ends on every path; task-local browser state stays
     // in its context, with known values redacted for the rest of that task.

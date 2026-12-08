@@ -36,6 +36,7 @@ export function authProfileFixture({
       [1, { document: profile, secret_id: randomUUID(), secret_version: 1 }],
     ]),
     sessions: new Map(),
+    breakers: new Set(),
     snapshots: new Map(),
     lastSnapshot: null,
     /** When set, the ledger's last-action snapshot (the cited one otherwise). */
@@ -159,6 +160,22 @@ export function authProfileFixture({
       auth.sessions.set(s.id, s);
       return rows([s]);
     }
+    if (sql.includes('FROM auth_execution_sessions s JOIN jobs j')) {
+      const [projectId, profileId, sessionId] = params;
+      const active = [...auth.sessions.values()].some((session) => {
+        const job = state.jobs.get(session.task_id);
+        return (
+          session.project_id === projectId &&
+          session.auth_profile_id === profileId &&
+          session.purpose === 'initializer' &&
+          ['allocated', 'active'].includes(session.status) &&
+          session.id !== sessionId &&
+          job?.status === 'running' &&
+          String(job.fencing_token) === String(session.fencing_token)
+        );
+      });
+      return rows(active ? [{}] : []);
+    }
     if (
       sql.includes('FROM auth_execution_sessions') &&
       !sql.includes('FROM runs r')
@@ -173,8 +190,44 @@ export function authProfileFixture({
         sessions = sessions.filter((s) => s.id === params[0]);
       if (sql.includes('SELECT id FROM'))
         sessions = sessions.filter((s) => s.expires_at > new Date());
-      return rows(sessions);
+      return rows(
+        sql.includes("v.document->>'mode' AS mode")
+          ? sessions.map((s) => ({
+              ...s,
+              mode: auth.versions.get(s.auth_profile_version)?.document.mode,
+            }))
+          : sessions,
+      );
     }
+    if (sql.includes('SELECT id,auth_profile_id,auth_profile_version,')) {
+      const [projectId, runId, taskId, fence, contextVersion] = params;
+      const session = [...auth.sessions.values()].find(
+        (s) =>
+          s.project_id === projectId &&
+          s.run_id === runId &&
+          s.task_id === taskId &&
+          s.fencing_token === String(fence) &&
+          s.context_version === contextVersion,
+      );
+      return rows(
+        session
+          ? [
+              {
+                ...session,
+                mode: auth.versions.get(session.auth_profile_version)?.document
+                  .mode,
+              },
+            ]
+          : [],
+      );
+    }
+    if (
+      sql.includes('SELECT p.id, p.revoked') &&
+      sql.includes('FROM auth_profiles p')
+    )
+      return rows(
+        auth.deleted ? [] : [{ id: profileId, revoked: auth.revoked }],
+      );
     if (sql.includes('SELECT p.id,p.revoked,p.version')) {
       auth.onProfileLock?.();
       return rows(
@@ -206,6 +259,7 @@ export function authProfileFixture({
                 sharing_policy:
                   auth.versions.get(version)?.document.sharingPolicy,
                 selected_status: auth.versions.get(version)?.document.status,
+                selected_mode: auth.versions.get(version)?.document.mode,
               },
             ],
       );
@@ -473,10 +527,54 @@ export function authProfileFixture({
       return rows();
     if (sql.includes('SELECT document FROM run_cases WHERE id='))
       return rows([{ document: state.cases.get(params[0]) }]);
+    if (sql.startsWith('SELECT version FROM auth_profiles'))
+      return rows(auth.deleted ? [] : [{ version: auth.head }]);
+    if (sql.includes('FROM auth_profile_login_breakers'))
+      return rows(
+        auth.breakers.has(`${params[0]}:${params[1]}:${params[2]}`) ? [{}] : [],
+      );
+    if (sql.startsWith('INSERT INTO auth_profile_login_breakers')) {
+      auth.breakers.add(`${params[0]}:${params[1]}:${params[2]}`);
+      return rows();
+    }
+    if (sql.includes("SELECT document->>'sharingPolicy' AS sharing_policy"))
+      return rows([{ sharing_policy: 'shared_state' }]);
     if (sql.includes('auth_profile_run_locks')) {
-      if (sql.includes('SELECT l.id,l.run_id')) return rows();
+      if (sql.includes('SELECT l.id,l.run_id,l.phase')) {
+        const session = auth.heldSessionId
+          ? auth.sessions.get(auth.heldSessionId)
+          : null;
+        return rows(
+          session
+            ? [
+                {
+                  id: `lock:${session.id}`,
+                  run_id: session.run_id,
+                  phase: 'initializing',
+                  holder_running: ['allocated', 'active'].includes(
+                    session.status,
+                  ),
+                },
+              ]
+            : [],
+        );
+      }
       if (sql.includes('INSERT INTO auth_profile_run_locks')) {
-        auth.heldSessionId = params[4];
+        if (!auth.heldSessionId) auth.heldSessionId = params[4];
+        return rows();
+      }
+      if (sql.includes("UPDATE auth_profile_run_locks SET status='released'")) {
+        if (
+          params[0] === `lock:${auth.heldSessionId}` ||
+          params[1] === auth.heldSessionId ||
+          params[2] === auth.heldSessionId ||
+          sql.includes('FROM auth_execution_sessions')
+        )
+          auth.heldSessionId = null;
+        return rows();
+      }
+      if (sql.startsWith('UPDATE auth_profile_run_locks')) {
+        auth.heldSessionId = null;
         return rows();
       }
       if (sql.includes('SELECT auth_session_id'))
@@ -486,6 +584,21 @@ export function authProfileFixture({
       if (sql.includes('SELECT 1'))
         return rows(auth.heldSessionId === params[3] ? [{}] : []);
     }
+    if (sql.startsWith("UPDATE auth_otp_challenges SET status='expired'"))
+      return rows();
+    if (
+      /^UPDATE auth_execution_sessions\s+SET status\s*=\s*'ended'/u.test(sql)
+    ) {
+      const session = auth.sessions.get(params[0]);
+      if (session)
+        Object.assign(session, {
+          status: 'ended',
+          end_reason: params[1],
+          ended_at: new Date(),
+        });
+      return rows(session ? [session] : []);
+    }
+    if (sql.startsWith('UPDATE auth_execution_sessions')) return rows();
     if (sql.includes('SELECT j.* FROM jobs j JOIN task_leases'))
       return rows([task]);
     if (sql.includes('SELECT * FROM case_attempts WHERE task_id='))
@@ -501,11 +614,41 @@ export function authProfileFixture({
       return rows();
     }
     if (
+      sql.startsWith(
+        'SELECT document FROM auth_profile_versions WHERE project_id=$1 AND auth_profile_id=$2 AND version=$3',
+      )
+    ) {
+      const version = auth.versions.get(params[2]);
+      return rows(version ? [{ document: version.document }] : []);
+    }
+    if (sql.startsWith('SELECT id,reservation_id FROM action_intents'))
+      return rows([]);
+    if (
+      /^UPDATE auth_execution_sessions\s+SET status\s*=\s*'ended'/u.test(sql)
+    ) {
+      const session = auth.sessions.get(params[0]);
+      if (!session) return rows([]);
+      Object.assign(session, {
+        status: 'ended',
+        end_reason: params[1],
+        ended_at: new Date(),
+      });
+      return rows([session]);
+    }
+    if (sql.includes('UPDATE auth_execution_sessions')) return rows();
+    if (sql.includes("UPDATE auth_profile_run_locks SET status='released'")) {
+      if (
+        params[1] === auth.heldSessionId ||
+        params[2] === auth.heldSessionId ||
+        sql.includes('FROM auth_execution_sessions')
+      )
+        auth.heldSessionId = null;
+      return rows();
+    }
+    if (
       sql.includes('UPDATE case_attempts SET status=') ||
       sql.includes('SELECT 1 FROM action_intents') ||
-      sql.includes('SELECT id FROM artifacts') ||
-      sql.includes('UPDATE auth_execution_sessions') ||
-      sql.includes('UPDATE auth_profile_run_locks')
+      sql.includes('SELECT id FROM artifacts')
     )
       return rows();
     return query(sql, params);

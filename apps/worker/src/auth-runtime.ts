@@ -13,6 +13,7 @@ import type {
 } from '@localqa/orchestrator';
 import type { LeaseProof } from '@localqa/storage';
 import { PrivateAuthError } from '@localqa/browser';
+import { AUTH_PROFILE_BREAKER_MESSAGE } from '@localqa/orchestrator';
 import type {
   ApprovedAuthState,
   AuthExecutionGate,
@@ -98,7 +99,10 @@ export interface AuthRuntimeBridge {
 }
 
 class BridgeError extends Error {
-  constructor(readonly code: string) {
+  constructor(
+    readonly code: string,
+    readonly credentialRisk = false,
+  ) {
     super(code);
     this.name = 'AuthBridgeError';
   }
@@ -133,7 +137,18 @@ function fail(code: string): never {
 }
 
 /** Service failures become constant codes; unknown text never crosses over. */
-function mapped(error: unknown, fallback: string): BridgeError {
+function mapped(
+  error: unknown,
+  fallback: string,
+): BridgeError | PrivateAuthError {
+  if (error instanceof Error && error.message === AUTH_PROFILE_BREAKER_MESSAGE)
+    return new BridgeError('RATE_LIMITED', true);
+  if (
+    error &&
+    typeof error === 'object' &&
+    (error as { credentialRisk?: unknown }).credentialRisk === true
+  )
+    return new BridgeError(serviceCode(error) ?? fallback, true);
   if (error instanceof BridgeError || error instanceof PrivateAuthError) {
     return error;
   }

@@ -6,6 +6,12 @@ import { Worker } from '../../../apps/worker/dist/index.js';
 import { sessionModelContext } from '../dist/session-schemas.js';
 import { retrySessionCases } from '../dist/session-retries.js';
 import { ConfigurationRepository } from '@localqa/storage';
+import {
+  AUTH_PROFILE_BREAKER_MESSAGE,
+  authProfileLoginBreakerOpen,
+  isInvalidCredentialLoginFailure,
+  openAuthProfileLoginBreaker,
+} from '../dist/auth-execution.js';
 import { authProfileFixture } from './fixtures/auth-profile.mjs';
 import { Coordinator, MAX_SELF_SIGN_IN_ACTIONS } from '../dist/index.js';
 
@@ -14,76 +20,144 @@ function signInBudgetLedger(fixture) {
   const reservations = new Map();
   const budget = {
     limits: fixture.run.effectiveConfig.budget,
-    used: { activeSeconds: 0, actions: 0, modelCalls: 0, reproductions: 0, totalTokens: 0 },
+    used: {
+      activeSeconds: 0,
+      actions: 0,
+      modelCalls: 0,
+      reproductions: 0,
+      totalTokens: 0,
+    },
     reserved: {},
   };
   const rows = (items = []) => ({ rows: items, rowCount: items.length });
   const query = fixture.client.query.bind(fixture.client);
   fixture.client.query = async (sql, params = []) => {
     if (sql.includes('SELECT * FROM budget_reservations'))
-      return rows([...reservations.values()].filter((r) => r.request_id === params[1]));
+      return rows(
+        [...reservations.values()].filter((r) => r.request_id === params[1]),
+      );
     if (sql.includes('SELECT br.* FROM budget_reservations'))
-      return rows(reservations.has(params[1]) ? [reservations.get(params[1])] : []);
+      return rows(
+        reservations.has(params[1]) ? [reservations.get(params[1])] : [],
+      );
     if (sql.includes('SELECT * FROM run_budgets')) return rows([budget]);
     if (sql.includes('INSERT INTO budget_reservations')) {
-      reservations.set(params[0], { id: params[0], run_id: params[2], task_id: params[3],
-        request_id: params[4], fencing_token: String(params[5]), reserved: params[7], status: 'reserved' });
+      reservations.set(params[0], {
+        id: params[0],
+        run_id: params[2],
+        task_id: params[3],
+        request_id: params[4],
+        fencing_token: String(params[5]),
+        reserved: params[7],
+        status: 'reserved',
+      });
       return rows();
     }
     if (sql.includes('UPDATE run_budgets SET reserved')) {
-      budget.reserved = params[1]; return rows();
+      budget.reserved = params[1];
+      return rows();
     }
     if (sql.includes('UPDATE run_budgets SET used')) {
-      budget.used = params[1]; budget.reserved = params[2]; return rows();
+      budget.used = params[1];
+      budget.reserved = params[2];
+      return rows();
     }
     if (sql.includes('UPDATE budget_reservations SET status')) {
-      Object.assign(reservations.get(params[0]), { status: params[1], charged: params[2] });
+      Object.assign(reservations.get(params[0]), {
+        status: params[1],
+        charged: params[2],
+      });
       return rows();
     }
     if (sql.includes('SELECT id,run_id FROM jobs'))
       return rows([{ id: fixture.task.id, run_id: fixture.run.id }]);
-    if (sql.includes('SELECT id FROM runs')) return rows([{ id: fixture.run.id }]);
+    if (sql.includes('SELECT id FROM runs'))
+      return rows([{ id: fixture.run.id }]);
     if (sql.includes('UPDATE model_requests')) return rows();
     if (sql.includes('SELECT id, reservation_id, outcome, result_hash'))
-      return rows(fixture.auth.intents.has(params[0]) ? [fixture.auth.intents.get(params[0])] : []);
+      return rows(
+        fixture.auth.intents.has(params[0])
+          ? [fixture.auth.intents.get(params[0])]
+          : [],
+      );
     if (sql.includes('SELECT p.id, p.revoked'))
       return rows([{ id: fixture.auth.profileId, revoked: false }]);
-    if (sql.includes('UPDATE action_intents') && sql.includes("execution_state = 'completed'")) {
-      Object.assign(fixture.auth.intents.get(params[0]), { outcome: params[1], result_hash: params[2], execution_state: 'completed' });
+    if (
+      sql.includes('UPDATE action_intents') &&
+      sql.includes("execution_state = 'completed'")
+    ) {
+      Object.assign(fixture.auth.intents.get(params[0]), {
+        outcome: params[1],
+        result_hash: params[2],
+        execution_state: 'completed',
+      });
       return rows();
     }
-    if (sql.includes('SELECT id, document FROM steps WHERE action_id')) return rows();
+    if (sql.includes('SELECT id, document FROM steps WHERE action_id'))
+      return rows();
     return query(sql, params);
   };
   fixture.coordinator.reserve = Coordinator.prototype.reserve;
   return { budget, reservations };
 }
 
-for (const [role, stage] of [['executor', 'execute'], ['reproducer', 'reproduce'], ['explorer', 'explore']]) {
+for (const [role, stage] of [
+  ['executor', 'execute'],
+  ['reproducer', 'reproduce'],
+  ['explorer', 'explore'],
+]) {
   test(`${role} self-sign-in reserves and settles zero shared actions, including failures/unknowns`, async () => {
     for (const status of ['succeeded', 'failed', 'unknown', 'cancelled']) {
       const fixture = authProfileFixture();
-      if (role === 'explorer') fixture.bindTask(fixture.addJob(null, { role, stage, status: 'running' }));
+      if (role === 'explorer')
+        fixture.bindTask(
+          fixture.addJob(null, { role, stage, status: 'running' }),
+        );
       else fixture.selectTask(role, stage);
       const { budget, reservations } = signInBudgetLedger(fixture);
       // Even an exhausted *shared* action budget must not block private login.
       budget.used.actions = budget.limits.maxActions;
-      const binding = await fixture.coordinator.allocateAuthSession(fixture.scope, fixture.proof);
+      const binding = await fixture.coordinator.allocateAuthSession(
+        fixture.scope,
+        fixture.proof,
+      );
       fixture.auth.sessions.get(binding.sessionId).status = 'active';
-      const permit = await fixture.coordinator.authActions.grantAuth(fixture.client, fixture.scope, fixture.proof, {
-        sessionId: binding.sessionId, requestId: randomUUID(), action: 'navigate_auth', slot: 'login_url',
-      });
+      const permit = await fixture.coordinator.authActions.grantAuth(
+        fixture.client,
+        fixture.scope,
+        fixture.proof,
+        {
+          sessionId: binding.sessionId,
+          requestId: randomUUID(),
+          action: 'navigate_auth',
+          slot: 'login_url',
+        },
+      );
       assert.deepEqual([...reservations.values()][0].reserved, {});
       const intent = fixture.auth.intents.get(permit.grantId);
-      Object.assign(intent, { execution_state: 'started', execution_id: randomUUID() });
-      await fixture.coordinator.authActions.recordAuth(fixture.client, fixture.scope, fixture.proof,
-        binding.sessionId, permit.grantId, { executionId: intent.execution_id }, { status });
+      Object.assign(intent, {
+        execution_state: 'started',
+        execution_id: randomUUID(),
+      });
+      await fixture.coordinator.authActions.recordAuth(
+        fixture.client,
+        fixture.scope,
+        fixture.proof,
+        binding.sessionId,
+        permit.grantId,
+        { executionId: intent.execution_id },
+        { status },
+      );
       assert.equal(budget.used.actions, budget.limits.maxActions);
       assert.deepEqual(budget.reserved, {});
       assert.deepEqual([...reservations.values()][0].charged, {});
       assert.equal(intent.execution_state, 'completed');
       // The persisted auth intent/step was not removed to get zero accounting.
-      assert.ok(fixture.auth.queries.some(({ sql }) => sql.includes('INSERT INTO steps')));
+      assert.ok(
+        fixture.auth.queries.some(({ sql }) =>
+          sql.includes('INSERT INTO steps'),
+        ),
+      );
     }
   });
 }
@@ -91,16 +165,38 @@ for (const [role, stage] of [['executor', 'execute'], ['reproducer', 'reproduce'
 test('private sign-in has its own serialized 20-action cap and fails without another reservation', async () => {
   const fixture = authProfileFixture();
   const { reservations } = signInBudgetLedger(fixture);
-  const binding = await fixture.coordinator.allocateAuthSession(fixture.scope, fixture.proof);
+  const binding = await fixture.coordinator.allocateAuthSession(
+    fixture.scope,
+    fixture.proof,
+  );
   fixture.auth.sessions.get(binding.sessionId).status = 'active';
   for (let i = 0; i < MAX_SELF_SIGN_IN_ACTIONS; i++)
-    await fixture.coordinator.authActions.grantAuth(fixture.client, fixture.scope, fixture.proof, {
-      sessionId: binding.sessionId, requestId: randomUUID(), action: 'navigate_auth', slot: 'login_url',
-    });
+    await fixture.coordinator.authActions.grantAuth(
+      fixture.client,
+      fixture.scope,
+      fixture.proof,
+      {
+        sessionId: binding.sessionId,
+        requestId: randomUUID(),
+        action: 'navigate_auth',
+        slot: 'login_url',
+      },
+    );
   assert.equal(reservations.size, 20);
-  await assert.rejects(fixture.coordinator.authActions.grantAuth(fixture.client, fixture.scope, fixture.proof, {
-    sessionId: binding.sessionId, requestId: randomUUID(), action: 'navigate_auth', slot: 'login_url',
-  }), (error) => error.code === 'AUTH_FAILED');
+  await assert.rejects(
+    fixture.coordinator.authActions.grantAuth(
+      fixture.client,
+      fixture.scope,
+      fixture.proof,
+      {
+        sessionId: binding.sessionId,
+        requestId: randomUUID(),
+        action: 'navigate_auth',
+        slot: 'login_url',
+      },
+    ),
+    (error) => error.code === 'AUTH_FAILED',
+  );
   assert.equal(reservations.size, 20);
   assert.equal(fixture.auth.intents.size, 20);
 });
@@ -109,36 +205,253 @@ test('login intents do not consume maxActionsPerCase; the first actual case acti
   const fixture = authProfileFixture();
   const { reservations } = signInBudgetLedger(fixture);
   fixture.run.effectiveConfig.budget.maxActionsPerCase = 1;
-  const binding = await fixture.coordinator.allocateAuthSession(fixture.scope, fixture.proof);
+  const binding = await fixture.coordinator.allocateAuthSession(
+    fixture.scope,
+    fixture.proof,
+  );
   const session = fixture.auth.sessions.get(binding.sessionId);
   session.status = 'active';
   for (let i = 0; i < 4; i++)
-    await fixture.coordinator.authActions.grantAuth(fixture.client, fixture.scope, fixture.proof, {
-      sessionId: binding.sessionId, requestId: randomUUID(), action: 'navigate_auth', slot: 'login_url',
-    });
+    await fixture.coordinator.authActions.grantAuth(
+      fixture.client,
+      fixture.scope,
+      fixture.proof,
+      {
+        sessionId: binding.sessionId,
+        requestId: randomUUID(),
+        action: 'navigate_auth',
+        slot: 'login_url',
+      },
+    );
   Object.assign(session, { status: 'ended', end_reason: 'signed_in' });
-  const grant = await fixture.coordinator.grantAction(fixture.scope, fixture.proof, { name: 'observe', args: {} });
+  const grant = await fixture.coordinator.grantAction(
+    fixture.scope,
+    fixture.proof,
+    { name: 'observe', args: {} },
+  );
   assert.equal(grant.call.name, 'observe');
-  assert.equal([...reservations.values()].filter((r) => r.reserved.actions === 1).length, 1);
-  await assert.rejects(fixture.coordinator.grantAction(fixture.scope, fixture.proof, { name: 'observe', args: {} }),
-    (error) => error.code === 'CASE_ACTION_LIMIT');
+  assert.equal(
+    [...reservations.values()].filter((r) => r.reserved.actions === 1).length,
+    1,
+  );
+  await assert.rejects(
+    fixture.coordinator.grantAction(fixture.scope, fixture.proof, {
+      name: 'observe',
+      args: {},
+    }),
+    (error) => error.code === 'CASE_ACTION_LIMIT',
+  );
 });
 
 test('ordinary run-level auth keeps its original action accounting', async () => {
-  const fixture = authProfileFixture({ managed: false, executionMode: 'regression' });
+  const fixture = authProfileFixture({
+    managed: false,
+    executionMode: 'regression',
+  });
   fixture.selectTask('executor', 'auth');
   const { budget, reservations } = signInBudgetLedger(fixture);
-  const binding = await fixture.coordinator.allocateAuthSession(fixture.scope, fixture.proof);
+  const binding = await fixture.coordinator.allocateAuthSession(
+    fixture.scope,
+    fixture.proof,
+  );
   fixture.auth.sessions.get(binding.sessionId).status = 'active';
-  const permit = await fixture.coordinator.authActions.grantAuth(fixture.client, fixture.scope, fixture.proof, {
-    sessionId: binding.sessionId, requestId: randomUUID(), action: 'navigate_auth', slot: 'login_url',
-  });
+  const permit = await fixture.coordinator.authActions.grantAuth(
+    fixture.client,
+    fixture.scope,
+    fixture.proof,
+    {
+      sessionId: binding.sessionId,
+      requestId: randomUUID(),
+      action: 'navigate_auth',
+      slot: 'login_url',
+    },
+  );
   assert.deepEqual([...reservations.values()][0].reserved, { actions: 1 });
   const intent = fixture.auth.intents.get(permit.grantId);
-  Object.assign(intent, { execution_state: 'started', execution_id: randomUUID() });
-  await fixture.coordinator.authActions.recordAuth(fixture.client, fixture.scope, fixture.proof,
-    binding.sessionId, permit.grantId, { executionId: intent.execution_id }, { status: 'succeeded' });
+  Object.assign(intent, {
+    execution_state: 'started',
+    execution_id: randomUUID(),
+  });
+  await fixture.coordinator.authActions.recordAuth(
+    fixture.client,
+    fixture.scope,
+    fixture.proof,
+    binding.sessionId,
+    permit.grantId,
+    { executionId: intent.execution_id },
+    { status: 'succeeded' },
+  );
   assert.equal(budget.used.actions, 1);
+});
+
+test('login breaker classifies only explicit invalid-credential agent blocks', () => {
+  for (const value of [
+    {
+      reasonCode: 'AGENT_LOGIN_BLOCKED',
+      text: '页面提示账户或密码错误，账号即将锁定。',
+    },
+    { reasonCode: 'AGENT_LOGIN_BLOCKED', text: '密码已过期，账号锁定风险' },
+  ])
+    assert.equal(isInvalidCredentialLoginFailure(value), true);
+  for (const value of [
+    { reasonCode: 'BROWSER_UNAVAILABLE', text: '账户或密码错误' },
+    { reasonCode: 'MODEL_TIMEOUT', text: 'password invalid' },
+    { reasonCode: 'AGENT_LOGIN_BLOCKED', text: '认证站点无法连接' },
+    { reasonCode: 'AUTH_FAILED', text: '密码错误' },
+    { reasonCode: 'AGENT_LOGIN_BLOCKED', text: 'x'.repeat(401) },
+  ])
+    assert.equal(isInvalidCredentialLoginFailure(value), false);
+});
+
+test('login breaker is shared across sessions but isolated by profile version', async () => {
+  const first = authProfileFixture();
+  const second = authProfileFixture();
+  second.run.projectId = first.run.projectId;
+  second.auth.profileId = first.auth.profileId;
+  second.auth.breakers = first.auth.breakers;
+  const sessionId = randomUUID();
+  await openAuthProfileLoginBreaker(first.client, {
+    projectId: first.run.projectId,
+    profileId: first.auth.profileId,
+    version: 1,
+    sessionId,
+  });
+  assert.equal(
+    await authProfileLoginBreakerOpen(
+      second.client,
+      second.run.projectId,
+      second.auth.profileId,
+      1,
+    ),
+    true,
+  );
+  assert.equal(
+    await authProfileLoginBreakerOpen(
+      second.client,
+      second.run.projectId,
+      second.auth.profileId,
+      2,
+    ),
+    false,
+  );
+  assert.equal(JSON.stringify(first.auth.queries).includes('password'), false);
+});
+
+test('same-version shared credential logins serialize across simultaneous tasks and breaker the next admission', async () => {
+  const fixture = authProfileFixture();
+  const firstTask = fixture.task;
+  const firstProof = structuredClone(fixture.proof);
+  const secondTask = fixture.addJob(null, {
+    role: 'executor',
+    stage: 'execute',
+    status: 'running',
+  });
+  const secondProof = structuredClone(fixture.bindTask(secondTask));
+  const { coordinator, auth, client, run, scope } = fixture;
+  coordinator.validateLease = async (_client, _scope, proof) => ({
+    run,
+    job: fixture.state.jobs.get(proof.taskId),
+  });
+
+  // The SQL double serializes transactions and rolls back rows on a rejected
+  // attempt. It exercises the unique held-profile gate deterministically; it
+  // does not simulate PostgreSQL's actual locking/interleaving semantics.
+  const rawTx = coordinator.tx.bind(coordinator);
+  let transactionTail = Promise.resolve();
+  coordinator.tx = async (work) => {
+    const previous = transactionTail;
+    let release;
+    transactionTail = new Promise((resolve) => (release = resolve));
+    await previous;
+    const sessions = new Map(auth.sessions);
+    const oldLock = auth.heldSessionId;
+    const events = [...auth.events];
+    try {
+      return await rawTx(work);
+    } catch (error) {
+      auth.sessions.clear();
+      for (const [id, session] of sessions) auth.sessions.set(id, session);
+      auth.heldSessionId = oldLock;
+      auth.events.splice(0, auth.events.length, ...events);
+      throw error;
+    } finally {
+      release();
+    }
+  };
+
+  const admitted = await Promise.allSettled([
+    coordinator.allocateAuthSession(scope, firstProof),
+    coordinator.allocateAuthSession(scope, secondProof),
+  ]);
+  assert.equal(
+    admitted.filter((result) => result.status === 'fulfilled').length,
+    1,
+  );
+  assert.equal(
+    admitted.filter(
+      (result) =>
+        result.status === 'rejected' && result.reason.code === 'RATE_LIMITED',
+    ).length,
+    1,
+  );
+  assert.equal(auth.sessions.size, 1);
+  const [binding] = admitted
+    .filter((result) => result.status === 'fulfilled')
+    .map((result) => result.value);
+  const sourceTaskId = binding.taskId;
+  assert.equal(auth.heldSessionId, binding.sessionId);
+
+  const sourceSession = auth.sessions.get(binding.sessionId);
+  Object.assign(sourceSession, {
+    status: 'ended',
+    end_reason: 'credentials_invalid',
+  });
+  auth.heldSessionId = null;
+  await openAuthProfileLoginBreaker(client, {
+    projectId: run.projectId,
+    profileId: auth.profileId,
+    version: binding.profileVersion,
+    sessionId: binding.sessionId,
+  });
+  const blockedProof =
+    binding.taskId === firstTask.id ? secondProof : firstProof;
+  const blocked = await coordinator
+    .allocateAuthSession(scope, blockedProof)
+    .then(
+      () => false,
+      (error) =>
+        error.code === 'RATE_LIMITED' &&
+        error.message === AUTH_PROFILE_BREAKER_MESSAGE,
+    );
+  assert.equal(blocked, true);
+  assert.equal(
+    auth.sessions.size,
+    1,
+    'breaker denial does not allocate another auth session',
+  );
+  assert.ok([firstTask.id, secondTask.id].includes(sourceTaskId));
+});
+
+test('version bump releases the profile breaker without deleting its history', async () => {
+  const fixture = authProfileFixture();
+  await openAuthProfileLoginBreaker(fixture.client, {
+    projectId: fixture.run.projectId,
+    profileId: fixture.auth.profileId,
+    version: 1,
+    sessionId: randomUUID(),
+  });
+  assert.equal(fixture.auth.breakers.size, 1);
+  changedProfile(fixture, 2);
+  assert.equal(
+    await authProfileLoginBreakerOpen(
+      fixture.client,
+      fixture.run.projectId,
+      fixture.auth.profileId,
+      2,
+    ),
+    false,
+  );
+  assert.equal(fixture.auth.breakers.size, 1);
 });
 
 const changedProfile = (fixture, version = 2, patch = {}) => {
@@ -152,6 +465,192 @@ const changedProfile = (fixture, version = 2, patch = {}) => {
   });
 };
 const authFailed = (error) => error?.code === 'AUTH_FAILED';
+
+test('credential breaker only recognizes explicit agent credential/lock failures', () => {
+  for (const value of [
+    {
+      reasonCode: 'AGENT_LOGIN_BLOCKED',
+      text: '页面提示账户或密码错误，账号即将锁定。',
+    },
+    { reasonCode: 'AGENT_LOGIN_BLOCKED', text: 'Password expired.' },
+  ])
+    assert.equal(isInvalidCredentialLoginFailure(value), true);
+  for (const value of [
+    { reasonCode: 'BROWSER_UNAVAILABLE', text: '账户或密码错误' },
+    { reasonCode: 'MODEL_TIMEOUT', text: 'invalid password' },
+    { reasonCode: 'AGENT_LOGIN_BLOCKED', text: '登录页暂时无法连接' },
+    { reasonCode: 'AGENT_LOGIN_BLOCKED', text: 'x'.repeat(401) },
+  ])
+    assert.equal(isInvalidCredentialLoginFailure(value), false);
+});
+
+test('credential breaker is visible across sessions and expires only by profile version', async () => {
+  const first = authProfileFixture();
+  const otherSession = authProfileFixture();
+  otherSession.run.projectId = first.run.projectId;
+  otherSession.auth.breakers = first.auth.breakers;
+  await openAuthProfileLoginBreaker(first.client, {
+    projectId: first.run.projectId,
+    profileId: first.auth.profileId,
+    version: 1,
+    sessionId: randomUUID(),
+  });
+  assert.equal(
+    await authProfileLoginBreakerOpen(
+      otherSession.client,
+      first.run.projectId,
+      first.auth.profileId,
+      1,
+    ),
+    true,
+  );
+  assert.equal(
+    await authProfileLoginBreakerOpen(
+      otherSession.client,
+      first.run.projectId,
+      first.auth.profileId,
+      2,
+    ),
+    false,
+  );
+  changedProfile(first, 2);
+  assert.equal(
+    await authProfileLoginBreakerOpen(
+      first.client,
+      first.run.projectId,
+      first.auth.profileId,
+      first.auth.head,
+    ),
+    false,
+  );
+  assert.equal(
+    first.auth.breakers.size,
+    1,
+    'the old version remains auditable',
+  );
+});
+
+test('Coordinator opens the breaker only after a failed session and explicit bad-credential signal', async () => {
+  const fixture = authProfileFixture();
+  const coordinator = fixture.coordinator;
+  const binding = await coordinator.allocateAuthSession(
+    fixture.scope,
+    fixture.proof,
+  );
+  const session = fixture.auth.sessions.get(binding.sessionId);
+  Object.assign(session, {
+    status: 'ended',
+    end_reason: 'credentials_invalid',
+  });
+  const assess = (failure) =>
+    coordinator.tx((client) =>
+      coordinator.applyAuthCredentialBreaker(
+        client,
+        fixture.scope,
+        fixture.proof,
+        fixture.task,
+        fixture.run,
+        failure,
+      ),
+    );
+  assert.equal(
+    await assess({ reasonCode: 'BROWSER_UNAVAILABLE', text: '连接超时' }),
+    false,
+  );
+  assert.equal(fixture.auth.breakers.size, 0);
+  assert.equal(
+    await assess({
+      reasonCode: 'AGENT_LOGIN_BLOCKED',
+      detail: '页面提示账户或密码错误，账号即将锁定。',
+    }),
+    true,
+  );
+  assert.equal(fixture.auth.breakers.size, 1);
+  assert.equal(
+    JSON.stringify(fixture.auth.breakers).includes('password'),
+    false,
+  );
+});
+
+test('the auth-session cleanup opens the persistent breaker before releasing the shared login guard', async () => {
+  const fixture = authProfileFixture();
+  const binding = await fixture.coordinator.allocateAuthSession(
+    fixture.scope,
+    fixture.proof,
+  );
+  const session = fixture.auth.sessions.get(binding.sessionId);
+  session.status = 'active';
+  fixture.auth.scope.status = 'initializing';
+  const ended = await fixture.coordinator.endAuthSession(
+    fixture.scope,
+    fixture.proof,
+    binding.sessionId,
+    'credentials_invalid',
+  );
+  assert.equal(ended.status, 'ended');
+  assert.equal(session.end_reason, 'credentials_invalid');
+  assert.equal(fixture.auth.breakers.size, 1);
+  assert.equal(fixture.auth.heldSessionId, null);
+});
+
+test('shared-state profile allows only one in-flight credential login across tasks', async () => {
+  const fixture = authProfileFixture();
+  const first = await fixture.coordinator.allocateAuthSession(
+    fixture.scope,
+    fixture.proof,
+  );
+  const rawTx = fixture.coordinator.tx.bind(fixture.coordinator);
+  fixture.coordinator.tx = async (work) => {
+    const sessions = new Map(
+      [...fixture.auth.sessions].map(([id, session]) => [id, { ...session }]),
+    );
+    const oldLock = fixture.auth.heldSessionId;
+    try {
+      return await rawTx(work);
+    } catch (error) {
+      fixture.auth.sessions.clear();
+      for (const [id, session] of sessions)
+        fixture.auth.sessions.set(id, session);
+      fixture.auth.heldSessionId = oldLock;
+      throw error;
+    }
+  };
+  assert.equal(fixture.auth.sessions.size, 1);
+  const secondTask = fixture.addJob(null, {
+    role: 'executor',
+    stage: 'execute',
+    status: 'running',
+  });
+  const secondProof = fixture.bindTask(secondTask);
+  await assert.rejects(
+    fixture.coordinator.allocateAuthSession(fixture.scope, secondProof),
+    { code: 'RATE_LIMITED' },
+  );
+  assert.equal(fixture.auth.sessions.size, 1);
+  assert.equal(fixture.auth.heldSessionId, first.sessionId);
+
+  const firstSession = fixture.auth.sessions.get(first.sessionId);
+  firstSession.status = 'ended';
+  firstSession.end_reason = 'credentials_invalid';
+  fixture.auth.heldSessionId = null;
+  await openAuthProfileLoginBreaker(fixture.client, {
+    projectId: fixture.run.projectId,
+    profileId: first.profileId,
+    version: first.profileVersion,
+    sessionId: first.sessionId,
+  });
+  await assert.rejects(
+    fixture.coordinator.allocateAuthSession(fixture.scope, secondProof),
+    (error) =>
+      error.code === 'RATE_LIMITED' &&
+      error.message === AUTH_PROFILE_BREAKER_MESSAGE,
+  );
+  assert.equal(
+    fixture.auth.sessions.size,
+    1,
+    'no further credential login is allocated',
+  );
+});
 
 test('updating only account/password creates a new profile version bound to a new secret', async () => {
   const fixture = authProfileFixture();
@@ -570,6 +1069,8 @@ test('reproducer self sign-in uses the latest version; an unrelated task cannot 
     fixture.proof,
   );
   assert.equal(binding.profileVersion, 2);
+  fixture.task.status = 'succeeded';
+  fixture.auth.sessions.get(binding.sessionId).status = 'ended';
   changedProfile(fixture, 3);
   fixture.selectTask();
   assert.equal(

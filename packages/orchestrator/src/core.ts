@@ -48,6 +48,10 @@ import {
 } from './auth-import-service.js';
 import {
   AuthExecutionManager,
+  authProfileLoginBreakerOpen,
+  isInvalidCredentialLoginFailure,
+  openAuthProfileLoginBreaker,
+  AUTH_PROFILE_BREAKER_MESSAGE,
   signInKind,
   type AuthSessionBinding,
 } from './auth-execution.js';
@@ -2407,6 +2411,109 @@ export class Coordinator {
       };
     });
   }
+  private async applyAuthCredentialBreaker(
+    client: PoolClient,
+    scope: WorkerScope,
+    proof: LeaseProof,
+    job: JobRow,
+    run: Run,
+    failure: unknown,
+  ): Promise<boolean> {
+    const session = (
+      await client.query<{
+        id: string;
+        auth_profile_id: string;
+        auth_profile_version: number;
+        mode: string;
+        status: string;
+        end_reason: string | null;
+      }>(
+        `SELECT s.id,s.auth_profile_id,s.auth_profile_version,
+                v.document->>'mode' AS mode,s.status,s.end_reason
+         FROM auth_execution_sessions s JOIN auth_profile_versions v
+           ON v.project_id=s.project_id AND v.auth_profile_id=s.auth_profile_id
+          AND v.version=s.auth_profile_version
+         WHERE s.project_id=$1 AND s.run_id=$2 AND s.task_id=$3
+           AND s.fencing_token=$4 AND s.context_version=$5 AND s.purpose='initializer'`,
+        [
+          scope.projectId,
+          run.id,
+          job.id,
+          proof.fencingToken,
+          proof.contextVersion,
+        ],
+      )
+    ).rows[0];
+    if (
+      isInvalidCredentialLoginFailure(failure) &&
+      session &&
+      ['agent', 'form'].includes(session.mode)
+    ) {
+      if (
+        session.status === 'ended' &&
+        session.end_reason === 'credentials_invalid'
+      ) {
+        await openAuthProfileLoginBreaker(client, {
+          projectId: scope.projectId,
+          profileId: session.auth_profile_id,
+          version: session.auth_profile_version,
+          sessionId: session.id,
+        });
+        return true;
+      }
+      const explicitRisk =
+        typeof failure === 'object' &&
+        failure !== null &&
+        !Array.isArray(failure) &&
+        (failure as { credentialRisk?: unknown }).credentialRisk === true;
+      if (explicitRisk && ['allocated', 'active'].includes(session.status)) {
+        // Persist cleanup + breaker atomically with the task result. The Worker
+        // normally ends this session first; this is a fail-closed recovery if
+        // that cleanup call failed transiently.
+        await this.authExecution.endAuthSession(
+          client,
+          scope,
+          proof,
+          session.id,
+          'credentials_invalid',
+        );
+        return authProfileLoginBreakerOpen(
+          client,
+          scope.projectId,
+          session.auth_profile_id,
+          session.auth_profile_version,
+        );
+      }
+    }
+    if (!session?.id) return false;
+    return authProfileLoginBreakerOpen(
+      client,
+      scope.projectId,
+      session.auth_profile_id,
+      session.auth_profile_version,
+    );
+  }
+  private applyAuthCredentialBreakerMessage(
+    result: Record<string, unknown>,
+  ): void {
+    if (result['signInFailure'] && typeof result['signInFailure'] === 'object')
+      result['signInFailure'] = {
+        reasonCode: 'AUTH_FAILED',
+        text: AUTH_PROFILE_BREAKER_MESSAGE,
+      };
+    const report = result['agentReport'];
+    if (report && typeof report === 'object' && !Array.isArray(report))
+      result['agentReport'] = {
+        ...(report as Record<string, unknown>),
+        status: 'blocked',
+        summary: AUTH_PROFILE_BREAKER_MESSAGE,
+        verified: [],
+        gaps: [AUTH_PROFILE_BREAKER_MESSAGE],
+        bug: null,
+      };
+    if (Array.isArray(result['warnings']))
+      result['warnings'] = [AUTH_PROFILE_BREAKER_MESSAGE];
+  }
   private async assertDedicatedRetestWriteBound(
     client: PoolClient,
     run: Run,
@@ -3009,6 +3116,20 @@ export class Coordinator {
         false,
         true,
       );
+      result = { ...result };
+      if (
+        result['signInFailure'] &&
+        typeof result['signInFailure'] === 'object' &&
+        (await this.applyAuthCredentialBreaker(
+          client,
+          scope,
+          proof,
+          job,
+          run,
+          result['signInFailure'],
+        ))
+      )
+        this.applyAuthCredentialBreakerMessage(result);
       if (job.document.summary === 'auth')
         throw new StorageError('POLICY_DENIED');
       if (
@@ -5786,18 +5907,47 @@ export class Coordinator {
   async failAuth(
     scope: WorkerScope,
     proof: LeaseProof,
-    input: { reasonCode: string; detail: string | null },
+    input: {
+      reasonCode: string;
+      detail: string | null;
+      credentialRisk?: true;
+    },
   ): Promise<void> {
     await this.tx(async (client) => {
       const { job, run } = await this.validateLease(client, scope, proof, true);
       if (job.document.summary !== 'auth')
         throw new StorageError('POLICY_DENIED');
       if (run.status === 'cancelling' || TERMINAL.has(run.status)) return;
+      const credentialFailure = isInvalidCredentialLoginFailure({
+        reasonCode: input.reasonCode,
+        text: input.detail,
+      });
+      const breakerOpen =
+        input.detail === AUTH_PROFILE_BREAKER_MESSAGE ||
+        (credentialFailure &&
+          (await this.applyAuthCredentialBreaker(
+            client,
+            scope,
+            proof,
+            job,
+            run,
+            {
+              reasonCode: input.reasonCode,
+              detail: input.detail,
+              ...(input.credentialRisk ? { credentialRisk: true } : {}),
+            },
+          )));
+      if (breakerOpen)
+        input = {
+          reasonCode: 'AUTH_FAILED',
+          detail: AUTH_PROFILE_BREAKER_MESSAGE,
+        };
       const reasonCode = /^[A-Z][A-Z0-9_]{1,47}$/.test(input.reasonCode)
         ? input.reasonCode
         : 'AUTH_FAILED';
-      const detail =
-        typeof input.detail === 'string' && input.detail.trim()
+      const detail = breakerOpen
+        ? AUTH_PROFILE_BREAKER_MESSAGE
+        : typeof input.detail === 'string' && input.detail.trim()
           ? sanitizeText(input.detail).replace(/\s+/g, ' ').trim().slice(0, 300)
           : null;
       // Record the report while the job is still running: a terminal job

@@ -1481,9 +1481,12 @@ export class SessionAgent {
         [run.projectId, run.id],
       )
     ).rows[0];
-    // Server-verified self sign-ins are successes; the Worker marks a task's
-    // blocked sign-in report with signInFailure so a failure that never got an
-    // auth session (e.g. account contention) is counted too.
+    // Count only sign-ins that were actually refused: the server ended the
+    // login session as credentials_invalid, or the sign-in agent itself
+    // concluded it cannot sign in (AGENT_LOGIN_BLOCKED, e.g. a rejected password
+    // whose page text the breaker vocabulary does not know). Provider failures
+    // and account contention keep their own codes, are retried, and otherwise
+    // become coverage gaps; they never become account asks.
     const signInSucceeded =
       (
         await client.query<{ succeeded: number }>(
@@ -1493,9 +1496,24 @@ export class SessionAgent {
       ).rows[0]?.succeeded ?? 0;
     const signInFailures = (
       await client.query<{ failed: number; last_failure: string | null }>(
-        `SELECT count(*)::integer AS failed,
+        `SELECT (count(*) FILTER (WHERE
+                 j.result->'signInFailure'->>'reasonCode'='AGENT_LOGIN_BLOCKED'
+                 OR EXISTS (
+                 SELECT 1 FROM auth_execution_sessions s
+                 WHERE s.project_id=j.project_id AND s.run_id=j.run_id
+                   AND s.task_id=j.id AND s.purpose='initializer'
+                   AND s.end_reason='credentials_invalid'
+               )))::integer AS failed,
                 (array_agg(j.result->'signInFailure'->>'text'
-                  ORDER BY j.finished_at DESC NULLS LAST,j.id DESC))[1] AS last_failure
+                  ORDER BY j.finished_at DESC NULLS LAST,j.id DESC)
+                 FILTER (WHERE
+                   j.result->'signInFailure'->>'reasonCode'='AGENT_LOGIN_BLOCKED'
+                   OR EXISTS (
+                   SELECT 1 FROM auth_execution_sessions s
+                   WHERE s.project_id=j.project_id AND s.run_id=j.run_id
+                     AND s.task_id=j.id AND s.purpose='initializer'
+                     AND s.end_reason='credentials_invalid'
+                 )))[1] AS last_failure
          FROM jobs j
          WHERE j.project_id=$1 AND j.run_id=$2
            AND j.role IN ('explorer','executor','reproducer')
@@ -2182,6 +2200,13 @@ export class SessionAgent {
   ): Promise<boolean> {
     let session = await this.read(client, run);
     if (!session) return false;
+    const priorSignInSuccess =
+      ((
+        await client.query<{ succeeded: number }>(
+          "SELECT count(*)::integer AS succeeded FROM auth_execution_sessions WHERE project_id=$1 AND run_id=$2 AND purpose='initializer' AND end_reason='signed_in'",
+          [run.projectId, run.id],
+        )
+      ).rows[0]?.succeeded ?? 0) > 0;
     const observed = await observedExplorationUrls(client, run, jobs);
     const verifiedSession = reconcileExploredUrls(session, observed);
     const latestMessage =
@@ -2231,8 +2256,25 @@ export class SessionAgent {
       .filter((job) => !pending(job))
       .map((job) => job.id);
     const reviewed = new Set(session.reviewedTaskIds ?? []);
-    // Only completed explorer results backed by persisted, redacted snapshots
-    // count as explored. A dispatch or warning alone never marks an address.
+    const transientSignInGaps = children
+      .filter((job) => !pending(job) && !reviewed.has(job.id))
+      .flatMap((job) => {
+        const failure = job.result?.['signInFailure'];
+        if (!failure || typeof failure !== 'object' || Array.isArray(failure))
+          return [];
+        const code = (failure as { reasonCode?: unknown }).reasonCode;
+        const transient = [
+          'MODEL_TIMEOUT',
+          'SERVICE_UNAVAILABLE',
+          'RATE_LIMITED',
+        ].includes(String(code));
+        if (!transient && !priorSignInSuccess) return [];
+        return [
+          transient
+            ? `登录未完成，任务遇到暂时性异常（${String(code)}），不会据此判定认证凭据无效，也无需询问账号；该任务本次未执行，后续可重试或补测。`
+            : `本会话已有成功登录记录；后续登录任务受阻（${String(code)}），不会再次询问账号；该任务未执行，已记入覆盖缺口。`,
+        ];
+      });
     const exploreNotes = [
       ...new Set(
         children
@@ -2285,11 +2327,15 @@ export class SessionAgent {
           }),
       ),
     ];
-    if (exploreNotes.length)
+    if (exploreNotes.length || transientSignInGaps.length)
       session = {
         ...session,
         coverageGaps: [
-          ...new Set([...session.coverageGaps, ...exploreNotes]),
+          ...new Set([
+            ...session.coverageGaps,
+            ...exploreNotes,
+            ...transientSignInGaps,
+          ]),
         ].slice(-100),
       };
     const hasNewResult = completed.some((id) => !reviewed.has(id));

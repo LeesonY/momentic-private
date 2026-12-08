@@ -11,7 +11,11 @@ import type {
   TrustedAuthPrimitives,
 } from '@localqa/browser';
 import { authCriterionFor } from '@localqa/domain';
-import type { RuntimeClient } from '@localqa/orchestrator';
+import {
+  AUTH_PROFILE_BREAKER_MESSAGE,
+  SIGN_IN_RETRY_CODES,
+  type RuntimeClient,
+} from '@localqa/orchestrator';
 import type { LeaseProof } from '@localqa/storage';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createAuthAdapters } from './auth-adapters.js';
@@ -36,6 +40,26 @@ function codeOf(error: unknown): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * A blocked task-local sign-in the server may retry later (it re-checks
+ * the recorded intents): a transient code, no credential-risk signal, and no
+ * submit issued in this attempt, so the account saw no login attempt from it.
+ */
+export function signInRetryable(
+  outcome: Pick<
+    AuthFlowOutcome,
+    'status' | 'reasonCode' | 'steps' | 'credentialRisk' | 'detail'
+  >,
+): boolean {
+  return (
+    outcome.status === 'blocked' &&
+    SIGN_IN_RETRY_CODES.has(outcome.reasonCode) &&
+    outcome.credentialRisk !== true &&
+    outcome.detail !== AUTH_PROFILE_BREAKER_MESSAGE &&
+    !outcome.steps.some((step) => step.action === 'submit_auth')
+  );
 }
 
 const same = (allocated: AuthSessionBinding, active: AuthSessionBinding) =>
@@ -122,11 +146,24 @@ export async function initializeBrowserAuthentication(
     try {
       allocated = await runtime.allocateAuthSession(proof);
     } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message === AUTH_PROFILE_BREAKER_MESSAGE
+      )
+        return {
+          ...blocked,
+          reasonCode: 'AUTH_FAILED',
+          detail: AUTH_PROFILE_BREAKER_MESSAGE,
+        };
       if (own && codeOf(error) === 'RATE_LIMITED')
         return {
           ...blocked,
           reasonCode: 'RATE_LIMITED',
-          detail: '账号被同一运行或其他运行的任务占用，本条用例未执行。',
+          detail:
+            error instanceof Error &&
+            error.message === AUTH_PROFILE_BREAKER_MESSAGE
+              ? AUTH_PROFILE_BREAKER_MESSAGE
+              : '账号被同一运行或其他运行的任务占用，本条用例未执行。',
         };
       throw error;
     }
@@ -306,7 +343,7 @@ export async function initializeBrowserAuthentication(
         : undefined;
     outcome = await runAuthFlow(
       {
-        ...(own ? { completion: 'task_sign_in' } : {}),
+        ...(own ? { completion: 'task_sign_in' as const } : {}),
         profile,
         binding: active,
         runtime: flowRuntime,
@@ -322,11 +359,19 @@ export async function initializeBrowserAuthentication(
   } catch (error) {
     // No raw exceptions or secrets enter ordinary task results. Preserve only
     // trusted codes so cancellation/budget/lease failures are not downgraded.
+    const breakerBlocked =
+      error instanceof Error && error.message === AUTH_PROFILE_BREAKER_MESSAGE;
     const code = codeOf(error) ?? 'AUTH_FAILED';
     outcome =
       signal.aborted || code === 'CANCELLED' || code === 'USER_CANCELLED'
         ? { ...blocked, status: 'cancelled', reasonCode: 'CANCELLED' }
-        : { ...blocked, reasonCode: code };
+        : breakerBlocked
+          ? {
+              ...blocked,
+              reasonCode: 'AUTH_FAILED',
+              detail: AUTH_PROFILE_BREAKER_MESSAGE,
+            }
+          : { ...blocked, reasonCode: code };
   } finally {
     try {
       if (port) await port.close();
@@ -343,7 +388,9 @@ export async function initializeBrowserAuthentication(
           binding.sessionId,
           signal.aborted || outcome.status === 'cancelled'
             ? 'cancelled'
-            : 'failed',
+            : outcome.credentialRisk
+              ? 'credentials_invalid'
+              : 'failed',
         )
         .catch(() => {});
     }

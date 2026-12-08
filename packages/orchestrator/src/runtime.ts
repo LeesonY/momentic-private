@@ -32,6 +32,7 @@ import {
   type AgentRoleName,
 } from './model.js';
 import { deferTaskForModelOutage } from './model-circuit.js';
+import { deferTaskForSignInRetry } from './sign-in-retry.js';
 import { ArtifactStore, type ReplayAssetUpload } from './artifacts.js';
 import {
   authRecognitionPayload,
@@ -256,7 +257,11 @@ export class RuntimeClient {
   /** The sign-in agent could not sign in: report it without failing the run. */
   failAuth(
     proof: LeaseProof,
-    input: { reasonCode: string; detail: string | null },
+    input: {
+      reasonCode: string;
+      detail: string | null;
+      credentialRisk?: true;
+    },
   ): Promise<void> {
     return this.#coordinator.failAuth(this.#scope, proof, input);
   }
@@ -273,6 +278,18 @@ export class RuntimeClient {
     failure: { code: string; outcome?: string },
   ): Promise<boolean> {
     return deferTaskForModelOutage(
+      this.#coordinator,
+      this.#scope,
+      proof,
+      failure,
+    );
+  }
+  /** A transient task-local sign-in failure before any submit: retry later. */
+  deferSignInRetry(
+    proof: LeaseProof,
+    failure: { code: string },
+  ): Promise<boolean> {
+    return deferTaskForSignInRetry(
       this.#coordinator,
       this.#scope,
       proof,

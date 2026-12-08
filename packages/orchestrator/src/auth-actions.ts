@@ -10,7 +10,12 @@ import {
 } from '@localqa/storage';
 import { validateTarget, displayUrl } from '@localqa/domain';
 import type { Coordinator } from './core.js';
-import { signInKind, type AuthSessionPurpose } from './auth-execution.js';
+import {
+  AUTH_PROFILE_BREAKER_MESSAGE,
+  authProfileLoginBreakerOpen,
+  signInKind,
+  type AuthSessionPurpose,
+} from './auth-execution.js';
 
 /** Per private self-sign-in session, including failed/unknown/pending intents.
  * Separate from both the shared run action budget and the case allowance. */
@@ -353,6 +358,16 @@ export class AuthActionsManager {
       throw new StorageError('AUTH_FAILED');
     if (profile.mode === 'none') {
       throw new StorageError('POLICY_DENIED');
+    }
+    if (['agent', 'form'].includes(profile.mode)) {
+      const open = await authProfileLoginBreakerOpen(
+        client,
+        scope.projectId,
+        profile.id,
+        profile.version,
+      );
+      if (open)
+        throw new StorageError('RATE_LIMITED', AUTH_PROFILE_BREAKER_MESSAGE);
     }
 
     if (
@@ -858,9 +873,11 @@ export class AuthActionsManager {
         sharing_policy: string;
         current_status: string;
         selected_status: string;
+        selected_mode: string;
       }>(
         `SELECT p.id,p.revoked,v.document->>'sharingPolicy' AS sharing_policy,
-           h.document->>'status' AS current_status,v.document->>'status' AS selected_status
+           h.document->>'status' AS current_status,v.document->>'status' AS selected_status,
+           v.document->>'mode' AS selected_mode
          FROM auth_profiles p
          JOIN auth_profile_versions h ON h.project_id=p.project_id
            AND h.auth_profile_id=p.id AND h.version=p.version
@@ -889,6 +906,16 @@ export class AuthActionsManager {
           profileRow.selected_status !== 'active'))
     ) {
       throw new StorageError('AUTH_FAILED');
+    }
+    if (['agent', 'form'].includes(profileRow.selected_mode)) {
+      const open = await authProfileLoginBreakerOpen(
+        client,
+        scope.projectId,
+        session.auth_profile_id,
+        session.auth_profile_version,
+      );
+      if (open)
+        throw new StorageError('RATE_LIMITED', AUTH_PROFILE_BREAKER_MESSAGE);
     }
 
     // 5. A self sign-in took the exclusive lock for its own session at
@@ -1059,11 +1086,12 @@ export class AuthActionsManager {
       await client.query<{
         id: string;
         auth_profile_id: string;
+        auth_profile_version: number;
         auth_epoch: number;
         status: string;
         expires_at: Date;
       }>(
-        `SELECT id, auth_profile_id, auth_epoch, status, expires_at
+        `SELECT id, auth_profile_id, auth_profile_version, auth_epoch, status, expires_at
          FROM auth_execution_sessions
          WHERE id = $1 AND project_id = $2 AND task_id = $3
          FOR UPDATE`,
@@ -1085,18 +1113,34 @@ export class AuthActionsManager {
 
     // 4. Lock profile FOR SHARE
     const profileRow = (
-      await client.query<{ id: string; revoked: boolean }>(
-        `SELECT p.id, p.revoked
+      await client.query<{
+        id: string;
+        revoked: boolean;
+        mode: string;
+      }>(
+        `SELECT p.id, p.revoked,v.document->>'mode' AS mode
          FROM auth_profiles p
          JOIN runs r ON r.project_id = p.project_id AND r.auth_profile_id = p.id
+         JOIN auth_profile_versions v ON v.project_id=p.project_id
+           AND v.auth_profile_id=p.id AND v.version=$3
          WHERE p.project_id = $1 AND r.id = $2
          FOR SHARE OF p`,
-        [scope.projectId, run.id],
+        [scope.projectId, run.id, session.auth_profile_version],
       )
     ).rows[0];
 
     if (!profileRow || profileRow.revoked !== false) {
       throw new StorageError('AUTH_FAILED');
+    }
+    if (['agent', 'form'].includes(profileRow.mode)) {
+      const open = await authProfileLoginBreakerOpen(
+        client,
+        scope.projectId,
+        session.auth_profile_id,
+        session.auth_profile_version,
+      );
+      if (open)
+        throw new StorageError('RATE_LIMITED', AUTH_PROFILE_BREAKER_MESSAGE);
     }
 
     // 5. Post-lock clock re-checks

@@ -2,6 +2,7 @@ export * from './core.js';
 export * from './runtime.js';
 export * from './model.js';
 export * from './model-circuit.js';
+export * from './sign-in-retry.js';
 export * from './process-model.js';
 export * from './regression-compiler.js';
 export * from './regression-plan.js';

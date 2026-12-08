@@ -27,7 +27,11 @@ import {
   type AuthExportGrant,
 } from '@localqa/browser';
 import type { Coordinator } from './core.js';
-import { signInKind } from './auth-execution.js';
+import {
+  AUTH_PROFILE_BREAKER_MESSAGE,
+  authProfileLoginBreakerOpen,
+  signInKind,
+} from './auth-execution.js';
 import {
   validateAuthRecognition,
   type AuthRecognitionResult,
@@ -691,6 +695,16 @@ export class AuthStateService {
   ): Promise<CredentialMaterial> {
     const auth = await this.authority(client, scope, proof, sessionId);
     this.initializing(auth);
+    if (['agent', 'form'].includes(auth.profile.mode)) {
+      const open = await authProfileLoginBreakerOpen(
+        client,
+        scope.projectId,
+        auth.profile.id,
+        auth.session.auth_profile_version,
+      );
+      if (open)
+        throw new StorageError('RATE_LIMITED', AUTH_PROFILE_BREAKER_MESSAGE);
+    }
     if (!auth.secretId || !auth.secretVersion)
       throw new StorageError('AUTH_FAILED');
     const secret = (

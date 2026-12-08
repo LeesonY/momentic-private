@@ -171,7 +171,7 @@ function classifyBlockedReason(
   )
     return 'sso';
   if (
-    /账[号户](?:已|被)?锁定|账[号户](?:已|被)?冻结|密码错误|账号不存在|锁住|locked|lockout|invalid.password|invalid.credentials/i.test(
+    /账[号户](?:已|被|即将|可能)?(?:锁定|冻结)|密码(?:错误|不正确|无效|过期)|用户名或密码(?:错误|不正确)|(?:账号|账户)(?:或密码)?错误|账号不存在|锁住|account (?:is )?locked|locked account|lockout|invalid[ ._-]?password|expired password|invalid[ ._-]?credentials|invalid (?:username|user name|account)(?: or)? password/i.test(
       bounded,
     )
   )

@@ -128,6 +128,8 @@ function fakeBrowser(config = {}) {
   // A notice that appears once right after a submit, then disappears again —
   // the shape of a real failed-login banner (for example an element-plus toast).
   let noticePending = 0;
+  // Submits the page has received; extraNodes may render post-submit errors.
+  let submitted = 0;
   let current = snapshot(page, [], config.otpVisible, config.truncated);
   const observe = () => {
     const notice =
@@ -137,7 +139,7 @@ function fakeBrowser(config = {}) {
     if (noticePending > 0) noticePending -= 1;
     current = snapshot(
       page,
-      [...(config.extraNodes?.(page) ?? []), ...notice],
+      [...(config.extraNodes?.(page, submitted) ?? []), ...notice],
       config.otpVisible,
       config.truncated,
     );
@@ -171,6 +173,7 @@ function fakeBrowser(config = {}) {
         // the sign-in request comes back, exactly as the real primitives see it.
         const observed = observe();
         if (target.nodeId === 'submit') {
+          submitted += 1;
           if (config.transientNoticeAfterSubmit) noticePending = 1;
           if (!config.loginFails) {
             if (config.loginNavigationDelayMs)
@@ -502,7 +505,13 @@ test('waiting on a stalled login page only re-observes, bounded by the step limi
 
 test('a repeated submit on a stalled page is not executed; the agent then reports why', async () => {
   const attempt = run({
-    browser: { loginFails: true },
+    browser: {
+      loginFails: true,
+      extraNodes: (page, submitted) =>
+        page === 'login' && submitted > 0
+          ? [node('login-error', 'alert', '用户名或密码错误')]
+          : [],
+    },
     steps: [
       ...signIn.slice(0, 3),
       signIn[2],
@@ -512,7 +521,11 @@ test('a repeated submit on a stalled page is not executed; the agent then report
   const result = await attempt.outcome;
   assert.equal(result.status, 'blocked');
   assert.equal(result.reasonCode, 'AGENT_LOGIN_BLOCKED');
-  assert.equal(result.detail, '页面提示：用户名或密码错误');
+  assert.equal(
+    result.detail,
+    '该认证配置登录失败（疑似密码错误），已暂停使用以免锁定账号，请在环境与认证中更新。',
+  );
+  assert.equal(result.credentialRisk, true);
   assert.equal(
     attempt.browser.calls.filter((x) => x.kind === 'click').length,
     1,
@@ -579,6 +592,70 @@ test("a blocked decision stands with the agent's own reason; no server recheck",
     ['navigate_auth'],
   );
   assert.deepEqual(attempt.runtime.log.finishes, []);
+});
+
+test('a model-authored password claim without matching page evidence does not open the breaker', async () => {
+  const attempt = run({
+    steps: [
+      {
+        action: 'blocked',
+        reason: '页面提示：用户名或密码错误，账号即将锁定。',
+      },
+    ],
+  });
+  const result = await attempt.outcome;
+  assert.equal(result.reasonCode, 'AGENT_LOGIN_BLOCKED');
+  assert.equal(result.credentialRisk, undefined);
+  assert.equal(result.detail, '页面提示：用户名或密码错误，账号即将锁定。');
+});
+
+test('transient provider errors retain their code and never carry credential risk', async () => {
+  for (const code of ['MODEL_TIMEOUT', 'SERVICE_UNAVAILABLE', 'RATE_LIMITED']) {
+    const attempt = run({
+      steps: [{ requestResult: 'failed', errorCode: code }],
+    });
+    const result = await attempt.outcome;
+    assert.equal(result.reasonCode, code);
+    assert.equal(result.credentialRisk, undefined);
+    assert.equal(attempt.runtime.log.grants.length, 1);
+  }
+});
+
+test('only an explicit locked-credential agent decision carries the breaker signal', async () => {
+  const locked = run({
+    browser: {
+      loginFails: true,
+      extraNodes: (page, submitted) =>
+        page === 'login' && submitted > 0
+          ? [node('login-error', 'alert', '账户或密码错误，账号即将锁定')]
+          : [],
+    },
+    steps: [
+      ...signIn.slice(0, 3),
+      { action: 'blocked', reason: '页面提示：账户或密码错误，账号即将锁定。' },
+    ],
+  });
+  const blocked = await locked.outcome;
+  assert.equal(blocked.reasonCode, 'AGENT_LOGIN_BLOCKED');
+  assert.equal(blocked.credentialRisk, true);
+  assert.match(blocked.detail, /已暂停使用以免锁定账号/);
+  assert.equal(locked.model.requests.length, 4);
+  assert.deepEqual(
+    locked.runtime.log.grants.map((grant) => grant.action),
+    ['navigate_auth', 'fill_credential', 'fill_credential', 'submit_auth'],
+  );
+
+  const unavailable = run({
+    steps: [{ action: 'blocked', reason: '登录服务暂时无法连接' }, ...signIn],
+  });
+  const transient = await unavailable.outcome;
+  assert.equal(transient.credentialRisk, undefined);
+  assert.equal(transient.reasonCode, 'AGENT_LOGIN_BLOCKED');
+  assert.equal(transient.detail, '登录服务暂时无法连接');
+  assert.deepEqual(
+    unavailable.runtime.log.grants.map((grant) => grant.action),
+    ['navigate_auth'],
+  );
 });
 
 test('captcha/SSO/lock/manual blocked decisions are never rechecked or executed', async () => {
@@ -793,4 +870,47 @@ test('agentObservation keeps a late field message on a control-heavy page', () =
     'field-230',
   );
   assert.ok(view.truncated);
+});
+
+test('a lock hint already on the login page, or a locked claim before any submit, never carries the breaker signal', async () => {
+  const hint = '密码错误5次后账号将被锁定，账户或密码错误请联系管理员';
+  // Static hint visible from the first observation; the agent claims locked
+  // before submitting anything.
+  const beforeSubmit = run({
+    browser: {
+      extraNodes: (page) =>
+        page === 'login' ? [node('login-hint', 'statictext', hint)] : [],
+    },
+    steps: [
+      { action: 'blocked', reason: '页面提示：账户或密码错误，账号即将锁定。' },
+    ],
+  });
+  const first = await beforeSubmit.outcome;
+  assert.equal(first.reasonCode, 'AGENT_LOGIN_BLOCKED');
+  assert.equal(first.credentialRisk, undefined);
+  assert.deepEqual(
+    beforeSubmit.runtime.log.grants.map((grant) => grant.action),
+    ['navigate_auth'],
+  );
+
+  // After a submit the page is unchanged: the same static hint is not new
+  // evidence of a rejected credential.
+  const unchanged = run({
+    browser: {
+      loginFails: true,
+      extraNodes: (page) =>
+        page === 'login' ? [node('login-hint', 'statictext', hint)] : [],
+    },
+    steps: [
+      ...signIn.slice(0, 3),
+      { action: 'blocked', reason: '页面提示：账户或密码错误，账号即将锁定。' },
+    ],
+  });
+  const second = await unchanged.outcome;
+  assert.equal(second.reasonCode, 'AGENT_LOGIN_BLOCKED');
+  assert.equal(second.credentialRisk, undefined);
+  assert.notEqual(
+    second.detail,
+    '该认证配置登录失败（疑似密码错误），已暂停使用以免锁定账号，请在环境与认证中更新。',
+  );
 });

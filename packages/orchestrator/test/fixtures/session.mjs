@@ -96,7 +96,7 @@ export function sessionFixture(extra = {}, options = {}) {
   if (authProfile)
     run.effectiveConfig.authProfileVersion = authProfile.version ?? 1;
   const authSessions = options.authSessions ?? [];
-  const signInFailures = options.signInFailures ?? [];
+  const credentialSignInFailures = options.credentialSignInFailures ?? [];
   const state = {
     session: parseContract('SessionReport', {
       objective: brief,
@@ -516,7 +516,7 @@ export function sessionFixture(extra = {}, options = {}) {
             : [],
         );
       }
-      if (sql.includes('FROM auth_execution_sessions'))
+      if (sql.includes("end_reason='signed_in'"))
         return rows([
           {
             succeeded: authSessions.filter(
@@ -527,8 +527,8 @@ export function sessionFixture(extra = {}, options = {}) {
       if (sql.includes('signInFailure'))
         return rows([
           {
-            failed: signInFailures.length,
-            last_failure: signInFailures.at(-1) ?? null,
+            failed: credentialSignInFailures.length,
+            last_failure: credentialSignInFailures.at(-1) ?? null,
           },
         ]);
       if (sql.includes("document->>'summary'='auth'")) return rows();
@@ -642,6 +642,7 @@ export function sessionFixture(extra = {}, options = {}) {
         return rows(
           [...state.jobs.values()].filter((j) => j.unique_key === params[0]),
         );
+      if (sql.startsWith('UPDATE input_requests i')) return rows();
       if (sql.includes("UPDATE jobs SET status='waiting'")) {
         const job = state.jobs.get(params[0]);
         job.status = 'waiting';
