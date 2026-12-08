@@ -47,6 +47,8 @@ export interface ProviderResponse {
   reportedModelId: string | null;
   usage: ProviderUsage | null;
   errorCode: ProviderErrorCode;
+  /** A streamed provider response had already begun delivering content. */
+  receivedContent?: boolean;
 }
 
 export type StructuredOutputMode =

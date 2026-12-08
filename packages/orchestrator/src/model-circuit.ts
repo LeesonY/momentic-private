@@ -32,12 +32,10 @@ export const TASK_OUTAGE_DEFER_BACKOFF_SECONDS = [15, 30, 60] as const;
 /** A finalizer waits at most this often before the deterministic summary. */
 export const MAX_FINALIZER_OUTAGE_DEFERRALS = 2;
 
-/** What the provider answered during one model call (all attempts). */
+/** What the provider answered during one logical model call. */
 export interface CircuitObservation {
   attempts: number;
-  /** Some attempt got 2xx, or a 4xx other than 429: the provider is up. */
   alive: boolean;
-  /** The last attempt got a 5xx or its connection failed. */
   lastOutage: boolean;
   lastHttpStatus: number | null;
 }
@@ -49,15 +47,16 @@ export function newCircuitObservation(): CircuitObservation {
 export function observeProviderResponse(
   observation: CircuitObservation,
   httpStatus: number,
+  errorCode: string | null = null,
 ): void {
   observation.attempts += 1;
   observation.lastHttpStatus = httpStatus;
-  if (
-    (httpStatus >= 200 && httpStatus < 300) ||
-    (httpStatus >= 400 && httpStatus < 500 && httpStatus !== 429)
-  )
-    observation.alive = true;
-  observation.lastOutage = httpStatus >= 500;
+  observation.alive =
+    errorCode === null &&
+    ((httpStatus >= 200 && httpStatus < 300) ||
+      (httpStatus >= 400 && httpStatus < 500 && httpStatus !== 429));
+  observation.lastOutage =
+    errorCode === MODEL_OUTAGE_ERROR_CODE || httpStatus >= 500;
 }
 
 /** A send that threw: only a failed connection (not timeout/cancel) counts. */
@@ -67,6 +66,7 @@ export function observeProviderFailure(
 ): void {
   observation.attempts += 1;
   observation.lastHttpStatus = null;
+  observation.alive = false;
   observation.lastOutage = code === MODEL_OUTAGE_ERROR_CODE;
 }
 
@@ -76,9 +76,9 @@ export function circuitVerdict(
   record: Pick<CallRecord, 'errorCode'>,
   observation: CircuitObservation,
 ): CircuitVerdict {
-  if (observation.alive) return 'alive';
   if (observation.lastOutage && record.errorCode === MODEL_OUTAGE_ERROR_CODE)
     return 'outage';
+  if (observation.alive) return 'alive';
   return 'none';
 }
 
@@ -86,6 +86,8 @@ export interface CircuitAdmission {
   allowed: boolean;
   /** This task holds the half-open probe slot for the coming call. */
   probe: boolean;
+  /** Database time at which this logical call was admitted. */
+  admittedAt: Date;
 }
 
 /**
@@ -102,21 +104,32 @@ export async function checkModelCircuitAdmission(
 ): Promise<CircuitAdmission> {
   const row = (
     await client.query<{
-      state: 'closed' | 'open' | 'half_open';
-      cooling: boolean;
-      probed_by_other: boolean;
+      state: 'closed' | 'open' | 'half_open' | null;
+      cooling: boolean | null;
+      probed_by_other: boolean | null;
+      admitted_at: Date;
     }>(
-      `SELECT state,
-         (cooldown_until IS NOT NULL AND cooldown_until > clock_timestamp()) AS cooling,
-         (probe_lease_until IS NOT NULL AND probe_lease_until > clock_timestamp()
-           AND probe_task_id IS DISTINCT FROM $2::uuid) AS probed_by_other
-       FROM model_profile_circuit_breakers WHERE profile_id=$1::uuid`,
+      `SELECT clock_timestamp() AS admitted_at,b.state,
+         (b.cooldown_until IS NOT NULL AND b.cooldown_until > clock_timestamp()) AS cooling,
+         (b.probe_lease_until IS NOT NULL AND b.probe_lease_until > clock_timestamp()
+           AND b.probe_task_id IS DISTINCT FROM $2::uuid) AS probed_by_other
+       FROM (SELECT 1) admission
+       LEFT JOIN model_profile_circuit_breakers b ON b.profile_id=$1::uuid`,
       [profileId, taskId],
     )
   ).rows[0];
-  if (!row || row.state === 'closed') return { allowed: true, probe: false };
-  if (row.cooling || row.probed_by_other)
-    return { allowed: false, probe: false };
+  // A LEFT JOIN from the one-row admission seed always returns a database
+  // timestamp in PostgreSQL. The fallback only accommodates minimal query
+  // doubles that do not model the seed row.
+  const admittedAt = row?.admitted_at ?? new Date();
+  const admission = (allowed: boolean, probe: boolean): CircuitAdmission => ({
+    allowed,
+    probe,
+    admittedAt,
+  });
+  if (!row || row.state === null || row.state === 'closed')
+    return admission(true, false);
+  if (row.cooling || row.probed_by_other) return admission(false, false);
   const acquired = await client.query(
     `UPDATE model_profile_circuit_breakers
      SET state='half_open',probe_task_id=$2::uuid,
@@ -129,9 +142,7 @@ export async function checkModelCircuitAdmission(
      RETURNING profile_id`,
     [profileId, taskId, Math.max(1, Math.ceil(probeLeaseSeconds))],
   );
-  return acquired.rowCount
-    ? { allowed: true, probe: true }
-    : { allowed: false, probe: false };
+  return acquired.rowCount ? admission(true, true) : admission(false, false);
 }
 
 /** The record of a call the breaker refused without contacting the provider. */
@@ -176,7 +187,9 @@ export function circuitBlockedRecord(input: {
 /**
  * The provider answered: clear the failure streak, close the breaker and end
  * the outage waits of runs held by it. A no-op statement while the breaker is
- * clean, so it also resets a streak that calls admitted earlier saw.
+ * clean, so it also resets a streak that calls admitted earlier saw. Calls
+ * admitted before the current open trip cannot close it; a half-open result
+ * must own the current probe slot and postdate the open timestamp.
  */
 export async function markModelCircuitAlive(
   client: PoolClient,
@@ -185,6 +198,8 @@ export async function markModelCircuitAlive(
     runId: string;
     taskId: string;
     profileId: string;
+    probe: boolean;
+    admittedAt: Date;
   },
 ): Promise<void> {
   const closed = (
@@ -192,6 +207,12 @@ export async function markModelCircuitAlive(
       `WITH previous AS (
          SELECT profile_id,state,trip_count FROM model_profile_circuit_breakers
          WHERE profile_id=$1::uuid AND (state <> 'closed' OR consecutive_failures > 0)
+           AND (
+             state='closed' OR (
+               state='half_open' AND probe_task_id=$3::uuid AND $4::boolean
+               AND opened_at IS NOT NULL AND $5::timestamptz > opened_at
+             )
+           )
          FOR UPDATE
        ), closed AS (
          UPDATE model_profile_circuit_breakers b
@@ -210,7 +231,13 @@ export async function markModelCircuitAlive(
          RETURNING 1
        )
        SELECT previous_state,previous_trip_count FROM closed`,
-      [input.profileId, RUN_MODEL_OUTAGE_WAIT_LIMIT_SECONDS],
+      [
+        input.profileId,
+        RUN_MODEL_OUTAGE_WAIT_LIMIT_SECONDS,
+        input.taskId,
+        input.probe,
+        input.admittedAt,
+      ],
     )
   ).rows[0];
   if (closed && closed.previous_state !== 'closed')

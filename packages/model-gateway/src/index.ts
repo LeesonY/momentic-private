@@ -42,6 +42,10 @@ export {
 } from './gateway.js';
 export type { ResolvedArtifact } from './gateway.js';
 export { imageDataUrl, legalImageUrl } from './openai.js';
+export {
+  isRetryableProviderTransportError,
+  providerTransportError,
+} from './transport-error.js';
 export type {
   Assessment,
   CallInput,

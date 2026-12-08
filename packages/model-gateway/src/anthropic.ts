@@ -8,6 +8,7 @@ import {
   readBoundedBody,
   redactThenSample,
 } from './openai.js';
+import { providerTransportError } from './transport-error.js';
 
 export const ANTHROPIC_ADAPTER_VERSION = 'anthropic-messages.1';
 
@@ -106,7 +107,6 @@ export function createAnthropicAdapter(
     },
     async send(input, signal): Promise<ProviderResponse> {
       let response: Response;
-      let bounded: Awaited<ReturnType<typeof readBoundedBody>>;
       try {
         response = await fetchImpl(input.endpoint, {
           method: 'POST',
@@ -118,19 +118,18 @@ export function createAnthropicAdapter(
           },
           body: JSON.stringify(input.body),
         });
-        bounded = await readBoundedBody(response);
       } catch (error) {
-        const aborted =
-          signal.aborted ||
-          (error instanceof Error && error.name === 'AbortError');
-        throw Object.assign(
-          new Error(aborted ? 'MODEL_TIMEOUT' : 'SERVICE_UNAVAILABLE'),
-          {
-            code: aborted ? 'MODEL_TIMEOUT' : 'SERVICE_UNAVAILABLE',
-          },
-        );
+        throw providerTransportError(error, signal, false);
       }
       const statusError = httpStatusError(response.status);
+      let bounded: Awaited<ReturnType<typeof readBoundedBody>>;
+      try {
+        bounded = await readBoundedBody(response);
+      } catch (error) {
+        if (signal.aborted) throw providerTransportError(error, signal, true);
+        if (statusError !== null) bounded = { text: '', overLimit: false };
+        else throw providerTransportError(error, signal, true);
+      }
       const logSample = redactThenSample(
         bounded.text,
         input.apiKey,

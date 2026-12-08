@@ -38,6 +38,13 @@ import {
   redactText,
 } from './redact.js';
 import { combineUsage, estimateTokens, type UsageAttempt } from './usage.js';
+import { isRetryableProviderTransportError } from './transport-error.js';
+
+const UPSTREAM_TIMEOUT_RETRY_CEILING_MS = 100_000;
+/** A retry needs at least this much of the shared deadline left after its
+ * back-off; otherwise the last 503/transport failure is returned as is, so the
+ * breaker counts it and the task can be deferred instead of timing out. */
+const MIN_RETRY_REMAINING_MS = 10_000;
 
 // Draft-07 is Ajv 8's default. Existing output schemas and DECISION_SCHEMA's
 // $ref/$defs compile here; draft 2020-only keywords are not interpreted.
@@ -130,6 +137,8 @@ function mapProviderCode(code: string): {
       return { requestResult: 'timeout', errorCode: 'MODEL_TIMEOUT' };
     case 'RATE_LIMITED':
       return { requestResult: 'rate_limited', errorCode: 'RATE_LIMITED' };
+    case 'USER_CANCELLED':
+      return { requestResult: 'unavailable', errorCode: 'USER_CANCELLED' };
     case 'MODEL_NOT_CONFIGURED':
       return {
         requestResult: 'not_configured',
@@ -305,9 +314,10 @@ export interface CallRecord {
     | 'markup_start'
     | 'other_text'
   >;
-  /** Where a malformed output broke the frozen schema: schema-derived paths
-   * (array indexes as `*`), AJV keyword and the missing/extra property name.
-   * Never values or response text. At most six entries per call. */
+  /** Where the first failed validation broke the frozen schema: output
+   * locations in schema vocabulary (indexes and undeclared keys as `*`), AJV
+   * keyword and a missing property name. Never values, response text or
+   * extra-property names. At most six entries per call. */
   schemaErrorTrace?: string[];
   assessment: Assessment | null;
   attemptedModelIds: string[];
@@ -573,7 +583,7 @@ export function createGateway(options: {
   profiles: readonly GatewayProfile[];
   decryptKey: (profileId: string, ciphertext: string) => string;
   adapter: ProviderAdapter;
-  /** Opt-in for runtime calls; probes keep their existing single-attempt behavior. */
+  /** Backward-compatible delays for HTTP 429 and safe transient upstream retries. */
   rateLimitRetry?: { delaysMs: readonly number[]; signal?: AbortSignal };
   /**
    * Turns an approved artifact id into bytes or an https URL.
@@ -1068,6 +1078,20 @@ export function createGateway(options: {
       }
       if (visual) visualTransmitted = true;
       // Keep the safe diagnostic separate from the body serialized by send().
+      const controller = new AbortController();
+      const timeout = input.timeoutMs - (Date.now() - started);
+      if (timeout <= 0)
+        throw Object.assign(new Error('MODEL_TIMEOUT'), {
+          code: 'MODEL_TIMEOUT',
+        });
+      const callerSignal = options.rateLimitRetry?.signal;
+      if (callerSignal?.aborted)
+        throw Object.assign(new Error('USER_CANCELLED'), {
+          code: 'USER_CANCELLED',
+        });
+      const sendSignal = callerSignal
+        ? AbortSignal.any([controller.signal, callerSignal])
+        : controller.signal;
       outbound.push(
         redactRequestDiagnostic(built.body, [
           apiKey,
@@ -1075,24 +1099,27 @@ export function createGateway(options: {
         ]),
       );
       providerCalls += 1;
-      const controller = new AbortController();
-      const timeout = input.timeoutMs - (Date.now() - started);
-      if (timeout <= 0)
-        throw Object.assign(new Error('MODEL_TIMEOUT'), {
-          code: 'MODEL_TIMEOUT',
-        });
       const timer = setTimeout(() => controller.abort(), timeout);
       try {
-        return await options.adapter.send(
+        const response = await options.adapter.send(
           {
             model: profile.configuredModelId,
             endpoint: built.endpoint,
             body: built.body,
             apiKey,
           },
-          controller.signal,
+          sendSignal,
         );
+        if (callerSignal?.aborted)
+          throw Object.assign(new Error('USER_CANCELLED'), {
+            code: 'USER_CANCELLED',
+          });
+        return response;
       } catch (error) {
+        if (callerSignal?.aborted)
+          throw Object.assign(new Error('USER_CANCELLED'), {
+            code: 'USER_CANCELLED',
+          });
         if (controller.signal.aborted)
           throw Object.assign(new Error('MODEL_TIMEOUT'), {
             code: 'MODEL_TIMEOUT',
@@ -1142,7 +1169,7 @@ export function createGateway(options: {
         ...(requestResult === 'malformed' && outputShapeTrace.length > 0
           ? { outputShapeTrace: [...outputShapeTrace] }
           : {}),
-        ...(requestResult === 'malformed' && schemaErrorTrace.length > 0
+        ...(schemaErrorTrace.length > 0
           ? { schemaErrorTrace: schemaErrorTrace.slice(0, 6) }
           : {}),
         assessment,
@@ -1171,6 +1198,15 @@ export function createGateway(options: {
           source: 'reported',
           inputTokens: response.usage.inputTokens,
           outputTokens: response.usage.outputTokens,
+        });
+        return;
+      }
+      if (response.httpStatus >= 400 || response.errorCode) {
+        attempts.push({
+          source: 'estimated',
+          inputTokens: estimateTokens(requestText) ?? inputEstimate,
+          // An upstream error envelope is diagnostic, not generated output.
+          outputTokens: null,
         });
         return;
       }
@@ -1219,33 +1255,87 @@ export function createGateway(options: {
         : { ...response, raw: unwrapProviderOutput(response.raw) };
     const sendWithUsage = async (current: readonly ModelMessage[]) => {
       const delays = (options.rateLimitRetry?.delaysMs ?? []).slice(0, 2);
-      const attempt = async () => {
-        const received = await sendOnce(current);
-        const response = present(received);
-        noteUsage(response, JSON.stringify(current), received.raw);
-        return response;
+      type SendOutcome =
+        | { response: ProviderResponse; elapsedMs: number }
+        | { transportError: unknown; elapsedMs: number };
+      const attempt = async (): Promise<SendOutcome> => {
+        const attemptStarted = Date.now();
+        try {
+          const received = await sendOnce(current);
+          const response = present(received);
+          noteUsage(response, JSON.stringify(current), received.raw);
+          return { response, elapsedMs: Date.now() - attemptStarted };
+        } catch (error) {
+          if (!isRetryableProviderTransportError(error)) throw error;
+          attempts.push({
+            source: 'estimated',
+            inputTokens:
+              estimateTokens(JSON.stringify(current)) ?? inputEstimate,
+            // No response means output usage cannot be known or estimated.
+            outputTokens: null,
+          });
+          return {
+            transportError: error,
+            elapsedMs: Date.now() - attemptStarted,
+          };
+        }
       };
-      let response = await attempt();
-      while (
-        response.httpStatus === 429 &&
-        response.errorCode === 'RATE_LIMITED' &&
-        rateLimitRetries < delays.length
-      ) {
+      const retryableResponse = (response: ProviderResponse) =>
+        response.receivedContent !== true &&
+        ((response.httpStatus === 429 &&
+          response.errorCode === 'RATE_LIMITED') ||
+          ([502, 503, 504].includes(response.httpStatus) &&
+            response.errorCode === 'SERVICE_UNAVAILABLE'));
+      let outcome = await attempt();
+      while (rateLimitRetries < delays.length) {
+        if ('transportError' in outcome) {
+          if (outcome.elapsedMs >= UPSTREAM_TIMEOUT_RETRY_CEILING_MS) break;
+        } else {
+          if (!retryableResponse(outcome.response)) break;
+          // A 524 or another response that already consumed the usual ~100 s
+          // upstream timeout is terminal. This also avoids retrying a very late
+          // 429 rather than extending a completed provider wait.
+          if (outcome.elapsedMs >= UPSTREAM_TIMEOUT_RETRY_CEILING_MS) break;
+        }
         const wait = delays[rateLimitRetries]!;
+        const remainingMs = input.timeoutMs - (Date.now() - started);
         if (
           !Number.isSafeInteger(wait) ||
           wait < 0 ||
           wait > 10000 ||
-          Date.now() - started + wait >= input.timeoutMs
+          remainingMs - wait < MIN_RETRY_REMAINING_MS
         )
           break;
+        if (options.rateLimitRetry?.signal?.aborted)
+          throw Object.assign(new Error('USER_CANCELLED'), {
+            code: 'USER_CANCELLED',
+          });
         rateLimitRetries++;
-        await retryDelay(wait, undefined, {
-          signal: options.rateLimitRetry?.signal,
-        });
-        response = await attempt();
+        try {
+          await retryDelay(wait, undefined, {
+            signal: options.rateLimitRetry?.signal,
+          });
+        } catch {
+          if (options.rateLimitRetry?.signal?.aborted)
+            throw Object.assign(new Error('USER_CANCELLED'), {
+              code: 'USER_CANCELLED',
+            });
+          throw Object.assign(new Error('SERVICE_UNAVAILABLE'), {
+            code: 'SERVICE_UNAVAILABLE',
+          });
+        }
+        if (options.rateLimitRetry?.signal?.aborted)
+          throw Object.assign(new Error('USER_CANCELLED'), {
+            code: 'USER_CANCELLED',
+          });
+        if (input.timeoutMs - (Date.now() - started) <= 0)
+          throw Object.assign(new Error('MODEL_TIMEOUT'), {
+            code: 'MODEL_TIMEOUT',
+          });
+        outcome = await attempt();
       }
-      return response;
+      if ('transportError' in outcome) throw outcome.transportError;
+      return outcome.response;
     };
 
     try {
@@ -1318,7 +1408,6 @@ export function createGateway(options: {
         parsed = parseWithSchema(response.raw, validator, input.outputSchema);
         if (!parsed.ok) {
           outputShapeTrace.push(classifyOutputShape(response.raw));
-          schemaErrorTrace.push(...parsed.errors);
         }
       }
       if (!parsed.ok)
@@ -1979,33 +2068,73 @@ function parseWithSchema(
     return {
       ok: false,
       kind: 'schema_mismatch',
-      errors: schemaErrorPaths(validator?.errors ?? []),
+      errors: schemaErrorPaths(validator?.errors ?? [], schema),
     };
   return { ok: true, value };
 }
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 
-/** Schema-side locations only: indexes collapse to `*`; a property name is
- * kept only when it looks like an identifier (an extra key is model text). */
+const schemaVocabularies = new WeakMap<object, ReadonlySet<string>>();
+
+/** Every property name the frozen schema declares, including under `$defs`. */
+function declaredPropertyNames(
+  schema: Record<string, unknown> | undefined,
+): ReadonlySet<string> {
+  if (!schema) return new Set();
+  const cached = schemaVocabularies.get(schema);
+  if (cached) return cached;
+  const names = new Set<string>();
+  const seen = new Set<unknown>();
+  const visit = (node: unknown): void => {
+    if (!node || typeof node !== 'object' || seen.has(node)) return;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    const properties = (node as Record<string, unknown>)['properties'];
+    if (
+      properties &&
+      typeof properties === 'object' &&
+      !Array.isArray(properties)
+    )
+      for (const name of Object.keys(properties)) names.add(name);
+    for (const value of Object.values(node)) visit(value);
+  };
+  visit(schema);
+  schemaVocabularies.set(schema, names);
+  return names;
+}
+
+/** Where the frozen schema rejects an output, in schema vocabulary only.
+ * The output location keeps array indexes as `*` and object keys only when
+ * the frozen schema itself declares that property name; any other key is
+ * model-chosen text and becomes `*`. `schemaPath` alone is not enough: it
+ * restarts at a `$ref` target, so `/cases/*:required:id` would read as a
+ * top-level `/:required:id` in the trace and in the repair instruction.
+ * Extra-property names are never kept. */
 function schemaErrorPaths(
   errors: readonly {
     instancePath: string;
     keyword: string;
     params: Record<string, unknown>;
   }[],
+  schema?: Record<string, unknown>,
 ): string[] {
+  const vocabulary = declaredPropertyNames(schema);
   const seen = new Set<string>();
   for (const error of errors) {
+    const location = error.instancePath
+      .split('/')
+      .slice(1)
+      .map((part) => {
+        const key = part.replace(/~1/g, '/').replace(/~0/g, '~');
+        return IDENTIFIER.test(key) && vocabulary.has(key) ? key : '*';
+      });
     const path =
-      error.instancePath
-        .split('/')
-        .map((part) => (/^\d+$/.test(part) ? '*' : part))
-        .filter((part) => part === '' || part === '*' || IDENTIFIER.test(part))
-        .join('/')
-        .slice(0, 160) || '/';
-    const name =
-      error.params['missingProperty'] ?? error.params['additionalProperty'];
+      location.length > 0 ? `/${location.join('/')}`.slice(0, 160) : '/';
+    const name = error.params['missingProperty'];
     const property =
       typeof name === 'string' && IDENTIFIER.test(name) ? `:${name}` : '';
     seen.add(`${path}:${error.keyword}${property}`);

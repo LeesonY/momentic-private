@@ -343,6 +343,48 @@ export function denialGuidance(
   return '这个动作没有执行。看 reasonCode 换一个可行的操作，或如实结束并说明。';
 }
 
+const MODEL_FAILURE_STOP_CODES: ReadonlySet<string> = new Set([
+  'MODEL_FAILURE',
+  'MODEL_VALIDATION_FAILED',
+  'MODEL_INVALID_JSON',
+  'MODEL_SCHEMA_MISMATCH',
+  'MODEL_TOOL_CONTRACT_INVALID',
+  'MODEL_OUTPUT_TRUNCATED',
+  'MODEL_CONTEXT_EXCEEDED',
+  'MODEL_TIMEOUT',
+  'MODEL_BILLING_REQUIRED',
+  'MODEL_NOT_CONFIGURED',
+  'MODEL_CAPABILITY_MISSING',
+  'SERVICE_UNAVAILABLE',
+  'RATE_LIMITED',
+]);
+
+/**
+ * The code and run termination reason a stopped task reports. A caller
+ * cancellation the model gateway reports as USER_CANCELLED stops exactly like
+ * CANCELLED: a worker stop, never a model failure that could be retried.
+ */
+export function taskStopReason(
+  rawCode: string,
+  role: string,
+): {
+  code: string;
+  reason: 'budget_limit' | 'model_failure' | 'worker_failure' | 'setup_failure';
+} {
+  const code = rawCode === 'USER_CANCELLED' ? 'CANCELLED' : rawCode;
+  const reason =
+    code === 'BUDGET_EXCEEDED'
+      ? 'budget_limit'
+      : MODEL_FAILURE_STOP_CODES.has(code)
+        ? 'model_failure'
+        : code === 'LEASE_EXPIRED' ||
+            code === 'CANCELLED' ||
+            (role === 'reproducer' && TRANSIENT_REPRODUCTION_FAILURES.has(code))
+          ? 'worker_failure'
+          : 'setup_failure';
+  return { code, reason };
+}
+
 /** A provider 4xx is a refused request, not malformed model output. */
 export function failureOutcome(record: {
   requestResult: string;
@@ -3997,35 +4039,12 @@ export class Worker {
       // turning a legitimate navigation into "BrowserSession is closed".
       return await runBrowserWork();
     } catch (error) {
-      const code =
+      const { code, reason } = taskStopReason(
         error instanceof StorageError || error instanceof DomainError
           ? error.code
-          : 'WORKER_FAILURE';
-      const reason =
-        code === 'BUDGET_EXCEEDED'
-          ? 'budget_limit'
-          : [
-                'MODEL_FAILURE',
-                'MODEL_VALIDATION_FAILED',
-                'MODEL_INVALID_JSON',
-                'MODEL_SCHEMA_MISMATCH',
-                'MODEL_TOOL_CONTRACT_INVALID',
-                'MODEL_OUTPUT_TRUNCATED',
-                'MODEL_CONTEXT_EXCEEDED',
-                'MODEL_TIMEOUT',
-                'MODEL_BILLING_REQUIRED',
-                'MODEL_NOT_CONFIGURED',
-                'MODEL_CAPABILITY_MISSING',
-                'SERVICE_UNAVAILABLE',
-                'RATE_LIMITED',
-              ].includes(code)
-            ? 'model_failure'
-            : code === 'LEASE_EXPIRED' ||
-                code === 'CANCELLED' ||
-                (lease.task.role === 'reproducer' &&
-                  TRANSIENT_REPRODUCTION_FAILURES.has(code))
-              ? 'worker_failure'
-              : 'setup_failure';
+          : 'WORKER_FAILURE',
+        lease.task.role,
+      );
       if (
         !signal.aborted &&
         MODEL_OUTAGE_DEFER_CODES.has(code) &&

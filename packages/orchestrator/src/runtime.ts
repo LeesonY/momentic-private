@@ -18,6 +18,7 @@ import {
   type WorkerScope,
 } from '@localqa/storage';
 import type { CallRecord } from '@localqa/model-gateway';
+import { DomainError } from '@localqa/domain';
 import { isRunStopping } from './core.js';
 import type {
   Coordinator,
@@ -154,14 +155,26 @@ export class RuntimeClient {
     }
     return true;
   }
-  model(
+  async model(
     proof: LeaseProof,
     role: AgentRoleName,
     payload: DecisionPayload,
     criterionId?: string,
     signal?: AbortSignal,
   ): Promise<CallRecord> {
-    return this.#model.call(proof, role, payload, criterionId, signal);
+    const record = await this.#model.call(
+      proof,
+      role,
+      payload,
+      criterionId,
+      signal,
+    );
+    // The gateway reports a caller cancellation as USER_CANCELLED. It is the
+    // task's own cancellation, exactly like CANCELLED: never a model failure,
+    // a breaker count or a retry.
+    if (record.errorCode === 'USER_CANCELLED')
+      throw new DomainError('CANCELLED');
+    return record;
   }
   grant(
     proof: LeaseProof,

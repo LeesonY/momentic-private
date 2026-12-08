@@ -3,6 +3,7 @@ import { validateContract, isErrorCode } from '@localqa/contracts';
 import {
   createGateway,
   estimateTokens,
+  isRetryableProviderTransportError,
   type ProviderAdapter,
   type GatewayProfile,
   type CallInput,
@@ -191,6 +192,11 @@ function canonicalCriterion(value: unknown): Criterion | null {
 }
 
 const IMAGE_BYTE_LIMIT = 25 * 1024 * 1024;
+/** Shared two-backoff policy for 429 and eligible transient provider errors.
+ * Gateway retries stay within one BoundModel call/deadline, so P10 records one
+ * final circuit verdict while each adapter send still gets its own budget.
+ */
+const MODEL_RETRY_DELAYS_MS = [2000, 4000] as const;
 
 interface ApprovedImageClaim {
   id: string;
@@ -428,6 +434,7 @@ export class BoundModel {
     signal?: AbortSignal,
     timeoutMs = modelCallTimeoutMs('decide', profile.reasoningEffort),
     observation?: CircuitObservation,
+    requestIds: string[] = [],
   ): ProviderAdapter {
     const metadata = new WeakMap<
       object,
@@ -503,6 +510,7 @@ export class BoundModel {
             budgetDenied.current = true;
           throw error;
         });
+        requestIds.push(reservation.requestId);
         const started = Date.now();
         try {
           const response = await delegate
@@ -530,7 +538,11 @@ export class BoundModel {
               throw error;
             });
           if (observation)
-            observeProviderResponse(observation, response.httpStatus);
+            observeProviderResponse(
+              observation,
+              response.httpStatus,
+              response.errorCode,
+            );
           const latencyMs = Math.max(0, Date.now() - started);
           const validUsage =
             response.usage &&
@@ -538,11 +550,19 @@ export class BoundModel {
             response.usage.inputTokens >= 0 &&
             Number.isSafeInteger(response.usage.outputTokens) &&
             response.usage.outputTokens >= 0;
+          const failedResponse =
+            response.errorCode !== null || response.httpStatus >= 400;
           const source = validUsage ? 'reported' : 'estimated';
+          // A failed attempt without reported usage settles its input estimate
+          // only: an upstream error envelope is not generated output, so its
+          // output stays unknown and the output reservation is released. Each
+          // retried attempt settles on its own (P16 review D1).
           const tokens = validUsage
             ? response.usage!.inputTokens + response.usage!.outputTokens
-            : meta.inputTokens +
-              (estimateTokens(response.raw) ?? meta.maxOutputTokens);
+            : failedResponse
+              ? meta.inputTokens
+              : meta.inputTokens +
+                (estimateTokens(response.raw) ?? meta.maxOutputTokens);
           await coordinator.settle(
             scope,
             proof,
@@ -570,7 +590,9 @@ export class BoundModel {
                     : meta.inputTokens,
                   outputTokens: validUsage
                     ? response.usage!.outputTokens
-                    : tokens - meta.inputTokens,
+                    : failedResponse
+                      ? null
+                      : tokens - meta.inputTokens,
                   configuredModelId: input.model,
                   reportedModelId: response.reportedModelId,
                   httpStatus: response.httpStatus,
@@ -614,7 +636,12 @@ export class BoundModel {
               ),
             )
             .catch(() => {});
-          throw Object.assign(new Error(errorCode), { code: errorCode });
+          throw Object.assign(new Error(errorCode), {
+            code: errorCode,
+            ...(isRetryableProviderTransportError(error)
+              ? { retryableTransport: true }
+              : {}),
+          });
         }
       },
     };
@@ -628,6 +655,7 @@ export class BoundModel {
       bound: FrozenCall;
       observation: CircuitObservation;
     },
+    requestIds: readonly string[] = [],
   ): Promise<CallRecord> {
     const verdict = circuit
       ? circuitVerdict(record, circuit.observation)
@@ -637,6 +665,8 @@ export class BoundModel {
       runId: circuit.bound.runId,
       taskId: proof.taskId,
       profileId: circuit.bound.profile.id,
+      probe: circuit.bound.circuit.probe,
+      admittedAt: circuit.bound.circuit.admittedAt,
     };
     // A provider outage is counted in its own short transaction.
     if (circuit && breaker && verdict === 'outage')
@@ -684,8 +714,25 @@ export class BoundModel {
     try {
       await this.coordinator.tx(async (client) => {
         await this.coordinator.validateLease(client, this.scope, proof);
-        // Any provider answer clears the streak, even for a call admitted
-        // before the breaker opened. A no-op while the breaker is clean.
+        if (circuit && requestIds.length > 0)
+          await client.query(
+            `UPDATE model_requests
+             SET redacted_diagnostic=redacted_diagnostic || $5::jsonb
+             WHERE project_id=$1 AND run_id=$2 AND task_id=$3
+               AND request_id=ANY($4::uuid[])`,
+            [
+              this.scope.projectId,
+              circuit.bound.runId,
+              proof.taskId,
+              requestIds,
+              {
+                repairCount: record.repairCount,
+                schemaErrorTrace: (record.schemaErrorTrace ?? []).slice(0, 6),
+              },
+            ],
+          );
+        // The admission timestamp protects a newer open trip from an older
+        // logical call; half-open calls must additionally own the probe slot.
         if (breaker && verdict === 'alive')
           await markModelCircuitAlive(client, breaker);
         else if (releaseProbe)
@@ -769,6 +816,7 @@ export class BoundModel {
         ? renderAssertionPrompt()
         : renderPrompt(role, toolProfile);
     const budgetDenied = { current: false };
+    const requestIds: string[] = [];
     if (!bound.circuit.allowed)
       return this.finish(
         proof,
@@ -786,7 +834,10 @@ export class BoundModel {
     const images = await this.materializeImages(bound);
     const observation = newCircuitObservation();
     const gateway = createGateway({
-      rateLimitRetry: { delaysMs: [2000, 4000], ...(signal ? { signal } : {}) },
+      rateLimitRetry: {
+        delaysMs: MODEL_RETRY_DELAYS_MS,
+        ...(signal ? { signal } : {}),
+      },
       profiles: [bound.profile],
       decryptKey: this.options.decryptKey,
       resolveArtifact: (artifactId) => images.get(artifactId) ?? null,
@@ -798,6 +849,7 @@ export class BoundModel {
         signal,
         modelCallTimeoutMs(payload.purpose, bound.profile.reasoningEffort),
         observation,
+        requestIds,
       ),
     });
     const input: CallInput = {
@@ -838,7 +890,13 @@ export class BoundModel {
       role === 'assertion'
         ? await gateway.evaluateCriterion(input)
         : await gateway.generateDecision(input);
-    return this.finish(proof, budgetDenied, record, { bound, observation });
+    return this.finish(
+      proof,
+      budgetDenied,
+      record,
+      { bound, observation },
+      requestIds,
+    );
   }
 
   /** Auth recognition is a read-only schema call, with no model tools. */
@@ -897,6 +955,7 @@ export class BoundModel {
     )
       throw new StorageError('VALIDATION_ERROR');
     const budgetDenied = { current: false };
+    const requestIds: string[] = [];
     if (!bound.circuit.allowed)
       return this.finish(
         proof,
@@ -912,7 +971,10 @@ export class BoundModel {
       );
     const observation = newCircuitObservation();
     const gateway = createGateway({
-      rateLimitRetry: { delaysMs: [2000, 4000], ...(signal ? { signal } : {}) },
+      rateLimitRetry: {
+        delaysMs: MODEL_RETRY_DELAYS_MS,
+        ...(signal ? { signal } : {}),
+      },
       profiles: [bound.profile],
       decryptKey: this.options.decryptKey,
       adapter: this.budgetAdapter(
@@ -923,6 +985,7 @@ export class BoundModel {
         signal,
         undefined,
         observation,
+        requestIds,
       ),
     });
     const record = await gateway.generateDecision({
@@ -942,7 +1005,13 @@ export class BoundModel {
       ...inputTokenAllowance('decide', bound.profile.contextWindowTokens),
       maxOutputTokens: reservedOutputTokens('decide'),
     });
-    return this.finish(proof, budgetDenied, record, { bound, observation });
+    return this.finish(
+      proof,
+      budgetDenied,
+      record,
+      { bound, observation },
+      requestIds,
+    );
   }
 
   async complete(
@@ -964,6 +1033,7 @@ export class BoundModel {
       request.messages,
     );
     const budgetDenied = { current: false };
+    const requestIds: string[] = [];
     if (!bound.circuit.allowed)
       return this.finish(
         proof,
@@ -980,7 +1050,10 @@ export class BoundModel {
     const images = await this.materializeImages(bound);
     const observation = newCircuitObservation();
     const gateway = createGateway({
-      rateLimitRetry: { delaysMs: [2000, 4000], ...(signal ? { signal } : {}) },
+      rateLimitRetry: {
+        delaysMs: MODEL_RETRY_DELAYS_MS,
+        ...(signal ? { signal } : {}),
+      },
       profiles: [bound.profile],
       decryptKey: this.options.decryptKey,
       resolveArtifact: (artifactId) => images.get(artifactId) ?? null,
@@ -992,6 +1065,7 @@ export class BoundModel {
         signal,
         modelCallTimeoutMs(request.purpose, bound.profile.reasoningEffort),
         observation,
+        requestIds,
       ),
     });
     const record = await gateway.complete(
@@ -1015,7 +1089,13 @@ export class BoundModel {
         ...(bound.criterion ? { criterion: bound.criterion } : {}),
       },
     );
-    return this.finish(proof, budgetDenied, record, { bound, observation });
+    return this.finish(
+      proof,
+      budgetDenied,
+      record,
+      { bound, observation },
+      requestIds,
+    );
   }
 }
 export { DECISION_SCHEMA };

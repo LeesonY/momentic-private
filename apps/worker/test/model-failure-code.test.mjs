@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { failureOutcome, modelFailureCode } from '../dist/index.js';
+import {
+  failureOutcome,
+  modelFailureCode,
+  taskStopReason,
+} from '../dist/index.js';
 
 test('a request that does not fit the model is not the run budget', () => {
   // BUDGET_EXCEEDED on a returned record is one oversized request; reading it
@@ -28,4 +32,33 @@ test('a request that does not fit the model is not the run budget', () => {
     'malformed',
   );
   assert.equal(failureOutcome({ requestResult: 'malformed' }), 'malformed');
+});
+
+test('a caller cancellation stops a task exactly like CANCELLED, never as a model failure', () => {
+  for (const role of ['executor', 'explorer', 'coordinator', 'reproducer']) {
+    assert.deepEqual(taskStopReason('USER_CANCELLED', role), {
+      code: 'CANCELLED',
+      reason: 'worker_failure',
+    });
+    assert.deepEqual(
+      taskStopReason('USER_CANCELLED', role),
+      taskStopReason('CANCELLED', role),
+    );
+  }
+  assert.deepEqual(taskStopReason('SERVICE_UNAVAILABLE', 'executor'), {
+    code: 'SERVICE_UNAVAILABLE',
+    reason: 'model_failure',
+  });
+  assert.equal(
+    taskStopReason('BUDGET_EXCEEDED', 'executor').reason,
+    'budget_limit',
+  );
+  assert.equal(
+    taskStopReason('LEASE_EXPIRED', 'executor').reason,
+    'worker_failure',
+  );
+  assert.equal(
+    taskStopReason('POLICY_DENIED', 'executor').reason,
+    'setup_failure',
+  );
 });

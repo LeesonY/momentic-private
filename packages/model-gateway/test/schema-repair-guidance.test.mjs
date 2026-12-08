@@ -238,3 +238,45 @@ test('non-decision calls retain the single-repair budget', async () => {
   assert.equal(record.providerCalls, 2);
   assert.equal(h.sent.length, 2);
 });
+
+test('schema diagnostics keep the output location across a $ref but never a model-chosen key', async () => {
+  const refSchema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['cases', 'labels'],
+    properties: {
+      cases: { type: 'array', items: { $ref: '#/$defs/Case' } },
+      labels: { type: 'object', additionalProperties: { type: 'string' } },
+    },
+    $defs: {
+      Case: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['title', 'summary'],
+        properties: { title: { type: 'string' }, summary: { type: 'string' } },
+      },
+    },
+  };
+  const broken = JSON.stringify({
+    cases: [{ title: 'RAW_TITLE_SENTINEL' }],
+    labels: { LEAK_SENTINEL: 1 },
+  });
+  const fixed = JSON.stringify({
+    cases: [{ title: 't', summary: 's' }],
+    labels: {},
+  });
+  const h = harness([broken, fixed], { purpose: 'plan', schema: refSchema });
+  const record = await h.gateway.generateDecision(h.request);
+
+  assert.equal(record.requestResult, 'repaired');
+  // The $ref target restarts schemaPath; the trace must still say where.
+  assert.ok(record.schemaErrorTrace.includes('/cases/*:required:summary'));
+  assert.ok(record.schemaErrorTrace.includes('/labels/*:type'));
+  assert.ok(!record.schemaErrorTrace.includes('/:required:summary'));
+  const trace = JSON.stringify(record.schemaErrorTrace);
+  assert.equal(trace.includes('LEAK_SENTINEL'), false);
+  assert.equal(trace.includes('RAW_TITLE_SENTINEL'), false);
+  const instruction = repairText(h.sent[1]);
+  assert.match(instruction, /\/cases\/\*:required:summary/);
+  assert.equal(instruction.includes('LEAK_SENTINEL'), false);
+});

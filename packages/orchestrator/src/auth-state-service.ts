@@ -456,8 +456,8 @@ export class AuthStateService {
         outcome: string;
         execution_state: string | null;
       }>(
-        'SELECT id,outcome,execution_state FROM action_intents WHERE project_id=$1 AND run_id=$2 AND task_id=$3 ORDER BY id',
-        [auth.run.projectId, auth.run.id, auth.job.id],
+        'SELECT id,outcome,execution_state FROM action_intents WHERE project_id=$1 AND run_id=$2 AND task_id=$3 AND auth_session_id=$4 ORDER BY id',
+        [auth.run.projectId, auth.run.id, auth.job.id, auth.session.id],
       )
     ).rows;
     if (

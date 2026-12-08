@@ -54,6 +54,11 @@ const limits = {
   maxTotalTokens: 10000000,
 };
 const tx = (work) => db.actor(admin, work);
+const assertAdmission = (actual, allowed, probe) => {
+  assert.equal(actual.allowed, allowed);
+  assert.equal(actual.probe, probe);
+  assert.ok(actual.admittedAt instanceof Date);
+};
 
 async function seedRun({
   role = 'executor',
@@ -269,14 +274,16 @@ test('admission: closed passes; open cooldown refuses; after cooldown exactly on
   await closeBreaker();
   const a = randomUUID(),
     b = randomUUID();
-  assert.deepEqual(
+  assertAdmission(
     await tx((c) => checkModelCircuitAdmission(c, profileId, a, 150)),
-    { allowed: true, probe: false },
+    true,
+    false,
   );
   await openBreaker();
-  assert.deepEqual(
+  assertAdmission(
     await tx((c) => checkModelCircuitAdmission(c, profileId, a, 150)),
-    { allowed: false, probe: false },
+    false,
+    false,
   );
   await openBreaker("clock_timestamp()-interval '1 second'");
   // A holds its transaction open after taking the slot; B starts meanwhile.
@@ -292,8 +299,8 @@ test('admission: closed passes; open cooldown refuses; after cooldown exactly on
   await sleep(500);
   release();
   const [ra, rb] = await Promise.all([first, second]);
-  assert.deepEqual(ra, { allowed: true, probe: true });
-  assert.deepEqual(rb, { allowed: false, probe: false });
+  assertAdmission(ra, true, true);
+  assertAdmission(rb, false, false);
   const row = await breaker();
   assert.equal(row.state, 'half_open');
   assert.equal(row.probe_task_id, a);
@@ -306,13 +313,15 @@ test('admission: closed passes; open cooldown refuses; after cooldown exactly on
   ).rows[0].s;
   assert.ok(leaseSeconds > 140 && leaseSeconds <= 150, String(leaseSeconds));
   // The holder may call again; the rival stays refused.
-  assert.deepEqual(
+  assertAdmission(
     await tx((c) => checkModelCircuitAdmission(c, profileId, a, 150)),
-    { allowed: true, probe: true },
+    true,
+    true,
   );
-  assert.deepEqual(
+  assertAdmission(
     await tx((c) => checkModelCircuitAdmission(c, profileId, b, 150)),
-    { allowed: false, probe: false },
+    false,
+    false,
   );
 });
 
@@ -365,12 +374,24 @@ test('outage counting: three 5xx open the breaker; a failure in cooldown only ex
      VALUES ($1,$2,$3,clock_timestamp()-interval '10 seconds',clock_timestamp()+interval '1 hour',5)`,
     [project.id, runId, profileId],
   );
+  // It can close only from a probe admitted after the cooldown elapsed.
+  await root.query(
+    "UPDATE model_profile_circuit_breakers SET cooldown_until=clock_timestamp()-interval '1 second' WHERE profile_id=$1",
+    [profileId],
+  );
+  const probeAdmission = await tx((c) =>
+    checkModelCircuitAdmission(c, profileId, input.taskId, 150),
+  );
+  assert.equal(probeAdmission.allowed, true);
+  assert.equal(probeAdmission.probe, true);
   await tx((c) =>
     markModelCircuitAlive(c, {
       projectId: project.id,
       runId,
       taskId: input.taskId,
       profileId,
+      probe: probeAdmission.probe,
+      admittedAt: probeAdmission.admittedAt,
     }),
   );
   row = await breaker();
@@ -391,15 +412,40 @@ test('outage counting: three 5xx open the breaker; a failure in cooldown only ex
   // A streak an earlier-admitted call saw is reset by any answer.
   await recordModelCircuitOutage(coordinator, input);
   assert.equal((await breaker()).consecutive_failures, 1);
+  const closedAdmission = await tx((c) =>
+    checkModelCircuitAdmission(c, profileId, input.taskId, 150),
+  );
   await tx((c) =>
     markModelCircuitAlive(c, {
       projectId: project.id,
       runId,
       taskId: input.taskId,
       profileId,
+      probe: closedAdmission.probe,
+      admittedAt: closedAdmission.admittedAt,
     }),
   );
   assert.equal((await breaker()).consecutive_failures, 0);
+
+  // A request admitted while closed cannot later close the trip it helped open.
+  const staleAdmission = await tx((c) =>
+    checkModelCircuitAdmission(c, profileId, input.taskId, 150),
+  );
+  assert.equal(staleAdmission.probe, false);
+  for (let i = 0; i < CIRCUIT_FAILURE_THRESHOLD; i += 1)
+    await recordModelCircuitOutage(coordinator, input);
+  assert.equal((await breaker()).state, 'open');
+  await tx((c) =>
+    markModelCircuitAlive(c, {
+      projectId: project.id,
+      runId,
+      taskId: input.taskId,
+      profileId,
+      probe: staleAdmission.probe,
+      admittedAt: staleAdmission.admittedAt,
+    }),
+  );
+  assert.equal((await breaker()).state, 'open');
 });
 
 test('claim gate: open breaker holds model work, preflight still runs, half-open admits one claim, a spent run wait releases its work', async () => {
@@ -673,16 +719,18 @@ test('BoundModel over real PostgreSQL: 5xx streak opens the breaker, open breake
     },
     maxOutputTokens: 256,
   };
+  // Each logical call retries a 503 twice and counts one outage.
   for (let i = 1; i <= CIRCUIT_FAILURE_THRESHOLD; i += 1) {
     const record = await model.call(proof, 'executor', payload);
     assert.equal(record.errorCode, 'SERVICE_UNAVAILABLE');
+    assert.equal(record.providerCalls, 3);
   }
-  assert.equal(httpCalls, CIRCUIT_FAILURE_THRESHOLD);
+  assert.equal(httpCalls, CIRCUIT_FAILURE_THRESHOLD * 3);
   assert.equal((await breaker()).state, 'open');
   const refused = await model.call(proof, 'executor', payload);
   assert.equal(refused.providerCalls, 0);
   assert.equal(refused.errorCode, 'SERVICE_UNAVAILABLE');
-  assert.equal(httpCalls, CIRCUIT_FAILURE_THRESHOLD);
+  assert.equal(httpCalls, CIRCUIT_FAILURE_THRESHOLD * 3);
   // After the cooldown the probe still gets a 503: reopen with the next cooldown.
   await root.query(
     "UPDATE model_profile_circuit_breakers SET cooldown_until=clock_timestamp()-interval '1 second' WHERE profile_id=$1",
@@ -711,5 +759,302 @@ test('BoundModel over real PostgreSQL: 5xx streak opens the breaker, open breake
   assert.equal(row.state, 'closed');
   assert.equal(row.consecutive_failures, 0);
   assert.equal(row.trip_count, 0);
+  await clearQueue();
+});
+
+// P16 #2 / #7 over real PostgreSQL, driven through BoundModel. One transport
+// serves every BoundModel; each provider send takes the next scripted step.
+function scriptedTransport() {
+  const steps = [];
+  let fallback = { status: 200 };
+  let sends = 0;
+  const okBody = (content) =>
+    new Response(
+      JSON.stringify({
+        choices: [{ finish_reason: 'stop', message: { content } }],
+        usage: { prompt_tokens: 10, completion_tokens: 6 },
+      }),
+      { status: 200 },
+    );
+  const transport = async () => {
+    sends += 1;
+    const step = steps.shift() ?? fallback;
+    const status = step.hold ? await step.hold : step.status;
+    if (step.sse)
+      return new Response(
+        'event: error\ndata: {"error":{"message":"embedded provider failure"}}\n\n',
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+    if (status !== 200)
+      return new Response('{"error":"unavailable"}', { status });
+    return okBody(step.content ?? '{"done":true,"toolCalls":[]}');
+  };
+  return {
+    transport,
+    sends: () => sends,
+    push: (step) => steps.push(step),
+    setFallback: (step) => {
+      fallback = step;
+    },
+    /** A step whose HTTP status is decided later; resolve(status) releases it. */
+    held: () => {
+      let release;
+      const hold = new Promise((resolve) => {
+        release = resolve;
+      });
+      steps.push({ hold });
+      return release;
+    },
+  };
+}
+
+const p16Payload = {
+  purpose: 'decide',
+  messages: [
+    { role: 'user', content: [{ type: 'text', text: '观察当前页面。' }] },
+  ],
+  outputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['done', 'toolCalls'],
+    properties: { done: { type: 'boolean' }, toolCalls: { type: 'array' } },
+  },
+  maxOutputTokens: 256,
+};
+const p16Model = (script, workerId) =>
+  new BoundModel(
+    coordinator,
+    scope(workerId),
+    createWorkerModelOptions({
+      transport: script.transport,
+      load: async () => ({
+        document: profileDoc,
+        apiKey: 'test-key-not-logged',
+      }),
+    }),
+  );
+const untilSends = async (script, n) => {
+  for (let i = 0; i < 400 && script.sends() < n; i += 1) await sleep(25);
+  assert.ok(script.sends() >= n, `expected ${n} provider sends`);
+};
+const closedAudits = async (runId) =>
+  (
+    await root.query(
+      "SELECT redacted_summary FROM audit_log WHERE action='model.circuit.closed' AND object_id=$1",
+      [runId],
+    )
+  ).rows;
+const tripBreaker = async (runId, taskId) => {
+  for (let i = 0; i < CIRCUIT_FAILURE_THRESHOLD; i += 1)
+    await recordModelCircuitOutage(coordinator, {
+      projectId: project.id,
+      runId,
+      taskId,
+      profileId,
+      httpStatus: 503,
+    });
+  assert.equal((await breaker()).state, 'open');
+};
+
+test('P16 #2: a call admitted before the trip cannot close the breaker or the newer half-open probe; that probe closes it', async () => {
+  await clearQueue();
+  await root.query(
+    'DELETE FROM model_profile_circuit_breakers WHERE profile_id=$1',
+    [profileId],
+  );
+  const { runId } = await seedRun({ jobs: 2 });
+  const leaseA = await coordinator.claim(scope('p16-a'), 45);
+  const leaseB = await coordinator.claim(scope('p16-b'), 45);
+  assert.ok(leaseA && leaseB && leaseA.task.id !== leaseB.task.id);
+  const script = scriptedTransport();
+  // A is admitted while the breaker is closed and waits on the provider.
+  const releaseA = script.held();
+  const callA = p16Model(script, 'p16-a').call(
+    proofOf(leaseA),
+    'executor',
+    p16Payload,
+  );
+  await untilSends(script, 1);
+  await tripBreaker(runId, leaseB.task.id);
+  await root.query(
+    "UPDATE model_profile_circuit_breakers SET cooldown_until=clock_timestamp()-interval '1 second' WHERE profile_id=$1",
+    [profileId],
+  );
+  // B takes the half-open probe after the cooldown and is in flight too.
+  const releaseB = script.held();
+  const callB = p16Model(script, 'p16-b').call(
+    proofOf(leaseB),
+    'executor',
+    p16Payload,
+  );
+  await untilSends(script, 2);
+  let row = await breaker();
+  assert.equal(row.state, 'half_open');
+  assert.equal(row.probe_task_id, leaseB.task.id);
+  releaseA(200);
+  assert.equal((await callA).requestResult, 'ok');
+  row = await breaker();
+  assert.equal(row.state, 'half_open', 'the older success must not close');
+  assert.equal(row.probe_task_id, leaseB.task.id);
+  assert.equal((await closedAudits(runId)).length, 0);
+  releaseB(200);
+  assert.equal((await callB).requestResult, 'ok');
+  row = await breaker();
+  assert.equal(row.state, 'closed');
+  const audits = await closedAudits(runId);
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0].redacted_summary.taskId, leaseB.task.id);
+  await clearQueue();
+});
+
+test('P16 #2/#7: a schema repair that meets the trip and ends in 503 counts one outage, never closes, and records repairCount with schema paths', async () => {
+  await clearQueue();
+  await root.query(
+    'DELETE FROM model_profile_circuit_breakers WHERE profile_id=$1',
+    [profileId],
+  );
+  const { runId } = await seedRun({ jobs: 1 });
+  const lease = await coordinator.claim(scope('p16-repair'), 45);
+  assert.ok(lease);
+  const script = scriptedTransport();
+  // Round one answers 200 with a schema mismatch; the repair round is held.
+  script.push({
+    status: 200,
+    content: '{"done":"LEAK_SENTINEL","toolCalls":[]}',
+  });
+  const releaseRepair = script.held();
+  script.setFallback({ status: 503 });
+  const call = p16Model(script, 'p16-repair').call(
+    proofOf(lease),
+    'executor',
+    p16Payload,
+  );
+  await untilSends(script, 2);
+  await tripBreaker(runId, lease.task.id);
+  const tripped = await breaker();
+  releaseRepair(503);
+  const record = await call;
+  assert.equal(record.errorCode, 'SERVICE_UNAVAILABLE');
+  assert.equal(record.repairCount, 1);
+  // Round one, the held repair send and its two transient retries.
+  assert.equal(record.providerCalls, 4);
+  const row = await breaker();
+  assert.equal(row.state, 'open');
+  assert.equal(row.consecutive_failures, tripped.consecutive_failures + 1);
+  assert.equal(row.trip_count, tripped.trip_count);
+  assert.equal(
+    new Date(row.cooldown_until).getTime(),
+    new Date(tripped.cooldown_until).getTime(),
+  );
+  assert.equal((await closedAudits(runId)).length, 0);
+  const requests = (
+    await root.query(
+      'SELECT redacted_diagnostic AS d FROM model_requests WHERE task_id=$1 ORDER BY request_id',
+      [lease.task.id],
+    )
+  ).rows;
+  assert.equal(requests.length, 4);
+  for (const { d } of requests) {
+    assert.equal(d.repairCount, 1);
+    assert.deepEqual(d.schemaErrorTrace, ['/done:type']);
+  }
+  assert.ok(!JSON.stringify(requests).includes('LEAK_SENTINEL'));
+  // P16 review D1: each failed send settles its input estimate only; the
+  // output reservation (256 here) is released and the output stays unknown.
+  const budgets = (
+    await root.query(
+      `SELECT b.status,b.reserved,b.charged,m.status AS request_status,m.redacted_diagnostic AS d
+       FROM model_requests m JOIN budget_reservations b ON b.id=m.reservation_id
+       WHERE m.task_id=$1`,
+      [lease.task.id],
+    )
+  ).rows;
+  assert.equal(budgets.length, 4);
+  const failed = budgets.filter((row) => row.d.httpStatus === 503);
+  assert.equal(failed.length, 3);
+  for (const row of failed) {
+    assert.equal(row.status, 'settled');
+    assert.equal(row.request_status, 'settled');
+    assert.equal(row.d.usageSource, 'estimated');
+    assert.equal(row.d.outputTokens, null);
+    assert.equal(row.charged.modelCalls, 1);
+    assert.equal(row.reserved.totalTokens - row.charged.totalTokens, 256);
+  }
+  await clearQueue();
+});
+
+test('P16 #2: an HTTP-200 SSE frame with an embedded SERVICE_UNAVAILABLE counts as an outage, not an answer', async () => {
+  await clearQueue();
+  await root.query(
+    'DELETE FROM model_profile_circuit_breakers WHERE profile_id=$1',
+    [profileId],
+  );
+  const { runId } = await seedRun({ jobs: 1 });
+  const lease = await coordinator.claim(scope('p16-sse'), 45);
+  assert.ok(lease);
+  // Two earlier outages: an embedded-error 200 must be the third, not a reset.
+  for (let i = 0; i < CIRCUIT_FAILURE_THRESHOLD - 1; i += 1)
+    await recordModelCircuitOutage(coordinator, {
+      projectId: project.id,
+      runId,
+      taskId: lease.task.id,
+      profileId,
+      httpStatus: 503,
+    });
+  const previous = process.env.LOCALQA_OPENAI_STREAM;
+  process.env.LOCALQA_OPENAI_STREAM = '1';
+  try {
+    const script = scriptedTransport();
+    script.setFallback({ sse: true, status: 200 });
+    const record = await p16Model(script, 'p16-sse').call(
+      proofOf(lease),
+      'executor',
+      p16Payload,
+    );
+    assert.equal(record.errorCode, 'SERVICE_UNAVAILABLE');
+    // A started stream is never replayed.
+    assert.equal(script.sends(), 1);
+  } finally {
+    if (previous === undefined) delete process.env.LOCALQA_OPENAI_STREAM;
+    else process.env.LOCALQA_OPENAI_STREAM = previous;
+  }
+  const row = await breaker();
+  assert.equal(row.state, 'open');
+  assert.equal(row.consecutive_failures, CIRCUIT_FAILURE_THRESHOLD);
+  assert.equal(row.last_http_status, 200);
+  await clearQueue();
+});
+
+test('P16 #7: a repaired call keeps repairCount and first-round schema paths on every model request of the call', async () => {
+  await clearQueue();
+  await closeBreaker();
+  await seedRun({ jobs: 1 });
+  const lease = await coordinator.claim(scope('p16-repaired'), 45);
+  assert.ok(lease);
+  const script = scriptedTransport();
+  script.push({
+    status: 200,
+    content: '{"done":"LEAK_SENTINEL","toolCalls":[]}',
+  });
+  script.push({ status: 200, content: '{"done":true,"toolCalls":[]}' });
+  const record = await p16Model(script, 'p16-repaired').call(
+    proofOf(lease),
+    'executor',
+    p16Payload,
+  );
+  assert.equal(record.requestResult, 'repaired');
+  const requests = (
+    await root.query(
+      'SELECT status,redacted_diagnostic AS d FROM model_requests WHERE task_id=$1 ORDER BY request_id',
+      [lease.task.id],
+    )
+  ).rows;
+  assert.equal(requests.length, 2);
+  for (const { status, d } of requests) {
+    assert.equal(status, 'settled');
+    assert.equal(d.repairCount, 1);
+    assert.deepEqual(d.schemaErrorTrace, ['/done:type']);
+  }
+  assert.ok(!JSON.stringify(requests).includes('LEAK_SENTINEL'));
   await clearQueue();
 });

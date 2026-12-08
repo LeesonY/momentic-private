@@ -22,6 +22,7 @@ import {
   KNOWN_GOOD_SIGN_IN_CONCURRENCY,
   SIGN_IN_CONTENTION_RETRY_SECONDS,
   SIGN_IN_RETRY_DELAYS_SECONDS,
+  deferTaskForModelOutage,
   deferTaskForSignInRetry,
 } from '../dist/index.js';
 
@@ -400,6 +401,421 @@ test('052: forced RLS, admin-only read/insert through localqa_app, no update/del
 });
 
 let breakerVersion = null;
+
+test('an executor can pass the login gate on its second lease despite an issued ordinary intent from lease one', async () => {
+  await reset();
+  const seeded = await seedRun();
+  const first = await coordinator.claim(scope('second-lease-first'), 45);
+  assert.equal(first?.task.id, seeded.taskIds[0]);
+  assert.equal(first.fencingToken, 1);
+  const authContextId = randomUUID();
+  await root.query(
+    "UPDATE jobs SET result=COALESCE(result,'{}'::jsonb)||jsonb_build_object('authContextId',$2::text) WHERE id=$1",
+    [first.task.id, authContextId],
+  );
+
+  // Simulate an ordinary successful action from lease one. Legacy settlement
+  // leaves execution_state='issued'; this intent is not part of any auth
+  // session and must not poison the next login's integrity fingerprint.
+  const reservationId = randomUUID();
+  await root.query(
+    `INSERT INTO budget_reservations(
+       id,project_id,run_id,task_id,request_id,fencing_token,kind,reserved,charged,status
+     ) VALUES ($1,$2,$3,$4,$5,$6,'action',$7,$8,'settled')`,
+    [
+      reservationId,
+      project.id,
+      seeded.runId,
+      first.task.id,
+      randomUUID(),
+      first.fencingToken,
+      { actions: 1 },
+      { actions: 1 },
+    ],
+  );
+  const ordinaryIntentId = randomUUID();
+  await root.query(
+    `INSERT INTO action_intents(
+       id,project_id,run_id,task_id,fencing_token,context_version,reservation_id,
+       tool_call,outcome,result_hash
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'succeeded',$9)`,
+    [
+      ordinaryIntentId,
+      project.id,
+      seeded.runId,
+      first.task.id,
+      first.fencingToken,
+      first.contextVersion,
+      reservationId,
+      { tool: 'click', args: { target: 'submit' } },
+      'a'.repeat(64),
+    ],
+  );
+  const legacyIntent = (
+    await root.query(
+      'SELECT auth_session_id,execution_state FROM action_intents WHERE id=$1',
+      [ordinaryIntentId],
+    )
+  ).rows[0];
+  assert.equal(legacyIntent.auth_session_id, null);
+  assert.equal(legacyIntent.execution_state, 'issued');
+
+  await root.query(
+    'UPDATE task_leases SET released_at=clock_timestamp() WHERE task_id=$1 AND fencing_token=$2',
+    [first.task.id, first.fencingToken],
+  );
+  await root.query(
+    "UPDATE jobs SET status='queued',worker_id=NULL,lease_until=NULL,available_at=clock_timestamp() WHERE id=$1",
+    [first.task.id],
+  );
+  await root.query(
+    `INSERT INTO run_auth_scopes(
+       project_id,run_id,auth_profile_id,auth_profile_version,context_version,status
+     ) VALUES ($1,$2,$3,$4,1,'initializing')`,
+    [project.id, seeded.runId, profile.id, profile.version],
+  );
+  const second = await coordinator.claim(scope('second-lease-login'), 45);
+  assert.equal(second?.task.id, first.task.id);
+  assert.equal(second.fencingToken, 2);
+  const secondScope = scope('second-lease-login');
+  const proof = proofOf(second);
+  const session = await coordinator.allocateAuthSession(secondScope, proof);
+  const { activationTicket } = await coordinator.issueAuthActivationTicket(
+    secondScope,
+    proof,
+    session.sessionId,
+  );
+  await coordinator.activateAuthSession(
+    secondScope,
+    proof,
+    session.sessionId,
+    activationTicket,
+  );
+  const currentReservationId = randomUUID();
+  await root.query(
+    `INSERT INTO budget_reservations(
+       id,project_id,run_id,task_id,request_id,fencing_token,kind,reserved,charged,status
+     ) VALUES ($1,$2,$3,$4,$5,$6,'action',$7,NULL,'reserved')`,
+    [
+      currentReservationId,
+      project.id,
+      seeded.runId,
+      second.task.id,
+      randomUUID(),
+      second.fencingToken,
+      { actions: 1 },
+    ],
+  );
+  const currentIntentId = randomUUID();
+  await root.query(
+    `INSERT INTO action_intents(
+       id,project_id,run_id,task_id,fencing_token,context_version,reservation_id,
+       tool_call,auth_session_id,auth_epoch
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+    [
+      currentIntentId,
+      project.id,
+      seeded.runId,
+      second.task.id,
+      second.fencingToken,
+      second.contextVersion,
+      currentReservationId,
+      { action: 'navigate_auth' },
+      session.sessionId,
+      session.authEpoch,
+    ],
+  );
+
+  const snapshotId = randomUUID();
+  await coordinator.recordAuthObservation(
+    secondScope,
+    proof,
+    session.sessionId,
+    {
+      snapshotId,
+      pageId: randomUUID(),
+      frameIds: ['main'],
+      displayUrl: ORIGIN + '/',
+      title: 'Dashboard',
+      responseStatus: 200,
+      capturedAt: new Date().toISOString(),
+      stateVersion: 1,
+      viewport: { width: 1280, height: 720 },
+      nodes: [
+        {
+          nodeId: 'main',
+          frameId: 'main',
+          role: 'main',
+          name: 'Dashboard',
+          text: 'Dashboard content',
+          visible: true,
+          enabled: true,
+          bounds: { left: 0, top: 0, width: 800, height: 600 },
+        },
+      ],
+      screenshotRef: null,
+      networkSummary: [],
+      consoleSummary: [],
+      truncated: false,
+      redacted: true,
+    },
+  );
+  await assert.rejects(
+    coordinator.recordAuthCriterion(
+      secondScope,
+      proof,
+      session.sessionId,
+      {
+        criterionId: 'agent_login_completed',
+        result: 'passed',
+        reason: 'Login succeeded',
+        evidenceRefs: [snapshotId],
+      },
+      snapshotId,
+    ),
+    (error) => error.code === 'VALIDATION_ERROR',
+    'an unfinished intent in the current login session still blocks the gate',
+  );
+  await root.query(
+    "UPDATE action_intents SET outcome='succeeded',result_hash=$2,execution_state='completed' WHERE id=$1",
+    [currentIntentId, 'b'.repeat(64)],
+  );
+  const gate = await coordinator.recordAuthCriterion(
+    secondScope,
+    proof,
+    session.sessionId,
+    {
+      criterionId: 'agent_login_completed',
+      result: 'passed',
+      reason: 'Login succeeded',
+      evidenceRefs: [snapshotId],
+    },
+    snapshotId,
+  );
+  assert.ok(gate.gateId);
+  const gateRow = (
+    await root.query(
+      'SELECT auth_session_id,auth_epoch,result FROM auth_success_gates WHERE id=$1',
+      [gate.gateId],
+    )
+  ).rows[0];
+  assert.equal(gateRow.auth_session_id, session.sessionId);
+  assert.equal(gateRow.result, 'passed');
+});
+
+test('P16 #1: after a real P10 deferral (fencing token 2) the executor signs in and passes the gate despite lease-one ordinary actions', async () => {
+  await reset();
+  const seeded = await seedRun();
+  const first = await coordinator.claim(scope('p16-defer-first'), 45);
+  assert.equal(first?.task.id, seeded.taskIds[0]);
+  assert.equal(first.fencingToken, 1);
+  await root.query(
+    "UPDATE jobs SET result=COALESCE(result,'{}'::jsonb)||jsonb_build_object('authContextId',$2::text) WHERE id=$1",
+    [first.task.id, randomUUID()],
+  );
+  // Two ordinary actions settled in lease one: outcome set, execution_state
+  // left at the 'issued' default, no auth session.
+  for (const tool of ['click', 'fill']) {
+    const reservationId = randomUUID();
+    await root.query(
+      `INSERT INTO budget_reservations(
+         id,project_id,run_id,task_id,request_id,fencing_token,kind,reserved,charged,status
+       ) VALUES ($1,$2,$3,$4,$5,$6,'action',$7,$8,'settled')`,
+      [
+        reservationId,
+        project.id,
+        seeded.runId,
+        first.task.id,
+        randomUUID(),
+        first.fencingToken,
+        { actions: 1 },
+        { actions: 1 },
+      ],
+    );
+    await root.query(
+      `INSERT INTO action_intents(
+         id,project_id,run_id,task_id,fencing_token,context_version,reservation_id,
+         tool_call,outcome,result_hash
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'succeeded',$9)`,
+      [
+        randomUUID(),
+        project.id,
+        seeded.runId,
+        first.task.id,
+        first.fencingToken,
+        first.contextVersion,
+        reservationId,
+        { tool, args: { target: 'x' } },
+        'c'.repeat(64),
+      ],
+    );
+  }
+  // The model profile's breaker is open: P10 defers the task for real.
+  await root.query(
+    `INSERT INTO model_profile_circuit_breakers(profile_id,state,consecutive_failures,trip_count,opened_at,cooldown_until)
+     VALUES ($1,'open',3,1,clock_timestamp(),clock_timestamp()+interval '5 minutes')
+     ON CONFLICT (profile_id) DO UPDATE SET state='open',opened_at=EXCLUDED.opened_at,cooldown_until=EXCLUDED.cooldown_until`,
+    [model.id],
+  );
+  try {
+    assert.equal(
+      await deferTaskForModelOutage(
+        coordinator,
+        scope('p16-defer-first'),
+        proofOf(first),
+        { code: 'SERVICE_UNAVAILABLE' },
+      ),
+      true,
+    );
+  } finally {
+    await root.query(
+      'DELETE FROM model_profile_circuit_breakers WHERE profile_id=$1',
+      [model.id],
+    );
+  }
+  const requeued = (
+    await root.query(
+      `SELECT j.status,
+         (SELECT count(*)::int FROM task_leases WHERE task_id=j.id AND released_at IS NULL) AS open_leases,
+         (SELECT count(*)::int FROM action_intents WHERE task_id=j.id AND execution_state='issued' AND auth_session_id IS NULL) AS issued_ordinary
+       FROM jobs j WHERE j.id=$1`,
+      [first.task.id],
+    )
+  ).rows[0];
+  assert.deepEqual(requeued, {
+    status: 'queued',
+    open_leases: 0,
+    issued_ordinary: 2,
+  });
+  await root.query(
+    "UPDATE jobs SET available_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+    [first.task.id],
+  );
+  await root.query('DELETE FROM run_model_outage_waits WHERE run_id=$1', [
+    seeded.runId,
+  ]);
+  await root.query(
+    `INSERT INTO run_auth_scopes(
+       project_id,run_id,auth_profile_id,auth_profile_version,context_version,status
+     ) VALUES ($1,$2,$3,$4,1,'initializing')`,
+    [project.id, seeded.runId, profile.id, profile.version],
+  );
+  const secondScope = scope('p16-defer-second');
+  const second = await coordinator.claim(secondScope, 45);
+  assert.equal(second?.task.id, first.task.id);
+  assert.equal(second.fencingToken, 2);
+  const proof = proofOf(second);
+  const session = await coordinator.allocateAuthSession(secondScope, proof);
+  const { activationTicket } = await coordinator.issueAuthActivationTicket(
+    secondScope,
+    proof,
+    session.sessionId,
+  );
+  await coordinator.activateAuthSession(
+    secondScope,
+    proof,
+    session.sessionId,
+    activationTicket,
+  );
+  // This session's own sign-in action, completed through the auth CAS states.
+  const reservationId = randomUUID();
+  await root.query(
+    `INSERT INTO budget_reservations(
+       id,project_id,run_id,task_id,request_id,fencing_token,kind,reserved,charged,status
+     ) VALUES ($1,$2,$3,$4,$5,$6,'action',$7,$7,'settled')`,
+    [
+      reservationId,
+      project.id,
+      seeded.runId,
+      second.task.id,
+      randomUUID(),
+      second.fencingToken,
+      { actions: 1 },
+    ],
+  );
+  const authIntent = randomUUID();
+  await root.query(
+    `INSERT INTO action_intents(
+       id,project_id,run_id,task_id,fencing_token,context_version,reservation_id,
+       tool_call,outcome,auth_session_id,auth_epoch,execution_state
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending',$9,$10,'started')`,
+    [
+      authIntent,
+      project.id,
+      seeded.runId,
+      second.task.id,
+      second.fencingToken,
+      second.contextVersion,
+      reservationId,
+      { action: 'submit_auth' },
+      session.sessionId,
+      session.authEpoch,
+    ],
+  );
+  const snapshotId = randomUUID();
+  await coordinator.recordAuthObservation(
+    secondScope,
+    proof,
+    session.sessionId,
+    {
+      snapshotId,
+      pageId: randomUUID(),
+      frameIds: ['main'],
+      displayUrl: ORIGIN + '/dashboard',
+      title: 'Dashboard',
+      responseStatus: 200,
+      capturedAt: new Date().toISOString(),
+      stateVersion: 1,
+      viewport: { width: 1280, height: 720 },
+      nodes: [
+        {
+          nodeId: 'main',
+          frameId: 'main',
+          role: 'main',
+          name: 'Dashboard',
+          text: 'Dashboard content',
+          visible: true,
+          enabled: true,
+          bounds: { left: 0, top: 0, width: 800, height: 600 },
+        },
+      ],
+      screenshotRef: null,
+      networkSummary: [],
+      consoleSummary: [],
+      truncated: false,
+      redacted: true,
+    },
+  );
+  const criterion = {
+    criterionId: 'agent_login_completed',
+    result: 'passed',
+    reason: 'Login succeeded',
+    evidenceRefs: [snapshotId],
+  };
+  // A started (not completed) sign-in action of this session still blocks.
+  await assert.rejects(
+    coordinator.recordAuthCriterion(
+      secondScope,
+      proof,
+      session.sessionId,
+      criterion,
+      snapshotId,
+    ),
+    (error) => error.code === 'VALIDATION_ERROR',
+  );
+  await root.query(
+    "UPDATE action_intents SET outcome='succeeded',result_hash=$2,execution_state='completed' WHERE id=$1",
+    [authIntent, 'd'.repeat(64)],
+  );
+  const gate = await coordinator.recordAuthCriterion(
+    secondScope,
+    proof,
+    session.sessionId,
+    criterion,
+    snapshotId,
+  );
+  assert.ok(gate.gateId);
+});
 
 test('two sessions racing to sign in with the same profile version: exactly one in-flight login, no deadlock; its credential failure blocks the other session', async () => {
   await reset();

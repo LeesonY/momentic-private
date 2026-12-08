@@ -9,38 +9,104 @@ import {
   circuitVerdict,
   createWorkerModelOptions,
   deferTaskForModelOutage,
+  markModelCircuitAlive,
   newCircuitObservation,
   observeProviderFailure,
   observeProviderResponse,
+  RuntimeClient,
 } from '../dist/index.js';
 import { sessionFixture } from './fixtures/session.mjs';
 
-test('only a 5xx or a failed connection is an outage; any 2xx or non-429 4xx proves the provider is up', () => {
-  const verdictOf = (steps, errorCode) => {
+test('the final provider result controls the logical circuit verdict, including HTTP-200 embedded errors', () => {
+  const verdictOf = (steps, errorCode = null) => {
     const observation = newCircuitObservation();
-    for (const step of steps)
-      if (typeof step === 'number') observeProviderResponse(observation, step);
+    for (const step of steps) {
+      if (typeof step === 'number') observeProviderFailure(observation, step);
+      else if (typeof step === 'object')
+        observeProviderResponse(observation, step.httpStatus, step.errorCode);
       else observeProviderFailure(observation, step);
+    }
     return circuitVerdict({ errorCode }, observation);
   };
-  assert.equal(verdictOf([503], 'SERVICE_UNAVAILABLE'), 'outage');
-  assert.equal(verdictOf([502], 'SERVICE_UNAVAILABLE'), 'outage');
+  assert.equal(
+    verdictOf(
+      [{ httpStatus: 503, errorCode: 'SERVICE_UNAVAILABLE' }],
+      'SERVICE_UNAVAILABLE',
+    ),
+    'outage',
+  );
+  assert.equal(
+    verdictOf(
+      [{ httpStatus: 502, errorCode: 'SERVICE_UNAVAILABLE' }],
+      'SERVICE_UNAVAILABLE',
+    ),
+    'outage',
+  );
+  assert.equal(
+    verdictOf([{ httpStatus: 503, errorCode: null }], 'SERVICE_UNAVAILABLE'),
+    'outage',
+  );
   assert.equal(
     verdictOf(['SERVICE_UNAVAILABLE'], 'SERVICE_UNAVAILABLE'),
     'outage',
   );
   assert.equal(verdictOf(['MODEL_TIMEOUT'], 'MODEL_TIMEOUT'), 'none');
   assert.equal(verdictOf(['CANCELLED'], 'CANCELLED'), 'none');
-  assert.equal(verdictOf([429, 429, 429], 'RATE_LIMITED'), 'none');
+  assert.equal(
+    verdictOf(
+      [
+        { httpStatus: 429, errorCode: 'RATE_LIMITED' },
+        { httpStatus: 429, errorCode: 'RATE_LIMITED' },
+      ],
+      'RATE_LIMITED',
+    ),
+    'none',
+  );
   assert.equal(verdictOf([], 'BUDGET_EXCEEDED'), 'none');
-  assert.equal(verdictOf([200], null), 'alive');
-  assert.equal(verdictOf([400], 'VALIDATION_ERROR'), 'alive');
-  assert.equal(verdictOf([402], 'MODEL_BILLING_REQUIRED'), 'alive');
-  // A repair call that hit 503 after a 200 still proved the provider is up.
-  assert.equal(verdictOf([200, 503], 'SERVICE_UNAVAILABLE'), 'alive');
-  // 429 retries that end in a 503: the last attempt decides.
-  assert.equal(verdictOf([429, 503], 'SERVICE_UNAVAILABLE'), 'outage');
-  assert.equal(verdictOf([503, 429], 'RATE_LIMITED'), 'none');
+  assert.equal(verdictOf([{ httpStatus: 200, errorCode: null }]), 'alive');
+  assert.equal(verdictOf([{ httpStatus: 400, errorCode: null }]), 'alive');
+  assert.equal(
+    verdictOf(
+      [{ httpStatus: 400, errorCode: 'VALIDATION_ERROR' }],
+      'VALIDATION_ERROR',
+    ),
+    'none',
+  );
+  assert.equal(
+    verdictOf(
+      [{ httpStatus: 402, errorCode: 'MODEL_BILLING_REQUIRED' }],
+      'MODEL_BILLING_REQUIRED',
+    ),
+    'none',
+  );
+  assert.equal(
+    verdictOf(
+      [{ httpStatus: 200, errorCode: 'SERVICE_UNAVAILABLE' }],
+      'SERVICE_UNAVAILABLE',
+    ),
+    'outage',
+  );
+  // Earlier provider attempts cannot override the final response after schema repair.
+  assert.equal(
+    verdictOf(
+      [
+        { httpStatus: 200, errorCode: null },
+        { httpStatus: 503, errorCode: 'SERVICE_UNAVAILABLE' },
+      ],
+      'SERVICE_UNAVAILABLE',
+    ),
+    'outage',
+  );
+  assert.equal(
+    verdictOf(
+      [
+        { httpStatus: 503, errorCode: 'SERVICE_UNAVAILABLE' },
+        { httpStatus: 200, errorCode: null },
+      ],
+      null,
+    ),
+    'alive',
+  );
 });
 
 test('admission: closed passes without a write; cooling or probed by another refuses; the probe lease covers the call deadline', async () => {
@@ -48,8 +114,16 @@ test('admission: closed passes without a write; cooling or probed by another ref
   const clientFor = (row, acquired = 1) => ({
     async query(sql, params) {
       calls.push({ sql, params });
-      if (sql.startsWith('SELECT state'))
-        return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+      if (sql.startsWith('SELECT clock_timestamp() AS admitted_at'))
+        return {
+          rows: [
+            {
+              ...(row ?? { state: null, cooling: null, probed_by_other: null }),
+              admitted_at: new Date('2026-01-01T00:00:00.000Z'),
+            },
+          ],
+          rowCount: 1,
+        };
       return {
         rows: acquired ? [{ profile_id: params[0] }] : [],
         rowCount: acquired,
@@ -58,63 +132,129 @@ test('admission: closed passes without a write; cooling or probed by another ref
   });
   const profileId = randomUUID(),
     taskId = randomUUID();
-  assert.deepEqual(
-    await checkModelCircuitAdmission(clientFor(null), profileId, taskId, 150),
-    { allowed: true, probe: false },
+  const legacyClient = {
+    async query() {
+      return { rows: [] };
+    },
+  };
+  const fallbackAdmission = await checkModelCircuitAdmission(
+    legacyClient,
+    profileId,
+    taskId,
+    150,
   );
-  assert.deepEqual(
-    await checkModelCircuitAdmission(
-      clientFor({ state: 'closed', cooling: false, probed_by_other: false }),
-      profileId,
-      taskId,
-      150,
-    ),
-    { allowed: true, probe: false },
+  assert.equal(fallbackAdmission.allowed, true);
+  assert.equal(fallbackAdmission.probe, false);
+  assert.ok(fallbackAdmission.admittedAt instanceof Date);
+  const missing = await checkModelCircuitAdmission(
+    clientFor(null),
+    profileId,
+    taskId,
+    150,
   );
+  assert.equal(missing.allowed, true);
+  assert.equal(missing.probe, false);
+  assert.ok(missing.admittedAt instanceof Date);
+  const closed = await checkModelCircuitAdmission(
+    clientFor({ state: 'closed', cooling: false, probed_by_other: false }),
+    profileId,
+    taskId,
+    150,
+  );
+  assert.equal(closed.allowed, true);
+  assert.equal(closed.probe, false);
+  assert.deepEqual(closed.admittedAt, new Date('2026-01-01T00:00:00.000Z'));
   assert.equal(calls.filter((call) => call.sql.startsWith('UPDATE')).length, 0);
-  assert.deepEqual(
-    await checkModelCircuitAdmission(
-      clientFor({ state: 'open', cooling: true, probed_by_other: false }),
-      profileId,
-      taskId,
-      150,
-    ),
-    { allowed: false, probe: false },
+  assert.equal(
+    (
+      await checkModelCircuitAdmission(
+        clientFor({ state: 'open', cooling: true, probed_by_other: false }),
+        profileId,
+        taskId,
+        150,
+      )
+    ).allowed,
+    false,
   );
-  assert.deepEqual(
-    await checkModelCircuitAdmission(
-      clientFor({ state: 'half_open', cooling: false, probed_by_other: true }),
-      profileId,
-      taskId,
-      150,
-    ),
-    { allowed: false, probe: false },
+  assert.equal(
+    (
+      await checkModelCircuitAdmission(
+        clientFor({
+          state: 'half_open',
+          cooling: false,
+          probed_by_other: true,
+        }),
+        profileId,
+        taskId,
+        150,
+      )
+    ).allowed,
+    false,
   );
-  assert.deepEqual(
-    await checkModelCircuitAdmission(
-      clientFor({ state: 'open', cooling: false, probed_by_other: false }, 0),
-      profileId,
-      taskId,
-      150,
-    ),
-    { allowed: false, probe: false },
+  assert.equal(
+    (
+      await checkModelCircuitAdmission(
+        clientFor({ state: 'open', cooling: false, probed_by_other: false }, 0),
+        profileId,
+        taskId,
+        150,
+      )
+    ).allowed,
+    false,
   );
   calls.length = 0;
-  assert.deepEqual(
-    await checkModelCircuitAdmission(
-      clientFor({ state: 'open', cooling: false, probed_by_other: false }),
-      profileId,
-      taskId,
-      149.2,
-    ),
-    { allowed: true, probe: true },
+  const acquired = await checkModelCircuitAdmission(
+    clientFor({ state: 'open', cooling: false, probed_by_other: false }),
+    profileId,
+    taskId,
+    149.2,
   );
+  assert.equal(acquired.allowed, true);
+  assert.equal(acquired.probe, true);
   const update = calls.find((call) => call.sql.startsWith('UPDATE'));
   assert.match(update.sql, /probe_task_id=\$2::uuid/);
   assert.deepEqual(update.params, [profileId, taskId, 150]);
 });
 
-function modelHarness({ breakerRow = null, statuses }) {
+test('alive updates cannot close a newer open trip unless this was its admitted half-open probe', async () => {
+  const statements = [];
+  const client = {
+    async query(sql, params) {
+      statements.push({ sql, params });
+      return { rows: [], rowCount: 0 };
+    },
+  };
+  const admittedAt = new Date('2026-01-01T00:00:00.000Z');
+  const base = {
+    projectId: randomUUID(),
+    runId: randomUUID(),
+    taskId: randomUUID(),
+    profileId: randomUUID(),
+    admittedAt,
+  };
+  await markModelCircuitAlive(client, { ...base, probe: false });
+  await markModelCircuitAlive(client, { ...base, probe: true });
+  const [stale, probe] = statements;
+  assert.match(stale.sql, /state='half_open' AND probe_task_id=\$3::uuid/);
+  assert.match(stale.sql, /\$4::boolean/);
+  assert.match(stale.sql, /\$5::timestamptz > opened_at/);
+  assert.deepEqual(stale.params.slice(2), [base.taskId, false, admittedAt]);
+  assert.deepEqual(probe.params.slice(2), [base.taskId, true, admittedAt]);
+});
+
+function modelHarness({
+  breakerRow = null,
+  statuses,
+  outputs = [],
+  sseEmbeddedError = false,
+  jobRole = 'executor',
+  role = 'executor',
+  purpose = 'decide',
+  text = '观察当前页面。',
+  contextWindowTokens,
+  profileMaxOutputTokens,
+  maxOutputTokens = 256,
+}) {
   const projectId = randomUUID(),
     runId = randomUUID(),
     taskId = randomUUID(),
@@ -134,14 +274,36 @@ function modelHarness({ breakerRow = null, statuses }) {
     },
     responseFormat: 'json_object',
     status: 'ready',
+    ...(contextWindowTokens ? { contextWindowTokens } : {}),
+    ...(profileMaxOutputTokens
+      ? { maxOutputTokens: profileMaxOutputTokens }
+      : {}),
   };
   const txs = [];
+  const reservations = [];
+  const settlements = [];
+  const queryCalls = [];
   let current = null;
   const client = {
     async query(sql, params = []) {
+      queryCalls.push({ sql, params });
       current?.push(sql);
       if (sql.includes('FROM model_profile_versions'))
         return { rows: [{ document: doc }], rowCount: 1 };
+      if (sql.startsWith('SELECT clock_timestamp() AS admitted_at'))
+        return {
+          rows: [
+            {
+              ...(breakerRow ?? {
+                state: null,
+                cooling: null,
+                probed_by_other: null,
+              }),
+              admitted_at: new Date(),
+            },
+          ],
+          rowCount: 1,
+        };
       if (sql.startsWith('SELECT id FROM artifacts'))
         return { rows: [], rowCount: 0 };
       if (
@@ -175,14 +337,19 @@ function modelHarness({ breakerRow = null, statuses }) {
   const job = {
     id: taskId,
     run_id: runId,
-    role: 'executor',
+    role: jobRole,
     case_id: null,
     lease_until: new Date(Date.now() + 45_000),
   };
   const run = {
     id: runId,
     projectId,
-    effectiveConfig: { models: { executor: { profileId, version: 1 } } },
+    effectiveConfig: {
+      models: {
+        executor: { profileId, version: 1 },
+        coordinator: { profileId, version: 1 },
+      },
+    },
   };
   const coordinator = {
     async tx(work) {
@@ -200,25 +367,48 @@ function modelHarness({ breakerRow = null, statuses }) {
       return { job, run };
     },
     async reserve(_client, _scope, _proof, _kind, amount, requestId) {
+      reservations.push({ amount, requestId });
       return { id: randomUUID(), requestId, amount };
     },
-    async settle() {},
+    async settle(_scope, _proof, id, amount, source) {
+      settlements.push({ id, amount, source });
+    },
   };
   let httpCalls = 0;
-  const transport = async () => {
-    const status = statuses[Math.min(httpCalls, statuses.length - 1)];
+  const transport = async (_url, init) => {
+    const index = httpCalls;
+    const status = statuses[Math.min(index, statuses.length - 1)];
     httpCalls += 1;
+    if (status === 'hang')
+      return new Promise((_resolve, reject) => {
+        init.signal.addEventListener(
+          'abort',
+          () =>
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+          { once: true },
+        );
+      });
     if (status === 'reset')
       throw Object.assign(new TypeError('fetch failed'), {
         cause: new Error('ECONNRESET'),
       });
     if (status !== 200) return new Response('{"error":"x"}', { status });
+    if (sseEmbeddedError)
+      return new Response(
+        'event: error\ndata: {"error":{"message":"embedded provider failure"}}\n\n',
+        {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        },
+      );
     return new Response(
       JSON.stringify({
         choices: [
           {
             finish_reason: 'stop',
-            message: { content: '{"done":true,"toolCalls":[]}' },
+            message: {
+              content: outputs[index] ?? '{"done":true,"toolCalls":[]}',
+            },
           },
         ],
         usage: { prompt_tokens: 10, completion_tokens: 6 },
@@ -226,18 +416,35 @@ function modelHarness({ breakerRow = null, statuses }) {
       { status: 200 },
     );
   };
+  const options = createWorkerModelOptions({
+    transport,
+    load: async () => ({ document: doc, apiKey: 'test-key-not-logged' }),
+  });
   const model = new BoundModel(
     coordinator,
     { projectId, workerId: 'w-p10' },
-    createWorkerModelOptions({
-      transport,
-      load: async () => ({ document: doc, apiKey: 'test-key-not-logged' }),
-    }),
+    options,
+  );
+  const runtime = new RuntimeClient(
+    coordinator,
+    { projectId, workerId: 'w-p10' },
+    {},
+    options,
   );
   const payload = {
-    purpose: 'decide',
+    purpose,
+    // A text part holds at most 60000 characters (ModelPart contract).
     messages: [
-      { role: 'user', content: [{ type: 'text', text: '观察当前页面。' }] },
+      {
+        role: 'user',
+        content: Array.from(
+          { length: Math.ceil(text.length / 40_000) },
+          (_, i) => ({
+            type: 'text',
+            text: text.slice(i * 40_000, (i + 1) * 40_000),
+          }),
+        ),
+      },
     ],
     outputSchema: {
       type: 'object',
@@ -245,7 +452,7 @@ function modelHarness({ breakerRow = null, statuses }) {
       required: ['done', 'toolCalls'],
       properties: { done: { type: 'boolean' }, toolCalls: { type: 'array' } },
     },
-    maxOutputTokens: 256,
+    ...(maxOutputTokens === null ? {} : { maxOutputTokens }),
   };
   const proof = {
     taskId,
@@ -255,23 +462,178 @@ function modelHarness({ breakerRow = null, statuses }) {
   };
   const all = () => txs.flat();
   return {
-    call: () => model.call(proof, 'executor', payload),
+    call: (signal) => model.call(proof, role, payload, undefined, signal),
+    runtimeCall: (signal) =>
+      runtime.model(proof, role, payload, undefined, signal),
     txs,
+    reservations,
+    settlements,
     all,
     httpCalls: () => httpCalls,
+    queryCalls,
   };
 }
+
+test('BoundModel absorbs recovered transient retries and counts one final circuit verdict plus per-attempt budgets', async () => {
+  const recovered = modelHarness({ statuses: [503, 200] });
+  const record = await recovered.call();
+  assert.equal(record.requestResult, 'ok');
+  assert.equal(record.errorCode, null);
+  assert.equal(record.providerCalls, 2);
+  assert.equal(record.requests, 2);
+  assert.equal(record.usageSource, 'mixed');
+  assert.equal(recovered.httpCalls(), 2);
+  assert.equal(recovered.reservations.length, 2);
+  assert.notEqual(
+    recovered.reservations[0].requestId,
+    recovered.reservations[1].requestId,
+    'each provider send receives a distinct reservation id',
+  );
+  assert.equal(recovered.settlements.length, 2);
+  assert.equal(
+    record.outputTokens,
+    null,
+    'the failed HTTP error body is not counted as generated output',
+  );
+  assert.equal(
+    recovered
+      .all()
+      .filter((sql) =>
+        sql.startsWith(
+          'INSERT INTO model_profile_circuit_breakers(profile_id)',
+        ),
+      ).length,
+    0,
+    'an absorbed 503 is not counted as an outage when the retry succeeds',
+  );
+  assert.ok(
+    recovered.all().some((sql) => sql.startsWith('WITH previous AS')),
+    'the successful response clears any prior outage streak',
+  );
+});
+
+test('BoundModel retries a pre-response reset with a fresh reservation and one successful P10 result', async () => {
+  const reset = modelHarness({ statuses: ['reset', 200] });
+  const record = await reset.call();
+  assert.equal(record.requestResult, 'ok');
+  assert.equal(record.errorCode, null);
+  assert.equal(record.providerCalls, 2);
+  assert.equal(reset.httpCalls(), 2);
+  assert.equal(reset.reservations.length, 2);
+  assert.equal(reset.settlements.length, 2);
+  assert.equal(record.requests, 2);
+  assert.equal(record.usageSource, 'mixed');
+  assert.equal(
+    reset
+      .all()
+      .filter((sql) =>
+        sql.startsWith(
+          'INSERT INTO model_profile_circuit_breakers(profile_id)',
+        ),
+      ).length,
+    0,
+    'a recovered transport failure is not an outage streak increment',
+  );
+});
+
+test('BoundModel treats an HTTP-200 SSE error frame as a final outage, not alive', async () => {
+  const previous = process.env.LOCALQA_OPENAI_STREAM;
+  process.env.LOCALQA_OPENAI_STREAM = '1';
+  try {
+    const embedded = modelHarness({ statuses: [200], sseEmbeddedError: true });
+    const record = await embedded.call();
+    assert.equal(record.errorCode, 'SERVICE_UNAVAILABLE');
+    assert.equal(embedded.httpCalls(), 1);
+    const responseUpdate = embedded.queryCalls.find(({ sql, params }) => {
+      if (
+        !sql.startsWith('UPDATE model_requests SET status=$4') ||
+        typeof params[1] !== 'string'
+      )
+        return false;
+      const diagnostic = JSON.parse(params[1]);
+      return (
+        diagnostic.httpStatus === 200 &&
+        diagnostic.errorCode === 'SERVICE_UNAVAILABLE'
+      );
+    });
+    assert.ok(responseUpdate);
+    assert.match(responseUpdate.params[1], /"httpStatus":200/);
+    assert.match(responseUpdate.params[1], /"errorCode":"SERVICE_UNAVAILABLE"/);
+    assert.ok(
+      embedded
+        .all()
+        .some((sql) =>
+          sql.startsWith(
+            'INSERT INTO model_profile_circuit_breakers(profile_id)',
+          ),
+        ),
+      'the logical call records one provider outage',
+    );
+    assert.ok(
+      !embedded.all().some((sql) => sql.startsWith('WITH previous AS')),
+      'the error response does not clear the breaker as an alive answer',
+    );
+  } finally {
+    if (previous === undefined) delete process.env.LOCALQA_OPENAI_STREAM;
+    else process.env.LOCALQA_OPENAI_STREAM = previous;
+  }
+});
+
+test('BoundModel persists repair count and only first-round schema paths', async () => {
+  const h = modelHarness({
+    statuses: [200, 200],
+    outputs: [
+      '{"done":"LEAK_SENTINEL","toolCalls":[]}',
+      '{"done":true,"toolCalls":[]}',
+    ],
+  });
+  const record = await h.call();
+  assert.equal(record.requestResult, 'repaired');
+  assert.equal(record.errorCode, null);
+  assert.equal(record.repairCount, 1);
+  const diagnosticUpdate = h.queryCalls.find(
+    ({ sql }) =>
+      sql.startsWith('UPDATE model_requests') &&
+      sql.includes('redacted_diagnostic=redacted_diagnostic || $5::jsonb'),
+  );
+  assert.ok(diagnosticUpdate, 'logical-call diagnostics are persisted');
+  const diagnostic = diagnosticUpdate.params[4];
+  assert.equal(diagnostic.repairCount, 1);
+  assert.ok(diagnostic.schemaErrorTrace.length > 0);
+  assert.ok(
+    diagnostic.schemaErrorTrace.every(
+      (path) => !path.includes('LEAK_SENTINEL'),
+    ),
+  );
+  assert.ok(!JSON.stringify(diagnostic).includes('LEAK_SENTINEL'));
+});
 
 test('BoundModel: a 503 or a dropped connection is counted in its own transaction; 429 and timeouts are not', async () => {
   const outage = modelHarness({ statuses: [503] });
   const record = await outage.call();
   assert.equal(record.errorCode, 'SERVICE_UNAVAILABLE');
+  assert.equal(
+    outage.httpCalls(),
+    3,
+    'gateway retries 5xx twice before the final failure',
+  );
   const outageTx = outage.txs.find((statements) =>
     statements.some((sql) =>
       sql.startsWith('INSERT INTO model_profile_circuit_breakers(profile_id)'),
     ),
   );
   assert.ok(outageTx, 'outage recorded');
+  assert.equal(
+    outage
+      .all()
+      .filter((sql) =>
+        sql.startsWith(
+          'INSERT INTO model_profile_circuit_breakers(profile_id)',
+        ),
+      ).length,
+    1,
+    'the exhausted retry set is one model call and increments the circuit once',
+  );
   assert.ok(
     outageTx.every(
       (sql) =>
@@ -652,4 +1014,93 @@ test('Coordinator.finalize still fails a model_failure run with no progress, eve
   );
   assert.equal(fixture.run.status, 'failed');
   assert.equal(fixture.run.completion, 'none');
+});
+
+test('P16 review D1: three failed attempts of a 40k-input call settle about 3x the input estimate, not 3x input plus the output reservation', async () => {
+  const h = modelHarness({
+    statuses: [503, 503, 503],
+    jobRole: 'coordinator',
+    role: 'planner',
+    purpose: 'plan',
+    text: 'x'.repeat(160_000),
+    contextWindowTokens: 400_000,
+    profileMaxOutputTokens: 32_768,
+    maxOutputTokens: null,
+  });
+  const record = await h.call();
+  assert.equal(record.errorCode, 'SERVICE_UNAVAILABLE');
+  assert.equal(h.httpCalls(), 3);
+  assert.equal(h.reservations.length, 3);
+  assert.equal(h.settlements.length, 3);
+  let charged = 0;
+  let reserved = 0;
+  for (const [i, settled] of h.settlements.entries()) {
+    const held = h.reservations[i].amount.totalTokens;
+    assert.equal(settled.source, 'estimated');
+    assert.equal(settled.amount.modelCalls, 1);
+    // The input estimate only; the 16384-token plan output reserve is released.
+    assert.equal(held - settled.amount.totalTokens, 16384);
+    assert.ok(
+      settled.amount.totalTokens >= 40_000 &&
+        settled.amount.totalTokens < 45_000,
+      String(settled.amount.totalTokens),
+    );
+    charged += settled.amount.totalTokens;
+    reserved += held;
+  }
+  assert.equal(reserved - charged, 3 * 16384);
+  assert.ok(charged < 3 * 45_000, String(charged));
+  const updates = h.queryCalls.filter(({ sql }) =>
+    sql.startsWith('UPDATE model_requests SET status=$4'),
+  );
+  assert.equal(updates.length, 3);
+  for (const { params } of updates) {
+    assert.equal(params[3], 'settled');
+    const diagnostic = JSON.parse(params[1]);
+    assert.equal(diagnostic.usageSource, 'estimated');
+    assert.equal(diagnostic.outputTokens, null, 'output stays unknown');
+    assert.equal(diagnostic.httpStatus, 503);
+  }
+});
+
+test('P16 review: a caller cancellation is not retried or counted by the breaker, and the runtime raises CANCELLED', async () => {
+  const waitForSend = async (h) => {
+    for (let i = 0; i < 400 && h.httpCalls() < 1; i += 1)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+  };
+  const h = modelHarness({ statuses: ['hang', 200] });
+  const controller = new AbortController();
+  const pending = h.call(controller.signal);
+  await waitForSend(h);
+  controller.abort();
+  const record = await pending;
+  assert.equal(record.errorCode, 'USER_CANCELLED');
+  assert.equal(h.httpCalls(), 1, 'a cancelled call is not retried');
+  assert.equal(
+    h
+      .all()
+      .filter((sql) =>
+        sql.startsWith(
+          'INSERT INTO model_profile_circuit_breakers(profile_id)',
+        ),
+      ).length,
+    0,
+    'a cancellation is no outage',
+  );
+  assert.equal(
+    h.all().some((sql) => sql.startsWith('WITH previous AS')),
+    false,
+    'nor an answer',
+  );
+  const r = modelHarness({ statuses: ['hang', 200] });
+  const cancel = new AbortController();
+  const viaRuntime = r.runtimeCall(cancel.signal);
+  await waitForSend(r);
+  cancel.abort();
+  await assert.rejects(
+    viaRuntime,
+    (error) =>
+      error.code === 'CANCELLED' && error.constructor.name === 'DomainError',
+  );
+  assert.equal(r.httpCalls(), 1);
 });

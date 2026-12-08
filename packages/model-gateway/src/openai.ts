@@ -13,6 +13,7 @@ import type {
   WireSchemaDiagnostic,
 } from './adapter.js';
 import { redactText } from './redact.js';
+import { providerTransportError } from './transport-error.js';
 import { probeProviderCapability } from './capability-probe.js';
 import {
   OPENAI_INLINE_SCHEMA_MAX_BYTES,
@@ -327,15 +328,6 @@ export function createOpenAIAdapter(
       };
     },
     async send(input, signal): Promise<ProviderResponse> {
-      const transportError = (error: unknown): Error => {
-        const aborted =
-          signal.aborted ||
-          (error instanceof Error && error.name === 'AbortError');
-        return Object.assign(
-          new Error(aborted ? 'MODEL_TIMEOUT' : 'SERVICE_UNAVAILABLE'),
-          { code: aborted ? 'MODEL_TIMEOUT' : 'SERVICE_UNAVAILABLE' },
-        );
-      };
       const mode =
         input.body && typeof input.body === 'object'
           ? requestModes.get(input.body as object)
@@ -357,7 +349,6 @@ export function createOpenAIAdapter(
             }
           : input.body;
       let response: Response;
-      let statusError: ProviderResponse['errorCode'];
       let bounded: { text: string; overLimit: boolean } | null = null;
       let streamRead: OpenAIResponseReadResult | null = null;
       try {
@@ -370,7 +361,13 @@ export function createOpenAIAdapter(
           },
           body: JSON.stringify(requestBody),
         });
-        statusError = httpStatusError(response.status);
+      } catch (error) {
+        // A rejected fetch has not yielded any response bytes. Retry only
+        // known connection/TLS interruptions; upstream timeouts are terminal.
+        throw providerTransportError(error, signal, false);
+      }
+      const statusError = httpStatusError(response.status);
+      try {
         if (!useStream || statusError !== null) {
           bounded = await readBoundedBody(response);
         } else {
@@ -382,7 +379,15 @@ export function createOpenAIAdapter(
           });
         }
       } catch (error) {
-        throw transportError(error);
+        if (signal.aborted) throw providerTransportError(error, signal, true);
+        if (statusError !== null) {
+          // A known retryable HTTP status remains authoritative even if its
+          // diagnostic body could not be read. Status allowlisting excludes 524.
+          bounded = { text: '', overLimit: false };
+        } else {
+          // The response started; do not replay a potentially partial stream.
+          throw providerTransportError(error, signal, true);
+        }
       }
       if (streamRead) {
         if (streamRead.kind === 'sse_over_limit') {
@@ -415,6 +420,7 @@ export function createOpenAIAdapter(
                 : redactText(streamRead.reportedModelId, [input.apiKey]),
             usage: streamRead.usage,
             errorCode: streamRead.errorCode,
+            receivedContent: true,
           };
         }
         bounded =
