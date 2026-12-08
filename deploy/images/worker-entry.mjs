@@ -6,7 +6,10 @@ import { chromium } from '../../packages/browser/node_modules/playwright/index.m
 import { BrowserManager } from '../../packages/browser/dist/index.js';
 import { Worker, CandidateVerifier } from '../../apps/worker/dist/index.js';
 import { pruneExpiredLiveFrames } from '../../apps/worker/dist/live-frame.js';
-import { Database } from '../../packages/storage/dist/index.js';
+import {
+  Database,
+  claimProbeCandidateSql,
+} from '../../packages/storage/dist/index.js';
 import { loadProtectedKek } from './kek.mjs';
 import {
   Coordinator,
@@ -16,7 +19,10 @@ import {
 import { ModelRepository } from '../../packages/storage/dist/index.js';
 import { createWorkerModelOptions } from '../../packages/orchestrator/dist/index.js';
 import { readiness } from './readiness.mjs';
-import { projectOffers } from './project-scheduling.mjs';
+import {
+  claimableProjectOffers,
+  readClaimableProjectRows,
+} from './project-scheduling.mjs';
 import { workerPoolMax } from './worker-pool.mjs';
 import { loadDatabaseUrl } from './database-url.mjs';
 
@@ -31,6 +37,10 @@ if (!Number.isSafeInteger(slots) || slots < 1)
 // serialized every run's planning behind a single long model call. Each run
 // still holds at most one control task, so the default only bounds the total.
 const controlSlots = Number(process.env.CONTROL_SLOTS || slots);
+// A failing claim probe falls back to offering every project each round
+// (about once a second); log the first failure and then at most once a
+// minute with the number of failures since the last line.
+const probeErrorLog = { at: 0, suppressed: 0 };
 if (!Number.isSafeInteger(controlSlots) || controlSlots < 1)
   throw new Error('Invalid CONTROL_SLOTS');
 const vault = await loadProtectedKek();
@@ -199,20 +209,52 @@ try {
       }
       // Poll and claim using the storage lease/fencing transaction. Worker.once owns
       // heartbeat, action intents, isolated browser contexts and result submission.
-      const projects = await db.actor(actor, async (client) =>
-        (
-          await client.query(
-            "SELECT id FROM projects WHERE status='active' ORDER BY id",
-          )
-        ).rows.map((r) => r.id),
+      // This is an advisory queue probe, not a replacement for the fenced
+      // Coordinator.claim. It evaluates claimTask's own candidate predicate,
+      // and keeps the full active-project list for candidate verification and
+      // maintenance. With no due claimable job, avoid creating a pool of empty
+      // claim flights; with every flight busy, skip the scan altogether.
+      const projectRows = await readClaimableProjectRows(
+        db,
+        actor,
+        claimProbeCandidateSql(),
+        {
+          platformSlots: slots,
+          projectSlots: slots,
+          controlSlots,
+        },
+        {
+          probe: active.size < slots + controlSlots,
+          onProbeError: (error) => {
+            const now = Date.now();
+            if (now - probeErrorLog.at < 60_000) {
+              probeErrorLog.suppressed++;
+              return;
+            }
+            console.warn(
+              JSON.stringify({
+                event: 'worker.claim_probe.failed',
+                code: error?.code ?? 'probe_error',
+                suppressed: probeErrorLog.suppressed,
+              }),
+            );
+            probeErrorLog.at = now;
+            probeErrorLog.suppressed = 0;
+          },
+        },
       );
+      const projects = projectRows.map((row) => row.id);
       // Spread each round across projects before offering another slot to one
       // project. Rotate the starting project between rounds to avoid a stable
       // lexicographic winner when total demand exceeds browser capacity.
       // Browser capacity limits children. The control slots (planning and
       // reporting) are leased beside them, so planning still runs while every
       // browser slot is busy.
-      const offers = projectOffers(projects, slots + controlSlots, nextProject++);
+      const offers = claimableProjectOffers(
+        projectRows,
+        slots + controlSlots,
+        nextProject++,
+      );
       for (const [offered, projectId] of offers.entries()) {
         if (!running || active.size >= slots + controlSlots) break;
         const runtime = new RuntimeClient(

@@ -141,20 +141,19 @@ export type Stage =
   | 'reproduce'
   | 'finalize'
   | 'recover';
-/** Provider failures worth asking a planner again for. */
-const TRANSIENT_PLAN_FAILURES = new Set([
+/** Provider/transport failures that are safe to retry for control tasks. */
+const TRANSIENT_CONTROL_FAILURES = new Set([
   'MODEL_TIMEOUT',
   'SERVICE_UNAVAILABLE',
   'RATE_LIMITED',
 ]);
-/** Planner attempts per session round, the first included. */
-export const PLAN_ATTEMPT_LIMIT = 4;
-/**
- * Seconds before planning attempt 2, 3, 4. A provider that answers 503 for a
- * minute failed all three immediate retries within seconds; spaced out, the
- * round rides out about four minutes of outage.
- */
-export const PLAN_RETRY_DELAYS_SECONDS = [20, 60, 180] as const;
+/** Control-task attempts per planning round/finalization, the first included. */
+const CONTROL_TASK_ATTEMPT_LIMIT = 4;
+/** Backoff before retries 1, 2, and 3 (four total attempts at most). */
+const CONTROL_TASK_RETRY_DELAYS_SECONDS = [20, 60, 180] as const;
+// Retain the old exported names for consumers of the planner retry policy.
+export const PLAN_ATTEMPT_LIMIT = CONTROL_TASK_ATTEMPT_LIMIT;
+export const PLAN_RETRY_DELAYS_SECONDS = CONTROL_TASK_RETRY_DELAYS_SECONDS;
 export function isRunStopping(reason: Run['terminationReason']): boolean {
   return reason === 'budget_limit' || isLocalRecoveryStop(reason);
 }
@@ -5661,49 +5660,120 @@ export class Coordinator {
         ['worker_failure', 'model_failure'].includes(reason)
       )
         return;
-      // A planning call that failed for a passing provider reason (a timeout,
-      // a proxy's 524, a rate limit) is asked again for the same round instead
-      // of ending the whole session; the run budget still bounds the cost.
+      // Provider/network failures retry coordinator planning and finalization;
+      // deterministic gateway/validation failures remain terminal. The gateway
+      // maps transport errors to SERVICE_UNAVAILABLE, so only these trusted
+      // reason codes are eligible and no model text enters diagnostics.
+      const stage =
+        job.role === 'coordinator' && job.result?.['stage'] === 'plan'
+          ? 'plan'
+          : job.role === 'finalizer' && job.result?.['stage'] === 'finalize'
+            ? 'finalize'
+            : null;
       const round = Number(job.result?.['sessionRound']);
+      const taskContextVersion = /:v(\d+):\d+$/u.exec(job.unique_key)?.[1];
+      const retryContextValid =
+        taskContextVersion !== undefined &&
+        Number(taskContextVersion) === current.contextVersion;
+      const reasonCode = failure?.code ?? '';
+      const roundValid = stage !== 'plan' || Number.isSafeInteger(round);
       if (
-        job.role === 'coordinator' &&
-        job.result?.['stage'] === 'plan' &&
+        stage &&
+        roundValid &&
         reason === 'model_failure' &&
-        TRANSIENT_PLAN_FAILURES.has(failure?.code ?? '') &&
-        !current.terminationReason &&
-        Number.isInteger(round)
+        TRANSIENT_CONTROL_FAILURES.has(reasonCode) &&
+        current.status === 'running' &&
+        current.terminationReason === null &&
+        retryContextValid
       ) {
-        const tries =
-          (
-            await client.query<{ n: number }>(
-              `SELECT count(*)::int AS n FROM jobs
-               WHERE project_id=$1 AND run_id=$2 AND role='coordinator'
-                 AND result->>'stage'='plan' AND result->>'sessionRound'=$3`,
-              [current.projectId, current.id, String(round)],
-            )
-          ).rows[0]?.n ?? 1;
-        if (tries < PLAN_ATTEMPT_LIMIT) {
+        const counted = await client.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM jobs
+           WHERE project_id=$1 AND run_id=$2 AND role=$3
+             AND result->>'stage'=$4
+             AND split_part(unique_key, ':', array_length(string_to_array(unique_key, ':'), 1)-1) = ('v' || $5::text)
+             AND ($6::text IS NULL OR result->>'sessionRound'=$6)`,
+          [
+            current.projectId,
+            current.id,
+            job.role,
+            stage,
+            current.contextVersion,
+            stage === 'plan' ? String(round) : null,
+          ],
+        );
+        const attempts = counted.rows[0]?.n ?? job.document.attempt ?? 1;
+        if (attempts < CONTROL_TASK_ATTEMPT_LIMIT) {
+          const retryAttempt = attempts + 1;
+          const delaySeconds =
+            CONTROL_TASK_RETRY_DELAYS_SECONDS[attempts - 1] ?? 0;
+          const target =
+            stage === 'plan'
+              ? `session:${round}:retry:${attempts}`
+              : `session-report:retry:${attempts}`;
           const retryId = await this.enqueue(
             client,
             current,
-            'coordinator',
-            'plan',
-            `session:${round}:retry:${tries}`,
+            job.role,
+            stage,
+            target,
             null,
-            tries + 1,
-            { sessionRound: round },
+            retryAttempt,
+            {
+              ...(stage === 'plan' ? { sessionRound: round } : {}),
+              controlRetry: {
+                failedTaskId: job.id,
+                failedAttempt: attempts,
+                retryAttempt,
+                maxAttempts: CONTROL_TASK_ATTEMPT_LIMIT,
+                reasonCode,
+                delaySeconds,
+              },
+            },
           );
-          const delay =
-            PLAN_RETRY_DELAYS_SECONDS[
-              Math.min(tries, PLAN_RETRY_DELAYS_SECONDS.length) - 1
-            ] ?? 0;
           await client.query(
             `UPDATE jobs SET available_at=clock_timestamp() + make_interval(secs => $3)
              WHERE project_id=$1 AND id=$2 AND status='queued'`,
-            [current.projectId, retryId, delay],
+            [current.projectId, retryId, delaySeconds],
+          );
+          await client.query(
+            `INSERT INTO audit_log(project_id,actor_id,action,object_id,result,redacted_summary,created_at)
+             VALUES($1,actor_id(),'control.retry.scheduled',$2,'ok',$3,clock_timestamp())`,
+            [
+              current.projectId,
+              current.id,
+              {
+                taskId: job.id,
+                retryTaskId: retryId,
+                role: job.role,
+                stage,
+                contextVersion: current.contextVersion,
+                failedAttempt: attempts,
+                retryAttempt,
+                maxAttempts: CONTROL_TASK_ATTEMPT_LIMIT,
+                reasonCode,
+                delaySeconds,
+              },
+            ],
           );
           return;
         }
+        await client.query(
+          `INSERT INTO audit_log(project_id,actor_id,action,object_id,result,redacted_summary,created_at)
+           VALUES($1,actor_id(),'control.retry.exhausted',$2,'ok',$3,clock_timestamp())`,
+          [
+            current.projectId,
+            current.id,
+            {
+              taskId: job.id,
+              role: job.role,
+              stage,
+              contextVersion: current.contextVersion,
+              failedAttempt: attempts,
+              maxAttempts: CONTROL_TASK_ATTEMPT_LIMIT,
+              reasonCode,
+            },
+          ],
+        );
       }
       await this.change(client, current, 'running', current.phase, reason);
     });

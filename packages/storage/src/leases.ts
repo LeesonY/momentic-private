@@ -313,6 +313,120 @@ export function claimGateSql(readRunSignals: boolean): string {
        }`;
 }
 
+export function claimCapacitySql(
+  controlAvailableSql: string,
+  childrenAvailableSql: string,
+): string {
+  return `(
+       ((${controlAvailableSql} AND j.role IN ('coordinator','finalizer')) OR
+         (${childrenAvailableSql} AND j.role NOT IN ('coordinator','finalizer')))
+       AND (j.role IN ('coordinator','finalizer') OR
+         (SELECT count(*) FROM budget_reservations b JOIN jobs occupied ON occupied.project_id=b.project_id AND occupied.run_id=b.run_id AND occupied.id=b.task_id
+          WHERE b.project_id=r.project_id AND b.run_id=r.id AND b.kind='concurrency' AND b.status='reserved' AND occupied.status='running' AND occupied.role NOT IN ('coordinator','finalizer'))
+         < (r.effective_config->'budget'->>'concurrency')::integer)
+       AND (j.role NOT IN ('coordinator','finalizer') OR NOT EXISTS(
+         SELECT 1 FROM budget_reservations b JOIN jobs occupied ON occupied.project_id=b.project_id AND occupied.run_id=b.run_id AND occupied.id=b.task_id
+         WHERE b.project_id=r.project_id AND b.run_id=r.id AND b.kind='concurrency' AND b.status='reserved' AND occupied.status='running' AND occupied.role IN ('coordinator','finalizer')))
+     )`;
+}
+
+export function claimExclusiveSql(): string {
+  return `NOT (
+       -- Serial claim for session tasks using an exclusive sign-in credential:
+       -- leave queued if another self-signing task on this account is running.
+       -- A session explorer signs in as well, so it takes part in the same
+       -- queue; an explorer enqueued as a signed-out target does not.
+       r.execution_mode = 'smoke'
+       AND (
+         (j.role IN ('executor', 'reproducer')
+           AND j.document->>'summary' IN ('execute', 'reproduce')
+           AND COALESCE((SELECT c.document->>'requiresLogin' FROM run_cases c WHERE c.project_id = j.project_id AND c.run_id = j.run_id AND c.id = j.case_id), 'true') <> 'false')
+         OR (j.role = 'explorer' AND j.document->>'summary' = 'explore'
+           AND COALESCE(j.result->>'signedOut', 'false') <> 'true')
+       )
+       AND EXISTS(SELECT 1 FROM run_sessions s WHERE s.project_id = r.project_id AND s.run_id = r.id)
+       AND r.auth_profile_id IS NOT NULL
+       AND (
+         SELECT v.document->>'sharingPolicy'
+         FROM auth_profiles p
+         JOIN auth_profile_versions v ON v.project_id = p.project_id AND v.auth_profile_id = p.id AND v.version = p.version
+         WHERE p.project_id = r.project_id AND p.id = r.auth_profile_id AND p.deleted_at IS NULL AND NOT p.revoked
+       ) = 'exclusive_run'
+       AND EXISTS(
+         SELECT 1
+         FROM jobs other_j
+         JOIN runs other_r ON other_r.project_id = other_j.project_id AND other_r.id = other_j.run_id
+         WHERE other_j.status = 'running'
+           AND (
+             (other_j.role IN ('executor', 'reproducer')
+               AND other_j.document->>'summary' IN ('execute', 'reproduce')
+               AND COALESCE((SELECT other_c.document->>'requiresLogin' FROM run_cases other_c WHERE other_c.project_id = other_j.project_id AND other_c.run_id = other_j.run_id AND other_c.id = other_j.case_id), 'true') <> 'false')
+             OR (other_j.role = 'explorer' AND other_j.document->>'summary' = 'explore'
+               AND COALESCE(other_j.result->>'signedOut', 'false') <> 'true')
+           )
+           AND other_r.execution_mode = 'smoke'
+           AND other_r.auth_profile_id = r.auth_profile_id
+           AND EXISTS(SELECT 1 FROM run_sessions other_s WHERE other_s.project_id = other_r.project_id AND other_s.run_id = other_r.id)
+       )
+     )`;
+}
+
+export function claimProbeAdmissionSql(): string {
+  // Read the global counts through uncorrelated scalar subqueries (InitPlans):
+  // the planner then checks slot capacity before the per-row gate subplans,
+  // instead of after them as a join filter, so a full platform costs a cheap
+  // index scan rather than every gate of every queued job.
+  return claimAdmissionSql(
+    '(SELECT sc.global_control FROM slot_counts sc) < $3::integer',
+    `(SELECT sc.global_browser FROM slot_counts sc) < $1::integer AND
+     (SELECT count(*) FROM budget_reservations b JOIN jobs occupied ON occupied.project_id=b.project_id AND occupied.run_id=b.run_id AND occupied.id=b.task_id
+      WHERE b.project_id=p.id AND b.kind='concurrency' AND b.status='reserved' AND occupied.status='running' AND occupied.role NOT IN ('coordinator','finalizer')) < $2::integer`,
+  );
+}
+
+export function claimAdmissionSql(
+  controlAvailableSql: string,
+  childrenAvailableSql: string,
+): string {
+  return `${claimCapacitySql(controlAvailableSql, childrenAvailableSql)}
+     AND ${claimExclusiveSql()}`;
+}
+
+/**
+ * The whole candidate predicate of claimTask over j (jobs) and r (runs) for
+ * one project. The worker's advisory probe uses the same text, so it can only
+ * differ from a claim by races, never by a gate one of them forgot.
+ */
+export function claimCandidateSql(
+  projectIdSql: string,
+  readRunSignals: boolean,
+  admissionSql: string,
+): string {
+  return `j.project_id=${projectIdSql} AND j.status='queued' AND j.available_at<=clock_timestamp() AND r.status IN ('queued','running')
+       AND ${claimGateSql(readRunSignals)}
+       -- Do not promote this run across other runs' FIFO positions. Merely
+       -- withhold its queued executors/explorers until its reproducer claims.
+       -- This is also the exclusive-account waiting queue: blocked account
+       -- users stay queued below, so the same local priority applies there.
+       AND (j.role NOT IN ('executor','explorer') OR NOT EXISTS (
+         SELECT 1 FROM jobs priority
+         WHERE priority.project_id=j.project_id AND priority.run_id=j.run_id
+           AND priority.role='reproducer' AND priority.document->>'summary'='reproduce'
+           AND priority.status='queued'
+           AND priority.available_at<=clock_timestamp()
+       ))
+       AND ${admissionSql}`;
+}
+
+/**
+ * Coordinator.claim's candidate predicate for the outer project alias p, with
+ * the worker's platform/project/control slot limits as $1/$2/$3 and the
+ * global slot counts in the slot_counts CTE (deploy/images/project-scheduling.mjs).
+ */
+export function claimProbeCandidateSql(): string {
+  return claimCandidateSql('p.id', true, claimProbeAdmissionSql());
+}
+
 export async function claimTask(
   client: PoolClient,
   scope: WorkerScope,
@@ -330,69 +444,13 @@ export async function claimTask(
     await client.query<JobRow>(
       `SELECT j.*,r.context_version,r.status run_status FROM jobs j JOIN runs r ON r.project_id=j.project_id AND r.id=j.run_id
        JOIN projects p ON p.id=j.project_id AND p.deleted_at IS NULL
-       WHERE j.project_id=$1 AND j.status='queued' AND j.available_at<=clock_timestamp() AND r.status IN ('queued','running')
-       AND ${claimGateSql(readRunSignals)}
-       -- Do not promote this run across other runs' FIFO positions. Merely
-       -- withhold its queued executors/explorers until its reproducer claims.
-       -- This is also the exclusive-account waiting queue: blocked account
-       -- users stay queued below, so the same local priority applies there.
-       AND (j.role NOT IN ('executor','explorer') OR NOT EXISTS (
-         SELECT 1 FROM jobs priority
-         WHERE priority.project_id=j.project_id AND priority.run_id=j.run_id
-           AND priority.role='reproducer' AND priority.document->>'summary'='reproduce'
-           AND priority.status='queued'
-           AND priority.available_at<=clock_timestamp()
-       ))
-       ${
+       WHERE ${claimCandidateSql(
+         '$1',
+         readRunSignals,
          admission
-           ? `AND (($2::boolean AND j.role IN ('coordinator','finalizer')) OR ($3::boolean AND j.role NOT IN ('coordinator','finalizer')))
-        AND (j.role IN ('coordinator','finalizer') OR
-          (SELECT count(*) FROM budget_reservations b JOIN jobs occupied ON occupied.project_id=b.project_id AND occupied.run_id=b.run_id AND occupied.id=b.task_id
-           WHERE b.project_id=r.project_id AND b.run_id=r.id AND b.kind='concurrency' AND b.status='reserved' AND occupied.status='running' AND occupied.role NOT IN ('coordinator','finalizer'))
-          < (r.effective_config->'budget'->>'concurrency')::integer)
-        AND (j.role NOT IN ('coordinator','finalizer') OR NOT EXISTS(
-          SELECT 1 FROM budget_reservations b JOIN jobs occupied ON occupied.project_id=b.project_id AND occupied.run_id=b.run_id AND occupied.id=b.task_id
-          WHERE b.project_id=r.project_id AND b.run_id=r.id AND b.kind='concurrency' AND b.status='reserved' AND occupied.status='running' AND occupied.role IN ('coordinator','finalizer')))`
-           : ''
-       }
-       AND NOT (
-         -- Serial claim for session tasks using an exclusive sign-in credential:
-         -- leave queued if another self-signing task on this account is running.
-         -- A session explorer signs in as well, so it takes part in the same
-         -- queue; an explorer enqueued as a signed-out target does not.
-         r.execution_mode = 'smoke'
-         AND (
-           (j.role IN ('executor', 'reproducer')
-             AND j.document->>'summary' IN ('execute', 'reproduce')
-             AND COALESCE((SELECT c.document->>'requiresLogin' FROM run_cases c WHERE c.project_id = j.project_id AND c.run_id = j.run_id AND c.id = j.case_id), 'true') <> 'false')
-           OR (j.role = 'explorer' AND j.document->>'summary' = 'explore'
-             AND COALESCE(j.result->>'signedOut', 'false') <> 'true')
-         )
-         AND EXISTS(SELECT 1 FROM run_sessions s WHERE s.project_id = r.project_id AND s.run_id = r.id)
-         AND r.auth_profile_id IS NOT NULL
-         AND (
-           SELECT v.document->>'sharingPolicy'
-           FROM auth_profiles p
-           JOIN auth_profile_versions v ON v.project_id = p.project_id AND v.auth_profile_id = p.id AND v.version = p.version
-           WHERE p.project_id = r.project_id AND p.id = r.auth_profile_id AND p.deleted_at IS NULL AND NOT p.revoked
-         ) = 'exclusive_run'
-         AND EXISTS(
-           SELECT 1
-           FROM jobs other_j
-           JOIN runs other_r ON other_r.project_id = other_j.project_id AND other_r.id = other_j.run_id
-           WHERE other_j.status = 'running'
-             AND (
-               (other_j.role IN ('executor', 'reproducer')
-                 AND other_j.document->>'summary' IN ('execute', 'reproduce')
-                 AND COALESCE((SELECT other_c.document->>'requiresLogin' FROM run_cases other_c WHERE other_c.project_id = other_j.project_id AND other_c.run_id = other_j.run_id AND other_c.id = other_j.case_id), 'true') <> 'false')
-               OR (other_j.role = 'explorer' AND other_j.document->>'summary' = 'explore'
-                 AND COALESCE(other_j.result->>'signedOut', 'false') <> 'true')
-             )
-             AND other_r.execution_mode = 'smoke'
-             AND other_r.auth_profile_id = r.auth_profile_id
-             AND EXISTS(SELECT 1 FROM run_sessions other_s WHERE other_s.project_id = other_r.project_id AND other_s.run_id = other_r.id)
-         )
-       )
+           ? claimAdmissionSql('$2::boolean', '$3::boolean')
+           : claimExclusiveSql(),
+       )}
        ORDER BY CASE WHEN j.role IN ('coordinator','finalizer') THEN 0 ELSE 1 END,j.available_at,j.id FOR UPDATE OF j SKIP LOCKED LIMIT 1`,
       admission
         ? [scope.projectId, admission.control, admission.children]

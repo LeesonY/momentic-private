@@ -266,21 +266,22 @@ function createSqliteStopTaskFixture(
         return rows();
       }
       if (sql.includes('SELECT count(*)::int AS n FROM jobs')) {
-        if (params.length === 3) {
-          const all = db
-            .prepare(
-              "SELECT result FROM jobs WHERE project_id=? AND run_id=? AND role='coordinator'",
-            )
-            .all(params[0], params[1]);
-          const n = all.filter((item) => {
-            const parsed = JSON.parse(item.result ?? '{}');
-            return (
-              parsed.stage === 'plan' &&
-              String(parsed.sessionRound) === String(params[2])
-            );
-          }).length;
-          return rows([{ n }]);
-        }
+        const all = db
+          .prepare(
+            'SELECT role, result, unique_key FROM jobs WHERE project_id=? AND run_id=? AND role=?',
+          )
+          .all(params[0], params[1], params[2]);
+        const n = all.filter((item) => {
+          const parsed = JSON.parse(item.result ?? '{}');
+          const contextVersion = /:v(\d+):\d+$/u.exec(item.unique_key)?.[1];
+          return (
+            parsed.stage === params[3] &&
+            contextVersion === String(params[4]) &&
+            (params[5] === null ||
+              String(parsed.sessionRound) === String(params[5]))
+          );
+        }).length;
+        return rows([{ n }]);
       }
       if (sql.includes('SELECT id FROM jobs WHERE unique_key=$1')) {
         return rows(
@@ -316,6 +317,7 @@ function createSqliteStopTaskFixture(
         ).run(params[1], params[0]);
         return rows();
       }
+      if (sql.includes('INSERT INTO audit_log(')) return rows();
       if (sql.includes('UPDATE task_leases SET released_at')) {
         return rows();
       }

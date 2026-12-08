@@ -2202,13 +2202,21 @@ export class SessionAgent {
     }
     const pending = (job: JobRow) =>
       ['queued', 'running', 'waiting'].includes(job.status);
+    const inCurrentContext = (job: JobRow) => {
+      // Legacy in-memory fixtures do not always project the non-null key.
+      if (job.unique_key === undefined) return true;
+      const context = /:v(\d+):\d+$/u.exec(job.unique_key)?.[1];
+      return context !== undefined && Number(context) === run.contextVersion;
+    };
     // Completion watermarks are consumed only when a manager is enqueued.
     // Results arriving during its model call remain available for the next
     // review. Tick/retried finish calls cannot create competing managers.
     if (
       jobs.some(
         (job) =>
-          ['coordinator', 'finalizer'].includes(job.role) && pending(job),
+          ['coordinator', 'finalizer'].includes(job.role) &&
+          pending(job) &&
+          inCurrentContext(job),
       )
     )
       return true;
@@ -2351,7 +2359,9 @@ export class SessionAgent {
       const manager = jobs
         .filter(
           (j) =>
-            j.result?.['sessionRound'] === round && j.role === 'coordinator',
+            j.result?.['sessionRound'] === round &&
+            j.role === 'coordinator' &&
+            inCurrentContext(j),
         )
         .sort(
           (a, b) => (b.document.attempt ?? 1) - (a.document.attempt ?? 1),
@@ -2505,7 +2515,9 @@ export class SessionAgent {
       });
     if (run.phase !== 'finalize')
       run = await this.coordinator.change(client, run, 'running', 'finalize');
-    const finalizer = jobs.find((job) => job.role === 'finalizer');
+    const finalizer = jobs
+      .filter((job) => job.role === 'finalizer' && inCurrentContext(job))
+      .sort((a, b) => (b.document.attempt ?? 1) - (a.document.attempt ?? 1))[0];
     if (finalizer && !pending(finalizer))
       await this.coordinator.finalize(
         client,

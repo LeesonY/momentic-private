@@ -97,6 +97,17 @@ test('round limit stops dispatching and waits for running children before report
 function stopFixture() {
   const fixture = sessionFixture({ completion: 'none' });
   const { client, coordinator, manager, run, state } = fixture;
+  const currentTaskKey = (job) => {
+    const context =
+      /:v(\d+):\d+$/u.exec(job.unique_key ?? '')?.[1] ??
+      String(run.contextVersion);
+    const attempt = job.document?.attempt ?? job.attempt ?? 1;
+    return (
+      job.unique_key ??
+      `${run.id}:${job.role}:${job.result?.stage ?? job.document?.summary}:v${context}:${attempt}`
+    );
+  };
+  for (const job of state.jobs.values()) job.unique_key = currentTaskKey(job);
   delete coordinator.change;
   delete coordinator.pulse;
   delete coordinator.validateLease;
@@ -118,6 +129,11 @@ function stopFixture() {
   ) => {
     authRenewals.push(proof.taskId);
   };
+  const addJob = (...args) => {
+    const job = fixture.addJob(...args);
+    job.unique_key = currentTaskKey(job);
+    return job;
+  };
   const scope = { projectId: run.projectId, workerId: manager.worker_id };
   const proof = (job) => ({
     taskId: job.id,
@@ -128,6 +144,7 @@ function stopFixture() {
   const rows = (value = []) => ({ rows: value, rowCount: value.length });
   const query = client.query.bind(client);
   let sample;
+  state.controlRetryAudits = [];
   client.query = async (sql, params = []) => {
     if (sql.includes('SELECT r.id FROM runs r')) {
       assert.match(sql, /r\.status NOT IN .*OR EXISTS/);
@@ -239,17 +256,41 @@ function stopFixture() {
       ]);
     }
     if (sql.includes('SELECT count(*)::int AS n FROM jobs')) {
+      assert.match(sql, /split_part\(unique_key/);
+      assert.doesNotMatch(sql, /jobs\.context_version/u);
+      const [projectId, runId, role, stage, contextVersion, sessionRound] =
+        params;
+      assert.equal(projectId, run.projectId);
+      assert.equal(runId, run.id);
       const n = [...state.jobs.values()].filter(
-        (j) =>
-          j.role === 'coordinator' &&
-          j.result.stage === 'plan' &&
-          String(j.result.sessionRound) === params[2],
+        (job) =>
+          job.role === role &&
+          job.result.stage === stage &&
+          /:v(\d+):\d+$/u.exec(job.unique_key ?? '')?.[1] ===
+            String(contextVersion) &&
+          (sessionRound === null ||
+            String(job.result.sessionRound) === sessionRound),
       ).length;
       return rows([{ n }]);
     }
+    if (sql.includes("'control.retry.scheduled'")) {
+      state.controlRetryAudits.push({
+        action: 'control.retry.scheduled',
+        summary: structuredClone(params[2]),
+      });
+      return rows();
+    }
+    if (sql.includes("'control.retry.exhausted'")) {
+      state.controlRetryAudits.push({
+        action: 'control.retry.exhausted',
+        summary: structuredClone(params[2]),
+      });
+      return rows();
+    }
     if (sql.includes('SET available_at=')) {
       assert.match(sql, /clock_timestamp\(\) \+ make_interval/);
-      state.jobs.get(params[1]).available_at = clock.now + 1000 * params[2];
+      const job = state.jobs.get(params[1]);
+      job.available_at = clock.now + 1000 * params[2];
       return rows();
     }
     if (sql.startsWith('UPDATE runs SET status=')) {
@@ -386,6 +427,7 @@ function stopFixture() {
   };
   return {
     ...fixture,
+    addJob,
     clock,
     scope,
     proof,
@@ -415,6 +457,241 @@ function pendingInput(run, expiresAt, kind = 'one_time_code') {
   };
 }
 const providerTimeout = { code: 'MODEL_TIMEOUT' };
+
+test('a transient planner failure is durably rescheduled with its reason and backoff', async () => {
+  const { coordinator, manager, run, state, clock, scope, proof } =
+    stopFixture();
+  await coordinator.stopTask(scope, proof(manager), 'model_failure', {
+    code: 'SERVICE_UNAVAILABLE',
+  });
+  const [retry] = state.enqueued;
+  assert.equal(run.terminationReason, null);
+  assert.equal(manager.status, 'interrupted');
+  assert.equal(retry.role, 'coordinator');
+  assert.equal(retry.document.attempt, 2);
+  assert.equal(retry.available_at, clock.now + 20000);
+  assert.deepEqual(retry.result.controlRetry, {
+    failedTaskId: manager.id,
+    failedAttempt: 1,
+    retryAttempt: 2,
+    maxAttempts: 4,
+    reasonCode: 'SERVICE_UNAVAILABLE',
+    delaySeconds: 20,
+  });
+  assert.deepEqual(state.controlRetryAudits, [
+    {
+      action: 'control.retry.scheduled',
+      summary: {
+        taskId: manager.id,
+        retryTaskId: retry.id,
+        role: 'coordinator',
+        stage: 'plan',
+        contextVersion: run.contextVersion,
+        failedAttempt: 1,
+        retryAttempt: 2,
+        maxAttempts: 4,
+        reasonCode: 'SERVICE_UNAVAILABLE',
+        delaySeconds: 20,
+      },
+    },
+  ]);
+});
+
+test('an HTTP 429 model rate-limit failure also uses the control retry path', async () => {
+  const { coordinator, manager, state, clock, scope, proof } = stopFixture();
+  await coordinator.stopTask(scope, proof(manager), 'model_failure', {
+    code: 'RATE_LIMITED',
+  });
+  const [retry] = state.enqueued;
+  assert.equal(retry.document.attempt, 2);
+  assert.equal(retry.available_at, clock.now + 20000);
+  assert.equal(retry.result.controlRetry.reasonCode, 'RATE_LIMITED');
+  assert.equal(state.controlRetryAudits[0].summary.reasonCode, 'RATE_LIMITED');
+});
+
+test('the current-context planner success after a retry continues instead of failing the session', async () => {
+  const session = {
+    round: 1,
+    status: 'planning',
+    planningStopped: false,
+    reviewedTaskIds: [],
+    coverageGaps: [],
+    caseIds: [],
+  };
+  const state = fixture(session);
+  state.run.contextVersion = 2;
+  const failed = {
+    id: randomUUID(),
+    role: 'coordinator',
+    status: 'interrupted',
+    unique_key: `${state.run.id}:coordinator:session:1:v1:9`,
+    document: { attempt: 9, summary: 'plan' },
+    result: { stage: 'plan', sessionRound: 1 },
+  };
+  const succeeded = {
+    id: randomUUID(),
+    role: 'coordinator',
+    status: 'succeeded',
+    unique_key: `${state.run.id}:coordinator:session:1:v2:1`,
+    document: { attempt: 1, summary: 'plan' },
+    result: { stage: 'plan', sessionRound: 1 },
+  };
+  state.jobs.push(failed, succeeded);
+  const finalized = [];
+  state.agent.coordinator.finalize = async (_client, _run, reason) =>
+    finalized.push(reason);
+  await state.agent.advance(state.client, state.run, state.jobs);
+  assert.deepEqual(finalized, []);
+  assert.deepEqual(state.dispatched, [
+    { role: 'finalizer', stage: 'finalize' },
+  ]);
+});
+
+test('three bounded planner retries exhaust on the fourth transient failure', async () => {
+  const { coordinator, manager, run, state, clock, scope, proof } =
+    stopFixture();
+  let current = manager;
+  const delays = [20000, 60000, 180000];
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    current.status = 'running';
+    coordinator.validateLease = async () => ({ job: current, run });
+    await coordinator.stopTask(scope, proof(current), 'model_failure', {
+      code: 'MODEL_TIMEOUT',
+    });
+    if (attempt <= 3) {
+      const retry = state.enqueued[attempt - 1];
+      assert.equal(run.terminationReason, null);
+      assert.equal(retry.document.attempt, attempt + 1);
+      assert.equal(retry.available_at, clock.now + delays[attempt - 1]);
+      current = retry;
+    }
+  }
+  assert.equal(state.enqueued.length, 3);
+  assert.equal(run.terminationReason, 'model_failure');
+  assert.deepEqual(
+    state.controlRetryAudits.map(({ action, summary }) => [
+      action,
+      summary.failedAttempt,
+      summary.retryAttempt ?? null,
+      summary.reasonCode,
+    ]),
+    [
+      ['control.retry.scheduled', 1, 2, 'MODEL_TIMEOUT'],
+      ['control.retry.scheduled', 2, 3, 'MODEL_TIMEOUT'],
+      ['control.retry.scheduled', 3, 4, 'MODEL_TIMEOUT'],
+      ['control.retry.exhausted', 4, null, 'MODEL_TIMEOUT'],
+    ],
+  );
+});
+
+test('deterministic model failures and cancellation do not schedule control retries', async () => {
+  for (const code of [
+    'MODEL_CONTEXT_EXCEEDED',
+    'MODEL_NOT_CONFIGURED',
+    'MODEL_BILLING_REQUIRED',
+    'MODEL_FAILURE',
+    'VALIDATION_ERROR',
+  ]) {
+    const { coordinator, manager, run, state, scope, proof } = stopFixture();
+    await coordinator.stopTask(scope, proof(manager), 'model_failure', {
+      code,
+    });
+    assert.deepEqual(state.enqueued, [], code);
+    assert.equal(run.terminationReason, 'model_failure', code);
+  }
+  const cancelled = stopFixture();
+  cancelled.run.status = 'cancelling';
+  cancelled.coordinator.validateLease = async () => ({
+    job: cancelled.manager,
+    run: cancelled.run,
+  });
+  await cancelled.coordinator.stopTask(
+    cancelled.scope,
+    cancelled.proof(cancelled.manager),
+    'model_failure',
+    providerTimeout,
+  );
+  assert.deepEqual(cancelled.state.enqueued, []);
+
+  const budgetLimited = stopFixture();
+  await budgetLimited.coordinator.stopTask(
+    budgetLimited.scope,
+    budgetLimited.proof(budgetLimited.manager),
+    'budget_limit',
+    { code: 'BUDGET_EXCEEDED' },
+  );
+  assert.deepEqual(budgetLimited.state.enqueued, []);
+  assert.equal(budgetLimited.run.terminationReason, 'budget_limit');
+});
+
+test('a finalizer provider failure also retries and the latest successful finalizer wins', async () => {
+  const state = stopFixture();
+  state.run.phase = 'finalize';
+  const first = state.addJob(null, {
+    role: 'finalizer',
+    stage: 'finalize',
+    status: 'running',
+  });
+  first.unique_key = `${state.run.id}:finalizer:session-report:v${state.run.contextVersion}:1`;
+  state.coordinator.validateLease = async () => ({
+    job: first,
+    run: state.run,
+  });
+  await state.coordinator.stopTask(
+    state.scope,
+    state.proof(first),
+    'model_failure',
+    providerTimeout,
+  );
+  const [retry] = state.state.enqueued;
+  assert.equal(retry.role, 'finalizer');
+  assert.equal(retry.document.attempt, 2);
+  assert.equal(retry.result.stage, 'finalize');
+  assert.equal(retry.available_at, state.clock.now + 20000);
+  assert.equal(state.run.terminationReason, null);
+
+  const session = {
+    round: 1,
+    status: 'finalizing',
+    planningStopped: true,
+    reviewedTaskIds: [],
+    coverageGaps: [],
+    caseIds: [],
+  };
+  const advanced = fixture(session);
+  advanced.run.phase = 'finalize';
+  advanced.run.contextVersion = 2;
+  const staleFinalizer = {
+    id: randomUUID(),
+    role: 'finalizer',
+    status: 'interrupted',
+    unique_key: `${advanced.run.id}:finalizer:session-report:v1:99`,
+    document: { attempt: 99, summary: 'finalize' },
+    result: { stage: 'finalize' },
+  };
+  const stalePendingFinalizer = {
+    id: randomUUID(),
+    role: 'finalizer',
+    status: 'queued',
+    unique_key: `${advanced.run.id}:finalizer:session-report:v1:100`,
+    document: { attempt: 100, summary: 'finalize' },
+    result: { stage: 'finalize' },
+  };
+  const currentFinalizer = {
+    id: randomUUID(),
+    role: 'finalizer',
+    status: 'succeeded',
+    unique_key: `${advanced.run.id}:finalizer:session-report:v2:1`,
+    document: { attempt: 1, summary: 'finalize' },
+    result: { stage: 'finalize' },
+  };
+  advanced.jobs.push(staleFinalizer, stalePendingFinalizer, currentFinalizer);
+  const completions = [];
+  advanced.agent.coordinator.finalize = async (_client, _run, reason, status) =>
+    completions.push({ reason, status });
+  await advanced.agent.advance(advanced.client, advanced.run, advanced.jobs);
+  assert.deepEqual(completions, [{ reason: 'normal', status: 'completed' }]);
+});
 
 test('input expiry cancels a planner in backoff and reports without waiting for its due time', async () => {
   const { coordinator, manager, run, state, clock, scope, proof, addJob } =
