@@ -40,7 +40,7 @@ test('writeScope prompt examples match withinWriteScope runtime path-prefix sema
     false,
   );
 
-  assert.equal(PROMPT_VERSION, 'mo.23');
+  assert.equal(PROMPT_VERSION, 'mo.24');
   assert.match(SESSION_AGENT_PROMPT, /writeScope 按同源 URL 路径前缀匹配/);
   assert.match(SESSION_AGENT_PROMPT, /\/a 覆盖 \/a 及 \/a\/\.\.\./);
   assert.match(SESSION_AGENT_PROMPT, /BUSINESS_WRITE_REQUIRES_CASE/);

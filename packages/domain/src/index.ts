@@ -534,6 +534,7 @@ export function validateBrowserTool(
             'press',
             'scroll',
             'wait_for',
+            'switch_page',
           ]
         : []),
     ].includes(call.name)

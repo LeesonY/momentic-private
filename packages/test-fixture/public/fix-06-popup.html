@@ -23,8 +23,20 @@
       <p style="color: var(--text-muted); font-size: 0.85rem;">
         This page opened in a dedicated browser target.
       </p>
-      <button class="btn btn-secondary" onclick="window.close()" data-testid="btn-close-popup">Close Window</button>
+      <div style="margin: 12px 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+        <label for="popup-note-input">Popup Note</label>
+        <input id="popup-note-input" type="text" placeholder="Enter popup note" data-testid="popup-note-input" />
+        <button type="button" class="btn" id="btn-popup-apply" data-testid="btn-popup-apply">Apply Popup Note</button>
+      </div>
+      <p id="popup-action-result" data-testid="popup-action-result" style="font-size: 0.9rem;"></p>
+      <button type="button" class="btn btn-secondary" onclick="window.close()" data-testid="btn-close-popup">Close Window</button>
     </div>
   </main>
+  <script>
+    document.getElementById('btn-popup-apply').addEventListener('click', function () {
+      const value = document.getElementById('popup-note-input').value.trim() || 'applied';
+      document.getElementById('popup-action-result').textContent = 'Popup note applied: ' + value;
+    });
+  </script>
 </body>
 </html>

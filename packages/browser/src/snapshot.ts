@@ -1,6 +1,18 @@
-import type { Page, Frame, JSHandle, ElementHandle } from 'playwright';
+import type {
+  BrowserContext,
+  Page,
+  Frame,
+  JSHandle,
+  ElementHandle,
+  Request,
+  Response,
+} from 'playwright';
 import { randomUUID } from 'node:crypto';
-import type { BrowserSnapshot, SnapshotNode } from '@localqa/contracts';
+import type {
+  BrowserSnapshot,
+  OpenPageSummary,
+  SnapshotNode,
+} from '@localqa/contracts';
 import { validateContract } from '@localqa/contracts';
 import { sanitizeUrl, sanitizeText } from './redaction.js';
 import type { SessionRecorder } from './recorder.js';
@@ -282,7 +294,16 @@ interface MainDocumentTrackState {
 
 const pageMainDocumentStates = new WeakMap<object, MainDocumentTrackState>();
 const seenNavigationRequests = new WeakSet<object>();
+const handledNavigationRequests = new WeakSet<object>();
+const handledNavigationResponses = new WeakSet<object>();
+const handledFailedNavigationRequests = new WeakSet<object>();
 const trackedResponsePages = new WeakSet<object>();
+const trackedResponseContexts = new WeakSet<object>();
+const MAX_DEFERRED_NAV_RESPONSES = 50;
+const deferredNavResponses = new WeakMap<
+  object,
+  Array<{ req: Request; res: Response }>
+>();
 
 function updateMainDocumentState(
   page: object,
@@ -364,6 +385,201 @@ export function isTrackedMainDocumentStatusInvalidated(page: Page): boolean {
   return pageMainDocumentStates.get(page)?.invalidated === true;
 }
 
+function handleMainDocumentRequest(page: Page, req: Request): void {
+  if (handledNavigationRequests.has(req)) return;
+  handledNavigationRequests.add(req);
+  seenNavigationRequests.add(req);
+  updateMainDocumentState(
+    page,
+    { pending: { request: req, response: null } },
+    true,
+  );
+}
+
+function handleMainDocumentResponse(
+  page: Page,
+  req: Request,
+  res: Response,
+): void {
+  if (handledNavigationResponses.has(res)) return;
+  handledNavigationResponses.add(res);
+  const prev = pageMainDocumentStates.get(page);
+  // A response for a superseded request never describes the document
+  // that will commit. One whose request we did not see (listener
+  // attached late) or whose navigation was given up on (pending
+  // cleared) may still commit.
+  if (
+    prev?.pending &&
+    prev.pending.request !== req &&
+    seenNavigationRequests.has(req)
+  )
+    return;
+  const normalizedUrl = normalizeMainDocumentUrl(res.url());
+  const origin = normalizeMainDocumentOrigin(res.url());
+  updateMainDocumentState(
+    page,
+    {
+      pending: {
+        request: req,
+        response:
+          normalizedUrl && origin
+            ? { status: res.status(), origin, normalizedUrl }
+            : null,
+      },
+    },
+    false,
+  );
+}
+
+function handleMainDocumentRequestFailed(page: Page, req: Request): void {
+  if (handledFailedNavigationRequests.has(req)) return;
+  handledFailedNavigationRequests.add(req);
+  // The navigation commits nothing (a download, an aborted request).
+  // When Chromium shows an error page instead, framenavigated to
+  // chrome-error:// clears the status.
+  if (pageMainDocumentStates.get(page)?.pending?.request === req)
+    updateMainDocumentState(page, { pending: null }, false);
+}
+
+function getPageContext(page: Page): BrowserContext | null {
+  if (typeof (page as { context?: unknown }).context !== 'function') {
+    return null;
+  }
+  try {
+    return page.context() ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves any navigation responses queued before a popup's initial frame was
+ * created. Every entry is bound strictly by real `res.frame().page()` identity
+ * (zero URL guessing, zero cross-tab contamination).
+ */
+export function flushDeferredContextMainDocumentResponses(
+  context: BrowserContext | null | undefined,
+): void {
+  if (!context || typeof context !== 'object') return;
+  const queue = deferredNavResponses.get(context);
+  if (!queue || queue.length === 0) return;
+  const remaining: Array<{ req: Request; res: Response }> = [];
+  for (const entry of queue) {
+    let frame: Frame;
+    try {
+      frame = entry.res.frame();
+    } catch {
+      // Frame still not created yet (e.g. another popup in flight).
+      remaining.push(entry);
+      continue;
+    }
+    try {
+      const page =
+        typeof (frame as { page?: unknown })?.page === 'function'
+          ? frame.page()
+          : null;
+      if (page && frame === page.mainFrame()) {
+        handleMainDocumentResponse(page, entry.req, entry.res);
+      }
+    } catch {
+      // Ignore detached frames or closed pages; drop the resolved entry.
+    }
+  }
+  if (remaining.length > 0) deferredNavResponses.set(context, remaining);
+  else deferredNavResponses.delete(context);
+}
+
+function promotePendingMainDocumentStatus(page: Page, rawUrl?: string): void {
+  const cached = pageMainDocumentStates.get(page);
+  if (!cached || cached.status !== null || cached.invalidated) return;
+  const pendingResponse = cached.pending?.response;
+  if (
+    !pendingResponse ||
+    pendingResponse.status === 204 ||
+    pendingResponse.status === 205
+  ) {
+    return;
+  }
+  let currentUrl: string;
+  if (typeof rawUrl === 'string') {
+    currentUrl = rawUrl;
+  } else if (typeof (page as { url?: unknown }).url === 'function') {
+    try {
+      currentUrl = page.url();
+    } catch {
+      return;
+    }
+  } else {
+    return;
+  }
+  const normalizedCurrent = normalizeMainDocumentUrl(currentUrl);
+  if (
+    normalizedCurrent &&
+    normalizedCurrent === pendingResponse.normalizedUrl
+  ) {
+    updateMainDocumentState(
+      page,
+      { ...pendingResponse, invalidated: false, pending: null },
+      true,
+    );
+  }
+}
+
+/**
+ * Tracks main-frame HTTP navigation responses at BrowserContext scope so newly
+ * opened popups capture their very first main-document HTTP status even when
+ * headers arrive before `context.on('page')` attaches page listeners (or before
+ * Playwright creates the popup's initial Frame).
+ * Strictly isolated per `Page` via `frame.page()` and deduplicated with
+ * `trackPageMainDocumentResponses`. Intentionally subscribes only to `response`
+ * (never `request`/`requestfailed`) so write-lifecycle context listener counts
+ * stay clean.
+ */
+export function trackContextMainDocumentResponses(
+  context: BrowserContext,
+): void {
+  if (
+    !context ||
+    typeof (context as { on?: unknown }).on !== 'function' ||
+    trackedResponseContexts.has(context)
+  ) {
+    return;
+  }
+  trackedResponseContexts.add(context);
+  context.on('response', (res) => {
+    try {
+      const req = res.request();
+      if (!req.isNavigationRequest()) return;
+      let frame: Frame;
+      try {
+        frame = res.frame();
+      } catch {
+        // Playwright throws when the initial response of a window.open popup
+        // arrives before its main frame exists; defer until page attaches.
+        let queue = deferredNavResponses.get(context);
+        if (!queue) {
+          queue = [];
+          deferredNavResponses.set(context, queue);
+        }
+        queue.push({ req, res });
+        if (queue.length > MAX_DEFERRED_NAV_RESPONSES) {
+          queue.splice(0, queue.length - MAX_DEFERRED_NAV_RESPONSES);
+        }
+        return;
+      }
+      const page =
+        typeof (frame as { page?: unknown })?.page === 'function'
+          ? frame.page()
+          : null;
+      if (page && frame === page.mainFrame()) {
+        handleMainDocumentResponse(page, req, res);
+      }
+    } catch {
+      // Ignore detached frames or non-standard mock objects
+    }
+  });
+}
+
 /**
  * Tracks main-frame HTTP document lifecycle on `page` so subsequent
  * non-navigating snapshots (`observe`, `click`, `scroll`, `getSnapshot({ forceFresh: true })`)
@@ -390,12 +606,7 @@ export function trackPageMainDocumentResponses(page: Page): void {
   page.on('request', (req) => {
     try {
       if (req.isNavigationRequest() && req.frame() === page.mainFrame()) {
-        seenNavigationRequests.add(req);
-        updateMainDocumentState(
-          page,
-          { pending: { request: req, response: null } },
-          true,
-        );
+        handleMainDocumentRequest(page, req);
       }
     } catch {
       // Ignore detached frames or non-standard mock objects
@@ -405,32 +616,7 @@ export function trackPageMainDocumentResponses(page: Page): void {
     try {
       const req = res.request();
       if (req.isNavigationRequest() && res.frame() === page.mainFrame()) {
-        const prev = pageMainDocumentStates.get(page);
-        // A response for a superseded request never describes the document
-        // that will commit. One whose request we did not see (listener
-        // attached late) or whose navigation was given up on (pending
-        // cleared) may still commit.
-        if (
-          prev?.pending &&
-          prev.pending.request !== req &&
-          seenNavigationRequests.has(req)
-        )
-          return;
-        const normalizedUrl = normalizeMainDocumentUrl(res.url());
-        const origin = normalizeMainDocumentOrigin(res.url());
-        updateMainDocumentState(
-          page,
-          {
-            pending: {
-              request: req,
-              response:
-                normalizedUrl && origin
-                  ? { status: res.status(), origin, normalizedUrl }
-                  : null,
-            },
-          },
-          false,
-        );
+        handleMainDocumentResponse(page, req, res);
       }
     } catch {
       // Ignore detached frames or non-standard mock objects
@@ -439,11 +625,7 @@ export function trackPageMainDocumentResponses(page: Page): void {
   page.on('requestfailed', (req) => {
     try {
       if (req.isNavigationRequest() && req.frame() === page.mainFrame()) {
-        // The navigation commits nothing (a download, an aborted request).
-        // When Chromium shows an error page instead, framenavigated to
-        // chrome-error:// clears the status.
-        if (pageMainDocumentStates.get(page)?.pending?.request === req)
-          updateMainDocumentState(page, { pending: null }, false);
+        handleMainDocumentRequestFailed(page, req);
       }
     } catch {
       // Ignore detached frames or non-standard mock objects
@@ -459,6 +641,7 @@ export function trackPageMainDocumentResponses(page: Page): void {
           clearTrackedMainDocumentStatus(page);
           return;
         }
+        flushDeferredContextMainDocumentResponses(getPageContext(page));
         const cached = pageMainDocumentStates.get(page);
         const pending = cached?.pending;
         if (pending?.response?.normalizedUrl === normalizedUrl) {
@@ -505,6 +688,8 @@ export function trackPageMainDocumentResponses(page: Page): void {
       // Ignore detached frames
     }
   });
+  flushDeferredContextMainDocumentResponses(getPageContext(page));
+  promotePendingMainDocumentStatus(page);
 }
 
 export function getTrackedMainDocumentStatus(
@@ -512,6 +697,8 @@ export function getTrackedMainDocumentStatus(
   rawUrl?: string,
 ): number | null {
   if (!page || typeof page !== 'object') return null;
+  flushDeferredContextMainDocumentResponses(getPageContext(page));
+  promotePendingMainDocumentStatus(page, rawUrl);
   const origin = normalizeMainDocumentOrigin(rawUrl ?? page.url());
   if (!origin) return null;
   const cached = pageMainDocumentStates.get(page);
@@ -579,6 +766,11 @@ export interface SnapshotOptions {
     assertActive(): void;
     prepared(publication: SnapshotPublication): void;
   };
+  /** Optional provider for live tab summaries when the session has >=2 live pages. */
+  collectOpenPages?: (options?: {
+    skipWait?: boolean;
+    activeTitle?: string | null;
+  }) => Promise<OpenPageSummary[] | undefined>;
 }
 
 type DomWitness = {
@@ -1243,6 +1435,16 @@ export async function captureBrowserSnapshot(
       };
   assertActive?.();
 
+  const openPages = options.collectOpenPages
+    ? await options
+        .collectOpenPages({
+          skipWait: Boolean(prepare),
+          activeTitle: title,
+        })
+        .catch(() => undefined)
+    : undefined;
+  assertActive?.();
+
   const snapshot: BrowserSnapshot = {
     snapshotId,
     pageId,
@@ -1268,6 +1470,9 @@ export async function captureBrowserSnapshot(
     ...(options.settled === false ? { settled: false } : {}),
     ...(dialogs.length ? { dialogs } : {}),
     ...(downloads.length ? { downloads } : {}),
+    ...(openPages && openPages.length >= 2
+      ? { openPages: openPages.slice(0, 20) }
+      : {}),
     redacted: true,
   };
 

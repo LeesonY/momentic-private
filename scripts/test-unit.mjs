@@ -199,6 +199,7 @@ const files = [
   'apps/worker/test/sign-in-retry.test.mjs',
   'packages/agents/test/prompts-write-scope.test.mjs',
   'packages/browser/test/snapshot-href.test.mjs',
+  'packages/browser/test/page-tabs.test.mjs',
   'packages/orchestrator/test/session-zero-case-p1.test.mjs',
   'packages/orchestrator/test/session-zero-case-finish-review.test.mjs',
   'packages/storage/test/run-waiting-migration.test.mjs',

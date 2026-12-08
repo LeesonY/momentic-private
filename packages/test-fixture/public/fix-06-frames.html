@@ -48,7 +48,10 @@
       <p style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 12px;">
         Triggers a new page in a separate browser tab target.
       </p>
-      <a href="/fix-06-popup.html" target="_blank" class="btn" data-testid="btn-open-popup">Open Popup in New Window</a>
+      <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+        <a href="/fix-06-popup.html" target="_blank" class="btn" data-testid="btn-open-popup">Open Popup in New Window</a>
+        <button type="button" class="btn btn-secondary" onclick="window.open('/fix-06-popup.html?source=window-open', '_blank')" data-testid="btn-open-popup-window-open">Open Popup via window.open</button>
+      </div>
     </section>
   </main>
 </body>

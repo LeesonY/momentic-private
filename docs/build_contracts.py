@@ -380,6 +380,11 @@ D["BrowserSnapshot"]["properties"]["dialogs"] = arr(obj({"type": enum("alert", "
 # copied into LocalQA artifacts; status describes the browser transfer itself.
 D["DownloadNote"] = obj({"suggestedFilename": text(260), "url": text(8192), "status": enum("started", "completed", "failed"), "failureReason": nullable(text(300))})
 D["BrowserSnapshot"]["properties"]["downloads"] = arr(ref("DownloadNote"), 10)
+# Optional open-tab summaries when the session has more than one live page.
+# Non-switchable (cross-origin / non-HTTP / restricted) pages expose only a
+# redacted summary (origin-only displayUrl and empty title).
+D["OpenPageSummary"] = obj({"pageId": UUID, "displayUrl": text(8192), "title": text(500), "active": BOOL, "openedByAction": BOOL, "sameOrigin": BOOL, "switchable": BOOL})
+D["BrowserSnapshot"]["properties"]["openPages"] = arr(ref("OpenPageSummary"), 20)
 D["ToolResult"] = obj({"requestId": UUID, "actionId": nullable(UUID), "status": enum("succeeded", "failed", "denied", "blocked", "cancelled"), "data": ref("JsonValue"), "reasonCode": nullable(text(80)), "evidenceRefs": arr(UUID, 30)})
 D["Criterion"]["allOf"] = [
     {"if": {"properties": {"kind": {"enum": ["element_visible", "text_equals"]}}, "required": ["kind"]}, "then": {"required": ["locator"]}},
@@ -414,6 +419,7 @@ tools = {}
 def tool(name, args, roles): tools[name] = obj({"name": {"const": name}, "args": args}, **{"x-roles": roles})
 browser_roles = ["explorer", "executor", "reproducer"]
 tool("observe", obj({"pageId": UUID}, []), browser_roles)
+tool("switch_page", obj({"pageId": UUID}), browser_roles)
 tool("navigate", obj({"url": URI}), browser_roles)
 # onDialog/promptText: how to answer a native confirm/prompt this action opens.
 # Without them it is dismissed; accepting only works inside an approved write
@@ -434,7 +440,7 @@ tool("report_suspect", obj({"caseId": UUID, "criterionId": text(64), "actual": t
 tool("finish_case", obj({"summary": text(2000), "gaps": arr(text(1000), 30)}), ["executor"])
 tool("complete_reproduction", obj({"outcome": enum("reproduced", "not_reproduced", "blocked"), "summary": text(2000), "evidenceRefs": arr(UUID, 30)}), ["reproducer"])
 tool("request_input", obj({"kind": enum("auth_profile", "clarification", "scope_extension"), "prompt": text(2000)}), ["coordinator", *browser_roles])
-tool_results = {**{n: "BrowserSnapshot" for n in ["observe", "navigate", "click", "hover", "type_text", "select_option", "press", "scroll", "wait_for"]}, "assert_criterion": "CriterionResult", "inspect_network": "NetworkEntries", "capture": "Artifact", "submit_case": "CaseDefinition", "report_suspect": "Finding", "finish_case": "Verdict", "complete_reproduction": "Reproduction", "request_input": "InputRequest"}
+tool_results = {**{n: "BrowserSnapshot" for n in ["observe", "switch_page", "navigate", "click", "hover", "type_text", "select_option", "press", "scroll", "wait_for"]}, "assert_criterion": "CriterionResult", "inspect_network": "NetworkEntries", "capture": "Artifact", "submit_case": "CaseDefinition", "report_suspect": "Finding", "finish_case": "Verdict", "complete_reproduction": "Reproduction", "request_input": "InputRequest"}
 for name, result in tool_results.items(): tools[name]["x-result-schema"] = ref(result)
 D["ToolCall"] = {"oneOf": list(tools.values())}
 D["ActionReservation"]["properties"]["toolCall"] = ref("ToolCall")

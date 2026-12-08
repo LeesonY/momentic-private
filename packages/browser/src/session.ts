@@ -30,8 +30,10 @@ import {
   captureBrowserSnapshot,
   resolveFallbackMainDocumentStatus,
   scrubSnapshotNodeCaptions,
+  trackContextMainDocumentResponses,
   trackPageMainDocumentResponses,
 } from './snapshot.js';
+import { PageTabManager } from './page-tabs.js';
 import { sanitizeText, sanitizeUrl } from './redaction.js';
 import {
   resolveRegressionLocator,
@@ -44,11 +46,12 @@ const RRWEB_RECORDER_SCRIPT = `
   // iframe contents out of the replay instead of starting a second recorder.
   if (window.top !== window) return;
   let buffer = [];
+  let recordedDoc = null;
   const flush = () => {
     if (!buffer.length) return;
     const batch = buffer;
     buffer = [];
-    try { window.__localqa_rrweb_emit(batch); } catch {}
+    try { return window.__localqa_rrweb_emit(batch); } catch {}
   };
   window.__localqa_rrweb_stop = null;
   window.__localqa_rrweb_flush = flush;
@@ -56,8 +59,15 @@ const RRWEB_RECORDER_SCRIPT = `
   window.addEventListener('beforeunload', flush);
   setInterval(flush, 1000);
   const start = () => {
-    if (window.__localqa_rrweb_stop || !window.rrweb || typeof window.rrweb.record !== 'function') return;
+    if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
+    if (window.__localqa_rrweb_stop && recordedDoc === document) return;
+    if (!window.rrweb || typeof window.rrweb.record !== 'function') return;
+    if (typeof window.__localqa_rrweb_stop === 'function') {
+      try { window.__localqa_rrweb_stop(); } catch {}
+      window.__localqa_rrweb_stop = null;
+    }
     try {
+      recordedDoc = document;
       window.__localqa_rrweb_stop = window.rrweb.record({
         emit(event) {
           if (event && event.type === 4 && event.data && typeof event.data.href === 'string') {
@@ -78,11 +88,12 @@ const RRWEB_RECORDER_SCRIPT = `
         recordCrossOriginIframes: false,
       });
     } catch {
+      recordedDoc = null;
       window.__localqa_rrweb_stop = null;
     }
   };
   if (document.readyState === 'complete') setTimeout(start, 0);
-  else window.addEventListener('load', () => setTimeout(start, 0), { once: true });
+  window.addEventListener('load', () => setTimeout(start, 0));
 })();
 `;
 
@@ -100,11 +111,16 @@ function createSessionRecorder(
 export class BrowserSessionImpl implements BrowserSession {
   public readonly id: string;
   public readonly taskId: string;
-  public activePageId: string;
   public isClosed = false;
 
   private readonly context: BrowserContext;
-  private readonly page: Page;
+  private readonly tabs: PageTabManager;
+  public get activePageId(): string {
+    return this.tabs.activePageId;
+  }
+  private get page(): Page {
+    return this.tabs.activePage;
+  }
   private readonly recorder: SessionRecorder;
   private readonly recordingEnabled: boolean;
   private readonly maxRecordingBytes: number;
@@ -145,8 +161,6 @@ export class BrowserSessionImpl implements BrowserSession {
     }
   }
 
-  private readonly pages = new Map<string, Page>();
-  private readonly pageIds = new Map<Page, string>();
   /** Frames sent by any WebSocket of this context: write-channel evidence. */
   private socketFramesSent = 0;
   private trackSocketFrames(page: Page): void {
@@ -168,14 +182,9 @@ export class BrowserSessionImpl implements BrowserSession {
   ) {
     this.id = id;
     this.taskId = options.taskId;
-    this.activePageId = pageId;
     this.context = context;
-    this.page = page;
     this.recorder = recorder;
     this.recorder.attachDialogListener(context);
-
-    this.pages.set(pageId, page);
-    this.pageIds.set(page, pageId);
 
     this.policy = new PolicyInterceptor({
       mode: options.mode,
@@ -188,6 +197,7 @@ export class BrowserSessionImpl implements BrowserSession {
     this.maxRecordingBytes = options.maxRecordingBytes ?? 20 * 1024 * 1024;
     this.recordingViewport = options.viewport ?? { width: 1280, height: 720 };
 
+    trackContextMainDocumentResponses(context);
     this.recorder.attachToPage(page);
     trackPageMainDocumentResponses(page);
     this.trackSocketFrames(page);
@@ -207,19 +217,23 @@ export class BrowserSessionImpl implements BrowserSession {
 
     this.executor = new ToolExecutor();
 
-    // Listen for new tabs/popups to keep capturing page diagnostics. Dialogs
-    // are already handled at context scope, even before a page is registered.
-    this.context.on('page', (newPage) => {
-      const newPageId = randomUUID();
-      this.pages.set(newPageId, newPage);
-      this.pageIds.set(newPage, newPageId);
-      this.recorder.attachToPage(newPage);
-      trackPageMainDocumentResponses(newPage);
-      this.trackSocketFrames(newPage);
-      newPage.on('close', () => {
-        this.pages.delete(newPageId);
-        this.pageIds.delete(newPage);
-      });
+    // Manage tab registry, opener-chain close fallback, and policy-gated switching.
+    this.tabs = new PageTabManager({
+      context,
+      initialPage: page,
+      initialPageId: pageId,
+      policy: this.policy,
+      redactText: (value) => this.recorder.redactAuthenticationText(value),
+      onPageRegistered: (newPage) => {
+        this.recorder.attachToPage(newPage);
+        trackPageMainDocumentResponses(newPage);
+        this.trackSocketFrames(newPage);
+      },
+      onPageClosed: (closedPageId) => {
+        if (this.currentSnapshot?.pageId === closedPageId) {
+          this.currentSnapshot = null;
+        }
+      },
     });
   }
 
@@ -267,11 +281,15 @@ export class BrowserSessionImpl implements BrowserSession {
     this.stopRrwebRecording();
   }
 
+  public isPageAllowedForRecording(page: Page | null | undefined): boolean {
+    return this.tabs.isPageAllowed(page);
+  }
+
   private stopRrwebRecording(): void {
     if (!this.recordingEnabled || this.recordingStopped) return;
     this.recordingStopped = true;
     this.replayAssets?.stop();
-    for (const page of this.pages.values()) {
+    for (const page of this.tabs.getPages()) {
       void page
         .evaluate(() => {
           const stop = (window as { __localqa_rrweb_stop?: unknown })
@@ -290,15 +308,19 @@ export class BrowserSessionImpl implements BrowserSession {
     try {
       await Promise.race([
         Promise.all([
-          ...(this.recordingStopped ? [] : [...this.pages.values()]).map(
-            (page) =>
-              page
-                .evaluate(() => {
-                  const flush = (window as { __localqa_rrweb_flush?: unknown })
-                    .__localqa_rrweb_flush;
-                  if (typeof flush === 'function') return flush();
-                })
-                .catch(() => {}),
+          ...(this.recordingStopped
+            ? []
+            : this.tabs
+                .getPages()
+                .filter((page) => this.tabs.isPageAllowed(page))
+          ).map((page) =>
+            page
+              .evaluate(() => {
+                const flush = (window as { __localqa_rrweb_flush?: unknown })
+                  .__localqa_rrweb_flush;
+                if (typeof flush === 'function') return flush();
+              })
+              .catch(() => {}),
           ),
           this.replayAssets?.settle(),
         ]),
@@ -345,11 +367,11 @@ export class BrowserSessionImpl implements BrowserSession {
   }
 
   public getPageById(id: string): Page | undefined {
-    return this.pages.get(id);
+    return this.tabs.getPageById(id);
   }
 
   public getPageId(page: Page): string | undefined {
-    return this.pageIds.get(page);
+    return this.tabs.getPageId(page);
   }
 
   public async executeTool(
@@ -358,6 +380,8 @@ export class BrowserSessionImpl implements BrowserSession {
   ): Promise<ToolResult> {
     options?.onWritePhase?.('pre_dispatch');
     return this.withSessionLock(async () => {
+      this.tabs.reconcileActivePage();
+      if (toolCall.name !== 'capture') this.tabs.beginAction();
       // Write-ahead intent is fsynced before any potentially mutating
       // browser command. The journal holds IDs and allowlisted tool names
       // only, never URL, text input, locator, cookie or model content.
@@ -408,13 +432,21 @@ export class BrowserSessionImpl implements BrowserSession {
         const { result, snapshot } = await this.executor.execute(toolCall, {
           page: this.page,
           pageId: this.activePageId,
-          getPage: (id: string) => this.pages.get(id),
+          getPage: (id: string) => this.tabs.getPageById(id),
           stateVersion: this.stateVersion,
           currentSnapshot: this.currentSnapshot,
           policy: this.policy,
           recorder: this.recorder,
           waiter: this.waiter,
           signal: combinedController.signal,
+          collectOpenPages: (opts) =>
+            this.tabs.collectOpenPages({
+              ...opts,
+              signal: combinedController.signal,
+            }),
+          switchPage: (pageId, opts) => this.tabs.switchPage(pageId, opts),
+          reconcileActivePage: () => this.tabs.reconcileActivePage(),
+          restoreActivePage: (pageId) => this.tabs.restoreActivePage(pageId),
           onWritePhase: onWritePhase
             ? (phase) => {
                 if (phase === 'unconfirmed') writeUnconfirmed = true;
@@ -481,7 +513,9 @@ export class BrowserSessionImpl implements BrowserSession {
   private evidencePage(toolCall: ToolCall): Page {
     const args = toolCall.args as { target?: { pageId?: unknown } } | undefined;
     const pageId = args?.target?.pageId;
-    return (typeof pageId === 'string' && this.pages.get(pageId)) || this.page;
+    return (
+      (typeof pageId === 'string' && this.tabs.getPageById(pageId)) || this.page
+    );
   }
 
   public async resolveRegressionLocator(
@@ -511,7 +545,13 @@ export class BrowserSessionImpl implements BrowserSession {
     forceFresh?: boolean;
   }): Promise<BrowserSnapshot> {
     return this.withSessionLock(async () => {
-      if (!this.currentSnapshot || options?.forceFresh) {
+      this.tabs.reconcileActivePage();
+      if (
+        !this.currentSnapshot ||
+        options?.forceFresh ||
+        !this.tabs.isPageAlive(this.currentSnapshot.pageId) ||
+        this.currentSnapshot.pageId !== this.activePageId
+      ) {
         const sameDocFallback = resolveFallbackMainDocumentStatus(
           this.page,
           this.currentSnapshot,
@@ -521,6 +561,11 @@ export class BrowserSessionImpl implements BrowserSession {
           pageId: this.activePageId,
           stateVersion: ++this.stateVersion,
           recorder: this.recorder,
+          collectOpenPages: (opts) =>
+            this.tabs.collectOpenPages({
+              ...opts,
+              includeOpenedByAction: false,
+            }),
           ...(sameDocFallback !== undefined
             ? { lastResponseStatus: sameDocFallback }
             : {}),
@@ -611,6 +656,15 @@ export class BrowserSessionImpl implements BrowserSession {
             ),
           }
         : {}),
+      ...(snapshot.openPages !== undefined
+        ? {
+            openPages: snapshot.openPages.map((entry) => ({
+              ...entry,
+              displayUrl: text(entry.displayUrl),
+              title: entry.switchable ? sanitizeText(text(entry.title)) : '',
+            })),
+          }
+        : {}),
     };
     return redactedSnapshot;
   }
@@ -621,6 +675,7 @@ export class BrowserSessionImpl implements BrowserSession {
     if (this.isClosed) {
       throw new Error(`BrowserSession '${this.id}' is closed.`);
     }
+    this.tabs.reconcileActivePage();
     return this.recorder.captureScreenshot(this.page, options);
   }
 
@@ -653,6 +708,7 @@ export class BrowserSessionImpl implements BrowserSession {
   }
 
   public getPage(): Page {
+    this.tabs.reconcileActivePage();
     return this.page;
   }
 
@@ -660,6 +716,7 @@ export class BrowserSessionImpl implements BrowserSession {
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 5000)
       throw new Error('Invalid bounded body wait');
     if (this.isClosed) return false;
+    this.tabs.reconcileActivePage();
     try {
       await this.page
         .locator('body')
@@ -810,8 +867,9 @@ export class BrowserManager implements BrowserPort {
       try {
         await context.exposeBinding(
           '__localqa_rrweb_emit',
-          (_source, batch: unknown) => {
+          (source, batch: unknown) => {
             try {
+              if (!session.isPageAllowedForRecording(source.page)) return;
               session.addRrwebEvents(batch);
             } catch (error) {
               session.markRecordingDegraded(

@@ -293,6 +293,7 @@ const ACTION_VERBS: Record<string, string> = {
   navigate: '打开',
   scroll: '滚动',
   wait_for: '等待',
+  switch_page: '切换标签页',
 };
 
 /** A native dialog as the snapshot records it. */

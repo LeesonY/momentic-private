@@ -284,9 +284,27 @@ function isEnterKeyPress(call: unknown): boolean {
   );
 }
 
-function denialGuidance(reasonCode: string, rejectedCall?: unknown): string {
+function isSwitchPageCall(call: unknown): boolean {
+  return (
+    !!call &&
+    typeof call === 'object' &&
+    (call as { name?: unknown }).name === 'switch_page'
+  );
+}
+
+export function denialGuidance(
+  reasonCode: string,
+  rejectedCall?: unknown,
+): string {
+  if (reasonCode === 'TARGET_NOT_FOUND' && isSwitchPageCall(rejectedCall))
+    return '目标标签页不存在或已关闭，动作没有执行。不要重复切换到该 pageId；平台已重新观察，请仅使用最新观察 openPages 里仍存活且 switchable=true 的 pageId。';
   if (reasonCode === 'VERSION_CONFLICT' || reasonCode === 'TARGET_NOT_FOUND')
     return '快照已过期：页面在你引用的快照之后发生了变化，这个动作没有执行。不要重复提交同一个目标；平台已重新观察，请只使用最新观察里的 nodeId 重试。';
+  if (reasonCode === 'TARGET_NOT_ALLOWED') {
+    return isSwitchPageCall(rejectedCall)
+      ? '目标标签页超出 allowedOrigins 或属于受限页面（switchable=false），禁止切换，动作没有执行。跨源或受限标签页仅提供摘要，不要重复切换；如需说明无法访问请写入 gaps。'
+      : '目标页面或地址超出 allowedOrigins 允许范围，动作没有执行。不要重复访问该目标；请改用允许范围内的页面，或将限制写入 gaps。';
+  }
   if (reasonCode === 'TARGET_AMBIGUOUS')
     return '这个目标在页面上匹配到多个元素，动作没有执行。请换一个唯一的目标，或改用其他方式。';
   if (reasonCode === 'TARGET_HIDDEN' || reasonCode === 'TARGET_DISABLED')
@@ -468,7 +486,9 @@ export function trailEntry(
           ? args['value']
           : typeof args['key'] === 'string'
             ? args['key']
-            : undefined;
+            : tool.name === 'switch_page' && typeof args['pageId'] === 'string'
+              ? args['pageId']
+              : undefined;
   const action = typeof tool.name === 'string' ? tool.name : 'unknown';
   const changeLine = textChangeLine(action, changes);
   const focusLine = focusChangeLine(action, focus);
@@ -487,6 +507,22 @@ export function trailEntry(
   };
 }
 
+function summarizeOpenPages(
+  openPages: BrowserSnapshot['openPages'],
+  preserveOpenedByAction = true,
+) {
+  if (!openPages?.length) return undefined;
+  return openPages.map((tab) => ({
+    pageId: tab.pageId,
+    displayUrl: clip(tab.displayUrl, 500),
+    title: clip(tab.title, 200),
+    active: tab.active,
+    openedByAction: preserveOpenedByAction ? tab.openedByAction : false,
+    sameOrigin: tab.sameOrigin,
+    switchable: tab.switchable,
+  }));
+}
+
 /**
  * The page as an agent acts on it: visible nodes with the ids its tool calls
  * need, without layout boxes, network rows or hidden nodes. Sending the raw
@@ -502,6 +538,7 @@ export function actionObservation(
 ) {
   if (!snapshot) return null;
   const visible = snapshot.nodes.filter((node) => node.visible);
+  const openPages = summarizeOpenPages(snapshot.openPages, includeDialogs);
   return {
     snapshotId: snapshot.snapshotId,
     pageId: snapshot.pageId,
@@ -511,6 +548,7 @@ export function actionObservation(
     truncated: snapshot.truncated || visible.length > 200,
     // The action's settle cap was reached: the page was still changing.
     ...(snapshot.settled === false ? { settled: false } : {}),
+    ...(openPages ? { openPages } : {}),
     ...(changes ? { textChanges: changes } : {}),
     ...(focus ? { focusChange: focus } : {}),
     ...(selection ? { selectionChanges: selection } : {}),
@@ -581,12 +619,14 @@ export function compactObservation(snapshot: BrowserSnapshot, limit = 150) {
       .map((node) => node.relatedNodeId)
       .filter((id): id is string => typeof id === 'string'),
   );
+  const openPages = summarizeOpenPages(snapshot.openPages, true);
   return {
     url: snapshot.displayUrl,
     title: clip(snapshot.title, 200),
     status: snapshot.responseStatus,
     truncated: snapshot.truncated || visible.length > limit,
     ...(snapshot.settled === false ? { settled: false } : {}),
+    ...(openPages ? { openPages } : {}),
     ...(snapshot.downloads?.length
       ? { downloads: snapshot.downloads.map(downloadLine) }
       : {}),
@@ -729,6 +769,7 @@ export function reportPrompt(reproducing: boolean): string {
         ]
       : []),
     '最终页面观察里除了控件，还有页面上看得见的文字节点（nodeId、role=statictext/paragraph/label、relatedNodeId 指向相关控件）、控件的当前值 value（敏感值为 [redacted]，空串就是空的）、控件自己的占位提示 placeholder，以及控件的错误状态 invalid。占位符只在 placeholder 里；与占位符同文的 statictext 是页面上真实渲染的文字，不是占位符。',
+    '若存在多个存活标签页，finalObservation 会附带 openPages 摘要（含 pageId、displayUrl、title、active、openedByAction、sameOrigin、switchable）；switchable=false 的跨源或受限页仅提供摘要且不可切换。',
     'finalObservation 是提交报告前重新采集的当前页面，不是最后一个动作那一刻的状态；sinceLastAction 是最后一个动作之后到现在新出现/消失的文字（「文字（所属控件）」）。判断页面现在是否有提示、提示是否已经消失，以 finalObservation 和 sinceLastAction 为准，不要用 actions[] 里更早的观察。',
     '操作记录 actions[] 里 textChanges 记录了这一步之后新出现/消失的文字（例如「点击后新出现：请输入账号（账号框）」），它比最终页面更能说明页面是否对操作做出了提示；dialogs 是该次观察首次采集的原生弹窗文字及答复结果。「答复未确认」不能算作确定或取消。downloads 是浏览器检测到的下载事件及状态：started 只表示已触发，completed 表示浏览器下载完成，不证明文件内容符合验收；failed 表示浏览器报告下载失败。来源 URL 已脱敏。带 phase 的条目是平台入口、恢复目标或结案时单独采集的证据，不要归到其它动作。说“页面没有提示/没有回显”之前先看这些文字、value 和 textChanges；只看到 placeholder 或节点被裁剪不算没有提示。',
     'milestoneObservations 按时间顺序列出关键中间步骤（打开详情抽屉/弹窗、筛选查询、翻页、切换标签等）的紧凑页面摘要（selected、selectionChanges、fieldValues、highlights 等）；若后续动作执行了返回列表、关闭弹窗、重置筛选或翻回第 1 页，核验中间步骤请以对应 seq 的 milestoneObservations 与 actions[] 变化记录为准，不要因 finalObservation 已回到列表页而误判中间步骤缺少证据（milestoneTrailOmitted 大于 0 时表示更早的里程碑因长度预算被省略）。',
@@ -933,6 +974,11 @@ export function buildMilestoneObservation(
   if (!before || !after || after.snapshotId === before.snapshotId) return null;
   if (entry.action === 'capture') return null;
   const urlChanged = after.displayUrl !== before.displayUrl;
+  const pageChanged = after.pageId !== before.pageId;
+  const newlyOpenedPages = (after.openPages ?? []).filter(
+    (tab) => tab.openedByAction,
+  );
+  const tabOpened = newlyOpenedPages.length > 0;
   const titleChanged = clip(after.title, 120) !== clip(before.title, 120);
   const statusChanged =
     after.responseStatus !== null &&
@@ -950,6 +996,8 @@ export function buildMilestoneObservation(
     (changes.appeared.length > 0 || changes.disappeared.length > 0);
   if (
     !urlChanged &&
+    !pageChanged &&
+    !tabOpened &&
     !titleChanged &&
     !statusChanged &&
     !modalChanged &&
@@ -963,9 +1011,25 @@ export function buildMilestoneObservation(
     ? capMilestoneList(changes.appeared, REPORT_MILESTONE_ITEM_LIMIT)
     : [];
   const highlights = [...appeared];
+  if (tabOpened) {
+    const seen = new Set(highlights);
+    for (const tab of newlyOpenedPages) {
+      const tabTitle = tab.title ? `${clip(tab.title, 40)} · ` : '';
+      const suffix = tab.switchable ? '' : '（跨源/仅摘要）';
+      const note = `新开标签页：${tabTitle}${clip(tab.displayUrl, 100)}${suffix}`;
+      if (!seen.has(note)) {
+        seen.add(note);
+        highlights.push(note);
+      }
+    }
+  }
   if (
     highlights.length < 8 &&
-    (urlChanged || modalChanged || selection !== null || fieldValueChanged)
+    (urlChanged ||
+      pageChanged ||
+      modalChanged ||
+      selection !== null ||
+      fieldValueChanged)
   ) {
     const seen = new Set(highlights);
     for (const node of after.nodes) {
@@ -1361,6 +1425,15 @@ function agentReportMessages(
         ...finalObservation,
         url: shorten(finalObservation.url, 500),
         title: shorten(finalObservation.title, 160),
+        ...(finalObservation.openPages?.length
+          ? {
+              openPages: finalObservation.openPages.map((tab) => ({
+                ...tab,
+                displayUrl: shorten(tab.displayUrl, 160),
+                title: shorten(tab.title, 60),
+              })),
+            }
+          : {}),
         truncated:
           finalObservation.truncated || finalObservation.nodes.length > 0,
         nodes: [],
@@ -2202,9 +2275,9 @@ export class Worker {
         let navigationStatus: number | null = null;
         // The last main-document status per page (tab). A later non-navigate
         // observation inherits it on the same page and origin (covering SPA
-        // pushState/replaceState route changes), while a real new document
-        // response updates it and cross-origin, non-HTTP, tab switches, or
-        // failed navigations clear it.
+        // pushState/replaceState route changes), while each tab retains its
+        // own entry across switch_page/close fallbacks and cross-origin,
+        // non-HTTP, or failed navigations clear only that tab's entry.
         const documentStatus = new Map<
           string,
           { origin: string; status: number }
@@ -2423,6 +2496,7 @@ export class Worker {
               code,
               write && dispatch.phase === 'pre_dispatch' ? true : undefined,
             );
+          const targetPageIdBefore = session!.activePageId;
           let result;
           try {
             result = await session!.executeTool(actual, {
@@ -2430,7 +2504,8 @@ export class Worker {
               ...(write ? { onWritePhase, onWriteEvidence } : {}),
             });
           } catch (error) {
-            if (actual.name === 'navigate') documentStatus.clear();
+            if (actual.name === 'navigate')
+              documentStatus.delete(targetPageIdBefore);
             const errorCode = (error as { code?: unknown } | null)?.code;
             await recordNonSuccess(
               write && signal.aborted ? 'cancelled' : 'failed',
@@ -2453,7 +2528,8 @@ export class Worker {
             result.status !== 'succeeded' ||
             (dispatch.phase === 'unconfirmed' && !settledWithoutWrite)
           ) {
-            if (actual.name === 'navigate') documentStatus.clear();
+            if (actual.name === 'navigate')
+              documentStatus.delete(targetPageIdBefore);
             const cancelled =
               result.status === 'cancelled' || (write && signal.aborted);
             const code =

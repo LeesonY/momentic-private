@@ -45,11 +45,11 @@ export function decisionSchemaForProfile(
     const properties = (branch as { properties?: Record<string, unknown> })
       .properties;
     const name = properties?.['name'];
-    return !(
-      name &&
-      typeof name === 'object' &&
-      (name as { const?: unknown }).const === 'hover'
-    );
+    const toolName =
+      name && typeof name === 'object'
+        ? (name as { const?: unknown }).const
+        : undefined;
+    return toolName !== 'hover' && toolName !== 'switch_page';
   });
   return schema;
 }

@@ -13,6 +13,7 @@ const BROWSER_TOOLS = [
   'press',
   'scroll',
   'select_option',
+  'switch_page',
   'type_text',
   'wait_for',
 ];
@@ -41,6 +42,10 @@ const LEDGER_VALID_CALLS = {
   select_option: {
     name: 'select_option',
     args: { target: target(), value: 'option' },
+  },
+  switch_page: {
+    name: 'switch_page',
+    args: { pageId: randomUUID() },
   },
   press: { name: 'press', args: { target: target(), key: 'Tab' } },
   scroll: {

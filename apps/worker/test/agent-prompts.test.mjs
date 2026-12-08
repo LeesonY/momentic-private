@@ -165,6 +165,26 @@ test('browser role prompts explain onDialog, promptText, and hover, while non-br
     assert.ok(hoverLine, `${role} has a hover instruction`);
     assert.match(hoverLine, /\bhover\b/);
     assert.match(hoverLine, /先试 hover，不要反复点击/);
+
+    const tabLine = lines.find((candidate) => candidate.includes('openPages'));
+    assert.ok(tabLine, `${role} has a multi-tab switch_page instruction`);
+    assert.match(tabLine, /\bswitch_page\b/);
+    assert.match(tabLine, /pageId.*displayUrl.*title.*openedByAction/);
+    assert.match(tabLine, /switchable=true/);
+    assert.match(tabLine, /switchable=false.*sameOrigin=false/);
+    assert.match(tabLine, /allowedOrigins/);
+    assert.match(tabLine, /活动新页关闭后平台会自动切回原页/);
+
+    assert.equal(
+      toolsForRole(role).includes('switch_page'),
+      true,
+      `${role} tools include switch_page`,
+    );
+    const switchPageSchema = toolSchemasForRole(role).find(
+      (entry) => entry.name === 'switch_page',
+    );
+    assert.ok(switchPageSchema, `${role} exposes a switch_page schema`);
+    assert.deepEqual(switchPageSchema.parameters.required, ['pageId']);
   }
 
   for (const role of ['planner', 'coordinator', 'finalizer']) {
@@ -172,27 +192,48 @@ test('browser role prompts explain onDialog, promptText, and hover, while non-br
     assert.equal(text.includes('onDialog'), false, `${role}: no onDialog`);
     assert.equal(text.includes('promptText'), false, `${role}: no promptText`);
     assert.equal(text.includes('hover'), false, `${role}: no hover`);
+    assert.equal(
+      text.includes('switch_page'),
+      false,
+      `${role}: no switch_page`,
+    );
+    assert.equal(text.includes('openPages'), false, `${role}: no openPages`);
+    assert.equal(
+      toolsForRole(role).includes('switch_page'),
+      false,
+      `${role} tools omit switch_page`,
+    );
   }
 
   const assertionText = renderAssertionPrompt().text;
   assert.equal(assertionText.includes('onDialog'), false);
   assert.equal(assertionText.includes('promptText'), false);
   assert.equal(assertionText.includes('hover'), false);
+  assert.equal(assertionText.includes('switch_page'), false);
+  assert.equal(assertionText.includes('openPages'), false);
   assert.equal(renderPrompt('assertion').text.includes('onDialog'), false);
   assert.equal(renderPrompt('assertion').text.includes('promptText'), false);
   assert.equal(renderPrompt('assertion').text.includes('hover'), false);
+  assert.equal(renderPrompt('assertion').text.includes('switch_page'), false);
+  assert.equal(renderPrompt('assertion').text.includes('openPages'), false);
+
+  for (const reproducing of [false, true]) {
+    const prompt = reportPrompt(reproducing);
+    assert.match(prompt, /openPages/);
+    assert.match(prompt, /switchable=false/);
+  }
 });
 
-test('prompt version is mo.23 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.23');
+test('prompt version is mo.24 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.24');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.23', `${role} version is mo.23`);
-    assert.match(rendered.text, /^promptVersion=mo\.23$/m);
+    assert.equal(rendered.version, 'mo.24', `${role} version is mo.24`);
+    assert.match(rendered.text, /^promptVersion=mo\.24$/m);
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.23');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.23$/m);
+  assert.equal(assertionPrompt.version, 'mo.24');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.24$/m);
 });
 
 test('the session planner splits independent pages and budgets individual actions', () => {

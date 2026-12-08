@@ -22,6 +22,7 @@ import {
   actionObservation,
   buildMilestoneObservation,
   compactObservation,
+  denialGuidance,
   normalizeDocumentStatusOrigin,
   normalizeDocumentStatusUrl,
   REPORT_INPUT_TOKENS,
@@ -31,6 +32,7 @@ import {
   REPORT_PART_LIMIT,
   reportPrompt,
   TRAIL_TEXT_CHANGE_ITEMS,
+  trailEntry,
   Worker,
 } from '../dist/index.js';
 import { dialogLine } from '../dist/observation-text-diff.js';
@@ -220,11 +222,13 @@ function captureResult(ids, scratch) {
 /** One or no-case explorer/executor job with a fake runtime, browser and model. */
 async function runExecutor({
   proposedCalls,
+  proposedRounds,
   executeTool,
   actionPolicy = 'non_submitting',
   writeKind,
   role = 'executor',
   grantDenial,
+  maxActionsPerCase = 8,
 }) {
   const ids = {
     project: randomUUID(),
@@ -265,7 +269,7 @@ async function runExecutor({
             authProfileVersion: null,
             actionPolicy,
             allowedOrigins: ['http://fixture.local'],
-            budget: { maxActionsPerCase: 8, maxPages: 2, maxDepth: 1 },
+            budget: { maxActionsPerCase, maxPages: 2, maxDepth: 1 },
           },
         },
       };
@@ -297,6 +301,15 @@ async function runExecutor({
         };
       }
       round += 1;
+      if (Array.isArray(proposedRounds)) {
+        const calls = proposedRounds[round - 1];
+        if (calls?.length)
+          return {
+            requestResult: 'ok',
+            data: { done: false, toolCalls: calls },
+          };
+        return { requestResult: 'ok', data: { done: true, toolCalls: [] } };
+      }
       if (round === 1)
         return {
           requestResult: 'ok',
@@ -351,7 +364,7 @@ async function runExecutor({
   };
   const browser = {
     async createSession() {
-      return {
+      const session = {
         id: ids.context,
         activePageId: pageId,
         getPageById() {
@@ -362,10 +375,11 @@ async function runExecutor({
           toolOptions.push(options);
           return call.name === 'capture'
             ? captureResult(ids, scratch)
-            : executeTool(call, options);
+            : executeTool(call, options, session);
         },
         async close() {},
       };
+      return session;
     },
   };
   try {
@@ -2695,5 +2709,513 @@ test('P5: a failed write never settles from evidence and ordinary clicks never a
   assert.equal(
     Object.hasOwn(ordinary.toolOptions[1], 'onWriteEvidence'),
     false,
+  );
+});
+
+test('P20: actionObservation and compactObservation surface same-origin and cross-origin openPages with openedByAction and clipping', () => {
+  const base = snapshot([account]);
+  assert.equal('openPages' in actionObservation(base), false);
+  assert.equal('openPages' in compactObservation(base), false);
+
+  const tab1Id = base.pageId;
+  const tab2Id = '33333333-3333-4333-8333-333333333333';
+  const tab3Id = '44444444-4444-4444-8444-444444444444';
+  const longUrl = `http://fixture.local/popup?q=${'a'.repeat(600)}`;
+  const longTitle = `弹窗标题 ${'字'.repeat(250)}`;
+  const withTabs = parseContract('BrowserSnapshot', {
+    ...base,
+    openPages: [
+      {
+        pageId: tab1Id,
+        displayUrl: 'http://fixture.local/login',
+        title: '登录',
+        active: true,
+        openedByAction: false,
+        sameOrigin: true,
+        switchable: true,
+      },
+      {
+        pageId: tab2Id,
+        displayUrl: longUrl,
+        title: longTitle,
+        active: false,
+        openedByAction: true,
+        sameOrigin: true,
+        switchable: true,
+      },
+      {
+        pageId: tab3Id,
+        displayUrl: 'https://external.example',
+        title: '',
+        active: false,
+        openedByAction: true,
+        sameOrigin: false,
+        switchable: false,
+      },
+    ],
+  });
+
+  const freshAct = actionObservation(withTabs);
+  assert.equal(freshAct.openPages.length, 3);
+  assert.deepEqual(freshAct.openPages[0], {
+    pageId: tab1Id,
+    displayUrl: 'http://fixture.local/login',
+    title: '登录',
+    active: true,
+    openedByAction: false,
+    sameOrigin: true,
+    switchable: true,
+  });
+  assert.equal(freshAct.openPages[1].pageId, tab2Id);
+  assert.equal(freshAct.openPages[1].openedByAction, true);
+  assert.equal(freshAct.openPages[1].sameOrigin, true);
+  assert.equal(freshAct.openPages[1].switchable, true);
+  assert.ok(freshAct.openPages[1].displayUrl.length <= 501);
+  assert.ok(freshAct.openPages[1].displayUrl.endsWith('…'));
+  assert.ok(freshAct.openPages[1].title.length <= 201);
+  assert.ok(freshAct.openPages[1].title.endsWith('…'));
+  assert.deepEqual(freshAct.openPages[2], {
+    pageId: tab3Id,
+    displayUrl: 'https://external.example',
+    title: '',
+    active: false,
+    openedByAction: true,
+    sameOrigin: false,
+    switchable: false,
+  });
+
+  // Reused snapshot (e.g. after capture, includeDialogs=false) keeps open tabs
+  // visible while resetting openedByAction so the artifact call does not claim
+  // it opened the tab again.
+  const reusedAct = actionObservation(withTabs, null, null, false);
+  assert.equal(reusedAct.openPages.length, 3);
+  assert.equal(reusedAct.openPages[1].openedByAction, false);
+  assert.equal(reusedAct.openPages[2].openedByAction, false);
+
+  const reportObs = compactObservation(withTabs);
+  assert.deepEqual(reportObs.openPages, freshAct.openPages);
+});
+
+test('P20: trailEntry records pageId only for switch_page, milestones fire on new tabs and tab switches, and denialGuidance explains cross-origin and missing tabs', () => {
+  const tab1 = snapshot([account]);
+  const tab2Id = '33333333-3333-4333-8333-333333333333';
+  const tab3Id = '44444444-4444-4444-8444-444444444444';
+
+  const switchTrail = trailEntry(
+    { name: 'switch_page', args: { pageId: tab2Id } },
+    tab1,
+    true,
+    null,
+  );
+  assert.equal(switchTrail.action, 'switch_page');
+  assert.equal(switchTrail.value, tab2Id);
+
+  const observeTrail = trailEntry(
+    { name: 'observe', args: { pageId: tab1.pageId } },
+    tab1,
+    true,
+    null,
+  );
+  assert.equal('value' in observeTrail, false);
+
+  const scrollTrail = trailEntry(
+    {
+      name: 'scroll',
+      args: { pageId: tab1.pageId, direction: 'down', pixels: 100 },
+    },
+    tab1,
+    true,
+    null,
+  );
+  assert.equal('value' in scrollTrail, false);
+
+  // Opening a new tab without changing the active page's URL/DOM still triggers a milestone.
+  const afterOpenSamePage = parseContract('BrowserSnapshot', {
+    ...snapshot([account]),
+    pageId: tab1.pageId,
+    displayUrl: tab1.displayUrl,
+    title: tab1.title,
+    responseStatus: tab1.responseStatus,
+    openPages: [
+      {
+        pageId: tab1.pageId,
+        displayUrl: tab1.displayUrl,
+        title: tab1.title,
+        active: true,
+        openedByAction: false,
+        sameOrigin: true,
+        switchable: true,
+      },
+      {
+        pageId: tab2Id,
+        displayUrl: 'http://fixture.local/popup',
+        title: '详情弹窗',
+        active: false,
+        openedByAction: true,
+        sameOrigin: true,
+        switchable: true,
+      },
+      {
+        pageId: tab3Id,
+        displayUrl: 'https://cross.example',
+        title: '',
+        active: false,
+        openedByAction: true,
+        sameOrigin: false,
+        switchable: false,
+      },
+    ],
+  });
+  const openMilestone = buildMilestoneObservation(
+    { action: 'click', seq: 2, target: 'button 打开弹窗', executed: true },
+    tab1,
+    afterOpenSamePage,
+    null,
+    null,
+  );
+  assert.ok(openMilestone, 'openedByAction triggers a milestone');
+  assert.ok(
+    openMilestone.highlights?.some((line) =>
+      line.includes('新开标签页：详情弹窗 · http://fixture.local/popup'),
+    ),
+  );
+  assert.ok(
+    openMilestone.highlights?.some((line) =>
+      line.includes('新开标签页：https://cross.example（跨源/仅摘要）'),
+    ),
+  );
+
+  // Switching to another pageId triggers a milestone even if URL/title match.
+  const afterSwitchSameUrl = parseContract('BrowserSnapshot', {
+    ...snapshot([account]),
+    pageId: tab2Id,
+    displayUrl: tab1.displayUrl,
+    title: tab1.title,
+    responseStatus: tab1.responseStatus,
+  });
+  const switchMilestone = buildMilestoneObservation(
+    { ...switchTrail, seq: 3 },
+    afterOpenSamePage,
+    afterSwitchSameUrl,
+    null,
+    null,
+  );
+  assert.ok(switchMilestone, 'pageId transition triggers a milestone');
+  assert.equal(switchMilestone.step, `switch_page · ${tab2Id}`);
+
+  // Denial guidance differentiates switch_page errors.
+  const crossOriginGuide = denialGuidance('TARGET_NOT_ALLOWED', {
+    name: 'switch_page',
+    args: { pageId: tab3Id },
+  });
+  assert.match(crossOriginGuide, /allowedOrigins.*switchable=false/);
+  assert.match(crossOriginGuide, /仅提供摘要/);
+
+  const genericNotAllowed = denialGuidance('TARGET_NOT_ALLOWED', {
+    name: 'navigate',
+    args: { url: 'https://cross.example/' },
+  });
+  assert.match(genericNotAllowed, /allowedOrigins/);
+
+  const missingTabGuide = denialGuidance('TARGET_NOT_FOUND', {
+    name: 'switch_page',
+    args: { pageId: tab2Id },
+  });
+  assert.match(missingTabGuide, /目标标签页不存在或已关闭/);
+  assert.match(missingTabGuide, /openPages/);
+});
+
+test('P20: documentStatus stays isolated per pageId across switch_page, failed navigate on tab 2, close fallback to tab 1, and blank tab without polluting navigationStatus', async () => {
+  const tab1Id = pageId;
+  const tab2Id = '33333333-3333-4333-8333-333333333333';
+  const tab3Id = '44444444-4444-4444-8444-444444444444';
+  const blankTabId = '55555555-5555-4555-8555-555555555555';
+
+  const tab1Entry = snapshot([account]);
+  const tab2Node = node('popup_btn', {
+    role: 'button',
+    name: '关闭弹窗',
+    text: '关闭弹窗',
+  });
+  const tab1AfterClick = parseContract('BrowserSnapshot', {
+    ...snapshot([account]),
+    pageId: tab1Id,
+    displayUrl: 'http://fixture.local/login',
+    title: '登录',
+    responseStatus: null,
+    openPages: [
+      {
+        pageId: tab1Id,
+        displayUrl: 'http://fixture.local/login',
+        title: '登录',
+        active: true,
+        openedByAction: false,
+        sameOrigin: true,
+        switchable: true,
+      },
+      {
+        pageId: tab2Id,
+        displayUrl: 'http://fixture.local/popup',
+        title: '同源新页',
+        active: false,
+        openedByAction: true,
+        sameOrigin: true,
+        switchable: true,
+      },
+      {
+        pageId: tab3Id,
+        displayUrl: 'https://other.example',
+        title: '',
+        active: false,
+        openedByAction: true,
+        sameOrigin: false,
+        switchable: false,
+      },
+      {
+        pageId: blankTabId,
+        displayUrl: 'about:blank',
+        title: '',
+        active: false,
+        openedByAction: true,
+        sameOrigin: false,
+        switchable: true,
+      },
+    ],
+  });
+  const tab2AfterSwitch = parseContract('BrowserSnapshot', {
+    ...snapshot([tab2Node]),
+    pageId: tab2Id,
+    displayUrl: 'http://fixture.local/popup',
+    title: '同源新页',
+    responseStatus: 201,
+    openPages: [
+      {
+        pageId: tab1Id,
+        displayUrl: 'http://fixture.local/login',
+        title: '登录',
+        active: false,
+        openedByAction: false,
+        sameOrigin: true,
+        switchable: true,
+      },
+      {
+        pageId: tab2Id,
+        displayUrl: 'http://fixture.local/popup',
+        title: '同源新页',
+        active: true,
+        openedByAction: false,
+        sameOrigin: true,
+        switchable: true,
+      },
+      {
+        pageId: tab3Id,
+        displayUrl: 'https://other.example',
+        title: '',
+        active: false,
+        openedByAction: false,
+        sameOrigin: false,
+        switchable: false,
+      },
+      {
+        pageId: blankTabId,
+        displayUrl: 'about:blank',
+        title: '',
+        active: false,
+        openedByAction: false,
+        sameOrigin: false,
+        switchable: true,
+      },
+    ],
+  });
+  const tab2SpaNull = parseContract('BrowserSnapshot', {
+    ...snapshot([tab2Node]),
+    pageId: tab2Id,
+    displayUrl: 'http://fixture.local/popup/step-2',
+    title: '同源新页',
+    responseStatus: null,
+    openPages: tab2AfterSwitch.openPages,
+  });
+  const tab2AfterFailedNavObserve = parseContract('BrowserSnapshot', {
+    ...snapshot([tab2Node]),
+    pageId: tab2Id,
+    displayUrl: 'http://fixture.local/popup/step-2',
+    title: '同源新页',
+    responseStatus: null,
+    openPages: tab2AfterSwitch.openPages,
+  });
+  const blankTabSnap = parseContract('BrowserSnapshot', {
+    ...snapshot([]),
+    pageId: blankTabId,
+    displayUrl: 'about:blank',
+    title: '',
+    responseStatus: null,
+    openPages: tab2AfterSwitch.openPages.map((tab) => ({
+      ...tab,
+      active: tab.pageId === blankTabId,
+    })),
+  });
+  const tab1FallbackAfterClose = parseContract('BrowserSnapshot', {
+    ...snapshot([account]),
+    pageId: tab1Id,
+    displayUrl: 'http://fixture.local/login',
+    title: '登录',
+    responseStatus: null,
+  });
+  const tab1FinalObserve = parseContract('BrowserSnapshot', {
+    ...snapshot([account]),
+    pageId: tab1Id,
+    displayUrl: 'http://fixture.local/login',
+    title: '登录',
+    responseStatus: null,
+  });
+
+  let navCalls = 0;
+  let observeCalls = 0;
+  let clickCalls = 0;
+  const result = await runExecutor({
+    maxActionsPerCase: 16,
+    proposedRounds: [
+      // Round 1: click on tab 1 opens tabs 2, 3, blank
+      [clickOn(tab1Entry)],
+      // Round 2: attempt cross-origin switch_page(tab3) -> denied TARGET_NOT_ALLOWED
+      [{ name: 'switch_page', args: { pageId: tab3Id } }],
+      // Round 3: switch_page(tab2) -> 201
+      [{ name: 'switch_page', args: { pageId: tab2Id } }],
+      // Round 4: observe on tab2 (responseStatus=null) -> inherits tab2's 201, NOT tab1's 200
+      [{ name: 'observe', args: {} }],
+      // Round 5: failed navigate on tab2 -> clears ONLY tab2's status, NOT tab1's!
+      [
+        {
+          name: 'navigate',
+          args: { url: 'http://fixture.local/popup/broken' },
+        },
+      ],
+      // Round 6: observe on tab2 -> null (tab2 cleared by its own failed navigate)
+      [{ name: 'observe', args: {} }],
+      // Round 7: switch_page(blankTab) -> null (does not inherit tab1's 200)
+      [{ name: 'switch_page', args: { pageId: blankTabId } }],
+      // Round 8: switch_page(tab2) -> then click close button falls back to tab1 with responseStatus=null -> restores tab1's 200!
+      [
+        {
+          name: 'click',
+          args: {
+            target: {
+              snapshotId: tab2AfterSwitch.snapshotId,
+              pageId: tab2Id,
+              nodeId: tab2Node.nodeId,
+              frameId: 'main',
+            },
+          },
+        },
+      ],
+    ],
+    executeTool(call, _options, session) {
+      if (call.name === 'navigate') {
+        navCalls += 1;
+        if (navCalls === 1) {
+          session.activePageId = tab1Id;
+          return success(tab1Entry);
+        }
+        // Failed navigate while activePageId === tab2Id
+        assert.equal(session.activePageId, tab2Id);
+        return { status: 'failed', reasonCode: 'ACTION_TIMEOUT', data: null };
+      }
+      if (call.name === 'click') {
+        clickCalls += 1;
+        if (clickCalls === 1) return success(tab1AfterClick);
+        // Second click closes tab 2 and falls back to tab 1
+        session.activePageId = tab1Id;
+        return success(tab1FallbackAfterClose);
+      }
+      if (call.name === 'switch_page') {
+        if (call.args.pageId === tab3Id) {
+          return {
+            status: 'denied',
+            reasonCode: 'TARGET_NOT_ALLOWED',
+            data: null,
+          };
+        }
+        if (call.args.pageId === tab2Id) {
+          session.activePageId = tab2Id;
+          return success(tab2AfterSwitch);
+        }
+        if (call.args.pageId === blankTabId) {
+          session.activePageId = blankTabId;
+          return success(blankTabSnap);
+        }
+        assert.fail(`unexpected switch_page target: ${call.args.pageId}`);
+      }
+      if (call.name === 'observe') {
+        observeCalls += 1;
+        if (observeCalls === 1) return success(tab2SpaNull);
+        if (observeCalls === 2) return success(tab2AfterFailedNavObserve);
+        return success(tab1FinalObserve);
+      }
+      assert.fail(`unexpected tool: ${call.name}`);
+    },
+  });
+
+  // Extract tool observations returned to the model across rounds.
+  const toolMessages = result.modelPayloads
+    .at(-2)
+    .messages.filter(({ role }) => role === 'tool');
+  // After Round 1 click: tab 1 keeps 200 and exposes openPages with openedByAction=true.
+  const afterClickObs = JSON.parse(toolMessages[0].content[1].text).observation;
+  assert.equal(afterClickObs.pageId, tab1Id);
+  assert.equal(afterClickObs.status, 200);
+  assert.equal(afterClickObs.openPages.length, 4);
+  assert.equal(afterClickObs.openPages[1].openedByAction, true);
+  assert.equal(afterClickObs.openPages[2].switchable, false);
+
+  // After Round 2 denied switch_page(tab3): cross-origin guidance shown.
+  assert.match(toolMessages[1].content[0].text, /"executed":false/);
+  assert.match(toolMessages[1].content[0].text, /TARGET_NOT_ALLOWED/);
+  assert.match(toolMessages[1].content[1].text, /switchable=false/);
+
+  // After Round 3 switch_page(tab2): status is 201.
+  const afterSwitchTab2Obs = JSON.parse(
+    toolMessages[2].content[1].text,
+  ).observation;
+  assert.equal(afterSwitchTab2Obs.pageId, tab2Id);
+  assert.equal(afterSwitchTab2Obs.status, 201);
+
+  // After Round 4 observe on tab2 (responseStatus=null): inherits tab2's 201!
+  const tab2InheritedObs = JSON.parse(
+    toolMessages[3].content[1].text,
+  ).observation;
+  assert.equal(tab2InheritedObs.pageId, tab2Id);
+  assert.equal(tab2InheritedObs.status, 201);
+
+  // Round 5 failed navigate on tab2 -> Round 6 observe on tab2 has null status.
+  const tab2ClearedObs = JSON.parse(
+    toolMessages[5].content[1].text,
+  ).observation;
+  assert.equal(tab2ClearedObs.pageId, tab2Id);
+  assert.equal(tab2ClearedObs.status, null);
+
+  // Round 7 switch_page(blankTab): about:blank stays null (never inherits tab1's 200).
+  const blankObs = JSON.parse(toolMessages[6].content[1].text).observation;
+  assert.equal(blankObs.pageId, blankTabId);
+  assert.equal(blankObs.status, null);
+
+  // Round 8 close fallback to tab1 + final observe on tab1: tab1 STILL restores 200!
+  const tab1FallbackObs = JSON.parse(
+    toolMessages[7].content[1].text,
+  ).observation;
+  assert.equal(tab1FallbackObs.pageId, tab1Id);
+  assert.equal(tab1FallbackObs.status, 200);
+
+  const finalPayload = reportInput(result);
+  assert.equal(finalPayload.finalObservation.url, 'http://fixture.local/login');
+  assert.equal(finalPayload.finalObservation.status, 200);
+  assert.ok(
+    finalPayload.actions.some(
+      (entry) => entry.action === 'switch_page' && entry.value === tab2Id,
+    ),
+  );
+  assert.ok(
+    finalPayload.milestoneObservations?.some((m) =>
+      m.highlights?.some((line) => line.includes('新开标签页：同源新页')),
+    ),
   );
 });

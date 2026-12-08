@@ -81,6 +81,7 @@ test('a recording window maps onto the axis and clamps at both ends', () => {
 
 test('steps are classified into the four lanes, everything else stays other', () => {
   assert.equal(stepLane('navigate'), 'navigate');
+  assert.equal(stepLane('switch_page'), 'navigate');
   assert.equal(stepLane('click'), 'click');
   assert.equal(stepLane('hover'), 'click');
   assert.equal(stepLane('type_text'), 'type');
@@ -90,6 +91,7 @@ test('steps are classified into the four lanes, everything else stays other', ()
   assert.equal(stepLane('capture'), 'observe');
   assert.equal(stepLane('wait_for'), 'observe');
   assert.equal(stepLane('browser.navigate'), 'navigate');
+  assert.equal(stepLane('browser.switch_page'), 'navigate');
   assert.equal(stepLane('inspect_network'), 'other');
   assert.equal(stepLane('assert_criterion'), 'other');
 });
@@ -499,6 +501,8 @@ test('a steps failure is reported, not swallowed into zero steps', async () => {
 
 test('step lanes cover the tools the agents really use', () => {
   assert.equal(stepLane('navigate'), 'navigate');
+  assert.equal(stepLane('switch_page'), 'navigate');
+  assert.equal(stepLane('browser.switch_page'), 'navigate');
   assert.equal(stepLane('navigate_auth'), 'navigate', 'auth sign-in lands');
   assert.equal(stepLane('browser.navigate_auth'), 'navigate', 'prefixed');
   assert.equal(stepLane('click'), 'click');

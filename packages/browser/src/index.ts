@@ -9,6 +9,7 @@ export * from './replay-assets.js';
 export * from './action-audit.js';
 export * from './icon-hint.js';
 export * from './snapshot.js';
+export * from './page-tabs.js';
 export * from './resolver.js';
 export * from './waiter.js';
 export * from './executor.js';

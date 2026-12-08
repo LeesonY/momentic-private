@@ -384,7 +384,45 @@ test('every declared event type validates its matching payload and rejects misma
   assert(getValidator('RunEvent')({ ...event, id: '2', seq: 1 }));
 });
 test('all tools and result metadata resolve; unknown/shell/eval tools reject', () => {
-  assert.equal(Object.keys(toolMetadata).length, 17);
+  assert.equal(Object.keys(toolMetadata).length, 18);
+  assert.deepEqual(toolMetadata.switch_page, {
+    roles: ['explorer', 'executor', 'reproducer'],
+    resultContract: 'BrowserSnapshot',
+  });
+  assert(
+    getValidator('ToolCall')({ name: 'switch_page', args: { pageId: uuid } }),
+  );
+  for (const badArgs of [{}, { pageId: 'not-a-uuid' }, { pageId: uuid, x: 1 }])
+    assert.equal(
+      getValidator('ToolCall')({ name: 'switch_page', args: badArgs }),
+      false,
+    );
+  const snapshot = sample(domain.$defs.BrowserSnapshot);
+  assert(getValidator('BrowserSnapshot')(snapshot));
+  const openPage = {
+    pageId: uuid,
+    displayUrl: 'https://example.test/popup',
+    title: 'Popup',
+    active: false,
+    openedByAction: true,
+    sameOrigin: true,
+    switchable: true,
+  };
+  assert(getValidator('OpenPageSummary')(openPage));
+  assert(
+    getValidator('BrowserSnapshot')({ ...snapshot, openPages: [openPage] }),
+  );
+  assert.equal(
+    getValidator('BrowserSnapshot')({
+      ...snapshot,
+      openPages: Array.from({ length: 21 }, () => openPage),
+    }),
+    false,
+  );
+  assert.equal(
+    getValidator('OpenPageSummary')({ ...openPage, pageId: 'bad' }),
+    false,
+  );
   for (const tool of domain.$defs.ToolCall.oneOf) {
     const name = tool.properties.name.const;
     assert(getValidator('ToolCall')(sample(tool)), name);

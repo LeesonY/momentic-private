@@ -48,6 +48,7 @@ const safeTime = (iso: string) => {
 
 const stepVerb: Record<string, string> = {
   navigate: '打开页面',
+  switch_page: '切换标签页',
   click: '点击',
   type: '输入',
   fill: '输入',

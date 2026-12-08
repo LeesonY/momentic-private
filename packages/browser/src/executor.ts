@@ -48,6 +48,12 @@ import type {
   WriteNetworkWatch,
 } from './waiter.js';
 import { beforeWriteDeadline } from './write-observation.js';
+import {
+  isPageClosed,
+  isTargetClosedError,
+  safePageUrl,
+  type SwitchPageResult,
+} from './page-tabs.js';
 
 export interface ExecutorContext {
   page: Page;
@@ -60,15 +66,43 @@ export interface ExecutorContext {
   waiter: WaitAndRecoveryManager;
   signal?: AbortSignal;
   onWritePhase?: BrowserExecuteToolOptions['onWritePhase'];
+  collectOpenPages?: SnapshotOptions['collectOpenPages'];
+  switchPage?: (
+    pageId: string,
+    options?: { signal?: AbortSignal | undefined },
+  ) => Promise<SwitchPageResult>;
+  reconcileActivePage?: () => { pageId: string; page: Page } | null;
+  restoreActivePage?: (pageId: string) => boolean;
 }
 
 function getTargetPage(ctx: ExecutorContext, pageId?: string): Page | null {
-  if (!pageId) return ctx.page;
+  if (!pageId) return isPageClosed(ctx.page) ? null : ctx.page;
   if (ctx.getPage) {
     const found = ctx.getPage(pageId);
-    if (found) return found;
+    if (found) return isPageClosed(found) ? null : found;
   }
-  return pageId === ctx.pageId ? ctx.page : null;
+  return pageId === ctx.pageId && !isPageClosed(ctx.page) ? ctx.page : null;
+}
+
+function checkNonActivePagePolicy(
+  ctx: ExecutorContext,
+  targetPage: Page,
+  targetPageId: string,
+  options: { allowBlank?: boolean } = {},
+): { allowed: boolean; reasonCode?: StableReasonCode } {
+  if (targetPageId === ctx.pageId) return { allowed: true };
+  const url = safePageUrl(targetPage);
+  if (options.allowBlank && (!url || url === 'about:blank')) {
+    return { allowed: true };
+  }
+  const check = ctx.policy.checkNavigationUrl(url);
+  if (!check.allowed) {
+    return {
+      allowed: false,
+      reasonCode: check.reasonCode ?? STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
+    };
+  }
+  return { allowed: true };
 }
 
 function interactionDialogAnswer(
@@ -289,6 +323,7 @@ async function captureSettledSnapshot(
     stateVersion: number;
     recorder: SessionRecorder;
     currentSnapshot?: BrowserSnapshot | null;
+    collectOpenPages?: SnapshotOptions['collectOpenPages'];
   },
   page: Page,
   pageId: string,
@@ -312,6 +347,7 @@ async function captureSettledSnapshot(
     pageId,
     stateVersion: ++ctx.stateVersion,
     recorder: ctx.recorder,
+    ...(ctx.collectOpenPages ? { collectOpenPages: ctx.collectOpenPages } : {}),
     ...(settled.stable ? {} : { settled: false }),
   });
 }
@@ -435,6 +471,9 @@ export class ToolExecutor {
         pageId: ctx.pageId,
         stateVersion: ctx.stateVersion,
         recorder: ctx.recorder,
+        ...(ctx.collectOpenPages
+          ? { collectOpenPages: ctx.collectOpenPages }
+          : {}),
       });
     }
 
@@ -671,10 +710,36 @@ export class ToolExecutor {
             );
           }
 
+          const pagePolicy = checkNonActivePagePolicy(
+            ctx,
+            targetPage,
+            targetPageId,
+            { allowBlank: true },
+          );
+          if (!pagePolicy.allowed) {
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'denied',
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode:
+                  pagePolicy.reasonCode ??
+                  STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot,
+            );
+          }
+
           const snapshot = await captureBrowserSnapshot(targetPage, {
             pageId: targetPageId,
             stateVersion: ++ctx.stateVersion,
             recorder: ctx.recorder,
+            ...(ctx.collectOpenPages
+              ? { collectOpenPages: ctx.collectOpenPages }
+              : {}),
             ...inheritedResponseStatusOptions(
               ctx.currentSnapshot,
               targetPage,
@@ -689,6 +754,118 @@ export class ToolExecutor {
               // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
               data: snapshot as unknown as JsonValue,
               reasonCode: null,
+              evidenceRefs: [],
+            },
+            toolCall,
+            snapshot,
+          );
+        }
+
+        case 'switch_page': {
+          const { pageId } = toolCall.args;
+          if (!ctx.switchPage) {
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'failed',
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode: STABLE_REASON_CODES.BROWSER_UNAVAILABLE,
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot,
+            );
+          }
+
+          const switched = await ctx.switchPage(
+            pageId,
+            ctx.signal ? { signal: ctx.signal } : undefined,
+          );
+          if (switched.status !== 'succeeded') {
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: switched.status,
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode: switched.reasonCode,
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot,
+            );
+          }
+
+          let snapshot: BrowserSnapshot;
+          try {
+            snapshot = await captureBrowserSnapshot(switched.page, {
+              pageId: switched.pageId,
+              stateVersion: ++ctx.stateVersion,
+              recorder: ctx.recorder,
+              ...(ctx.collectOpenPages
+                ? { collectOpenPages: ctx.collectOpenPages }
+                : {}),
+              ...inheritedResponseStatusOptions(
+                ctx.currentSnapshot,
+                switched.page,
+                switched.pageId,
+              ),
+            });
+          } catch (captureErr) {
+            if (
+              !ctx.signal?.aborted &&
+              isTargetClosedError(captureErr) &&
+              isPageClosed(switched.page)
+            ) {
+              ctx.reconcileActivePage?.();
+              return this.finalizeResult(
+                {
+                  requestId,
+                  actionId,
+                  status: 'failed',
+                  data: ctx.currentSnapshot as unknown as JsonValue,
+                  reasonCode: STABLE_REASON_CODES.TARGET_NOT_FOUND,
+                  evidenceRefs: [],
+                },
+                toolCall,
+                ctx.currentSnapshot,
+              );
+            }
+            throw captureErr;
+          }
+
+          const postCheck = ctx.policy.checkNavigationUrl(
+            safePageUrl(switched.page),
+          );
+          if (!postCheck.allowed) {
+            ctx.restoreActivePage?.(switched.previousPageId);
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'denied',
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode:
+                  postCheck.reasonCode ??
+                  STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot,
+            );
+          }
+
+          ctx.waiter.recordStateChange('switch_page', switched.pageId);
+          return this.finalizeResult(
+            {
+              requestId,
+              actionId,
+              status: ctx.signal?.aborted ? 'cancelled' : 'succeeded',
+              data: snapshot as unknown as JsonValue,
+              reasonCode: ctx.signal?.aborted
+                ? STABLE_REASON_CODES.USER_CANCELLED
+                : null,
               evidenceRefs: [],
             },
             toolCall,
@@ -872,6 +1049,28 @@ export class ToolExecutor {
             );
           }
 
+          const clickPagePolicy = checkNonActivePagePolicy(
+            ctx,
+            targetPage,
+            target.pageId,
+          );
+          if (!clickPagePolicy.allowed) {
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'denied',
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode:
+                  clickPagePolicy.reasonCode ??
+                  STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot!,
+            );
+          }
+
           const resolved = await resolveTarget(
             targetPage,
             target,
@@ -924,6 +1123,7 @@ export class ToolExecutor {
             : ctx.waiter.beginNetworkSettle(targetPage);
           const domSettle = await beginActionDomSettle(targetPage);
           let settled: DomSettleResult;
+          let closedWithFallback: { pageId: string; page: Page } | null = null;
           try {
             try {
               // Detect inert repeats before dispatch. Previously the third
@@ -948,24 +1148,108 @@ export class ToolExecutor {
                   return resolved.elementHandle.click({ timeout: 15000 });
                 },
               );
+            } catch (clickErr) {
+              if (
+                !ctx.signal?.aborted &&
+                isTargetClosedError(clickErr) &&
+                isPageClosed(targetPage)
+              ) {
+                const active = ctx.reconcileActivePage?.();
+                if (
+                  active &&
+                  !isPageClosed(active.page) &&
+                  active.page !== targetPage
+                ) {
+                  closedWithFallback = active;
+                } else {
+                  throw clickErr;
+                }
+              } else {
+                throw clickErr;
+              }
             } finally {
               await resolved.elementHandle.dispose().catch(() => undefined);
             }
-            if (!ctx.signal?.aborted) await networkSettle?.settle(ctx.signal);
-            settled = await settleWrite(domSettle);
+            if (!closedWithFallback && isPageClosed(targetPage)) {
+              const active = ctx.reconcileActivePage?.();
+              if (
+                active &&
+                !isPageClosed(active.page) &&
+                active.page !== targetPage
+              ) {
+                closedWithFallback = active;
+              }
+            }
+            if (closedWithFallback) {
+              if (ctx.onWritePhase) writeUnconfirmed = true;
+              settled = { stable: true, waitedMs: 0 };
+            } else {
+              try {
+                if (!ctx.signal?.aborted)
+                  await networkSettle?.settle(ctx.signal);
+                settled = await settleWrite(domSettle);
+              } catch (settleErr) {
+                if (
+                  !ctx.signal?.aborted &&
+                  isTargetClosedError(settleErr) &&
+                  isPageClosed(targetPage)
+                ) {
+                  const active = ctx.reconcileActivePage?.();
+                  if (
+                    active &&
+                    !isPageClosed(active.page) &&
+                    active.page !== targetPage
+                  ) {
+                    closedWithFallback = active;
+                    if (ctx.onWritePhase) writeUnconfirmed = true;
+                    settled = { stable: true, waitedMs: 0 };
+                  } else {
+                    throw settleErr;
+                  }
+                } else {
+                  throw settleErr;
+                }
+              }
+            }
           } finally {
             networkSettle?.stop();
-            if (!writeDom) await domSettle.stop();
+            if (!writeDom) await domSettle.stop().catch(() => undefined);
           }
 
-          const snapshot = await captureWriteSnapshot(
-            targetPage,
-            target.pageId,
-            settled,
-          );
+          if (!closedWithFallback && isPageClosed(targetPage)) {
+            const active = ctx.reconcileActivePage?.();
+            if (
+              active &&
+              !isPageClosed(active.page) &&
+              active.page !== targetPage
+            ) {
+              closedWithFallback = active;
+              if (ctx.onWritePhase) writeUnconfirmed = true;
+            }
+          }
 
-          const fingerprint = ctx.waiter.computeFingerprint(snapshot);
-          ctx.waiter.recordAction('click', target.nodeId, fingerprint);
+          let snapshot: BrowserSnapshot;
+          if (closedWithFallback) {
+            if (writeDom) {
+              await writeDom.stop().catch(() => undefined);
+              writeDom = undefined;
+            }
+            snapshot = await captureSettledSnapshot(
+              ctx,
+              closedWithFallback.page,
+              closedWithFallback.pageId,
+              { stable: true },
+            );
+            ctx.waiter.recordStateChange('click', target.nodeId);
+          } else {
+            snapshot = await captureWriteSnapshot(
+              targetPage,
+              target.pageId,
+              settled,
+            );
+            const fingerprint = ctx.waiter.computeFingerprint(snapshot);
+            ctx.waiter.recordAction('click', target.nodeId, fingerprint);
+          }
 
           return finalizeWriteResult(
             {
@@ -990,6 +1274,29 @@ export class ToolExecutor {
           // mutation checks a click gets do not apply.
           const { target } = toolCall.args;
           const targetPage = getTargetPage(ctx, target.pageId);
+          if (targetPage) {
+            const hoverPagePolicy = checkNonActivePagePolicy(
+              ctx,
+              targetPage,
+              target.pageId,
+            );
+            if (!hoverPagePolicy.allowed) {
+              return this.finalizeResult(
+                {
+                  requestId,
+                  actionId,
+                  status: 'denied',
+                  data: ctx.currentSnapshot as unknown as JsonValue,
+                  reasonCode:
+                    hoverPagePolicy.reasonCode ??
+                    STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
+                  evidenceRefs: [],
+                },
+                toolCall,
+                ctx.currentSnapshot!,
+              );
+            }
+          }
           const resolved = targetPage
             ? await resolveTarget(targetPage, target, ctx.currentSnapshot!)
             : null;
@@ -1076,6 +1383,28 @@ export class ToolExecutor {
                 // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
                 data: ctx.currentSnapshot as unknown as JsonValue,
                 reasonCode: STABLE_REASON_CODES.TARGET_NOT_FOUND,
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot!,
+            );
+          }
+
+          const typePagePolicy = checkNonActivePagePolicy(
+            ctx,
+            targetPage,
+            target.pageId,
+          );
+          if (!typePagePolicy.allowed) {
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'denied',
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode:
+                  typePagePolicy.reasonCode ??
+                  STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
                 evidenceRefs: [],
               },
               toolCall,
@@ -1200,6 +1529,28 @@ export class ToolExecutor {
                 // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
                 data: ctx.currentSnapshot as unknown as JsonValue,
                 reasonCode: STABLE_REASON_CODES.TARGET_NOT_FOUND,
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot!,
+            );
+          }
+
+          const selectPagePolicy = checkNonActivePagePolicy(
+            ctx,
+            targetPage,
+            target.pageId,
+          );
+          if (!selectPagePolicy.allowed) {
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'denied',
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode:
+                  selectPagePolicy.reasonCode ??
+                  STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
                 evidenceRefs: [],
               },
               toolCall,
@@ -1379,6 +1730,7 @@ export class ToolExecutor {
 
         case 'press': {
           const { target, key } = toolCall.args;
+          const targetPageId = target?.pageId || ctx.pageId;
           const targetPage = getTargetPage(ctx, target?.pageId);
           if (!targetPage) {
             return this.finalizeResult(
@@ -1396,10 +1748,33 @@ export class ToolExecutor {
             );
           }
 
+          const pressPagePolicy = checkNonActivePagePolicy(
+            ctx,
+            targetPage,
+            targetPageId,
+          );
+          if (!pressPagePolicy.allowed) {
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'denied',
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode:
+                  pressPagePolicy.reasonCode ??
+                  STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot!,
+            );
+          }
+
           // Watch the page before the key: a blur-triggered validation message
           // appears as a structure change right after Tab or Enter.
           const domSettle = await beginActionDomSettle(targetPage);
           let settled: DomSettleResult;
+          let closedWithFallback: { pageId: string; page: Page } | null = null;
           try {
             if (target) {
               const resolved = await resolveTarget(
@@ -1516,33 +1891,141 @@ export class ToolExecutor {
                     });
                   },
                 );
+              } catch (pressErr) {
+                if (
+                  !ctx.signal?.aborted &&
+                  isTargetClosedError(pressErr) &&
+                  isPageClosed(targetPage)
+                ) {
+                  const active = ctx.reconcileActivePage?.();
+                  if (
+                    active &&
+                    !isPageClosed(active.page) &&
+                    active.page !== targetPage
+                  ) {
+                    closedWithFallback = active;
+                  } else {
+                    throw pressErr;
+                  }
+                } else {
+                  throw pressErr;
+                }
               } finally {
                 await resolved.elementHandle.dispose().catch(() => undefined);
               }
             } else {
-              await dispatchWithDialogAnswer(
-                ctx,
-                targetPage,
-                interactionDialogAnswer(ctx.policy, targetPage, toolCall.args),
-                () => {
-                  beginWriteDispatch(targetPage);
-                  return targetPage.keyboard.press(key);
-                },
-              );
+              try {
+                await dispatchWithDialogAnswer(
+                  ctx,
+                  targetPage,
+                  interactionDialogAnswer(
+                    ctx.policy,
+                    targetPage,
+                    toolCall.args,
+                  ),
+                  () => {
+                    beginWriteDispatch(targetPage);
+                    return targetPage.keyboard.press(key);
+                  },
+                );
+              } catch (pressErr) {
+                if (
+                  !ctx.signal?.aborted &&
+                  isTargetClosedError(pressErr) &&
+                  isPageClosed(targetPage)
+                ) {
+                  const active = ctx.reconcileActivePage?.();
+                  if (
+                    active &&
+                    !isPageClosed(active.page) &&
+                    active.page !== targetPage
+                  ) {
+                    closedWithFallback = active;
+                  } else {
+                    throw pressErr;
+                  }
+                } else {
+                  throw pressErr;
+                }
+              }
             }
-            settled = await settleWrite(domSettle);
+            if (!closedWithFallback && isPageClosed(targetPage)) {
+              const active = ctx.reconcileActivePage?.();
+              if (
+                active &&
+                !isPageClosed(active.page) &&
+                active.page !== targetPage
+              ) {
+                closedWithFallback = active;
+              }
+            }
+            if (closedWithFallback) {
+              if (ctx.onWritePhase) writeUnconfirmed = true;
+              settled = { stable: true, waitedMs: 0 };
+            } else {
+              try {
+                settled = await settleWrite(domSettle);
+              } catch (settleErr) {
+                if (
+                  !ctx.signal?.aborted &&
+                  isTargetClosedError(settleErr) &&
+                  isPageClosed(targetPage)
+                ) {
+                  const active = ctx.reconcileActivePage?.();
+                  if (
+                    active &&
+                    !isPageClosed(active.page) &&
+                    active.page !== targetPage
+                  ) {
+                    closedWithFallback = active;
+                    if (ctx.onWritePhase) writeUnconfirmed = true;
+                    settled = { stable: true, waitedMs: 0 };
+                  } else {
+                    throw settleErr;
+                  }
+                } else {
+                  throw settleErr;
+                }
+              }
+            }
           } finally {
-            if (!writeDom) await domSettle.stop();
+            if (!writeDom) await domSettle.stop().catch(() => undefined);
           }
           // A key press can change form state (submit, tab, clear) without
           // changing the page fingerprint; it breaks a run of identical clicks.
           ctx.waiter.recordStateChange('press', target?.nodeId ?? `key:${key}`);
 
-          const snapshot = await captureWriteSnapshot(
-            targetPage,
-            target?.pageId || ctx.pageId,
-            settled,
-          );
+          if (!closedWithFallback && isPageClosed(targetPage)) {
+            const active = ctx.reconcileActivePage?.();
+            if (
+              active &&
+              !isPageClosed(active.page) &&
+              active.page !== targetPage
+            ) {
+              closedWithFallback = active;
+              if (ctx.onWritePhase) writeUnconfirmed = true;
+            }
+          }
+
+          let snapshot: BrowserSnapshot;
+          if (closedWithFallback) {
+            if (writeDom) {
+              await writeDom.stop().catch(() => undefined);
+              writeDom = undefined;
+            }
+            snapshot = await captureSettledSnapshot(
+              ctx,
+              closedWithFallback.page,
+              closedWithFallback.pageId,
+              { stable: true },
+            );
+          } else {
+            snapshot = await captureWriteSnapshot(
+              targetPage,
+              targetPageId,
+              settled,
+            );
+          }
 
           return finalizeWriteResult(
             {
@@ -1577,6 +2060,28 @@ export class ToolExecutor {
             );
           }
 
+          const scrollPagePolicy = checkNonActivePagePolicy(
+            ctx,
+            targetPage,
+            pageId,
+          );
+          if (!scrollPagePolicy.allowed) {
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'denied',
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode:
+                  scrollPagePolicy.reasonCode ??
+                  STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot!,
+            );
+          }
+
           const deltaY = direction === 'down' ? pixels : -pixels;
           await targetPage.mouse.wheel(0, deltaY);
 
@@ -1584,6 +2089,9 @@ export class ToolExecutor {
             pageId,
             stateVersion: ++ctx.stateVersion,
             recorder: ctx.recorder,
+            ...(ctx.collectOpenPages
+              ? { collectOpenPages: ctx.collectOpenPages }
+              : {}),
             ...inheritedResponseStatusOptions(
               ctx.currentSnapshot,
               targetPage,
@@ -1618,6 +2126,28 @@ export class ToolExecutor {
                 // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
                 data: ctx.currentSnapshot as unknown as JsonValue,
                 reasonCode: STABLE_REASON_CODES.TARGET_NOT_FOUND,
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot!,
+            );
+          }
+
+          const waitPagePolicy = checkNonActivePagePolicy(
+            ctx,
+            targetPage,
+            pageId,
+          );
+          if (!waitPagePolicy.allowed) {
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'denied',
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode:
+                  waitPagePolicy.reasonCode ??
+                  STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
                 evidenceRefs: [],
               },
               toolCall,
@@ -1687,6 +2217,9 @@ export class ToolExecutor {
             pageId,
             stateVersion: ++ctx.stateVersion,
             recorder: ctx.recorder,
+            ...(ctx.collectOpenPages
+              ? { collectOpenPages: ctx.collectOpenPages }
+              : {}),
             ...inheritedResponseStatusOptions(
               ctx.currentSnapshot,
               targetPage,
@@ -1721,6 +2254,28 @@ export class ToolExecutor {
                 // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
                 data: ctx.currentSnapshot as unknown as JsonValue,
                 reasonCode: STABLE_REASON_CODES.TARGET_NOT_FOUND,
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot!,
+            );
+          }
+
+          const capturePagePolicy = checkNonActivePagePolicy(
+            ctx,
+            targetPage,
+            pageId,
+          );
+          if (!capturePagePolicy.allowed) {
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'denied',
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode:
+                  capturePagePolicy.reasonCode ??
+                  STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
                 evidenceRefs: [],
               },
               toolCall,
@@ -1763,6 +2318,28 @@ export class ToolExecutor {
                 // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
                 data: ctx.currentSnapshot as unknown as JsonValue,
                 reasonCode: STABLE_REASON_CODES.TARGET_NOT_FOUND,
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot!,
+            );
+          }
+
+          const networkPagePolicy = checkNonActivePagePolicy(
+            ctx,
+            targetPage,
+            pageId,
+          );
+          if (!networkPagePolicy.allowed) {
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'denied',
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode:
+                  networkPagePolicy.reasonCode ??
+                  STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
                 evidenceRefs: [],
               },
               toolCall,
@@ -2010,9 +2587,18 @@ export class ToolExecutor {
         reasonCode = STABLE_REASON_CODES.ACTION_TIMEOUT;
       }
 
+      const active = ctx.reconcileActivePage?.();
+      const fallbackPage = active?.page ?? ctx.page;
+      const fallbackPageId = active?.pageId ?? ctx.pageId;
       const snapshot =
         ctx.currentSnapshot ||
-        (await captureBrowserSnapshot(ctx.page, { recorder: ctx.recorder }));
+        (await captureBrowserSnapshot(fallbackPage, {
+          pageId: fallbackPageId,
+          recorder: ctx.recorder,
+          ...(ctx.collectOpenPages
+            ? { collectOpenPages: ctx.collectOpenPages }
+            : {}),
+        }));
 
       return this.finalizeResult(
         {
@@ -2031,7 +2617,7 @@ export class ToolExecutor {
         snapshot,
       );
     } finally {
-      if (writeDom) await writeDom.stop();
+      if (writeDom) await writeDom.stop().catch(() => undefined);
       writeNetwork?.stop();
       writeReplies?.stop();
     }

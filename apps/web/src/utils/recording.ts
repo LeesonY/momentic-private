@@ -72,6 +72,7 @@ export type StepLane = 'navigate' | 'click' | 'type' | 'observe' | 'other';
 
 const LANE_BY_TOOL: Record<string, StepLane> = {
   navigate: 'navigate',
+  switch_page: 'navigate',
   click: 'click',
   hover: 'click',
   type_text: 'type',

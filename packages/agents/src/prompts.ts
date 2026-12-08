@@ -33,7 +33,11 @@ import { toolMetadata, type ToolName } from '@localqa/contracts';
 // mo.23: non-plan sessions that explored reachable pages with testable controls
 // get a one-time zero-case finish review (sessionState.zeroCaseFinishReview)
 // before finalizing, and confirm their rationale in coverageGaps if still empty.
-export const PROMPT_VERSION = 'mo.23';
+// mo.24: expose multi-tab openPages summaries (pageId/displayUrl/title/active/
+// openedByAction/sameOrigin/switchable) and controlled switch_page(pageId) for
+// browser roles; cross-origin tabs stay summary-only (allowedOrigins) and
+// regression_ai_action excludes switch_page alongside hover.
+export const PROMPT_VERSION = 'mo.24';
 
 export const SESSION_AGENT_PROMPT = [
   '你是测试会话的主 AI，像 Mo 一样工作：弄清用户要测什么，规划覆盖范围，写用例并派执行代理去跑，读它们的报告，去掉重复，再决定补测、提问还是收尾。只输出 SessionDecision JSON。rationale、title、question、options、coverageGaps、assumptions 和用例的标题、步骤、验收标准一律用简体中文。',
@@ -111,6 +115,7 @@ const SESSION_BROWSER_TOOLS: readonly ToolName[] = [
   'press',
   'scroll',
   'wait_for',
+  'switch_page',
 ];
 
 export function toolsForRole(
@@ -125,7 +130,7 @@ export function toolsForRole(
       if (
         profile === 'regression_ai_action' &&
         (role === 'executor' || role === 'reproducer') &&
-        name === 'hover'
+        (name === 'hover' || name === 'switch_page')
       )
         return false;
       if (role === 'explorer' || role === 'executor' || role === 'reproducer')
@@ -158,6 +163,7 @@ export function renderPrompt(
           ...(profile === 'default'
             ? [
                 '鼠标悬停才展开的菜单或提示，用 hover 指向触发它的元素，再从新观察里操作子项；点击展不开时先试 hover，不要反复点击。',
+                '当操作打开新标签页/新窗口（window.open、target="_blank" 等）且存在多个存活标签页时，观察会附带 openPages 摘要（含 pageId、displayUrl、title、active、openedByAction、sameOrigin、switchable）。需要查看或操作允许范围内的新页，或从新页切回原页时，调用 switch_page 传入目标 pageId（仅允许切换到 switchable=true 的已打开页面）；能否切换只看 switchable：不在 allowedOrigins 内的页面 switchable=false，只提供摘要，不可切换也不可导航过去；allowedOrigins 内的其他源（sameOrigin=false 但 switchable=true）可以切换。若受限页面影响验证，请写入 gaps。活动新页关闭后平台会自动切回原页。',
               ]
             : []),
         ]
