@@ -175,6 +175,35 @@ export function isInvalidCredentialLoginFailure(value: unknown): boolean {
   );
 }
 
+/**
+ * How many sign-ins of one agent/form account (any sharing policy except
+ * exclusive_run) may be in flight at once, but only while the profile
+ * version's most recent finished sign-in succeeded and its credential breaker
+ * is closed. Any other history (a failed, cancelled or interrupted attempt, or
+ * none yet) admits one at a time.
+ *
+ * The cost is lockout risk. If the password stops working, every attempt
+ * already in flight may submit it before the first failure opens the breaker,
+ * so the worst case is this many failed attempts in a row before the breaker
+ * stops the rest (the 114 admin account came close to locking at 6).
+ */
+export const KNOWN_GOOD_SIGN_IN_CONCURRENCY = 3;
+
+/**
+ * Serializes sign-in admission for one account: one transaction at a time
+ * counts its in-flight sign-ins, so racing allocations never both see the same
+ * free slot. Transaction-scoped: released at commit or rollback.
+ */
+async function lockSignInAdmission(
+  client: PoolClient,
+  projectId: string,
+  profileId: string,
+): Promise<void> {
+  await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [
+    `auth-sign-in:${projectId}:${profileId}`,
+  ]);
+}
+
 export async function authProfileLoginBreakerOpen(
   client: PoolClient,
   projectId: string,
@@ -338,6 +367,67 @@ export class AuthExecutionManager {
     if (active) throw new StorageError('RATE_LIMITED');
   }
 
+  /**
+   * Admission of an agent/form sign-in for an account that is not
+   * exclusive_run, decided under the account's admission lock. Up to
+   * KNOWN_GOOD_SIGN_IN_CONCURRENCY sign-ins of the profile (any version) run
+   * at once while this version's latest finished sign-in is `signed_in`;
+   * otherwise a new attempt also takes the single in-flight lock, as before.
+   * Busy is RATE_LIMITED before any credential is used: the allocation rolls
+   * back and the Worker requeues the task (see sign-in-retry.ts).
+   */
+  private async admitSharedCredentialLogin(
+    client: PoolClient,
+    scope: WorkerScope,
+    runId: string,
+    session: RawSessionRow,
+    fresh: boolean,
+  ): Promise<void> {
+    await lockSignInAdmission(client, scope.projectId, session.auth_profile_id);
+    // A parallel attempt may have opened the breaker while this one waited.
+    if (
+      await authProfileLoginBreakerOpen(
+        client,
+        scope.projectId,
+        session.auth_profile_id,
+        session.auth_profile_version,
+      )
+    )
+      throw new StorageError('RATE_LIMITED', AUTH_PROFILE_BREAKER_MESSAGE);
+    const latest = (
+      await client.query<{ known_good: boolean }>(
+        `SELECT end_reason IS NOT DISTINCT FROM 'signed_in' AS known_good
+         FROM auth_execution_sessions
+         WHERE project_id=$1 AND auth_profile_id=$2 AND auth_profile_version=$3
+           AND purpose='initializer' AND ended_at IS NOT NULL
+         ORDER BY ended_at DESC, id DESC LIMIT 1`,
+        [
+          scope.projectId,
+          session.auth_profile_id,
+          session.auth_profile_version,
+        ],
+      )
+    ).rows[0];
+    const limit =
+      latest?.known_good === true ? KNOWN_GOOD_SIGN_IN_CONCURRENCY : 1;
+    if (limit === 1 && fresh)
+      await this.holdCredential(client, scope, runId, session);
+    const inFlight =
+      (
+        await client.query<{ in_flight: number }>(
+          `SELECT count(*)::integer AS in_flight
+           FROM auth_execution_sessions s JOIN jobs j
+             ON j.project_id=s.project_id AND j.run_id=s.run_id
+            AND j.id=s.task_id AND j.fencing_token=s.fencing_token
+           WHERE s.project_id=$1 AND s.auth_profile_id=$2 AND s.purpose='initializer'
+             AND s.status IN ('allocated','active') AND s.id<>$3
+             AND j.status='running'`,
+          [scope.projectId, session.auth_profile_id, session.id],
+        )
+      ).rows[0]?.in_flight ?? 0;
+    if (inFlight >= limit) throw new StorageError('RATE_LIMITED');
+  }
+
   private async validateImporterCaller(
     client: PoolClient,
     scope: WorkerScope,
@@ -403,8 +493,7 @@ export class AuthExecutionManager {
     if (profileDoc.mode === 'none') throw new StorageError('POLICY_DENIED');
     const credentialLogin =
       profileDoc.mode === 'agent' || profileDoc.mode === 'form';
-    const serializeLogin =
-      profileDoc.sharingPolicy === 'exclusive_run' || credentialLogin;
+    const exclusive = profileDoc.sharingPolicy === 'exclusive_run';
     if (
       credentialLogin &&
       (await authProfileLoginBreakerOpen(
@@ -531,23 +620,34 @@ export class AuthExecutionManager {
         throw new StorageError('LEASE_EXPIRED');
       }
       if (existing.status === 'allocated') {
-        if (
-          credentialLogin &&
-          (await authProfileLoginBreakerOpen(
+        if (credentialLogin && !exclusive)
+          await this.admitSharedCredentialLogin(
             client,
-            scope.projectId,
-            profileDoc.id,
-            profileDoc.version,
-          ))
-        )
-          throw new StorageError('RATE_LIMITED', AUTH_PROFILE_BREAKER_MESSAGE);
-        if (credentialLogin)
+            scope,
+            run.id,
+            existing,
+            false,
+          );
+        else if (credentialLogin) {
+          if (
+            await authProfileLoginBreakerOpen(
+              client,
+              scope.projectId,
+              profileDoc.id,
+              profileDoc.version,
+            )
+          )
+            throw new StorageError(
+              'RATE_LIMITED',
+              AUTH_PROFILE_BREAKER_MESSAGE,
+            );
           await this.assertNoOtherCredentialLogin(
             client,
             scope,
             profileDoc.id,
             existing.id,
           );
+        }
         return toBinding(existing);
       }
       throw new StorageError('VERSION_CONFLICT');
@@ -593,7 +693,7 @@ export class AuthExecutionManager {
       )
     ).rows[0]!;
 
-    if (serializeLogin) {
+    if (exclusive) {
       await this.holdCredential(client, scope, run.id, inserted);
       // Recheck after taking the per-profile in-flight lock. A prior attempt
       // may have opened the breaker while this transaction waited on the
@@ -615,7 +715,14 @@ export class AuthExecutionManager {
         )
           throw new StorageError('RATE_LIMITED', AUTH_PROFILE_BREAKER_MESSAGE);
       }
-    }
+    } else if (credentialLogin)
+      await this.admitSharedCredentialLogin(
+        client,
+        scope,
+        run.id,
+        inserted,
+        true,
+      );
     if (
       kind === 'self' &&
       profileDoc.version !== run.effectiveConfig.authProfileVersion

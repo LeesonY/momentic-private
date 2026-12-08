@@ -53,6 +53,8 @@ export function authProfileFixture({
     leaseUntil: new Date(Date.now() + 60000),
     gate: true,
     heldSessionId: null,
+    /** Keys of the per-account sign-in admission locks taken. */
+    admissionLocks: [],
   };
   const scope = { projectId: run.projectId, workerId: 'fixture-worker' };
   let task;
@@ -160,6 +162,42 @@ export function authProfileFixture({
       auth.sessions.set(s.id, s);
       return rows([s]);
     }
+    if (sql.includes('pg_advisory_xact_lock')) {
+      auth.admissionLocks.push(params[0]);
+      return rows([{}]);
+    }
+    if (sql.includes('AS known_good')) {
+      const [projectId, profileId, version] = params;
+      const latest = [...auth.sessions.values()]
+        .filter(
+          (s) =>
+            s.project_id === projectId &&
+            s.auth_profile_id === profileId &&
+            s.auth_profile_version === version &&
+            s.purpose === 'initializer' &&
+            s.ended_at,
+        )
+        .sort((a, b) => b.ended_at - a.ended_at || (a.id < b.id ? 1 : -1))[0];
+      return rows(
+        latest ? [{ known_good: latest.end_reason === 'signed_in' }] : [],
+      );
+    }
+    if (sql.includes('AS in_flight')) {
+      const [projectId, profileId, sessionId] = params;
+      const inFlight = [...auth.sessions.values()].filter((session) => {
+        const job = state.jobs.get(session.task_id);
+        return (
+          session.project_id === projectId &&
+          session.auth_profile_id === profileId &&
+          session.purpose === 'initializer' &&
+          ['allocated', 'active'].includes(session.status) &&
+          session.id !== sessionId &&
+          job?.status === 'running' &&
+          String(job.fencing_token) === String(session.fencing_token)
+        );
+      }).length;
+      return rows([{ in_flight: inFlight }]);
+    }
     if (sql.includes('FROM auth_execution_sessions s JOIN jobs j')) {
       const [projectId, profileId, sessionId] = params;
       const active = [...auth.sessions.values()].some((session) => {
@@ -188,6 +226,10 @@ export function authProfileFixture({
         );
       else if (sql.includes('WHERE id = $1') || sql.includes('WHERE id=$1'))
         sessions = sessions.filter((s) => s.id === params[0]);
+      else if (sql.includes('WHERE project_id = $1 AND id = $2'))
+        sessions = sessions.filter(
+          (s) => s.project_id === params[0] && s.id === params[1],
+        );
       if (sql.includes('SELECT id FROM'))
         sessions = sessions.filter((s) => s.expires_at > new Date());
       return rows(

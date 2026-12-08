@@ -19,6 +19,7 @@ import {
 import {
   AUTH_PROFILE_BREAKER_MESSAGE,
   Coordinator,
+  KNOWN_GOOD_SIGN_IN_CONCURRENCY,
   SIGN_IN_CONTENTION_RETRY_SECONDS,
   SIGN_IN_RETRY_DELAYS_SECONDS,
   deferTaskForSignInRetry,
@@ -784,4 +785,264 @@ test('an expired lease releases the in-flight sign-in lock so the account is not
     )
   ).rows[0];
   assert.deepEqual(ended, { status: 'ended', end_reason: 'interrupted' });
+});
+
+// --- Bounded parallel sign-ins (KNOWN_GOOD_SIGN_IN_CONCURRENCY) ---
+
+/** Queues every allocation on the profile row lock, releases them together,
+ * and fails instead of hanging if they deadlock. */
+async function race(entries) {
+  const gate = await root.connect();
+  let open = true;
+  try {
+    await gate.query('BEGIN');
+    await gate.query('SELECT 1 FROM auth_profiles WHERE id=$1 FOR UPDATE', [
+      profile.id,
+    ]);
+    const racing = Promise.allSettled(entries.map(allocate));
+    let waiting = 0;
+    for (let i = 0; i < 100 && waiting < entries.length; i += 1) {
+      await sleep(40);
+      waiting = Number(
+        (
+          await root.query(
+            "SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%FOR SHARE OF p%'",
+          )
+        ).rows[0].n,
+      );
+    }
+    assert.equal(
+      waiting,
+      entries.length,
+      'every allocation waits on the profile lock',
+    );
+    await gate.query('COMMIT');
+    open = false;
+    return await Promise.race([
+      racing,
+      sleep(15000).then(() => {
+        throw new Error('allocation race did not settle (deadlock?)');
+      }),
+    ]);
+  } finally {
+    if (open) await gate.query('ROLLBACK').catch(() => {});
+    gate.release();
+  }
+}
+
+/** Seeds history: ends a session with the given outcome, as its task would. */
+async function finishSession(sessionId, endReason) {
+  await root.query(
+    "UPDATE auth_execution_sessions SET status='ended',ended_at=clock_timestamp(),end_reason=$2 WHERE id=$1",
+    [sessionId, endReason],
+  );
+  await root.query(
+    "UPDATE auth_profile_run_locks SET status='released',released_at=clock_timestamp(),release_reason='test_seed' WHERE auth_session_id=$1 AND status='held'",
+    [sessionId],
+  );
+}
+
+async function signedInBefore() {
+  const run = await seedRun();
+  const lease = (await claimAll(1)).get(run.taskIds[0]);
+  const session = await allocate(lease);
+  await finishSession(session.sessionId, 'signed_in');
+}
+
+const inFlight = async () =>
+  (
+    await root.query(
+      "SELECT count(*)::int AS n FROM auth_execution_sessions WHERE project_id=$1 AND auth_profile_id=$2 AND purpose='initializer' AND status IN ('allocated','active')",
+      [project.id, profile.id],
+    )
+  ).rows[0].n;
+const sessionsOfTask = async (entry) =>
+  (
+    await root.query(
+      'SELECT count(*)::int AS n FROM auth_execution_sessions WHERE task_id=$1',
+      [entry.lease.task.id],
+    )
+  ).rows[0].n;
+
+async function freshEntries(count) {
+  const runs = [];
+  for (let i = 0; i < count; i += 1) runs.push(await seedRun());
+  const leases = await claimAll(count);
+  return runs.map((run) => leases.get(run.taskIds[0]));
+}
+
+function outcome(entries, results) {
+  const won = [];
+  const lost = [];
+  results.forEach((result, i) => {
+    if (result.status === 'fulfilled')
+      won.push({ entry: entries[i], binding: result.value });
+    else {
+      assert.equal(result.reason.code, 'RATE_LIMITED');
+      assert.notEqual(result.reason.message, AUTH_PROFILE_BREAKER_MESSAGE);
+      lost.push(entries[i]);
+    }
+  });
+  return { won, lost };
+}
+
+test('known-good version: five sessions racing admit exactly 3, no deadlock; the rest requeue as contention; expired leases free the slots', async () => {
+  assert.equal(KNOWN_GOOD_SIGN_IN_CONCURRENCY, 3);
+  await reset();
+  await signedInBefore();
+  const entries = await freshEntries(5);
+  const { won, lost } = outcome(entries, await race(entries));
+  assert.equal(won.length, 3, 'exactly three sign-ins admitted');
+  assert.equal(lost.length, 2);
+  assert.equal(await inFlight(), 3);
+  assert.deepEqual(
+    await heldLocks(),
+    [],
+    'parallel admissions take no single-flight run lock',
+  );
+  for (const loser of lost) assert.equal(await sessionsOfTask(loser), 0);
+
+  // A refused task is requeued as contention after 15 s, not blocked.
+  assert.equal(
+    await deferTaskForSignInRetry(
+      coordinator,
+      lost[0].scope,
+      proofOf(lost[0].lease),
+      { code: 'RATE_LIMITED' },
+    ),
+    true,
+  );
+  const requeued = (
+    await root.query(
+      "SELECT status, result->'signInRetry' AS retry, extract(epoch FROM available_at - clock_timestamp()) AS wait FROM jobs WHERE id=$1",
+      [lost[0].lease.task.id],
+    )
+  ).rows[0];
+  assert.equal(requeued.status, 'queued');
+  assert.equal(requeued.retry.lastCode, 'RATE_LIMITED');
+  assert.equal(typeof requeued.retry.contentionSince, 'string');
+  assert.ok(
+    requeued.wait > SIGN_IN_CONTENTION_RETRY_SECONDS - 5 &&
+      requeued.wait <= SIGN_IN_CONTENTION_RETRY_SECONDS,
+    String(requeued.wait),
+  );
+
+  // Expired leases free their slots: tick ends the three sessions as
+  // interrupted. That unknown outcome is now the latest, so the account is
+  // back to one sign-in at a time, under the single-flight lock.
+  for (const { entry } of won) {
+    await root.query(
+      "UPDATE jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1",
+      [entry.lease.task.id],
+    );
+    await root.query(
+      "UPDATE task_leases SET lease_until=clock_timestamp()-interval '1 second' WHERE task_id=$1",
+      [entry.lease.task.id],
+    );
+  }
+  await coordinator.tick(project.id);
+  assert.equal(await inFlight(), 0);
+  const ended = (
+    await root.query(
+      'SELECT DISTINCT status, end_reason FROM auth_execution_sessions WHERE id = ANY($1::uuid[])',
+      [won.map(({ binding }) => binding.sessionId)],
+    )
+  ).rows;
+  assert.deepEqual(ended, [{ status: 'ended', end_reason: 'interrupted' }]);
+  // (Tick requeued those jobs; keep them out of the next claim.)
+  await root.query(
+    "UPDATE jobs SET status='cancelled',lease_until=NULL,worker_id=NULL WHERE id = ANY($1::uuid[]) AND status='queued'",
+    [won.map(({ entry }) => entry.lease.task.id)],
+  );
+  const next = await allocate(lost[1]);
+  assert.equal(next.taskId, lost[1].lease.task.id);
+  assert.deepEqual(
+    (await heldLocks()).map((row) => row.auth_session_id),
+    [next.sessionId],
+  );
+  const [extra] = await freshEntries(1);
+  await assert.rejects(allocate(extra), (error) => {
+    assert.equal(error.code, 'RATE_LIMITED');
+    assert.notEqual(error.message, AUTH_PROFILE_BREAKER_MESSAGE);
+    return true;
+  });
+});
+
+test('unknown or failed history: racing sessions admit exactly one; a success restores parallel sign-ins', async () => {
+  await reset();
+  // A new version has no finished sign-in yet.
+  profile = await configs.updateAuthProfile(
+    asActor(owner),
+    project.id,
+    profile.id,
+    {
+      expectedVersion: profile.version,
+      name: 'Breaker Shared Login v' + (profile.version + 1),
+    },
+  );
+  const entries = await freshEntries(3);
+  let { won, lost } = outcome(entries, await race(entries));
+  assert.equal(won.length, 1, 'unknown: exactly one admitted');
+  assert.equal(won[0].binding.profileVersion, profile.version);
+  assert.deepEqual(
+    (await heldLocks()).map((row) => row.auth_session_id),
+    [won[0].binding.sessionId],
+  );
+
+  // The lone attempt fails without a credential verdict: still one at a time.
+  await coordinator.endAuthSession(
+    won[0].entry.scope,
+    proofOf(won[0].entry.lease),
+    won[0].binding.sessionId,
+    'failed',
+  );
+  assert.deepEqual(await heldLocks(), []);
+  ({ won, lost } = outcome(lost, await race(lost)));
+  assert.equal(won.length, 1, 'after a failure: exactly one admitted');
+  assert.equal(lost.length, 1);
+
+  // It signs in: the version is known-good and three run side by side.
+  await finishSession(won[0].binding.sessionId, 'signed_in');
+  const more = [...lost, ...(await freshEntries(2))];
+  ({ won, lost } = outcome(more, await race(more)));
+  assert.equal(won.length, 3);
+  assert.equal(lost.length, 0);
+  assert.deepEqual(await heldLocks(), []);
+});
+
+test('a credential failure in one parallel sign-in opens the breaker and stops the others', async () => {
+  await reset();
+  await signedInBefore();
+  const entries = await freshEntries(3);
+  const { won } = outcome(entries, await race(entries));
+  assert.equal(won.length, 3);
+  const [failing, ...others] = won;
+  await coordinator.endAuthSession(
+    failing.entry.scope,
+    proofOf(failing.entry.lease),
+    failing.binding.sessionId,
+    'credentials_invalid',
+  );
+  const isBreaker = (error) => {
+    assert.equal(error.code, 'RATE_LIMITED');
+    assert.equal(error.message, AUTH_PROFILE_BREAKER_MESSAGE);
+    return true;
+  };
+  for (const { entry, binding } of others) {
+    // No further credential action for the sign-ins still in flight...
+    await assert.rejects(
+      coordinator.grantAuth(entry.scope, proofOf(entry.lease), {
+        sessionId: binding.sessionId,
+        requestId: randomUUID(),
+        action: 'navigate_auth',
+        slot: 'login_url',
+      }),
+      isBreaker,
+    );
+    // ...and no renewed admission.
+    await assert.rejects(allocate(entry), isBreaker);
+  }
+  const [late] = await freshEntries(1);
+  await assert.rejects(allocate(late), isBreaker);
+  assert.equal(await sessionsOfTask(late), 0);
 });
