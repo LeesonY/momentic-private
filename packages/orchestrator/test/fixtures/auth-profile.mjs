@@ -50,6 +50,7 @@ export function authProfileFixture({
     caseActionCount: 0,
     queries: [],
     events: [],
+    captureLeader: null,
     leaseUntil: new Date(Date.now() + 60000),
     gate: true,
     heldSessionId: null,
@@ -175,7 +176,8 @@ export function authProfileFixture({
             s.auth_profile_id === profileId &&
             s.auth_profile_version === version &&
             s.purpose === 'initializer' &&
-            s.ended_at,
+            s.ended_at &&
+            s.end_reason !== 'model_transient',
         )
         .sort((a, b) => b.ended_at - a.ended_at || (a.id < b.id ? 1 : -1))[0];
       return rows(
@@ -316,6 +318,35 @@ export function authProfileFixture({
       ]);
     if (sql.includes('SELECT l.lease_until'))
       return rows([{ lease_until: auth.leaseUntil }]);
+    if (sql.includes("j.result->'sharedAuthCaptureLeader'"))
+      return rows(
+        auth.captureLeader &&
+          auth.captureLeader.profileId === params[3] &&
+          auth.captureLeader.profileVersion === params[4] &&
+          auth.captureLeader.contextVersion === params[5] &&
+          auth.captureLeader.authEpoch === params[6] &&
+          auth.captureLeader.taskId !== params[2]
+          ? [{}]
+          : [],
+      );
+    if (
+      sql.includes('UPDATE jobs SET result=COALESCE(result') &&
+      sql.includes('$3::jsonb')
+    ) {
+      const patch = JSON.parse(params[2]);
+      Object.assign(task.result, patch);
+      if (patch.sharedAuthCaptureLeader)
+        auth.captureLeader = {
+          ...patch.sharedAuthCaptureLeader,
+          taskId: task.id,
+        };
+      return rows();
+    }
+    if (sql.startsWith("UPDATE jobs SET status='queued'")) {
+      task.status = 'queued';
+      Object.assign(task.result, JSON.parse(params[2]));
+      return rows();
+    }
     if (sql.includes('SELECT event_seq FROM runs'))
       return rows([{ event_seq: String(auth.seq) }]);
     if (sql.includes('INSERT INTO run_events')) {
@@ -549,8 +580,7 @@ export function authProfileFixture({
           s.end_reason === 'signed_in' &&
           s.context_id === params[4] &&
           s.auth_profile_id === params[5] &&
-          s.auth_profile_version === params[6] &&
-          s.auth_epoch === params[7]
+          s.auth_profile_version === params[6]
           ? [{}]
           : [],
       );

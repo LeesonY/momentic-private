@@ -90,6 +90,7 @@ export function signInFixture(config = {}) {
   let signedIn = false;
   let gate = false;
   let authRound = 0;
+  let postSubmitModelErrorCount = 0;
   const context = new EventEmitter();
   context.routes = new Map();
   context.route = async (pattern, handler) => {
@@ -343,6 +344,11 @@ export function signInFixture(config = {}) {
         assert.ok(!history.includes('capture'), 'no live frames during login');
         config.onAuthModel?.();
         if (config.modelError) throw config.modelError;
+        if (authRound >= 3 && config.modelErrorsAfterSubmit) {
+          const modelError =
+            config.modelErrorsAfterSubmit[postSubmitModelErrorCount++];
+          if (modelError) throw modelError;
+        }
         const observation = JSON.parse(
           request.messages[1].content[0].text,
         ).observation;

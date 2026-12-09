@@ -13,7 +13,12 @@ import {
   loginOrigin,
 } from './fixtures/task-sign-in.mjs';
 
-function initialize(fixture, session, signal = new AbortController().signal) {
+function initialize(
+  fixture,
+  session,
+  signal = new AbortController().signal,
+  captureSharedState = false,
+) {
   return initializeBrowserAuthentication(
     {
       runtime: fixture.runtime,
@@ -23,6 +28,7 @@ function initialize(fixture, session, signal = new AbortController().signal) {
       projectId: fixture.profile.projectId,
       runId: fixture.work.run.id,
       session,
+      captureSharedState,
       role: fixture.work.task.role,
     },
     signal,
@@ -67,6 +73,225 @@ test('in-place sign-in ends private authority but retains the same browser-local
   }
 });
 
+test('shared_state capture publishes the approved state before ending the initializer and keeps the task context', async () => {
+  const fixture = signInFixture();
+  fixture.profile.sharingPolicy = 'shared_state';
+  fixture.context.storageState = async () => {
+    fixture.history.push('capture:export');
+    return {
+      cookies: [
+        {
+          name: 'sid',
+          value: 'fixture-session',
+          domain: 'login.example.test',
+          path: '/',
+          expires: -1,
+          httpOnly: true,
+          secure: true,
+          sameSite: 'Lax',
+        },
+      ],
+      origins: [{ origin: loginOrigin, localStorage: [] }],
+    };
+  };
+  fixture.context.pages = () => [fixture.page];
+  const snapshotEvaluate = fixture.page.evaluate.bind(fixture.page);
+  fixture.page.evaluate = async (callback, input) => {
+    if (input?.limits) return [];
+    return snapshotEvaluate(callback, input);
+  };
+  fixture.runtime.captureAndFinishSharedAuthState = async (
+    _proof,
+    id,
+    grantId,
+    ticket,
+    state,
+  ) => {
+    await fixture.runtime.beginAuthCapture(fixture.proof, id, grantId, ticket);
+    const ref = await fixture.runtime.captureAuthState(
+      fixture.proof,
+      id,
+      grantId,
+      ticket,
+      state,
+    );
+    await fixture.runtime.endAuthSession(fixture.proof, id, 'signed_in');
+    return ref;
+  };
+  const captureTicket = 'shared-state-capture-ticket';
+  const sessionId = (await fixture.runtime.authSession(fixture.proof))
+    .sessionId;
+  fixture.runtime.issueCaptureGrant = async () => {
+    fixture.history.push('capture:grant');
+    const active = await fixture.runtime.authSession(fixture.proof);
+    return {
+      grant: {
+        ...active,
+        grantId: randomUUID(),
+        deadline: active.expiresAt,
+        kind: 'capture_auth_state',
+        captureTicket,
+      },
+      captureTicket,
+    };
+  };
+  fixture.runtime.beginAuthCapture = async (_proof, id, grantId, ticket) => {
+    assert.equal(id, sessionId);
+    assert.ok(grantId);
+    assert.equal(ticket, captureTicket);
+    fixture.history.push('capture:begin');
+  };
+  fixture.runtime.captureAuthState = async (_proof, id, grantId, ticket) => {
+    assert.equal(id, sessionId);
+    assert.ok(grantId);
+    assert.equal(ticket, captureTicket);
+    fixture.history.push('capture:publish');
+    return {
+      authStateId: 'shared-state-1',
+      runId: fixture.work.run.id,
+      authEpoch: 1,
+      capturedAt: new Date().toISOString(),
+    };
+  };
+  try {
+    const session = await fixture.newSession();
+    const outcome = await initialize(
+      fixture,
+      session,
+      new AbortController().signal,
+      true,
+    );
+    assert.equal(
+      outcome.status,
+      'succeeded',
+      `${outcome.reasonCode}: ${fixture.history.join(' | ')}`,
+    );
+    assert.equal(outcome.stateRef, 'shared-state-1');
+    assert.ok(
+      fixture.history.indexOf('capture:publish') <
+        fixture.history.indexOf('end:signed_in'),
+    );
+    assert.ok(fixture.history.includes('capture:begin'));
+    assert.equal(session.isClosed, false);
+    assert.equal(fixture.ends.at(-1), 'signed_in');
+    assertPrivate(outcome);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test('review: a refused shared_state capture keeps the verified sign-in task-local and the task context open', async () => {
+  const fixture = signInFixture();
+  fixture.profile.sharingPolicy = 'shared_state';
+  fixture.context.storageState = async () => {
+    fixture.history.push('capture:export');
+    return {
+      cookies: [
+        {
+          name: 'sid',
+          value: 'fixture-session',
+          domain: 'login.example.test',
+          path: '/',
+          expires: -1,
+          httpOnly: true,
+          secure: true,
+          sameSite: 'Lax',
+        },
+      ],
+      origins: [{ origin: loginOrigin, localStorage: [] }],
+    };
+  };
+  fixture.context.pages = () => [fixture.page];
+  const snapshotEvaluate = fixture.page.evaluate.bind(fixture.page);
+  fixture.page.evaluate = async (callback, input) => {
+    if (input?.limits) return [];
+    return snapshotEvaluate(callback, input);
+  };
+  fixture.runtime.captureAndFinishSharedAuthState = async (
+    _proof,
+    id,
+    grantId,
+    ticket,
+    state,
+  ) => {
+    await fixture.runtime.beginAuthCapture(fixture.proof, id, grantId, ticket);
+    const ref = await fixture.runtime.captureAuthState(
+      fixture.proof,
+      id,
+      grantId,
+      ticket,
+      state,
+    );
+    await fixture.runtime.endAuthSession(fixture.proof, id, 'signed_in');
+    return ref;
+  };
+  // The server refuses to publish (e.g. a cookie outside the approved hosts).
+  fixture.runtime.captureAndFinishSharedAuthState = async () => {
+    fixture.history.push('capture:refused');
+    throw new DomainError('TARGET_NOT_ALLOWED');
+  };
+  const captureTicket = 'shared-state-capture-ticket';
+  const sessionId = (await fixture.runtime.authSession(fixture.proof))
+    .sessionId;
+  fixture.runtime.issueCaptureGrant = async () => {
+    fixture.history.push('capture:grant');
+    const active = await fixture.runtime.authSession(fixture.proof);
+    return {
+      grant: {
+        ...active,
+        grantId: randomUUID(),
+        deadline: active.expiresAt,
+        kind: 'capture_auth_state',
+        captureTicket,
+      },
+      captureTicket,
+    };
+  };
+  fixture.runtime.beginAuthCapture = async (_proof, id, grantId, ticket) => {
+    assert.equal(id, sessionId);
+    assert.ok(grantId);
+    assert.equal(ticket, captureTicket);
+    fixture.history.push('capture:begin');
+  };
+  fixture.runtime.captureAuthState = async (_proof, id, grantId, ticket) => {
+    assert.equal(id, sessionId);
+    assert.ok(grantId);
+    assert.equal(ticket, captureTicket);
+    fixture.history.push('capture:publish');
+    return {
+      authStateId: 'shared-state-1',
+      runId: fixture.work.run.id,
+      authEpoch: 1,
+      capturedAt: new Date().toISOString(),
+    };
+  };
+  try {
+    const session = await fixture.newSession();
+    const outcome = await initialize(
+      fixture,
+      session,
+      new AbortController().signal,
+      true,
+    );
+    assert.equal(
+      outcome.status,
+      'succeeded',
+      `${outcome.reasonCode}: ${fixture.history.join(' | ')}`,
+    );
+    assert.equal(outcome.stateRef, null, 'nothing was published');
+    assert.ok(!fixture.history.includes('capture:publish'));
+    assert.ok(
+      fixture.history.indexOf('capture:refused') <
+        fixture.history.indexOf('end:signed_in'),
+    );
+    assert.equal(session.isClosed, false);
+    assert.equal(fixture.ends.at(-1), 'signed_in');
+    assertPrivate(outcome);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test('reproducer signs in with its own model role and no captured state', async () => {
   const fixture = signInFixture({ role: 'reproducer' });
   try {
@@ -94,6 +319,31 @@ test('blocked login scrubs even forged credential echoes and ends the auth sessi
     assert.equal(fixture.context.routes.size, 0);
     assert.equal(session.isClosed, false);
     assert.ok(!fixture.history.includes('criterion'));
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test('post-submit transient model failure keeps its code and ends as model_transient', async () => {
+  const fixture = signInFixture({
+    modelErrorsAfterSubmit: [
+      Object.assign(new Error('transient'), { code: 'MODEL_TIMEOUT' }),
+      Object.assign(new Error('transient'), { code: 'SERVICE_UNAVAILABLE' }),
+      Object.assign(new Error('transient'), { code: 'SERVICE_UNAVAILABLE' }),
+    ],
+  });
+  try {
+    const session = await fixture.newSession();
+    const outcome = await initialize(fixture, session);
+    assert.equal(outcome.status, 'blocked');
+    assert.equal(outcome.reasonCode, 'SERVICE_UNAVAILABLE');
+    assert.equal(outcome.transientModelFailure, true);
+    assert.deepEqual(fixture.ends, ['model_transient']);
+    assert.equal(
+      fixture.history.filter((entry) => entry === 'submit').length,
+      1,
+    );
+    assert.equal(fixture.history.filter((entry) => entry === 'fill').length, 2);
   } finally {
     await fixture.cleanup();
   }
@@ -220,13 +470,18 @@ test('the private login step cap follows the existing login-failure path, not a 
     let issued = MAX_SELF_SIGN_IN_ACTIONS - 1;
     const grant = fixture.runtime.grantAuth.bind(fixture.runtime);
     fixture.runtime.grantAuth = async (...args) => {
-      if (issued >= MAX_SELF_SIGN_IN_ACTIONS) throw new DomainError('AUTH_FAILED');
+      if (issued >= MAX_SELF_SIGN_IN_ACTIONS)
+        throw new DomainError('AUTH_FAILED');
       issued++;
       return grant(...args);
     };
     try {
-      const worker = new Worker({ runtime: fixture.runtime, browser: fixture.browser,
-        scratch: fixture.scratch, heartbeatMs: 10000 });
+      const worker = new Worker({
+        runtime: fixture.runtime,
+        browser: fixture.browser,
+        scratch: fixture.scratch,
+        heartbeatMs: 10000,
+      });
       assert.equal(await worker.once(), true);
       assert.equal(issued, MAX_SELF_SIGN_IN_ACTIONS);
       assert.equal(fixture.finishes.length, 1);
@@ -239,7 +494,9 @@ test('the private login step cap follows the existing login-failure path, not a 
       assert.ok(!fixture.history.some((entry) => entry.startsWith('stop:')));
       assert.equal(fixture.session.isClosed, true);
       assertPrivate(result);
-    } finally { await fixture.cleanup(); }
+    } finally {
+      await fixture.cleanup();
+    }
   }
 });
 
@@ -248,11 +505,29 @@ test('worker login failure blocks only its case and normally finishes the task',
     { blockedReason: '页面提示账号已停用' },
     { allocateError: new DomainError('RATE_LIMITED') },
     { modelError: new Error(password) },
+    {
+      modelErrorsAfterSubmit: [
+        Object.assign(new Error('transient'), { code: 'MODEL_TIMEOUT' }),
+        Object.assign(new Error('transient'), { code: 'SERVICE_UNAVAILABLE' }),
+        Object.assign(new Error('transient'), { code: 'SERVICE_UNAVAILABLE' }),
+      ],
+    },
     { cleanupError: true },
     { role: 'reproducer', blockedReason: '页面提示账号已停用' },
     { role: 'reproducer', allocateError: new DomainError('RATE_LIMITED') },
   ]) {
     const fixture = signInFixture(config);
+    let deferrals = 0;
+    if (config.modelErrorsAfterSubmit) {
+      fixture.runtime.deferModelOutage = async () => {
+        deferrals += 1;
+        return true;
+      };
+      fixture.runtime.deferSignInRetry = async () => {
+        deferrals += 1;
+        return true;
+      };
+    }
     try {
       const worker = new Worker({
         runtime: fixture.runtime,
@@ -266,8 +541,25 @@ test('worker login failure blocks only its case and normally finishes the task',
       assert.equal(result.stage, fixture.work.stage);
       assert.equal(result.agentReport.status, 'blocked');
       assert.equal(result.agentReport.bug, null);
-      assert.equal(code, config.role === 'reproducer' && config.allocateError ? 'RATE_LIMITED' : 'AUTH_FAILED');
-      if (code === 'RATE_LIMITED') assert.equal(result.failure.code, 'RATE_LIMITED');
+      assert.equal(
+        code,
+        config.modelErrorsAfterSubmit
+          ? 'SERVICE_UNAVAILABLE'
+          : config.role === 'reproducer' && config.allocateError
+            ? 'RATE_LIMITED'
+            : 'AUTH_FAILED',
+      );
+      if (code === 'RATE_LIMITED')
+        assert.equal(result.failure.code, 'RATE_LIMITED');
+      if (config.modelErrorsAfterSubmit) {
+        assert.equal(result.failure.code, 'SERVICE_UNAVAILABLE');
+        assert.deepEqual(fixture.ends, ['model_transient']);
+        assert.equal(
+          deferrals,
+          0,
+          'do not replay a submitted login after outage',
+        );
+      }
       assert.match(result.agentReport.gaps[0], /登录未成功，没有执行/);
       // The session planner needs the reason text and count without reading the
       // case report; the marker is a sanitized loginReportText projection.

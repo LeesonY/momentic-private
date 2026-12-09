@@ -1709,6 +1709,10 @@ export class Worker {
       ? AbortSignal.any([parent, controller.signal])
       : controller.signal;
     let session: BrowserSession | null = null;
+    let importerSessionId: string | null = null;
+    let authResponseDenied = false;
+    let importedStateInvalidationReason:
+      'login_redirect' | 'http_unauthorized' | null = null;
     let persistStoppedRecording: ((code: string) => Promise<void>) | null =
       null;
     let liveFrame: LiveFrameCapture | null = null;
@@ -1870,9 +1874,38 @@ export class Worker {
         return false;
       }
     };
+    const deferInvalidImportedAuth = async (input: {
+      sessionId: string;
+      authStateId: string;
+      reason: 'login_redirect' | 'http_unauthorized' | 'state_superseded';
+    }): Promise<boolean> => {
+      settling = true;
+      try {
+        const deferred = await this.runtime.deferInvalidImportedAuth(
+          proof,
+          input,
+        );
+        if (deferred) clearHeartbeat();
+        else settling = false;
+        return deferred;
+      } catch {
+        settling = false;
+        return false;
+      }
+    };
     try {
       const work = await this.runtime.work(proof);
+      if (work.deferredAuthState) return true;
       if (signal.aborted) throw new DomainError('CANCELLED');
+      if (work.authStateWaitExpired) {
+        await reportBlockedSettled(
+          proof,
+          work,
+          'AUTH_FAILED',
+          '登录状态的初始化任务未能发布有效状态，已停止继续等待。',
+        );
+        return true;
+      }
       if (work.stage === 'preflight') {
         // Runs with a frozen non-anonymous auth profile enter a
         // dedicated server-authorized auth job after preflight. Do not
@@ -2384,7 +2417,6 @@ export class Worker {
         // An imported auth state may expire at the target independently of
         // its encrypted storage lifetime. Do not treat 401/403 as a product
         // finding, a successful exploration or permission for AI decisions.
-        let authResponseDenied = false;
         const graph = new PageGraph(work.run.effectiveConfig.budget);
         let depth = 0;
         const knownEvidenceIds = new Set<string>();
@@ -2710,8 +2742,10 @@ export class Worker {
                   value.origin === approvedLoginPage!.origin &&
                   value.pathname === approvedLoginPage!.pathname;
                 if (requested) intentionalLoginPage = matches(requested);
-                if (matches(arrived) && !intentionalLoginPage)
+                if (matches(arrived) && !intentionalLoginPage) {
                   authResponseDenied = true;
+                  importedStateInvalidationReason = 'login_redirect';
+                }
               } catch {
                 // A malformed/blank display URL cannot prove this redirect.
                 // Standard origin, action and response checks still apply.
@@ -2729,8 +2763,10 @@ export class Worker {
                       node.visible,
                   ),
                 )
-              )
+              ) {
                 authResponseDenied = true;
+                importedStateInvalidationReason = 'login_redirect';
+              }
             }
             if (actual.name === 'navigate') {
               navigationStatus = snapshot.responseStatus;
@@ -2749,8 +2785,10 @@ export class Worker {
                 work.authStateId &&
                 (navigationStatus === 401 || navigationStatus === 403) &&
                 !expectedDeny
-              )
+              ) {
                 authResponseDenied = true;
+                importedStateInvalidationReason = 'http_unauthorized';
+              }
               if (work.stage === 'explore') {
                 if (graph.pages.length) depth++;
                 graph.visit(actual.args.url, depth, snapshot);
@@ -3834,6 +3872,27 @@ export class Worker {
                 : errorCodeOf(error) === 'BROWSER_UNAVAILABLE'
                   ? 'BROWSER_UNAVAILABLE'
                   : 'WORKER_FAILURE';
+            // Verified expiry rejects the imported state (bounded recapture);
+            // any other AUTH_FAILED only requeues this task once when another
+            // task already rejected that state, so it is not left blocked.
+            if (
+              work.authStateId &&
+              importerSessionId &&
+              !reported &&
+              !signal.aborted &&
+              code === 'AUTH_FAILED' &&
+              (await deferInvalidImportedAuth({
+                sessionId: importerSessionId,
+                authStateId: work.authStateId,
+                reason:
+                  authResponseDenied && importedStateInvalidationReason
+                    ? importedStateInvalidationReason
+                    : 'state_superseded',
+              }))
+            ) {
+              reported = true;
+              return true;
+            }
             if (
               !reported &&
               !signal.aborted &&
@@ -4028,6 +4087,7 @@ export class Worker {
               runId: work.run.id,
               tlsPolicy: work.tlsPolicy,
               session: created,
+              captureSharedState: work.captureSharedState === true,
               role: work.task.role as 'explorer' | 'executor' | 'reproducer',
               onLoginStart: (url) => {
                 if (!taskLoginPage) taskLoginPage = new URL(url);
@@ -4048,6 +4108,7 @@ export class Worker {
             )
               throw new DomainError(outcome.reasonCode);
             if (
+              !outcome.transientModelFailure &&
               !signal.aborted &&
               MODEL_OUTAGE_DEFER_CODES.has(outcome.reasonCode) &&
               (await deferOutage({
@@ -4058,6 +4119,7 @@ export class Worker {
               return true;
             }
             if (
+              !outcome.transientModelFailure &&
               !signal.aborted &&
               work.task.role !== 'reproducer' &&
               signInRetryable(outcome) &&
@@ -4075,13 +4137,20 @@ export class Worker {
               detail: outcome.detail ?? null,
             });
             const signInBlockedRecording = await recordingForFinish();
+            const transientModelFailure =
+              outcome.transientModelFailure === true &&
+              (outcome.reasonCode === 'MODEL_TIMEOUT' ||
+                outcome.reasonCode === 'SERVICE_UNAVAILABLE');
+            const reportedCode = transientModelFailure
+              ? outcome.reasonCode
+              : work.task.role === 'reproducer' &&
+                  TRANSIENT_REPRODUCTION_FAILURES.has(outcome.reasonCode)
+                ? outcome.reasonCode
+                : 'AUTH_FAILED';
             await reportBlockedSettled(
               proof,
               work,
-              work.task.role === 'reproducer' &&
-                TRANSIENT_REPRODUCTION_FAILURES.has(outcome.reasonCode)
-                ? outcome.reasonCode
-                : 'AUTH_FAILED',
+              reportedCode,
               `登录未成功，没有执行：${reason}`,
               {
                 reasonCode: outcome.reasonCode,
@@ -4089,10 +4158,12 @@ export class Worker {
                 ...(outcome.credentialRisk ? { credentialRisk: true } : {}),
               },
               signInBlockedRecording,
-              work.task.role === 'reproducer' &&
-                TRANSIENT_REPRODUCTION_FAILURES.has(outcome.reasonCode)
+              transientModelFailure
                 ? taskFailure(outcome.reasonCode)
-                : undefined,
+                : work.task.role === 'reproducer' &&
+                    TRANSIENT_REPRODUCTION_FAILURES.has(outcome.reasonCode)
+                  ? taskFailure(outcome.reasonCode)
+                  : undefined,
             );
             return true;
           }
@@ -4178,8 +4249,14 @@ export class Worker {
             tlsPolicy: work.tlsPolicy,
             artifactsDir: directory,
             navigationTimeoutMs: 5000,
-            onAuthenticated: async (authorized) => {
+            // A child that imported the run's shared sign-in is recorded
+            // like one that signed in itself.
+            enableRecording:
+              work.run.executionMode === 'smoke' &&
+              ['explorer', 'executor', 'reproducer'].includes(work.task.role),
+            onAuthenticated: async (authorized, importerBinding) => {
               session = authorized;
+              importerSessionId = importerBinding.sessionId;
               await runBrowserWork();
             },
           },

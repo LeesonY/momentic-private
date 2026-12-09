@@ -1777,12 +1777,13 @@ function reproductionRetryFixture(
         },
         definition.id,
       );
-      // An expired executor with an action is recovered, not requeued.
+      // An expired executor with an unsettled action is recovered, not
+      // requeued. (A purely read-only one is re-executed once, P21 #8.)
       f.insertIntent({
         taskId: proof.taskId,
         caseId: definition.id,
         kind: null,
-        outcome: 'succeeded',
+        outcome: 'unknown',
       });
       return proof;
     },

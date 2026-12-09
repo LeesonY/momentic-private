@@ -27,6 +27,7 @@ const files = [
   'packages/storage/test/business-write-relations.test.mjs',
   'packages/storage/test/secret-lifecycle-cleanup.test.mjs',
   'packages/storage/test/classified-completion.test.mjs',
+  'packages/storage/test/auth-state-epoch-migration.test.mjs',
   'packages/orchestrator/test/cross-run-findings.test.mjs',
   'apps/api/test/project-findings.test.mjs',
   'apps/api/test/project-members-display.test.mjs',

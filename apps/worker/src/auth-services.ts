@@ -45,6 +45,13 @@ export interface AuthServiceClient {
     ticket: string,
     state: ApprovedAuthState,
   ): Promise<AuthStateRef>;
+  captureAndFinishSharedAuthState?(
+    proof: LeaseProof,
+    sessionId: string,
+    grantId: string,
+    ticket: string,
+    state: ApprovedAuthState,
+  ): Promise<AuthStateRef>;
   finishAuth(
     proof: LeaseProof,
     sessionId: string,
@@ -274,6 +281,31 @@ export function createAuthServices(
         throw new AuthServiceError('LEASE_EXPIRED');
       }
       captured.set(grant.grantId, ref.authStateId);
+      return { stateRef: ref.authStateId };
+    },
+    async captureAndFinishSharedState(
+      grant: AuthExportGrant,
+      state: ApprovedAuthState,
+    ) {
+      const ticket = nonEmpty(grant?.grantId)
+        ? tickets.get(grant.grantId)
+        : undefined;
+      if (!ticket || grant.sessionId !== sessionId)
+        throw new AuthServiceError('LEASE_EXPIRED');
+      const capture = client.captureAndFinishSharedAuthState;
+      if (typeof capture !== 'function')
+        throw new AuthServiceError('SERVICE_UNAVAILABLE');
+      const ref = await call(
+        () =>
+          capture.call(client, lease, sessionId, grant.grantId, ticket, state),
+        'AUTH_FAILED',
+      );
+      if (!ref || !nonEmpty(ref.authStateId))
+        throw new AuthServiceError('AUTH_FAILED');
+      if (ref.runId !== binding.runId || ref.authEpoch !== binding.authEpoch)
+        throw new AuthServiceError('LEASE_EXPIRED');
+      captured.set(grant.grantId, ref.authStateId);
+      tickets.delete(grant.grantId);
       return { stateRef: ref.authStateId };
     },
     async finishAuth(stateRef: string) {

@@ -11,6 +11,7 @@ import {
 import type { ApprovedAuthState } from '@localqa/browser';
 import type { Coordinator } from './core.js';
 import type { AuthSessionBinding } from './auth-execution.js';
+import { signInKind } from './auth-execution.js';
 
 export interface AuthImportGrant extends AuthSessionBinding {
   grantId: string;
@@ -724,6 +725,182 @@ export class AuthImportService {
     }
     await this.live(client, proof, a);
   }
+  /**
+   * Atomically revoke the exact state imported by this live importer after
+   * trusted Worker evidence of an expired login. Only a successful import of
+   * the current shared_state can invalidate it; ordinary AUTH_FAILED results
+   * and model-authored claims are not accepted here.
+   */
+  async invalidateImportedState(
+    client: PoolClient,
+    scope: WorkerScope,
+    proof: LeaseProof,
+    sessionId: string,
+    stateId: string,
+    reason: 'login_redirect' | 'http_unauthorized',
+  ): Promise<number> {
+    uuid(stateId);
+    const a = await this.authority(client, scope, proof, stateId, sessionId);
+    if (
+      a.run.executionMode !== 'smoke' ||
+      a.profile.sharingPolicy !== 'shared_state' ||
+      a.session?.purpose !== 'importer' ||
+      a.session.import_auth_state_id !== stateId ||
+      a.authScope.current_state_id !== stateId ||
+      a.authScope.status !== 'granted' ||
+      (await this.coordinator.sessions.read(client, a.run)) === null ||
+      (await signInKind(this.coordinator, client, a.job, a.run)) !== 'self'
+    )
+      throw new StorageError('POLICY_DENIED');
+    const importGrant = (
+      await client.query<GrantRow>(
+        'SELECT * FROM auth_import_grants WHERE auth_session_id=$1 FOR UPDATE',
+        [sessionId],
+      )
+    ).rows[0];
+    if (!importGrant) throw new StorageError('AUTH_FAILED');
+    const checkedGrant = await this.grant(client, a, importGrant.id);
+    if (
+      checkedGrant.status !== 'completed' ||
+      checkedGrant.result_hash !== hashPayload({ status: 'succeeded' })
+    )
+      throw new StorageError('POLICY_DENIED');
+    const writes = await client.query(
+      `SELECT 1 FROM action_intents
+       WHERE project_id=$1 AND run_id=$2 AND task_id=$3
+         AND auth_session_id IS NULL AND business_write_kind IS NOT NULL
+       LIMIT 1`,
+      [scope.projectId, a.run.id, proof.taskId],
+    );
+    if ((writes.rowCount ?? writes.rows.length) > 0)
+      throw new StorageError('POLICY_DENIED');
+
+    const oldEpoch = a.authScope.auth_epoch;
+    const retryCount =
+      typeof a.job.result?.['sharedAuthStateRetryCount'] === 'number' &&
+      Number.isSafeInteger(a.job.result['sharedAuthStateRetryCount']) &&
+      a.job.result['sharedAuthStateRetryCount'] >= 0
+        ? a.job.result['sharedAuthStateRetryCount']
+        : 0;
+    if (retryCount >= 1) throw new StorageError('POLICY_DENIED');
+    const state = (
+      await client.query<{
+        id: string;
+        status: string;
+        auth_epoch: number;
+        context_version: number;
+        auth_profile_id: string;
+        auth_profile_version: number;
+        origin_fingerprint: string;
+      }>(
+        `SELECT id,status,auth_epoch,context_version,auth_profile_id,
+                auth_profile_version,origin_fingerprint
+         FROM run_auth_states WHERE id=$1 AND project_id=$2 AND run_id=$3
+         FOR UPDATE`,
+        [stateId, scope.projectId, a.run.id],
+      )
+    ).rows[0];
+    if (
+      !state ||
+      state.status !== 'granted' ||
+      state.auth_epoch !== oldEpoch ||
+      state.context_version !== proof.contextVersion ||
+      state.auth_profile_id !== a.profile.id ||
+      state.auth_profile_version !== a.profile.version ||
+      state.origin_fingerprint !==
+        hashPayload(
+          a.profile.allowedOrigins.map((o) => new URL(o).origin).sort(),
+        )
+    )
+      throw new StorageError('VERSION_CONFLICT');
+
+    // The first rejected state of a run allows one recapture in a new epoch.
+    // Once a recapture is rejected too, Work stops sharing state for the run;
+    // keep the epoch then, so other children's task-local sign-ins that are
+    // still in flight are not fenced. Clearing the pointer fences importers.
+    const priorRejected = Number(
+      (
+        await client.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM run_auth_states
+           WHERE project_id=$1 AND run_id=$2 AND status='revoked'
+             AND auth_profile_id=$3 AND auth_profile_version=$4
+             AND context_version=$5`,
+          [
+            scope.projectId,
+            a.run.id,
+            a.profile.id,
+            a.profile.version,
+            proof.contextVersion,
+          ],
+        )
+      ).rows[0]?.n ?? 0,
+    );
+    // End the importer while its old epoch is still authoritative. This also
+    // settles any private import receipt; the subsequent epoch bump fences every
+    // other importer that was using the rejected state.
+    await this.coordinator.authExecution.endAuthSession(
+      client,
+      scope,
+      proof,
+      sessionId,
+      'failed',
+    );
+    const revoked = await client.query(
+      `UPDATE run_auth_states SET status='revoked',revoked_at=clock_timestamp()
+       WHERE id=$1 AND project_id=$2 AND run_id=$3 AND status='granted'
+         AND auth_epoch=$4 RETURNING id`,
+      [stateId, scope.projectId, a.run.id, oldEpoch],
+    );
+    if (revoked.rowCount !== 1) throw new StorageError('VERSION_CONFLICT');
+    const advanced = await client.query<{ auth_epoch: number }>(
+      `UPDATE run_auth_scopes
+       SET status='initializing',current_state_id=NULL,auth_epoch=auth_epoch+$8,
+           updated_at=clock_timestamp()
+       WHERE project_id=$1 AND run_id=$2 AND status='granted'
+         AND current_state_id=$3 AND auth_epoch=$4
+         AND context_version=$5 AND auth_profile_id=$6
+         AND auth_profile_version=$7
+       RETURNING auth_epoch`,
+      [
+        scope.projectId,
+        a.run.id,
+        stateId,
+        oldEpoch,
+        proof.contextVersion,
+        a.profile.id,
+        a.profile.version,
+        priorRejected >= 1 ? 0 : 1,
+      ],
+    );
+    if (advanced.rowCount !== 1) throw new StorageError('VERSION_CONFLICT');
+    await client.query(
+      `UPDATE jobs SET result=COALESCE(result,'{}'::jsonb)||$3::jsonb
+       WHERE project_id=$1 AND id=$2 AND status='running'
+         AND fencing_token=$4`,
+      [
+        scope.projectId,
+        proof.taskId,
+        { sharedAuthStateRetryCount: retryCount + 1 },
+        proof.fencingToken,
+      ],
+    );
+    await client.query(
+      `INSERT INTO audit_log(project_id,actor_id,action,object_id,result,redacted_summary,created_at)
+       VALUES($1,actor_id(),'auth.state.invalidated',$2,'ok',$3,clock_timestamp())`,
+      [
+        scope.projectId,
+        a.run.id,
+        {
+          authStateId: stateId,
+          authEpoch: oldEpoch,
+          reason,
+          taskId: proof.taskId,
+        },
+      ],
+    );
+    return advanced.rows[0]!.auth_epoch;
+  }
+
   async endTask(
     client: PoolClient,
     scope: WorkerScope,

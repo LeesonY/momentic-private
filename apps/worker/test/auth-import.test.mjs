@@ -360,3 +360,76 @@ test('Malformed begin receipt cannot authorize any injection', async () => {
     assert.equal(w.log.includes('record:succeeded'), false);
   }
 });
+
+test('review: a shared-state importer child can ask for the task recording on its context', async () => {
+  const { withApprovedBrowserAuth } =
+    await import('../dist/auth-import-task.js');
+  for (const enableRecording of [true, undefined]) {
+    const id = () => randomUUID();
+    const proof = {
+      taskId: id(),
+      fencingToken: 4,
+      contextVersion: 1,
+      leaseToken: 'synthetic-recording-lease',
+    };
+    const profile = {
+      id: id(),
+      projectId: id(),
+      version: 2,
+      status: 'active',
+      mode: 'agent',
+      allowedOrigins: ['http://localhost:8181'],
+    };
+    const allocated = {
+      sessionId: id(),
+      projectId: profile.projectId,
+      runId: id(),
+      taskId: proof.taskId,
+      workerId: 'fake-recording-worker',
+      fencingToken: proof.fencingToken,
+      contextVersion: proof.contextVersion,
+      contextId: id(),
+      profileId: profile.id,
+      profileVersion: profile.version,
+      authEpoch: 1,
+      purpose: 'importer',
+      status: 'allocated',
+      expiresAt: new Date(Date.now() + 60000).toISOString(),
+    };
+    const created = [];
+    const result = await withApprovedBrowserAuth(
+      {
+        client: {
+          allocateAuthImporterSession: async () => allocated,
+          issueAuthActivationTicket: async () => ({ activationTicket: 't' }),
+          activateAuthSession: async () => ({ ...allocated, status: 'active' }),
+          endAuthSession: async () => ({ ...allocated, status: 'ended' }),
+          grantAuthImport: async () =>
+            assert.fail('no import without a context'),
+          prepareAuthImport: async () => assert.fail('unreachable'),
+          beginAuthImport: async () => assert.fail('unreachable'),
+          recordAuthImport: async () => assert.fail('unreachable'),
+        },
+        browser: {
+          async createSession(options) {
+            created.push(options);
+            // Not a real BrowserSessionImpl: admission stops before import.
+            return { close: async () => {} };
+          },
+        },
+        proof,
+        profile,
+        authStateId: id(),
+        allowedOrigins: ['http://localhost:8181'],
+        ...(enableRecording ? { enableRecording } : {}),
+        onAuthenticated: async () => assert.fail('must not run'),
+      },
+      new AbortController().signal,
+    );
+    assert.equal(result.status, 'blocked');
+    assert.equal(created.length, 1);
+    assert.equal(created[0].sessionId, allocated.contextId);
+    assert.equal(created[0].enableRecording, enableRecording);
+    assert.equal(created[0].enableTrace, false);
+  }
+});

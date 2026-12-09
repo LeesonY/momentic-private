@@ -79,6 +79,11 @@ export interface AuthFlowServices {
     grant: AuthExportGrant,
     state: ApprovedAuthState,
   ): Promise<AuthCaptureReceipt>;
+  /** Atomically capture shared state and end this child initializer signed_in. */
+  captureAndFinishSharedState?(
+    grant: AuthExportGrant,
+    state: ApprovedAuthState,
+  ): Promise<AuthCaptureReceipt>;
   finishAuth?(stateRef: string): Promise<void>;
   /** End the verified sign-in of one task, without state capture or job finish. */
   finishSignIn?(): Promise<void>;
@@ -402,6 +407,19 @@ export function createAuthRuntimeBridge(
     },
     async captureAuthState(grant: AuthExportGrant, state: ApprovedAuthState) {
       const service = requireService('captureAuthState');
+      try {
+        return await service(grant, state);
+      } catch (error) {
+        throw mapped(error, 'AUTH_FAILED');
+      }
+    },
+    async captureAndFinishSharedState(
+      grant: AuthExportGrant,
+      state: ApprovedAuthState,
+    ) {
+      const service = requireService('captureAndFinishSharedState');
+      if (!grant || grant.sessionId !== binding.sessionId)
+        throw new BridgeError('LEASE_EXPIRED');
       try {
         return await service(grant, state);
       } catch (error) {

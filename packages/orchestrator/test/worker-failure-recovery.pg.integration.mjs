@@ -332,6 +332,144 @@ after(async () => {
   if (scratch) rmSync(scratch, { recursive: true, force: true });
 });
 
+test('PG 18: interrupted executor with only settled read-only intents is re-executed once, without recover or worker_failure', async () => {
+  const s = await createIsolatedSessionRun({
+    name: 'p7-readonly-reexecute',
+    brief: '验证只读列表页状态',
+  });
+  const planner = await s.runtime.claim();
+  assert.equal(planner?.task.role, 'coordinator');
+  const plannerProof = proofOf(planner);
+  await s.runtime.work(plannerProof);
+  await s.runtime.finish(plannerProof, {
+    stage: 'plan',
+    decision: {
+      action: 'dispatch',
+      rationale: '派发一条只读列表检查',
+      cases: [makeCaseProposal('只读列表检查', s.targetUrl, s.briefRef)],
+      exploreTargets: [],
+      coverageGaps: [],
+    },
+  });
+  const executor = await s.runtime.claim();
+  assert.equal(executor?.task.role, 'executor');
+  const executorProof = proofOf(executor);
+  const work = await s.runtime.work(executorProof);
+  assert.ok(work.definition);
+  const navigation = await s.runtime.grant(executorProof, {
+    name: 'navigate',
+    args: { url: s.targetUrl },
+  });
+  await s.runtime.record(
+    executorProof,
+    navigation,
+    'succeeded',
+    makeSnapshot(s.targetUrl),
+  );
+  const observation = await s.runtime.grant(executorProof, {
+    name: 'observe',
+    args: {},
+  });
+  await s.runtime.record(
+    executorProof,
+    observation,
+    'succeeded',
+    makeSnapshot(s.targetUrl),
+  );
+  const intents = (
+    await root.query(
+      `SELECT business_write_kind,outcome FROM action_intents
+       WHERE project_id=$1 AND run_id=$2 AND task_id=$3`,
+      [s.project.id, s.run.id, executor.task.id],
+    )
+  ).rows;
+  assert.equal(intents.length, 2);
+  assert.ok(
+    intents.every(
+      (intent) =>
+        intent.business_write_kind === null &&
+        !['pending', 'unknown'].includes(intent.outcome),
+    ),
+  );
+  await root.query(
+    "UPDATE jobs SET lease_until=clock_timestamp()-interval '2 seconds' WHERE id=$1",
+    [executor.task.id],
+  );
+  await root.query(
+    "UPDATE task_leases SET lease_until=clock_timestamp()-interval '2 seconds' WHERE task_id=$1",
+    [executor.task.id],
+  );
+
+  await coordinator.tick(s.project.id);
+
+  const tasks = (
+    await root.query(
+      `SELECT document->>'summary' AS stage,result,attempt,status
+       FROM jobs WHERE project_id=$1 AND run_id=$2 AND role='executor'`,
+      [s.project.id, s.run.id],
+    )
+  ).rows;
+  const retry = tasks.find(
+    (task) => task.result.readOnlyRetryOf === executor.task.id,
+  );
+  assert.ok(retry, 'server should enqueue one direct execute retry');
+  assert.equal(retry.stage, 'execute');
+  assert.equal(retry.attempt, executor.task.attempt + 1);
+  assert.equal(
+    tasks.some((task) => task.stage === 'recover'),
+    false,
+  );
+  assert.equal((await s.readRawRun()).termination_reason, null);
+
+  // The session planner may be claimed first; the retry is still claimable.
+  let retryLease = await s.runtime.claim();
+  for (let i = 0; i < 4 && retryLease?.task.summary !== 'execute'; i += 1)
+    retryLease = await s.runtime.claim();
+  assert.equal(retryLease?.task.summary, 'execute');
+  // The retry acts (read-only) before it is interrupted again; an actionless
+  // expired lease would simply be requeued under a new fence instead.
+  const retryProof = proofOf(retryLease);
+  await s.runtime.work(retryProof);
+  const retryNavigation = await s.runtime.grant(retryProof, {
+    name: 'navigate',
+    args: { url: s.targetUrl },
+  });
+  await s.runtime.record(
+    retryProof,
+    retryNavigation,
+    'succeeded',
+    makeSnapshot(s.targetUrl),
+  );
+  await root.query(
+    "UPDATE jobs SET lease_until=clock_timestamp()-interval '2 seconds' WHERE id=$1",
+    [retryLease.task.id],
+  );
+  await root.query(
+    "UPDATE task_leases SET lease_until=clock_timestamp()-interval '2 seconds' WHERE task_id=$1",
+    [retryLease.task.id],
+  );
+  await coordinator.tick(s.project.id);
+  const afterSecondInterrupt = (
+    await root.query(
+      `SELECT id,unique_key,document->>'summary' AS stage,result FROM jobs
+       WHERE project_id=$1 AND run_id=$2 AND role='executor'`,
+      [s.project.id, s.run.id],
+    )
+  ).rows;
+  assert.equal(
+    afterSecondInterrupt.filter(
+      (task) => task.result.readOnlyRetryOf === executor.task.id,
+    ).length,
+    1,
+    'the same read-only interruption root is re-executed at most once',
+  );
+  const recoveries = afterSecondInterrupt.filter(
+    (task) => task.stage === 'recover',
+  );
+  assert.equal(recoveries.length, 1);
+  assert.ok(recoveries[0].unique_key.includes(retryLease.task.id));
+});
+
 test('PG 18 (3f6ea0cc + 550bd3e4): lease-expired executor sets worker_failure, planner transient MODEL_TIMEOUT still retries, retry pass clears runs.termination_reason via guard_run/version_guard, and session finishes completed / normal / complete', async () => {
   const s = await createIsolatedSessionRun({ name: 'p7-e2e-recover' });
 
@@ -372,6 +510,11 @@ test('PG 18 (3f6ea0cc + 550bd3e4): lease-expired executor sets worker_failure, p
     args: { url: s.targetUrl },
   });
   await s.runtime.record(p1, navGrant, 'succeeded', makeSnapshot(s.targetUrl));
+  // Preserve the fail-closed recovery path with an unresolved action outcome.
+  await root.query(
+    "UPDATE action_intents SET outcome='unknown' WHERE project_id=$1 AND run_id=$2 AND task_id=$3",
+    [s.project.id, s.run.id, exec1.task.id],
+  );
   await root.query(
     "UPDATE jobs SET lease_until=clock_timestamp()-interval '2 seconds' WHERE id=$1",
     [exec1.task.id],

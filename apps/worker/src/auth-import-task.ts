@@ -33,9 +33,12 @@ export interface AuthenticatedImportTask {
   tlsPolicy?: 'strict' | 'allow_self_signed';
   artifactsDir?: string;
   navigationTimeoutMs?: number;
+  /** Record the task's work like a task that signed in itself (Mo sessions). */
+  enableRecording?: boolean;
   /** The subsequent task must run in this SAME isolated Chromium context. */
   onAuthenticated: (
     session: BrowserSessionImpl,
+    binding: AuthSessionBinding,
     signal: AbortSignal,
   ) => Promise<void>;
 }
@@ -182,6 +185,7 @@ export async function withApprovedBrowserAuth(
       artifactsDir: options.artifactsDir,
       navigationTimeoutMs: options.navigationTimeoutMs,
       enableTrace: false,
+      ...(options.enableRecording ? { enableRecording: true } : {}),
     });
     if (!(created instanceof BrowserSessionImpl)) {
       await created.close();
@@ -206,7 +210,7 @@ export async function withApprovedBrowserAuth(
     // atomically ends this session via AuthImportService.endTask. Ending here
     // first would bypass that server-side verification. The trusted callback
     // must finish the task while this session is still active.
-    await options.onAuthenticated(session, signal);
+    await options.onAuthenticated(session, active, signal);
     finalized = true;
     if (signal.aborted) return cancelled;
   } catch {

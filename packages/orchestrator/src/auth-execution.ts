@@ -396,10 +396,11 @@ export class AuthExecutionManager {
       throw new StorageError('RATE_LIMITED', AUTH_PROFILE_BREAKER_MESSAGE);
     const latest = (
       await client.query<{ known_good: boolean }>(
-        `SELECT end_reason IS NOT DISTINCT FROM 'signed_in' AS known_good
+        `SELECT end_reason='signed_in' AS known_good
          FROM auth_execution_sessions
          WHERE project_id=$1 AND auth_profile_id=$2 AND auth_profile_version=$3
            AND purpose='initializer' AND ended_at IS NOT NULL
+           AND end_reason IS DISTINCT FROM 'model_transient'
          ORDER BY ended_at DESC, id DESC LIMIT 1`,
         [
           scope.projectId,

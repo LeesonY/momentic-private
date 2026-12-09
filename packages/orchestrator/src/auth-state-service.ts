@@ -37,6 +37,7 @@ import {
   type AuthRecognitionResult,
   type AuthRecognitionSlot,
 } from './auth-ai.js';
+import { readRunAuthProfile } from './auth-profile.js';
 
 export interface AuthStateRef {
   authStateId: string;
@@ -422,7 +423,61 @@ export class AuthStateService {
     return grant && grant.deadline < deadline ? grant.deadline : deadline;
   }
 
-  /** A self sign-in keeps its login in its own browser: no state capture. */
+  private sharedCaptureMarkerMatches(
+    value: unknown,
+    profile: AuthProfile,
+    contextVersion: number,
+    authEpoch: number,
+    taskId: string,
+    fencingToken: string | number,
+  ): boolean {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+      return false;
+    const marker = value as Record<string, unknown>;
+    return (
+      marker['profileId'] === profile.id &&
+      marker['profileVersion'] === profile.version &&
+      marker['contextVersion'] === contextVersion &&
+      marker['authEpoch'] === authEpoch &&
+      marker['taskId'] === taskId &&
+      Number(marker['fencingToken']) === Number(fencingToken)
+    );
+  }
+
+  /** A self sign-in may export only as its server-elected shared-state leader. */
+  private async assertCapturePermission(
+    client: PoolClient,
+    scope: WorkerScope,
+    proof: LeaseProof,
+    auth: Authority,
+  ): Promise<void> {
+    if (!auth.selfSignIn) return;
+    const marker = auth.job.result?.['sharedAuthCaptureLeader'];
+    const stage = auth.job.result?.['stage'] ?? auth.job.document.summary;
+    const profileVersion = auth.run.effectiveConfig.authProfileVersion;
+    if (
+      auth.run.executionMode !== 'smoke' ||
+      (await this.coordinator.sessions.read(client, auth.run)) === null ||
+      !['explorer', 'executor', 'reproducer'].includes(auth.job.role) ||
+      !['explore', 'execute', 'reproduce'].includes(String(stage)) ||
+      auth.profile.sharingPolicy !== 'shared_state' ||
+      profileVersion === null ||
+      auth.profile.version !== profileVersion ||
+      auth.authScope.auth_profile_version !== profileVersion ||
+      auth.session.context_id !== auth.job.result?.['authContextId'] ||
+      !this.sharedCaptureMarkerMatches(
+        marker,
+        auth.profile,
+        proof.contextVersion,
+        auth.session.auth_epoch,
+        auth.job.id,
+        proof.fencingToken,
+      )
+    )
+      throw new StorageError('POLICY_DENIED');
+  }
+
+  /** A self sign-in keeps its login in its own browser: no general capture. */
   private noSelfCapture(auth: Authority): void {
     if (auth.selfSignIn) throw new StorageError('POLICY_DENIED');
   }
@@ -821,7 +876,7 @@ export class AuthStateService {
     gateId: string,
   ): Promise<{ grant: AuthExportGrant; captureTicket: string }> {
     const auth = await this.authority(client, scope, proof, sessionId);
-    this.noSelfCapture(auth);
+    await this.assertCapturePermission(client, scope, proof, auth);
     this.initializing(auth);
     await this.verifyGate(client, auth, gateId);
     const prior = await client.query(
@@ -881,7 +936,7 @@ export class AuthStateService {
     ticket: string,
   ): Promise<void> {
     const auth = await this.authority(client, scope, proof, sessionId);
-    this.noSelfCapture(auth);
+    await this.assertCapturePermission(client, scope, proof, auth);
     this.initializing(auth);
     const grant = await this.grant(client, auth, grantId, ticket);
     if (grant.status !== 'issued') throw new StorageError('VERSION_CONFLICT');
@@ -892,6 +947,171 @@ export class AuthStateService {
       [grantId],
     );
     if (updated.rowCount !== 1) throw new StorageError('VERSION_CONFLICT');
+  }
+
+  /**
+   * Work-path recovery for a state committed by the pre-atomic capture flow
+   * whose creator never completed signed_in. The caller already holds the run
+   * lease/run lock; compare-and-revoke the exact current row before a new epoch
+   * may elect another capture leader.
+   */
+  async invalidateStaleSharedStateForWork(
+    client: PoolClient,
+    scope: WorkerScope,
+    proof: LeaseProof,
+    stateId: string,
+  ): Promise<number | null> {
+    const { job, run } = await this.coordinator.validateLease(
+      client,
+      scope,
+      proof,
+    );
+    if (
+      run.executionMode !== 'smoke' ||
+      (await this.coordinator.sessions.read(client, run)) === null ||
+      (await signInKind(this.coordinator, client, job, run)) !== 'self'
+    )
+      throw new StorageError('POLICY_DENIED');
+    const profile = await readRunAuthProfile(client, run, true, proof);
+    if (
+      !profile ||
+      profile.sharingPolicy !== 'shared_state' ||
+      profile.version !== run.effectiveConfig.authProfileVersion
+    )
+      throw new StorageError('POLICY_DENIED');
+    const scopeRow = (
+      await client.query<ScopeRow>(
+        'SELECT * FROM run_auth_scopes WHERE project_id=$1 AND run_id=$2 FOR UPDATE',
+        [scope.projectId, run.id],
+      )
+    ).rows[0];
+    const state = (
+      await client.query<StateRow>(
+        `SELECT * FROM run_auth_states WHERE id=$1 AND project_id=$2
+         AND run_id=$3 FOR UPDATE`,
+        [stateId, scope.projectId, run.id],
+      )
+    ).rows[0];
+    const revokePointer = async (): Promise<number> => {
+      if (state?.status === 'granted')
+        await client.query(
+          `UPDATE run_auth_states SET status='revoked',revoked_at=clock_timestamp()
+           WHERE id=$1 AND project_id=$2 AND run_id=$3 AND status='granted'`,
+          [stateId, scope.projectId, run.id],
+        );
+      const advanced = (
+        await client.query<{ auth_epoch: number }>(
+          `UPDATE run_auth_scopes SET status='initializing',current_state_id=NULL,
+             auth_epoch=auth_epoch+1,updated_at=clock_timestamp()
+           WHERE project_id=$1 AND run_id=$2 AND status='granted'
+             AND current_state_id=$3 AND auth_epoch=$4
+           RETURNING auth_epoch`,
+          [scope.projectId, run.id, stateId, scopeRow!.auth_epoch],
+        )
+      ).rows[0];
+      if (!advanced) throw new StorageError('VERSION_CONFLICT');
+      await client.query(
+        `INSERT INTO audit_log(project_id,actor_id,action,object_id,result,redacted_summary,created_at)
+         VALUES($1,actor_id(),'auth.state.creator_invalidated',$2,'ok',$3,clock_timestamp())`,
+        [scope.projectId, run.id, { authStateId: stateId, taskId: job.id }],
+      );
+      return advanced.auth_epoch;
+    };
+    if (
+      !scopeRow ||
+      scopeRow.status !== 'granted' ||
+      scopeRow.current_state_id !== stateId ||
+      scopeRow.context_version !== proof.contextVersion ||
+      scopeRow.auth_profile_id !== profile.id ||
+      scopeRow.auth_profile_version !== profile.version
+    )
+      return null;
+    if (!state || state.status === 'revoked') return revokePointer();
+    if (
+      scopeRow.auth_epoch !== state.auth_epoch ||
+      state.context_version !== proof.contextVersion ||
+      state.auth_profile_id !== profile.id ||
+      state.auth_profile_version !== profile.version ||
+      state.origin_fingerprint !== originFingerprint(profile)
+    )
+      return revokePointer();
+    const creator = (
+      await client.query<{
+        session: SessionRow & { end_reason: string | null };
+        job: Authority['job'];
+      }>(
+        `SELECT to_jsonb(s) || jsonb_build_object('end_reason',s.end_reason) AS session,
+                to_jsonb(j) AS job
+         FROM auth_execution_sessions s JOIN jobs j
+           ON j.project_id=s.project_id AND j.run_id=s.run_id AND j.id=s.task_id
+         WHERE s.id=$1 AND s.project_id=$2 AND s.run_id=$3`,
+        [state.capturing_session_id, scope.projectId, run.id],
+      )
+    ).rows[0];
+    if (!creator) return revokePointer();
+    const creatorSession = creator.session;
+    const creatorJob = creator.job;
+    const runAuthCreator =
+      creatorJob.document.summary === 'auth' &&
+      creatorSession.purpose === 'initializer' &&
+      ['active', 'ended'].includes(creatorSession.status) &&
+      (creatorSession.status !== 'ended' ||
+        ['auth_finished', 'interrupted'].includes(
+          creatorSession.end_reason ?? '',
+        ));
+    const sharedSelfCreator =
+      creatorSession.status === 'ended' &&
+      creatorSession.end_reason === 'signed_in' &&
+      creatorSession.purpose === 'initializer' &&
+      creatorSession.auth_profile_id === profile.id &&
+      creatorSession.auth_profile_version === profile.version &&
+      this.sharedCaptureMarkerMatches(
+        creatorJob.result?.['sharedAuthCaptureLeader'],
+        profile,
+        proof.contextVersion,
+        scopeRow.auth_epoch,
+        creatorJob.id,
+        state.capturing_fencing_token,
+      );
+    if (runAuthCreator || sharedSelfCreator) return null;
+    if (
+      creatorSession.status === 'active' &&
+      creatorJob.status === 'running' &&
+      creatorJob.fencing_token === state.capturing_fencing_token
+    ) {
+      const liveLease = (
+        await client.query(
+          `SELECT 1 FROM task_leases l JOIN jobs j
+             ON j.project_id=l.project_id AND j.id=l.task_id
+            AND j.fencing_token=l.fencing_token
+           WHERE l.project_id=$1 AND l.task_id=$2 AND l.fencing_token=$3
+             AND l.released_at IS NULL AND l.lease_until>clock_timestamp()
+             AND j.status='running' AND j.lease_until>clock_timestamp()`,
+          [scope.projectId, creatorJob.id, state.capturing_fencing_token],
+        )
+      ).rowCount;
+      if (liveLease) return null;
+    }
+    const grant = (
+      await client.query<CaptureGrant>(
+        `SELECT * FROM auth_capture_grants WHERE id=$1 AND project_id=$2
+         AND run_id=$3 AND task_id=$4 AND auth_session_id=$5 FOR SHARE`,
+        [
+          state.capturing_grant_id,
+          scope.projectId,
+          run.id,
+          state.capturing_task_id,
+          state.capturing_session_id,
+        ],
+      )
+    ).rows[0];
+    if (
+      !grant ||
+      grant.status !== 'consumed' ||
+      grant.auth_epoch !== state.auth_epoch
+    )
+      throw new StorageError('AUTH_FAILED');
+    return revokePointer();
   }
 
   /** Internal importer reader: current authority is checked by AuthImportService;
@@ -942,14 +1162,62 @@ export class AuthStateService {
         [row.capturing_grant_id],
       )
     ).rows[0];
+    if (!session || !job || !grant) throw new StorageError('AUTH_FAILED');
+    const sharedMarker = job.result?.['sharedAuthCaptureLeader'];
+    const sharedSelfCapture =
+      session.status === 'ended' &&
+      session.end_reason === 'signed_in' &&
+      current.run.executionMode === 'smoke' &&
+      current.profile.sharingPolicy === 'shared_state' &&
+      current.profile.version ===
+        current.run.effectiveConfig.authProfileVersion &&
+      session.auth_profile_version === current.profile.version &&
+      session.auth_profile_id === current.profile.id &&
+      session.context_id === job.result?.['authContextId'] &&
+      (await this.coordinator.sessions.read(client, current.run)) !== null &&
+      (await signInKind(this.coordinator, client, job, current.run)) ===
+        'self' &&
+      this.sharedCaptureMarkerMatches(
+        sharedMarker,
+        current.profile,
+        current.contextVersion,
+        current.epoch,
+        job.id,
+        row.capturing_fencing_token,
+      );
+    const runAuthJobCapture =
+      job.document.summary === 'auth' &&
+      ['active', 'ended'].includes(session.status) &&
+      (session.status !== 'ended' ||
+        ['auth_finished', 'interrupted'].includes(session.end_reason ?? ''));
+    const gate = (
+      await client.query<{
+        id: string;
+        auth_session_id: string;
+        auth_epoch: number;
+        result: string;
+      }>(
+        `SELECT id,auth_session_id,auth_epoch,result FROM auth_success_gates
+         WHERE id=$1 AND project_id=$2 AND run_id=$3 AND task_id=$4`,
+        [
+          grant.success_gate_id,
+          row.project_id,
+          row.run_id,
+          row.capturing_task_id,
+        ],
+      )
+    ).rows[0];
+    const captureGateValid = Boolean(
+      gate &&
+      grant.status === 'consumed' &&
+      gate.id === grant.success_gate_id &&
+      gate.auth_session_id === session.id &&
+      gate.auth_epoch === row.auth_epoch &&
+      gate.result === 'passed',
+    );
     if (
-      !session ||
-      !job ||
-      !grant ||
-      session.purpose !== 'initializer' ||
-      !['active', 'ended'].includes(session.status) ||
-      (session.status === 'ended' &&
-        !['auth_finished', 'interrupted'].includes(session.end_reason ?? '')) ||
+      !captureGateValid ||
+      (!runAuthJobCapture && !sharedSelfCapture) ||
       session.project_id !== row.project_id ||
       session.run_id !== row.run_id ||
       session.task_id !== row.capturing_task_id ||
@@ -960,8 +1228,11 @@ export class AuthStateService {
       session.auth_epoch !== row.auth_epoch ||
       session.auth_profile_id !== row.auth_profile_id ||
       session.auth_profile_version !== row.auth_profile_version ||
-      job.document.summary !== 'auth' ||
-      job.fencing_token !== row.capturing_fencing_token ||
+      // A run auth job ends with its capture. A shared-state leader task
+      // goes on working and may be re-leased later; its capture stays bound
+      // to the capturing session, grant, gate and leader marker instead.
+      (!sharedSelfCapture &&
+        job.fencing_token !== row.capturing_fencing_token) ||
       grant.status !== 'consumed' ||
       grant.project_id !== row.project_id ||
       grant.run_id !== row.run_id ||
@@ -986,6 +1257,7 @@ export class AuthStateService {
       secretId: null,
       secretVersion: null,
     };
+    await this.verifyGate(client, historical, grant.success_gate_id);
     // A grant pins the protected row as well as its ID. Rotation/tampering of
     // ciphertext or historical HMAC after prepare cannot authorize an effect.
     return decrypt ? this.decode(historical, row, grant) : hashPayload(row);
@@ -1074,25 +1346,23 @@ export class AuthStateService {
     };
   }
 
-  async captureAuthState(
+  private async persistCaptureState(
     client: PoolClient,
     scope: WorkerScope,
     proof: LeaseProof,
-    sessionId: string,
+    auth: Authority,
     grantId: string,
     ticket: string,
     input: ApprovedAuthState,
   ): Promise<AuthStateRef> {
-    const auth = await this.authority(client, scope, proof, sessionId);
-    this.noSelfCapture(auth);
     const grant = await this.grant(client, auth, grantId, ticket);
     if (!['started', 'consumed'].includes(grant.status))
       throw new StorageError('VALIDATION_ERROR');
     await this.verifyGate(client, auth, grant.success_gate_id);
     const existing = (
       await client.query<StateRow>(
-        'SELECT * FROM run_auth_states WHERE project_id=$1 AND run_id=$2 FOR UPDATE',
-        [scope.projectId, auth.run.id],
+        'SELECT * FROM run_auth_states WHERE project_id=$1 AND run_id=$2 AND auth_epoch=$3 FOR UPDATE',
+        [scope.projectId, auth.run.id, auth.session.auth_epoch],
       )
     ).rows[0];
     const state = approvedState(input, auth.profile.allowedOrigins);
@@ -1103,7 +1373,9 @@ export class AuthStateService {
       if (
         grant.status !== 'consumed' ||
         auth.authScope.status !== 'granted' ||
-        auth.authScope.current_state_id !== existing.id
+        auth.authScope.current_state_id !== existing.id ||
+        existing.capturing_session_id !== auth.session.id ||
+        existing.capturing_grant_id !== grant.id
       )
         throw new StorageError('AUTH_FAILED');
       this.decode(auth, existing, grant);
@@ -1114,13 +1386,15 @@ export class AuthStateService {
           existing.state_hmac,
           existing.hmac_key_version,
         )
-      ) {
+      )
         throw new StorageError('IDEMPOTENCY_CONFLICT');
-      }
       return stateRef(existing);
     }
-    this.initializing(auth);
-    if (grant.status !== 'started') throw new StorageError('VALIDATION_ERROR');
+    if (
+      auth.authScope.status !== 'initializing' ||
+      auth.authScope.current_state_id !== null
+    )
+      throw new StorageError('POLICY_DENIED');
     const stateId = randomUUID();
     const cipher = this.coordinator.vault.encrypt(
       JSON.stringify({ ...this.envelopeBinding(auth, grant.id), state }),
@@ -1148,7 +1422,7 @@ export class AuthStateService {
           auth.profile.version,
           proof.contextVersion,
           auth.session.context_id,
-          sessionId,
+          auth.session.id,
           proof.taskId,
           scope.workerId,
           proof.fencingToken,
@@ -1164,23 +1438,178 @@ export class AuthStateService {
         ],
       )
     ).rows[0]!;
-    await client.query(
-      "UPDATE auth_capture_grants SET status='consumed',consumed_at=clock_timestamp() WHERE id=$1",
+    const consumed = await client.query(
+      "UPDATE auth_capture_grants SET status='consumed',consumed_at=clock_timestamp() WHERE id=$1 AND status='started' RETURNING id",
       [grantId],
     );
-    await client.query(
-      "UPDATE run_auth_scopes SET status='granted',current_state_id=$1,updated_at=clock_timestamp() WHERE project_id=$2 AND run_id=$3",
-      [stateId, scope.projectId, auth.run.id],
+    if (consumed.rowCount !== 1) throw new StorageError('VERSION_CONFLICT');
+    const scopeUpdate = await client.query(
+      `UPDATE run_auth_scopes SET status='granted',current_state_id=$1,
+         updated_at=clock_timestamp()
+       WHERE project_id=$2 AND run_id=$3 AND status='initializing'
+         AND current_state_id IS NULL AND auth_epoch=$4
+         AND context_version=$5 AND auth_profile_id=$6
+         AND auth_profile_version=$7 RETURNING run_id`,
+      [
+        stateId,
+        scope.projectId,
+        auth.run.id,
+        auth.session.auth_epoch,
+        proof.contextVersion,
+        auth.profile.id,
+        auth.profile.version,
+      ],
     );
+    if (scopeUpdate.rowCount !== 1) throw new StorageError('VERSION_CONFLICT');
     if (auth.profile.sharingPolicy === 'exclusive_run') {
       const promoted = await client.query(
         "UPDATE auth_profile_run_locks SET phase='granted' WHERE project_id=$1 AND run_id=$2 AND auth_session_id=$3 AND auth_epoch=$4 AND status='held' AND phase='initializing' RETURNING id",
-        [scope.projectId, auth.run.id, sessionId, auth.session.auth_epoch],
+        [
+          scope.projectId,
+          auth.run.id,
+          auth.session.id,
+          auth.session.auth_epoch,
+        ],
       );
       if (promoted.rowCount !== 1) throw new StorageError('AUTH_FAILED');
     }
-    // Insertion/unique-index waits can outlive a previously checked deadline.
     await this.live(client, proof, auth, grant);
     return stateRef(row);
+  }
+
+  async captureAuthState(
+    client: PoolClient,
+    scope: WorkerScope,
+    proof: LeaseProof,
+    sessionId: string,
+    grantId: string,
+    ticket: string,
+    input: ApprovedAuthState,
+  ): Promise<AuthStateRef> {
+    const auth = await this.authority(client, scope, proof, sessionId);
+    this.noSelfCapture(auth);
+    return this.persistCaptureState(
+      client,
+      scope,
+      proof,
+      auth,
+      grantId,
+      ticket,
+      input,
+    );
+  }
+
+  /**
+   * Task-local shared-state leader capture. State publication and signed_in
+   * session/lock completion commit together, so a failed finish cannot leave a
+   * granted pointer whose creator ended as failed/cancelled.
+   */
+  async captureAndFinishSharedState(
+    client: PoolClient,
+    scope: WorkerScope,
+    proof: LeaseProof,
+    sessionId: string,
+    grantId: string,
+    ticket: string,
+    input: ApprovedAuthState,
+  ): Promise<AuthStateRef> {
+    const leased = await this.coordinator.validateLease(client, scope, proof);
+    const terminalSession = (
+      await client.query<SessionRow & { end_reason: string | null }>(
+        'SELECT * FROM auth_execution_sessions WHERE id=$1 AND project_id=$2',
+        [sessionId, scope.projectId],
+      )
+    ).rows[0];
+    // The transaction may have committed but its RPC response may have been
+    // lost. Return the same reference only for this exact signed_in creator,
+    // consumed grant/ticket, state pointer, gate and frozen tuple.
+    if (
+      terminalSession?.status === 'ended' &&
+      terminalSession.end_reason === 'signed_in'
+    ) {
+      const profile = await readRunAuthProfile(client, leased.run, true, proof);
+      const grant = (
+        await client.query<CaptureGrant>(
+          `SELECT * FROM auth_capture_grants
+           WHERE id=$1 AND project_id=$2 AND run_id=$3 AND task_id=$4
+             AND auth_session_id=$5`,
+          [grantId, scope.projectId, leased.run.id, proof.taskId, sessionId],
+        )
+      ).rows[0];
+      if (
+        !profile ||
+        !grant ||
+        grant.status !== 'consumed' ||
+        grant.ticket_hash !==
+          createHash('sha256').update(ticket).digest('hex') ||
+        profile.sharingPolicy !== 'shared_state' ||
+        profile.version !== leased.run.effectiveConfig.authProfileVersion ||
+        !this.sharedCaptureMarkerMatches(
+          leased.job.result?.['sharedAuthCaptureLeader'],
+          profile,
+          proof.contextVersion,
+          terminalSession.auth_epoch,
+          leased.job.id,
+          proof.fencingToken,
+        )
+      )
+        throw new StorageError('AUTH_FAILED');
+      const state = (
+        await client.query<StateRow>(
+          `SELECT a.* FROM run_auth_scopes s
+           JOIN run_auth_states a ON a.project_id=s.project_id AND a.run_id=s.run_id
+             AND a.id=s.current_state_id
+           WHERE s.project_id=$1 AND s.run_id=$2 AND s.auth_epoch=$3
+             AND s.context_version=$4 AND s.auth_profile_id=$5
+             AND s.auth_profile_version=$6
+             AND a.capturing_session_id=$7 AND a.capturing_grant_id=$8`,
+          [
+            scope.projectId,
+            leased.run.id,
+            terminalSession.auth_epoch,
+            proof.contextVersion,
+            profile.id,
+            profile.version,
+            sessionId,
+            grantId,
+          ],
+        )
+      ).rows[0];
+      if (!state || state.status !== 'granted')
+        throw new StorageError('AUTH_FAILED');
+      await this.importState(
+        client,
+        {
+          run: leased.run,
+          profile,
+          epoch: terminalSession.auth_epoch,
+          contextVersion: proof.contextVersion,
+          stateId: state.id,
+        },
+        false,
+      );
+      return stateRef(state);
+    }
+    const auth = await this.authority(client, scope, proof, sessionId);
+    if (!auth.selfSignIn) throw new StorageError('POLICY_DENIED');
+    await this.assertCapturePermission(client, scope, proof, auth);
+    const ref = await this.persistCaptureState(
+      client,
+      scope,
+      proof,
+      auth,
+      grantId,
+      ticket,
+      input,
+    );
+    const ended = await this.coordinator.authExecution.endAuthSession(
+      client,
+      scope,
+      proof,
+      sessionId,
+      'signed_in',
+    );
+    if (ended.status !== 'ended') throw new StorageError('AUTH_FAILED');
+    return ref;
   }
 }

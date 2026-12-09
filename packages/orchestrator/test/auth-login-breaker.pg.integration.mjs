@@ -22,6 +22,7 @@ import {
   KNOWN_GOOD_SIGN_IN_CONCURRENCY,
   SIGN_IN_CONTENTION_RETRY_SECONDS,
   SIGN_IN_RETRY_DELAYS_SECONDS,
+  deferTaskForInvalidImportedAuth,
   deferTaskForModelOutage,
   deferTaskForSignInRetry,
 } from '../dist/index.js';
@@ -817,6 +818,229 @@ test('P16 #1: after a real P10 deferral (fencing token 2) the executor signs in 
   assert.ok(gate.gateId);
 });
 
+test('shared_state capture atomically signs in its creator; a fresh child imports, invalidates on trusted 401, then receives one recapture election', async () => {
+  await reset();
+  const seeded = await seedRun({ jobs: 2 });
+  const first = await coordinator.claim(scope('shared-capture-leader'), 45);
+  assert.equal(first?.task.id, seeded.taskIds[0]);
+  const leaderScope = scope('shared-capture-leader');
+  const firstProof = proofOf(first);
+  const firstWork = await coordinator.work(leaderScope, firstProof);
+  assert.equal(firstWork.signIn, true);
+  assert.equal(firstWork.captureSharedState, true);
+
+  const allocated = await coordinator.allocateAuthSession(
+    leaderScope,
+    firstProof,
+  );
+  const { activationTicket } = await coordinator.issueAuthActivationTicket(
+    leaderScope,
+    firstProof,
+    allocated.sessionId,
+  );
+  await coordinator.activateAuthSession(
+    leaderScope,
+    firstProof,
+    allocated.sessionId,
+    activationTicket,
+  );
+  const snapshotId = randomUUID();
+  await coordinator.recordAuthObservation(
+    leaderScope,
+    firstProof,
+    allocated.sessionId,
+    {
+      snapshotId,
+      pageId: randomUUID(),
+      frameIds: ['main'],
+      displayUrl: ORIGIN + '/',
+      title: 'Dashboard',
+      responseStatus: 200,
+      capturedAt: new Date().toISOString(),
+      stateVersion: 1,
+      viewport: { width: 1280, height: 720 },
+      nodes: [
+        {
+          nodeId: 'main',
+          frameId: 'main',
+          role: 'main',
+          name: 'Dashboard',
+          text: 'Dashboard content',
+          visible: true,
+          enabled: true,
+          bounds: { left: 0, top: 0, width: 800, height: 600 },
+        },
+      ],
+      screenshotRef: null,
+      networkSummary: [],
+      consoleSummary: [],
+      truncated: false,
+      redacted: true,
+    },
+  );
+  const gate = await coordinator.recordAuthCriterion(
+    leaderScope,
+    firstProof,
+    allocated.sessionId,
+    {
+      criterionId: 'agent_login_completed',
+      result: 'passed',
+      reason: 'Login succeeded',
+      evidenceRefs: [snapshotId],
+    },
+    snapshotId,
+  );
+  const issued = await coordinator.issueCaptureGrant(
+    leaderScope,
+    firstProof,
+    allocated.sessionId,
+    gate.gateId,
+  );
+  await coordinator.beginAuthCapture(
+    leaderScope,
+    firstProof,
+    allocated.sessionId,
+    issued.grant.grantId,
+    issued.captureTicket,
+  );
+  const captured = await coordinator.captureAndFinishSharedAuthState(
+    leaderScope,
+    firstProof,
+    allocated.sessionId,
+    issued.grant.grantId,
+    issued.captureTicket,
+    { cookies: [], origins: [] },
+  );
+  assert.equal(captured.runId, seeded.runId);
+  const creator = (
+    await root.query(
+      'SELECT status,end_reason FROM auth_execution_sessions WHERE id=$1',
+      [allocated.sessionId],
+    )
+  ).rows[0];
+  assert.deepEqual(creator, { status: 'ended', end_reason: 'signed_in' });
+  assert.equal(
+    (await root.query('SELECT status FROM jobs WHERE id=$1', [first.task.id]))
+      .rows[0].status,
+    'running',
+    'shared capture must not finish the child job',
+  );
+
+  const second = await coordinator.claim(scope('shared-state-importer'), 45);
+  assert.equal(second?.task.id, seeded.taskIds[1]);
+  const importerScope = scope('shared-state-importer');
+  const secondProof = proofOf(second);
+  const importedWork = await coordinator.work(importerScope, secondProof);
+  assert.equal(importedWork.authStateId, captured.authStateId);
+  assert.equal(importedWork.signIn, undefined);
+  assert.equal(importedWork.captureSharedState, undefined);
+
+  const importer = await coordinator.allocateAuthImporterSession(
+    importerScope,
+    secondProof,
+    captured.authStateId,
+  );
+  const importTicket = await coordinator.issueAuthActivationTicket(
+    importerScope,
+    secondProof,
+    importer.sessionId,
+  );
+  await coordinator.activateAuthSession(
+    importerScope,
+    secondProof,
+    importer.sessionId,
+    importTicket.activationTicket,
+  );
+  const permit = await coordinator.grantAuthImport(
+    importerScope,
+    secondProof,
+    importer.sessionId,
+  );
+  const prepared = await coordinator.prepareAuthImport(
+    importerScope,
+    secondProof,
+    importer.sessionId,
+    permit.grantId,
+  );
+  assert.equal(prepared.grant.authStateId, captured.authStateId);
+  assert.deepEqual(prepared.state, { cookies: [], origins: [] });
+  const receipt = await coordinator.beginAuthImport(
+    importerScope,
+    secondProof,
+    importer.sessionId,
+    permit.grantId,
+  );
+  await coordinator.recordAuthImport(
+    importerScope,
+    secondProof,
+    importer.sessionId,
+    permit.grantId,
+    receipt,
+    { status: 'succeeded' },
+  );
+  assert.equal(
+    await deferTaskForInvalidImportedAuth(
+      coordinator,
+      importerScope,
+      secondProof,
+      {
+        sessionId: importer.sessionId,
+        authStateId: captured.authStateId,
+        reason: 'http_unauthorized',
+      },
+    ),
+    true,
+  );
+  const invalidated = (
+    await root.query(
+      `SELECT s.status,s.current_state_id,s.auth_epoch,a.status AS state_status,
+              j.status AS task_status,j.result->>'sharedAuthStateRetryCount' AS retry_count
+       FROM run_auth_scopes s
+       JOIN jobs j ON j.project_id=s.project_id AND j.run_id=s.run_id AND j.id=$3
+       LEFT JOIN run_auth_states a ON a.project_id=s.project_id AND a.run_id=s.run_id AND a.id=$4
+       WHERE s.project_id=$1 AND s.run_id=$2`,
+      [project.id, seeded.runId, second.task.id, captured.authStateId],
+    )
+  ).rows[0];
+  assert.equal(invalidated.status, 'initializing');
+  assert.equal(invalidated.current_state_id, null);
+  assert.equal(invalidated.auth_epoch, allocated.authEpoch + 1);
+  assert.equal(invalidated.state_status, 'revoked');
+  assert.equal(invalidated.task_status, 'queued');
+  assert.equal(invalidated.retry_count, '1');
+
+  await root.query(
+    "UPDATE jobs SET available_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+    [second.task.id],
+  );
+  const recaptureLease = await coordinator.claim(importerScope, 45);
+  assert.equal(recaptureLease?.task.id, second.task.id);
+  const recaptureWork = await coordinator.work(
+    importerScope,
+    proofOf(recaptureLease),
+  );
+  assert.equal(recaptureWork.authStateId, null);
+  assert.equal(recaptureWork.signIn, true);
+  assert.equal(recaptureWork.captureSharedState, true);
+  const nextEpoch = (
+    await root.query(
+      'SELECT auth_epoch FROM run_auth_scopes WHERE project_id=$1 AND run_id=$2',
+      [project.id, seeded.runId],
+    )
+  ).rows[0].auth_epoch;
+  assert.equal(nextEpoch, allocated.authEpoch + 1);
+  // Later scenarios start from a version with no finished sign-in history.
+  profile = await configs.updateAuthProfile(
+    asActor(owner),
+    project.id,
+    profile.id,
+    {
+      expectedVersion: profile.version,
+      name: 'Breaker Shared Login v' + (profile.version + 1),
+    },
+  );
+});
+
 test('two sessions racing to sign in with the same profile version: exactly one in-flight login, no deadlock; its credential failure blocks the other session', async () => {
   await reset();
   const first = await seedRun();
@@ -1461,4 +1685,529 @@ test('a credential failure in one parallel sign-in opens the breaker and stops t
   const [late] = await freshEntries(1);
   await assert.rejects(allocate(late), isBreaker);
   assert.equal(await sessionsOfTask(late), 0);
+});
+
+// --- Independent review (rv-reuse): shared_state end-to-end, races and fail-safe bounds ---
+const rvSnapshot = (snapshotId) => ({
+  snapshotId,
+  pageId: randomUUID(),
+  frameIds: ['main'],
+  displayUrl: ORIGIN + '/',
+  title: 'Dashboard',
+  responseStatus: 200,
+  capturedAt: new Date().toISOString(),
+  stateVersion: 1,
+  viewport: { width: 1280, height: 720 },
+  nodes: [
+    {
+      nodeId: 'main',
+      frameId: 'main',
+      role: 'main',
+      name: 'Dashboard',
+      text: 'Dashboard content',
+      visible: true,
+      enabled: true,
+      bounds: { left: 0, top: 0, width: 800, height: 600 },
+    },
+  ],
+  screenshotRef: null,
+  networkSummary: [],
+  consoleSummary: [],
+  truncated: false,
+  redacted: true,
+});
+
+/** Work, then a verified agent sign-in up to the passed success gate. */
+async function rvSignIn(lease, s) {
+  const proof = proofOf(lease);
+  const work = await coordinator.work(s, proof);
+  const allocated = await coordinator.allocateAuthSession(s, proof);
+  const { activationTicket } = await coordinator.issueAuthActivationTicket(
+    s,
+    proof,
+    allocated.sessionId,
+  );
+  await coordinator.activateAuthSession(
+    s,
+    proof,
+    allocated.sessionId,
+    activationTicket,
+  );
+  const snapshotId = randomUUID();
+  await coordinator.recordAuthObservation(
+    s,
+    proof,
+    allocated.sessionId,
+    rvSnapshot(snapshotId),
+  );
+  const gate = await coordinator.recordAuthCriterion(
+    s,
+    proof,
+    allocated.sessionId,
+    {
+      criterionId: 'agent_login_completed',
+      result: 'passed',
+      reason: 'Login succeeded',
+      evidenceRefs: [snapshotId],
+    },
+    snapshotId,
+  );
+  return { proof, work, allocated, gate };
+}
+
+async function rvCapture(s, signedIn, state = { cookies: [], origins: [] }) {
+  const { proof, allocated, gate } = signedIn;
+  const issued = await coordinator.issueCaptureGrant(
+    s,
+    proof,
+    allocated.sessionId,
+    gate.gateId,
+  );
+  await coordinator.beginAuthCapture(
+    s,
+    proof,
+    allocated.sessionId,
+    issued.grant.grantId,
+    issued.captureTicket,
+  );
+  return coordinator.captureAndFinishSharedAuthState(
+    s,
+    proof,
+    allocated.sessionId,
+    issued.grant.grantId,
+    issued.captureTicket,
+    state,
+  );
+}
+
+async function rvImport(s, proof, stateId) {
+  const importer = await coordinator.allocateAuthImporterSession(
+    s,
+    proof,
+    stateId,
+  );
+  const ticket = await coordinator.issueAuthActivationTicket(
+    s,
+    proof,
+    importer.sessionId,
+  );
+  await coordinator.activateAuthSession(
+    s,
+    proof,
+    importer.sessionId,
+    ticket.activationTicket,
+  );
+  const permit = await coordinator.grantAuthImport(
+    s,
+    proof,
+    importer.sessionId,
+  );
+  await coordinator.prepareAuthImport(
+    s,
+    proof,
+    importer.sessionId,
+    permit.grantId,
+  );
+  const receipt = await coordinator.beginAuthImport(
+    s,
+    proof,
+    importer.sessionId,
+    permit.grantId,
+  );
+  await coordinator.recordAuthImport(
+    s,
+    proof,
+    importer.sessionId,
+    permit.grantId,
+    receipt,
+    { status: 'succeeded' },
+  );
+  return importer;
+}
+
+const rvObserve = (s, proof) =>
+  coordinator.grantAction(s, proof, { name: 'observe', args: {} });
+
+/** Releases a running job the way a requeue does, ready to claim now. */
+async function rvRequeue(taskId) {
+  await root.query(
+    'UPDATE task_leases SET released_at=clock_timestamp() WHERE task_id=$1 AND released_at IS NULL',
+    [taskId],
+  );
+  await root.query(
+    "UPDATE jobs SET status='queued',worker_id=NULL,lease_until=NULL,available_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+    [taskId],
+  );
+}
+
+const rvAvailable = (taskId, ready) =>
+  root.query(
+    ready
+      ? "UPDATE jobs SET available_at=clock_timestamp()-interval '1 second' WHERE id=$1"
+      : "UPDATE jobs SET available_at=clock_timestamp()+interval '1 hour' WHERE id=$1",
+    [taskId],
+  );
+
+async function rvClaim(name, taskId) {
+  const s = scope(name);
+  for (let i = 0; i < 20; i += 1) {
+    const lease = await coordinator.claim(s, 45);
+    if (lease) {
+      if (taskId) assert.equal(lease.task.id, taskId, name);
+      return { lease, s, proof: proofOf(lease) };
+    }
+    await sleep(50);
+  }
+  throw new Error('nothing to claim for ' + name);
+}
+
+/** Leader signs in and publishes; returns its handles and the state ref. */
+async function rvPublish(seeded, name = 'rv-leader') {
+  const leader = await rvClaim(name, seeded.taskIds[0]);
+  const signedIn = await rvSignIn(leader.lease, leader.s);
+  assert.equal(signedIn.work.captureSharedState, true);
+  const captured = await rvCapture(leader.s, signedIn);
+  return { ...leader, signedIn, captured };
+}
+
+test('rv: a shared_state importer child can act after importing, without its own sign-in', async () => {
+  await reset();
+  const seeded = await seedRun({ jobs: 2 });
+  const leader = await rvPublish(seeded, 'rv-a-leader');
+  assert.equal((await rvObserve(leader.s, leader.proof)).call.name, 'observe');
+  const child = await rvClaim('rv-a-importer', seeded.taskIds[1]);
+  const work = await coordinator.work(child.s, child.proof);
+  assert.equal(work.authStateId, leader.captured.authStateId);
+  assert.equal(work.signIn, undefined);
+  await rvImport(child.s, child.proof, leader.captured.authStateId);
+  const grant = await rvObserve(child.s, child.proof);
+  assert.equal(grant.call.name, 'observe');
+  const sessions = (
+    await root.query(
+      'SELECT purpose,count(*)::int AS n FROM auth_execution_sessions WHERE project_id=$1 AND run_id=$2 GROUP BY purpose ORDER BY purpose',
+      [project.id, seeded.runId],
+    )
+  ).rows;
+  assert.deepEqual(sessions, [
+    { purpose: 'importer', n: 1 },
+    { purpose: 'initializer', n: 1 },
+  ]);
+});
+
+test('rv: a re-leased creator task keeps its published state importable and is not re-elected', async () => {
+  await reset();
+  const seeded = await seedRun({ jobs: 2 });
+  await rvAvailable(seeded.taskIds[1], false);
+  const leader = await rvPublish(seeded, 'rv-b-leader');
+  await rvRequeue(leader.lease.task.id);
+  const again = await rvClaim('rv-b-leader-2', leader.lease.task.id);
+  await rvAvailable(seeded.taskIds[1], true);
+  assert.equal(again.lease.fencingToken, leader.lease.fencingToken + 1);
+  const work = await coordinator.work(again.s, again.proof);
+  assert.equal(work.captureSharedState, undefined);
+  assert.equal(work.authStateId, leader.captured.authStateId);
+  const child = await rvClaim('rv-b-importer', seeded.taskIds[1]);
+  const childWork = await coordinator.work(child.s, child.proof);
+  assert.equal(childWork.authStateId, leader.captured.authStateId);
+  await rvImport(child.s, child.proof, leader.captured.authStateId);
+});
+
+test('rv: one importer invalidating the state does not fence the self-signed-in leader', async () => {
+  await reset();
+  const seeded = await seedRun({ jobs: 2 });
+  const leader = await rvPublish(seeded, 'rv-c-leader');
+  const child = await rvClaim('rv-c-importer', seeded.taskIds[1]);
+  await coordinator.work(child.s, child.proof);
+  const importer = await rvImport(
+    child.s,
+    child.proof,
+    leader.captured.authStateId,
+  );
+  assert.equal(
+    await deferTaskForInvalidImportedAuth(coordinator, child.s, child.proof, {
+      sessionId: importer.sessionId,
+      authStateId: leader.captured.authStateId,
+      reason: 'login_redirect',
+    }),
+    true,
+  );
+  assert.equal((await rvObserve(leader.s, leader.proof)).call.name, 'observe');
+});
+
+test('rv: three children racing Work elect exactly one leader; followers release lease and slot', async () => {
+  await reset();
+  const seeded = await seedRun({ jobs: 3 });
+  const leases = await claimAll(3);
+  const results = await Promise.all(
+    [...leases.values()].map(({ lease, scope: s }) =>
+      coordinator.work(s, proofOf(lease)),
+    ),
+  );
+  assert.equal(results.filter((w) => w.captureSharedState === true).length, 1);
+  assert.equal(results.filter((w) => w.deferredAuthState === true).length, 2);
+  const rows = (
+    await root.query(
+      `SELECT j.status,
+              (SELECT count(*)::int FROM task_leases l WHERE l.task_id=j.id AND l.released_at IS NULL) AS live_leases,
+              (SELECT count(*)::int FROM budget_reservations b WHERE b.task_id=j.id AND b.kind='concurrency' AND b.status='reserved') AS slots,
+              j.result->>'sharedAuthStateWaitCount' AS waits
+       FROM jobs j WHERE j.project_id=$1 AND j.run_id=$2 ORDER BY j.status`,
+      [project.id, seeded.runId],
+    )
+  ).rows;
+  assert.deepEqual(
+    rows.map((r) => [r.status, r.live_leases, r.slots, r.waits]),
+    [
+      ['queued', 0, 0, '1'],
+      ['queued', 0, 0, '1'],
+      ['running', 1, 1, null],
+    ],
+  );
+});
+
+test('rv: an expired leader hands leadership to a follower; the old fence cannot capture', async () => {
+  await reset();
+  const seeded = await seedRun({ jobs: 2 });
+  const leader = await rvClaim('rv-e-leader', seeded.taskIds[0]);
+  const leaderWork = await coordinator.work(leader.s, leader.proof);
+  assert.equal(leaderWork.captureSharedState, true);
+  const follower = await rvClaim('rv-e-follower', seeded.taskIds[1]);
+  const deferred = await coordinator.work(follower.s, follower.proof);
+  assert.equal(deferred.deferredAuthState, true);
+  await root.query(
+    "UPDATE jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1",
+    [leader.lease.task.id],
+  );
+  await root.query(
+    "UPDATE task_leases SET lease_until=clock_timestamp()-interval '1 second' WHERE task_id=$1",
+    [leader.lease.task.id],
+  );
+  await root.query(
+    "UPDATE jobs SET available_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+    [follower.lease.task.id],
+  );
+  const again = await rvClaim('rv-e-follower-2', follower.lease.task.id);
+  const takeover = await coordinator.work(again.s, again.proof);
+  assert.equal(takeover.captureSharedState, true);
+  await assert.rejects(
+    coordinator.allocateAuthSession(leader.s, leader.proof),
+    (e) => ['LEASE_EXPIRED', 'SCOPE_CHANGED'].includes(e.code),
+  );
+});
+
+test('rv: a follower stops waiting after the bounded number of requeues', async () => {
+  await reset();
+  const seeded = await seedRun({ jobs: 2 });
+  const leader = await rvClaim('rv-f-leader', seeded.taskIds[0]);
+  assert.equal(
+    (await coordinator.work(leader.s, leader.proof)).captureSharedState,
+    true,
+  );
+  await root.query(
+    "UPDATE jobs SET result=COALESCE(result,'{}'::jsonb)||'{\"sharedAuthStateWaitCount\":40}'::jsonb WHERE id=$1",
+    [seeded.taskIds[1]],
+  );
+  const follower = await rvClaim('rv-f-follower', seeded.taskIds[1]);
+  const work = await coordinator.work(follower.s, follower.proof);
+  assert.equal(work.authStateWaitExpired, true);
+  assert.equal(
+    (
+      await root.query('SELECT status FROM jobs WHERE id=$1', [
+        seeded.taskIds[1],
+      ])
+    ).rows[0].status,
+    'running',
+  );
+});
+
+test('rv: a sibling importer of an already invalidated state is requeued, not blocked', async () => {
+  await reset();
+  const seeded = await seedRun({ jobs: 3 });
+  const leader = await rvPublish(seeded, 'rv-g-leader');
+  const a = await rvClaim('rv-g-a', seeded.taskIds[1]);
+  const b = await rvClaim('rv-g-b', seeded.taskIds[2]);
+  await coordinator.work(a.s, a.proof);
+  await coordinator.work(b.s, b.proof);
+  const ia = await rvImport(a.s, a.proof, leader.captured.authStateId);
+  const ib = await rvImport(b.s, b.proof, leader.captured.authStateId);
+  assert.equal(
+    await deferTaskForInvalidImportedAuth(coordinator, a.s, a.proof, {
+      sessionId: ia.sessionId,
+      authStateId: leader.captured.authStateId,
+      reason: 'login_redirect',
+    }),
+    true,
+  );
+  assert.equal(
+    await deferTaskForInvalidImportedAuth(coordinator, b.s, b.proof, {
+      sessionId: ib.sessionId,
+      authStateId: leader.captured.authStateId,
+      reason: 'login_redirect',
+    }),
+    true,
+  );
+  const scopeRow = (
+    await root.query(
+      'SELECT auth_epoch FROM run_auth_scopes WHERE project_id=$1 AND run_id=$2',
+      [project.id, seeded.runId],
+    )
+  ).rows[0];
+  assert.equal(
+    scopeRow.auth_epoch,
+    leader.signedIn.allocated.authEpoch + 1,
+    'the second importer does not bump the epoch again',
+  );
+  assert.deepEqual(
+    (
+      await root.query(
+        'SELECT status FROM jobs WHERE id=ANY($1::uuid[]) ORDER BY id',
+        [[seeded.taskIds[1], seeded.taskIds[2]]],
+      )
+    ).rows.map((r) => r.status),
+    ['queued', 'queued'],
+  );
+});
+
+test('rv: a capture failure falls back to the leader task-local sign-in and stops followers waiting', async () => {
+  await reset();
+  const seeded = await seedRun({ jobs: 2 });
+  const leader = await rvClaim('rv-h-leader', seeded.taskIds[0]);
+  const signedIn = await rvSignIn(leader.lease, leader.s);
+  assert.equal(signedIn.work.captureSharedState, true);
+  await assert.rejects(
+    rvCapture(leader.s, signedIn, {
+      cookies: [
+        { name: 'sid', value: 'x', domain: 'other.breaker.test', path: '/' },
+      ],
+      origins: [],
+    }),
+  );
+  await coordinator.endAuthSession(
+    leader.s,
+    leader.proof,
+    signedIn.allocated.sessionId,
+    'signed_in',
+  );
+  assert.equal((await rvObserve(leader.s, leader.proof)).call.name, 'observe');
+  const child = await rvClaim('rv-h-child', seeded.taskIds[1]);
+  const work = await coordinator.work(child.s, child.proof);
+  assert.equal(work.deferredAuthState, undefined);
+  assert.equal(work.signIn, true);
+  assert.equal(work.captureSharedState, undefined);
+  assert.equal(work.authStateId, null);
+});
+
+test('rv: after the first state and one recapture are both rejected the run stops reusing state', async () => {
+  await reset();
+  const seeded = await seedRun({ jobs: 4 });
+  await rvAvailable(seeded.taskIds[3], false);
+  const first = await rvPublish(seeded, 'rv-i-leader');
+  // Child 1 imports, is redirected to login, invalidates: one recapture allowed.
+  const c1 = await rvClaim('rv-i-c1', seeded.taskIds[1]);
+  await coordinator.work(c1.s, c1.proof);
+  const i1 = await rvImport(c1.s, c1.proof, first.captured.authStateId);
+  assert.equal(
+    await deferTaskForInvalidImportedAuth(coordinator, c1.s, c1.proof, {
+      sessionId: i1.sessionId,
+      authStateId: first.captured.authStateId,
+      reason: 'login_redirect',
+    }),
+    true,
+  );
+  // Child 2 is the recapture leader of the new epoch.
+  const c2 = await rvClaim('rv-i-c2', seeded.taskIds[2]);
+  const s2 = await rvSignIn(c2.lease, c2.s);
+  assert.equal(s2.work.captureSharedState, true);
+  const second = await rvCapture(c2.s, s2);
+  // Child 1 (already retried once) does not import a state again.
+  await root.query(
+    "UPDATE jobs SET available_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+    [seeded.taskIds[1]],
+  );
+  const c1b = await rvClaim('rv-i-c1b', seeded.taskIds[1]);
+  const c1Work = await coordinator.work(c1b.s, c1b.proof);
+  assert.equal(c1Work.authStateId, null);
+  assert.equal(c1Work.signIn, true);
+  assert.equal(c1Work.captureSharedState, undefined);
+  // Its task-local sign-in is in flight while the recapture is rejected.
+  const c1Session = await coordinator.allocateAuthSession(c1b.s, c1b.proof);
+  const c1Ticket = await coordinator.issueAuthActivationTicket(
+    c1b.s,
+    c1b.proof,
+    c1Session.sessionId,
+  );
+  await coordinator.activateAuthSession(
+    c1b.s,
+    c1b.proof,
+    c1Session.sessionId,
+    c1Ticket.activationTicket,
+  );
+  // Child 3 imports the recaptured state and is rejected again.
+  await rvAvailable(seeded.taskIds[3], true);
+  const c3 = await rvClaim('rv-i-c3', seeded.taskIds[3]);
+  const c3Work = await coordinator.work(c3.s, c3.proof);
+  assert.equal(c3Work.authStateId, second.authStateId);
+  const i3 = await rvImport(c3.s, c3.proof, second.authStateId);
+  assert.equal(
+    await deferTaskForInvalidImportedAuth(coordinator, c3.s, c3.proof, {
+      sessionId: i3.sessionId,
+      authStateId: second.authStateId,
+      reason: 'http_unauthorized',
+    }),
+    true,
+  );
+  assert.equal(
+    (
+      await root.query(
+        'SELECT auth_epoch FROM run_auth_scopes WHERE project_id=$1 AND run_id=$2',
+        [project.id, seeded.runId],
+      )
+    ).rows[0].auth_epoch,
+    first.signedIn.allocated.authEpoch + 1,
+    'the last allowed rejection keeps the epoch',
+  );
+  // The in-flight task-local sign-in still completes and acts.
+  const c1Snapshot = randomUUID();
+  await coordinator.recordAuthObservation(
+    c1b.s,
+    c1b.proof,
+    c1Session.sessionId,
+    rvSnapshot(c1Snapshot),
+  );
+  await coordinator.recordAuthCriterion(
+    c1b.s,
+    c1b.proof,
+    c1Session.sessionId,
+    {
+      criterionId: 'agent_login_completed',
+      result: 'passed',
+      reason: 'Login succeeded',
+      evidenceRefs: [c1Snapshot],
+    },
+    c1Snapshot,
+  );
+  await coordinator.endAuthSession(
+    c1b.s,
+    c1b.proof,
+    c1Session.sessionId,
+    'signed_in',
+  );
+  assert.equal((await rvObserve(c1b.s, c1b.proof)).call.name, 'observe');
+  await root.query(
+    "UPDATE jobs SET available_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+    [seeded.taskIds[3]],
+  );
+  const c3b = await rvClaim('rv-i-c3b', seeded.taskIds[3]);
+  const c3bWork = await coordinator.work(c3b.s, c3b.proof);
+  assert.equal(c3bWork.captureSharedState, undefined, 'no third capture');
+  assert.equal(c3bWork.deferredAuthState, undefined);
+  assert.equal(c3bWork.signIn, true);
+  assert.equal(c3bWork.authStateId, null);
+  const revoked = (
+    await root.query(
+      "SELECT count(*)::int AS n FROM run_auth_states WHERE project_id=$1 AND run_id=$2 AND status='revoked'",
+      [project.id, seeded.runId],
+    )
+  ).rows[0].n;
+  assert.equal(revoked, 2);
 });

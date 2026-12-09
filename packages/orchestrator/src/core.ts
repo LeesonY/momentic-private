@@ -271,6 +271,12 @@ export interface Work {
    * browser before its work. No run-level state is captured or imported.
    */
   signIn?: boolean;
+  /** The child is the single run leader that should publish shared auth state. */
+  captureSharedState?: boolean;
+  /** The child was atomically requeued while another task publishes shared state. */
+  deferredAuthState?: true;
+  /** The bounded wait for a shared-state publisher was exhausted. */
+  authStateWaitExpired?: true;
   /** A session explorer of a login-bound run: it explores signed out. */
   withoutSignIn?: boolean;
   /** Scrubbed, bounded session test objective summary for directed exploration. */
@@ -1346,6 +1352,26 @@ export class Coordinator {
       ),
     );
   }
+  captureAndFinishSharedAuthState(
+    scope: WorkerScope,
+    proof: LeaseProof,
+    sessionId: string,
+    grantId: string,
+    ticket: string,
+    state: import('@localqa/browser').ApprovedAuthState,
+  ): Promise<AuthStateRef> {
+    return this.tx((client) =>
+      this.authStateService.captureAndFinishSharedState(
+        client,
+        scope,
+        proof,
+        sessionId,
+        grantId,
+        ticket,
+        state,
+      ),
+    );
+  }
   private async regressionLocatorKey(
     client: PoolClient,
     scope: WorkerScope,
@@ -1531,6 +1557,8 @@ export class Coordinator {
       let authStateId: string | null = null;
       /** Mo-style session agent that signs in inside its own browser. */
       let signIn = false;
+      /** This login publishes the run's shared_state for later child tasks. */
+      let captureSharedState = false;
       /** Session explorer or signed-out case of a login-bound run. */
       let withoutSignIn = false;
       if (
@@ -1547,11 +1575,9 @@ export class Coordinator {
           // Unavailable credentials are blocked by the task's sign-in, not
           // work() or the whole run. Read the current mode, never import state.
           const self = (await signInKind(this, client, job, run)) === 'self';
-          let needsSignIn = true;
+          let profile: AuthProfile | null = null;
           try {
-            needsSignIn =
-              (await readRunAuthProfile(client, run, true, proof))?.mode !==
-              'none';
+            profile = await readRunAuthProfile(client, run, true, proof);
           } catch (error) {
             if (
               !(error instanceof StorageError) ||
@@ -1559,8 +1585,327 @@ export class Coordinator {
             )
               throw error;
           }
+          const needsSignIn = profile?.mode !== 'none';
           if (needsSignIn) {
-            if (self) signIn = true;
+            if (
+              self &&
+              profile?.sharingPolicy === 'shared_state' &&
+              profile.version === run.effectiveConfig.authProfileVersion
+            ) {
+              const authState = (
+                await client.query<{
+                  scope_status: string;
+                  current_state_id: string | null;
+                  scope_context_version: number;
+                  scope_profile_id: string;
+                  scope_profile_version: number;
+                  scope_auth_epoch: number;
+                  state_id: string | null;
+                  state_status: string | null;
+                  state_profile_id: string | null;
+                  state_profile_version: number | null;
+                  state_context_version: number | null;
+                  state_auth_epoch: number | null;
+                  origin_fingerprint: string | null;
+                  creator_status: string | null;
+                  creator_end_reason: string | null;
+                  session_id: string | null;
+                  creator_summary: string | null;
+                  creator_role: string | null;
+                  creator_job_id: string | null;
+                  capture_fencing_token: string | null;
+                  creator_result: Record<string, unknown> | null;
+                  capture_status: string | null;
+                  capture_gate_session_id: string | null;
+                  capture_gate_epoch: number | null;
+                  capture_gate_result: string | null;
+                }>(
+                  `SELECT s.status AS scope_status,s.current_state_id,
+                          s.context_version AS scope_context_version,
+                          s.auth_profile_id AS scope_profile_id,
+                          s.auth_profile_version AS scope_profile_version,
+                          s.auth_epoch AS scope_auth_epoch,
+                          a.id AS state_id,a.status AS state_status,
+                          a.auth_profile_id AS state_profile_id,
+                          a.auth_profile_version AS state_profile_version,
+                          a.context_version AS state_context_version,
+                          a.auth_epoch AS state_auth_epoch,
+                          a.origin_fingerprint,
+                          cs.status AS creator_status,
+                          cs.end_reason AS creator_end_reason,
+                          cs.id AS session_id,
+                          cj.document->>'summary' AS creator_summary,
+                          cj.role AS creator_role,
+                          cj.id AS creator_job_id,
+                          a.capturing_fencing_token AS capture_fencing_token,
+                          cj.result AS creator_result,
+                          cg.status AS capture_status,
+                          g.auth_session_id AS capture_gate_session_id,
+                          g.auth_epoch AS capture_gate_epoch,
+                          g.result AS capture_gate_result
+                   FROM run_auth_scopes s
+                   LEFT JOIN run_auth_states a
+                     ON a.project_id=s.project_id AND a.run_id=s.run_id
+                    AND a.id=s.current_state_id
+                   LEFT JOIN auth_execution_sessions cs ON cs.id=a.capturing_session_id
+                   LEFT JOIN jobs cj ON cj.project_id=a.project_id AND cj.run_id=a.run_id
+                     AND cj.id=a.capturing_task_id
+                   LEFT JOIN auth_capture_grants cg ON cg.id=a.capturing_grant_id
+                   LEFT JOIN auth_success_gates g ON g.id=cg.success_gate_id
+                   WHERE s.project_id=$1 AND s.run_id=$2`,
+                  [scope.projectId, run.id],
+                )
+              ).rows[0];
+              const expectedOriginFingerprint = hashPayload(
+                profile.allowedOrigins
+                  .map((origin) => new URL(origin).origin)
+                  .sort(),
+              );
+              const hasFrozenTuple =
+                profile.id === authState?.scope_profile_id &&
+                profile.version === run.effectiveConfig.authProfileVersion &&
+                profile.version === authState?.scope_profile_version &&
+                authState?.scope_context_version === proof.contextVersion &&
+                authState?.scope_context_version === run.contextVersion;
+              const sharedCreatorMarker =
+                authState?.creator_result?.['sharedAuthCaptureLeader'];
+              const signedInCreator =
+                authState?.creator_status === 'ended' &&
+                authState.creator_end_reason === 'signed_in' &&
+                ((authState.creator_summary === 'explore' &&
+                  authState.creator_role === 'explorer') ||
+                  (authState.creator_summary === 'execute' &&
+                    authState.creator_role === 'executor') ||
+                  (authState.creator_summary === 'reproduce' &&
+                    authState.creator_role === 'reproducer')) &&
+                sharedCreatorMarker !== null &&
+                typeof sharedCreatorMarker === 'object' &&
+                (sharedCreatorMarker as Record<string, unknown>)[
+                  'profileId'
+                ] === profile.id &&
+                (sharedCreatorMarker as Record<string, unknown>)[
+                  'profileVersion'
+                ] === profile.version &&
+                (sharedCreatorMarker as Record<string, unknown>)[
+                  'contextVersion'
+                ] === proof.contextVersion &&
+                (sharedCreatorMarker as Record<string, unknown>)[
+                  'authEpoch'
+                ] === authState.scope_auth_epoch &&
+                (sharedCreatorMarker as Record<string, unknown>)['taskId'] ===
+                  authState.creator_job_id &&
+                // The marker names the fence that captured this state; the
+                // creator task may since have been re-leased (a later fence).
+                Number(
+                  (sharedCreatorMarker as Record<string, unknown>)[
+                    'fencingToken'
+                  ],
+                ) === Number(authState.capture_fencing_token);
+              const authJobCreator =
+                authState?.creator_summary === 'auth' &&
+                ['active', 'ended'].includes(
+                  String(authState.creator_status),
+                ) &&
+                (authState.creator_status !== 'ended' ||
+                  ['auth_finished', 'interrupted'].includes(
+                    authState.creator_end_reason ?? '',
+                  ));
+              const validState =
+                hasFrozenTuple &&
+                authState?.scope_status === 'granted' &&
+                authState.current_state_id &&
+                authState.state_id === authState.current_state_id &&
+                authState.state_status === 'granted' &&
+                authState.state_profile_id === profile.id &&
+                authState.state_profile_version === profile.version &&
+                authState.state_context_version === proof.contextVersion &&
+                authState.state_auth_epoch === authState.scope_auth_epoch &&
+                authState.origin_fingerprint === expectedOriginFingerprint &&
+                authState.capture_status === 'consumed' &&
+                authState.capture_gate_session_id === authState.session_id &&
+                authState.capture_gate_epoch === authState.scope_auth_epoch &&
+                authState.capture_gate_result === 'passed' &&
+                (signedInCreator || authJobCreator);
+              // Fail safe: a task whose imported state was already rejected
+              // once signs in by itself instead of importing again.
+              const priorRetries = job.result?.['sharedAuthStateRetryCount'];
+              const importRetried =
+                typeof priorRetries === 'number' && priorRetries >= 1;
+              if (validState && !importRetried) {
+                authStateId = authState!.current_state_id;
+              } else if (validState) {
+                signIn = true;
+              } else {
+                const staleEpoch =
+                  hasFrozenTuple && authState?.current_state_id
+                    ? await this.authStateService.invalidateStaleSharedStateForWork(
+                        client,
+                        scope,
+                        proof,
+                        authState.current_state_id,
+                      )
+                    : null;
+                const epoch = staleEpoch ?? authState?.scope_auth_epoch ?? 1;
+                const profileVersion = profile.version;
+                // Fail safe and bounded: after the first state and one
+                // recapture were both rejected, or a leader signed in but
+                // could not publish this epoch, children sign in by
+                // themselves (as before shared reuse) instead of electing
+                // another leader or waiting for one.
+                const sharing = (
+                  await client.query<{
+                    revoked: number;
+                    capture_failed: boolean;
+                  }>(
+                    `SELECT (SELECT count(*)::int FROM run_auth_states
+                             WHERE project_id=$1 AND run_id=$2 AND status='revoked'
+                               AND auth_profile_id=$3 AND auth_profile_version=$4
+                               AND context_version=$5) AS revoked,
+                            EXISTS (SELECT 1 FROM auth_execution_sessions s
+                             JOIN jobs j ON j.project_id=s.project_id
+                               AND j.run_id=s.run_id AND j.id=s.task_id
+                             WHERE s.project_id=$1 AND s.run_id=$2
+                               AND s.purpose='initializer' AND s.status='ended'
+                               AND s.end_reason='signed_in'
+                               AND s.auth_profile_id=$3 AND s.auth_profile_version=$4
+                               AND s.context_version=$5 AND s.auth_epoch=$6
+                               AND j.result->'sharedAuthCaptureLeader'->>'authEpoch'=s.auth_epoch::text
+                               AND j.result->'sharedAuthCaptureLeader'->>'fencingToken'=s.fencing_token::text
+                               AND NOT EXISTS (SELECT 1 FROM run_auth_states a
+                                 WHERE a.project_id=s.project_id AND a.run_id=s.run_id
+                                   AND a.capturing_session_id=s.id)
+                            ) AS capture_failed`,
+                    [
+                      scope.projectId,
+                      run.id,
+                      profile.id,
+                      profileVersion,
+                      proof.contextVersion,
+                      epoch,
+                    ],
+                  )
+                ).rows[0];
+                const sharingStopped =
+                  Number(sharing?.revoked ?? 0) >= 2 ||
+                  sharing?.capture_failed === true;
+                const leaderMarker = {
+                  profileId: profile.id,
+                  profileVersion,
+                  contextVersion: proof.contextVersion,
+                  authEpoch: epoch,
+                  taskId: job.id,
+                  fencingToken: proof.fencingToken,
+                };
+                const activeMarker = sharingStopped
+                  ? 0
+                  : (
+                      await client.query(
+                        `SELECT 1 FROM jobs j
+                     JOIN task_leases l ON l.project_id=j.project_id
+                       AND l.task_id=j.id AND l.fencing_token=j.fencing_token
+                     WHERE j.project_id=$1 AND j.run_id=$2 AND j.id<>$3
+                       AND j.status='running' AND j.lease_until>clock_timestamp()
+                       AND l.lease_until>clock_timestamp() AND l.released_at IS NULL
+                       AND j.result->'sharedAuthCaptureLeader'->>'profileId'=$4
+                       AND j.result->'sharedAuthCaptureLeader'->>'profileVersion'=$5::text
+                       AND j.result->'sharedAuthCaptureLeader'->>'contextVersion'=$6::text
+                       AND j.result->'sharedAuthCaptureLeader'->>'authEpoch'=$7::text
+                     LIMIT 1`,
+                        [
+                          scope.projectId,
+                          run.id,
+                          job.id,
+                          profile.id,
+                          profileVersion,
+                          proof.contextVersion,
+                          epoch,
+                        ],
+                      )
+                    ).rowCount;
+                if (activeMarker) {
+                  const waitCount =
+                    typeof job.result?.['sharedAuthStateWaitCount'] ===
+                      'number' &&
+                    Number.isSafeInteger(job.result['sharedAuthStateWaitCount'])
+                      ? job.result['sharedAuthStateWaitCount']
+                      : 0;
+                  if (waitCount >= 40)
+                    return {
+                      run,
+                      task: { ...job.document, status: job.status },
+                      stage,
+                      targetUrl: run.targetUrl,
+                      tlsPolicy: 'strict',
+                      contextId: '',
+                      authStateId: null,
+                      attemptId: null,
+                      definition,
+                      findingId: null,
+                      finding: null,
+                      authStateWaitExpired: true,
+                    };
+                  await this.releaseSlots(client, scope.projectId, job.id);
+                  await client.query(
+                    'UPDATE task_leases SET released_at=clock_timestamp() WHERE task_id=$1 AND fencing_token=$2 AND released_at IS NULL',
+                    [job.id, proof.fencingToken],
+                  );
+                  await client.query(
+                    `UPDATE jobs SET status='queued',worker_id=NULL,lease_until=NULL,
+                       available_at=clock_timestamp()+15*interval '1 second',
+                       result=COALESCE(result,'{}'::jsonb)||$3::jsonb
+                     WHERE project_id=$1 AND id=$2`,
+                    [
+                      scope.projectId,
+                      job.id,
+                      JSON.stringify({
+                        sharedAuthStateWaitCount: waitCount + 1,
+                      }),
+                    ],
+                  );
+                  await this.pulse(client, scope.projectId, run.id);
+                  await appendEvent(
+                    client,
+                    scope.projectId,
+                    run.id,
+                    'task.updated',
+                    { ...job.document, status: 'queued' },
+                  );
+                  return {
+                    run,
+                    task: { ...job.document, status: 'queued' },
+                    stage,
+                    targetUrl: run.targetUrl,
+                    tlsPolicy: 'strict',
+                    contextId: '',
+                    authStateId: null,
+                    attemptId: null,
+                    definition,
+                    findingId: null,
+                    finding: null,
+                    deferredAuthState: true,
+                  };
+                }
+                if (sharingStopped) {
+                  signIn = true;
+                } else {
+                  await client.query(
+                    `UPDATE jobs SET result=COALESCE(result,'{}'::jsonb)||$3::jsonb
+                     WHERE project_id=$1 AND id=$2`,
+                    [
+                      scope.projectId,
+                      job.id,
+                      JSON.stringify({ sharedAuthCaptureLeader: leaderMarker }),
+                    ],
+                  );
+                  job.result = {
+                    ...(job.result ?? {}),
+                    sharedAuthCaptureLeader: leaderMarker,
+                  };
+                  signIn = true;
+                  captureSharedState = true;
+                }
+              }
+            } else if (self) signIn = true;
             else withoutSignIn = true;
           }
         } else {
@@ -1807,6 +2152,7 @@ export class Coordinator {
               null)
             : null,
         ...(signIn ? { signIn } : {}),
+        ...(captureSharedState ? { captureSharedState: true } : {}),
         ...(withoutSignIn ? { withoutSignIn } : {}),
       };
     });
@@ -2087,13 +2433,15 @@ export class Coordinator {
               bound.scope_context_version !== proof.contextVersion
             )
               throw new StorageError('AUTH_FAILED');
+            // A task-local sign-in stays valid when another child rejects the
+            // run's shared state (that advances the shared-state epoch only).
             const signedIn = await client.query(
               `SELECT 1 FROM auth_success_gates g
                JOIN auth_execution_sessions s ON s.id=g.auth_session_id
                WHERE s.project_id=$1 AND s.task_id=$2 AND s.fencing_token=$3
                  AND s.context_version=$4 AND s.purpose='initializer'
                  AND s.context_id=$5::uuid AND s.auth_profile_id=$6::uuid
-                 AND s.auth_profile_version=$7 AND s.auth_epoch=$8
+                 AND s.auth_profile_version=$7
                  AND s.end_reason='signed_in' AND s.status='ended'
                  AND g.result='passed' LIMIT 1`,
               [
@@ -2104,10 +2452,46 @@ export class Coordinator {
                 job.result?.['authContextId'],
                 profile.id,
                 profile.version,
-                bound.scope_auth_epoch,
               ],
             );
-            if (!signedIn.rowCount) throw new StorageError('AUTH_FAILED');
+            // A shared_state child acts under its completed, successful
+            // import of the run's current state in this lease instead.
+            const imported =
+              signedIn.rowCount ||
+              bound.scope_status !== 'granted' ||
+              !bound.current_state_id ||
+              bound.scope_profile_version !==
+                run.effectiveConfig.authProfileVersion
+                ? null
+                : await client.query(
+                    `SELECT 1 FROM auth_execution_sessions s
+                     JOIN auth_import_grants g ON g.auth_session_id=s.id
+                       AND g.project_id=s.project_id AND g.task_id=s.task_id
+                     WHERE s.project_id=$1 AND s.run_id=$2 AND s.task_id=$3
+                       AND s.fencing_token=$4 AND s.context_version=$5
+                       AND s.purpose='importer' AND s.status='active'
+                       AND s.expires_at>clock_timestamp()
+                       AND s.context_id=$6::uuid AND s.auth_profile_id=$7::uuid
+                       AND s.auth_profile_version=$8 AND s.auth_epoch=$9
+                       AND s.import_auth_state_id=$10::uuid
+                       AND g.auth_state_id=$10::uuid AND g.status='completed'
+                       AND g.result_hash=$11 LIMIT 1`,
+                    [
+                      scope.projectId,
+                      run.id,
+                      job.id,
+                      proof.fencingToken,
+                      proof.contextVersion,
+                      job.result?.['authContextId'],
+                      profile.id,
+                      run.effectiveConfig.authProfileVersion,
+                      bound.scope_auth_epoch,
+                      bound.current_state_id,
+                      hashPayload({ status: 'succeeded' }),
+                    ],
+                  );
+            if (!signedIn.rowCount && !imported?.rowCount)
+              throw new StorageError('AUTH_FAILED');
           }
         } else if (
           profile.status !== 'active' ||
@@ -3867,10 +4251,22 @@ export class Coordinator {
     result: Record<string, unknown>,
     resultHash: string,
   ): Promise<void> {
+    const durableSharedMetadata = Object.fromEntries(
+      [
+        'authContextId',
+        'sharedAuthCaptureLeader',
+        'sharedAuthStateRetryCount',
+      ].flatMap((key) =>
+        job.result && Object.hasOwn(job.result, key)
+          ? [[key, job.result[key]]]
+          : [],
+      ),
+    );
+    const persistedResult = { ...result, ...durableSharedMetadata };
     const finishTime = (
       await client.query<{ started_at: Date | null; finished_at: Date | null }>(
         "UPDATE jobs SET status='succeeded',result=$2,result_hash=$3,finished_at=clock_timestamp() WHERE id=$1 RETURNING started_at,finished_at",
-        [job.id, result, resultHash],
+        [job.id, persistedResult, resultHash],
       )
     ).rows[0];
     await appendEvent(client, run.projectId, run.id, 'task.updated', {
@@ -4505,6 +4901,13 @@ export class Coordinator {
                 : [],
             ),
         );
+        const readOnlyRetriedSources = new Set(
+          jobs.flatMap((job) =>
+            typeof job.result?.['readOnlyRetryOf'] === 'string'
+              ? [job.result['readOnlyRetryOf']]
+              : [],
+          ),
+        );
         for (const j of jobs.filter(
           (j) =>
             j.status === 'interrupted' &&
@@ -4514,6 +4917,47 @@ export class Coordinator {
             !isLocalRecovery(j) &&
             !recoveredSources.has(j.id),
         )) {
+          const previousRetryRoot = j.result?.['readOnlyRetryOf'];
+          if (
+            typeof previousRetryRoot !== 'string' &&
+            readOnlyRetriedSources.has(j.id)
+          )
+            continue;
+          const readonlyRetryRoot =
+            typeof previousRetryRoot === 'string' ? previousRetryRoot : j.id;
+          const intentResult = await client.query(
+            `SELECT 1 FROM action_intents
+             WHERE project_id=$1 AND run_id=$2 AND task_id=$3
+               AND (business_write_kind IS NOT NULL
+                 OR outcome IN ('pending','unknown')) LIMIT 1`,
+            [projectId, run.id, j.id],
+          );
+          const hasUnsafeIntent = (intentResult.rowCount ?? 0) > 0;
+          // A stopping run only settles what it has: a fresh execute would be
+          // cancelled by the stop at once and leave the case without a verdict.
+          if (
+            !stopping &&
+            j.role === 'executor' &&
+            j.document.summary === 'execute' &&
+            !hasUnsafeIntent &&
+            !readOnlyRetriedSources.has(readonlyRetryRoot)
+          ) {
+            await this.enqueue(
+              client,
+              run,
+              'executor',
+              'execute',
+              `readonly-retry:${j.id}`,
+              j.case_id,
+              j.document.attempt + 1,
+              {
+                previousTaskId: j.id,
+                readOnlyRetryOf: readonlyRetryRoot,
+              },
+            );
+            readOnlyRetriedSources.add(readonlyRetryRoot);
+            continue;
+          }
           const hasVerdict = (
             await client.query(
               'SELECT 1 FROM case_attempts a JOIN verdicts v ON v.project_id=a.project_id AND v.case_id=a.case_id AND v.attempt_id=a.id WHERE a.project_id=$1 AND a.run_id=$2 AND a.task_id=$3',

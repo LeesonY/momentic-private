@@ -13,7 +13,11 @@ import {
   openAuthProfileLoginBreaker,
 } from '../dist/auth-execution.js';
 import { authProfileFixture } from './fixtures/auth-profile.mjs';
-import { Coordinator, MAX_SELF_SIGN_IN_ACTIONS } from '../dist/index.js';
+import {
+  Coordinator,
+  KNOWN_GOOD_SIGN_IN_CONCURRENCY,
+  MAX_SELF_SIGN_IN_ACTIONS,
+} from '../dist/index.js';
 
 /** Real reserve/settle methods over a SQL-aware ledger, not a mocked grant. */
 function signInBudgetLedger(fixture) {
@@ -652,6 +656,64 @@ test('shared-state profile allows only one in-flight credential login across tas
   );
 });
 
+test('model_transient is excluded from the known-good admission sample', async () => {
+  const fixture = authProfileFixture();
+  const priorGood = await fixture.coordinator.allocateAuthSession(
+    fixture.scope,
+    fixture.proof,
+  );
+  const priorGoodSession = fixture.auth.sessions.get(priorGood.sessionId);
+  Object.assign(priorGoodSession, {
+    status: 'ended',
+    end_reason: 'signed_in',
+    ended_at: new Date(Date.now() - 1000),
+  });
+  fixture.auth.heldSessionId = null;
+
+  const transientTask = fixture.addJob(null, {
+    role: 'executor',
+    stage: 'execute',
+    status: 'running',
+  });
+  const transientProof = fixture.bindTask(transientTask);
+  const transient = await fixture.coordinator.allocateAuthSession(
+    fixture.scope,
+    transientProof,
+  );
+  const transientSession = fixture.auth.sessions.get(transient.sessionId);
+  Object.assign(transientSession, {
+    status: 'ended',
+    end_reason: 'model_transient',
+    ended_at: new Date(),
+  });
+  fixture.auth.heldSessionId = null;
+
+  const active = [];
+  for (let index = 0; index < KNOWN_GOOD_SIGN_IN_CONCURRENCY; index += 1) {
+    const task = fixture.addJob(null, {
+      role: 'executor',
+      stage: 'execute',
+      status: 'running',
+    });
+    const proof = fixture.bindTask(task);
+    active.push(
+      await fixture.coordinator.allocateAuthSession(fixture.scope, proof),
+    );
+  }
+  assert.equal(active.length, KNOWN_GOOD_SIGN_IN_CONCURRENCY);
+
+  const deniedTask = fixture.addJob(null, {
+    role: 'executor',
+    stage: 'execute',
+    status: 'running',
+  });
+  const deniedProof = fixture.bindTask(deniedTask);
+  await assert.rejects(
+    fixture.coordinator.allocateAuthSession(fixture.scope, deniedProof),
+    { code: 'RATE_LIMITED' },
+  );
+});
+
 test('updating only account/password creates a new profile version bound to a new secret', async () => {
   const fixture = authProfileFixture();
   const queries = [];
@@ -938,13 +1000,15 @@ test('successful self-sign-in browser grants validate the exact pinned version a
   );
   assert.equal(gate.params[6], 2);
   assert.equal(gate.params[4], fixture.task.result.authContextId);
+  // Only a rejected shared state advances the epoch; it does not fence a
+  // task-local login that never used that state (review of shared reuse).
   fixture.auth.scope.auth_epoch++;
   await assert.rejects(
     fixture.coordinator.grantAction(fixture.scope, fixture.proof, {
       name: 'observe',
       args: {},
     }),
-    authFailed,
+    /authorization-passed/,
   );
   fixture.auth.scope.auth_epoch--;
   fixture.auth.scope.status = 'revoked';

@@ -684,7 +684,7 @@ test('construction refuses an incomplete client, proof, or inactive binding', as
   refuse({ client, proof, binding: { ...binding, sessionId: '' }, services });
   const built = createAuthRuntimeBridge({ client, proof, binding, services });
   assert.deepEqual(Object.keys(built).sort(), ['gate', 'runtime']);
-  assert.equal(Object.keys(built.runtime).length, 10);
+  assert.equal(Object.keys(built.runtime).length, 11);
   await assert.rejects(
     built.runtime.finishSignIn(),
     (error) => error.code === 'SERVICE_UNAVAILABLE',

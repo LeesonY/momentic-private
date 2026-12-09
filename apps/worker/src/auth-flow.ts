@@ -98,6 +98,11 @@ export interface AuthFlowRuntime {
     grant: AuthExportGrant,
     state: ApprovedAuthState,
   ): Promise<AuthCaptureReceipt>;
+  /** Atomically publishes shared state and ends the child initializer signed_in. */
+  captureAndFinishSharedState?(
+    grant: AuthExportGrant,
+    state: ApprovedAuthState,
+  ): Promise<AuthCaptureReceipt>;
   finishAuth(stateRef: string): Promise<void>;
   /** End a verified task-local sign-in without exporting browser state. */
   finishSignIn?(): Promise<void>;
@@ -207,11 +212,14 @@ export interface AgentLoginDriver {
 /** Bounded so a confused model cannot loop on a sign-in page. */
 export const AGENT_LOGIN_MAX_DECISIONS = 12;
 
+export type AuthFlowCompletion =
+  'capture_state' | 'task_sign_in' | 'shared_state';
+
 export interface AuthFlowOptions {
   /** Frozen profile. `mode: 'none'` never touches material or the port. */
   profile: AuthProfile;
-  /** Self sign-in leaves state only in this task's browser, never exports it. */
-  completion?: 'capture_state' | 'task_sign_in';
+  /** `shared_state` captures the task login, then ends only its private authority. */
+  completion?: AuthFlowCompletion;
   /** Active private authority binding (AUTH-5). */
   binding: AuthSessionBinding;
   runtime: AuthFlowRuntime;
@@ -249,6 +257,8 @@ export interface AuthFlowOutcome {
   stateRef: string | null;
   /** Trusted, fixed classifier signal used only by the server breaker. */
   credentialRisk?: true;
+  /** Trusted transient provider failure after submit; used to end as model_transient. */
+  transientModelFailure?: true;
   /** The sign-in agent's own short account, shown to the user/session AI. */
   detail?: string | null;
 }
@@ -259,6 +269,7 @@ class Stop extends Error {
     readonly code: string,
     readonly detail: string | null = null,
     readonly credentialRisk = false,
+    readonly transientModelFailure = false,
   ) {
     super(code);
   }
@@ -476,6 +487,7 @@ export async function runAuthFlow(
     stateRef: string | null = null,
     detail: string | null = null,
     credentialRisk = false,
+    transientModelFailure = false,
   ): AuthFlowOutcome => {
     let frozen: readonly AuthFlowStep[];
     try {
@@ -489,6 +501,9 @@ export async function runAuthFlow(
       steps: frozen,
       stateRef,
       ...(credentialRisk ? { credentialRisk: true as const } : {}),
+      ...(transientModelFailure
+        ? { transientModelFailure: true as const }
+        : {}),
       ...(detail ? { detail } : {}),
     });
   };
@@ -751,19 +766,47 @@ export async function runAuthFlow(
     }
   }
 
+  /** End a verified task-local sign-in without exporting browser state. */
+  async function finishTaskSignIn(): Promise<null> {
+    if (!runtime.finishSignIn) throw new Stop('blocked', 'SERVICE_UNAVAILABLE');
+    try {
+      await runtime.finishSignIn();
+    } catch (error) {
+      throw failure(error, 'FINISH_FAILED');
+    }
+    return null;
+  }
+
   /** Finish in-place for a self sign-in; legacy auth jobs capture and finish. */
   async function captureAndFinish(): Promise<string | null> {
     check();
-    if (options.completion === 'task_sign_in') {
-      if (!runtime.finishSignIn)
-        throw new Stop('blocked', 'SERVICE_UNAVAILABLE');
+    if (options.completion === 'shared_state') {
       try {
-        await runtime.finishSignIn();
+        return await captureAndPublish(true);
       } catch (error) {
-        throw failure(error, 'FINISH_FAILED');
+        const stop = failure(error, 'CAPTURE_FAILED');
+        if (
+          signal.aborted ||
+          stop.status === 'cancelled' ||
+          stop.code === 'LEASE_EXPIRED' ||
+          stop.credentialRisk
+        )
+          throw stop;
+        // Fail safe: this login already passed its server-verified success
+        // criterion. If the run cannot share it (export/validation/capture
+        // refused), the task keeps it task-local, as without shared state;
+        // the server then stops electing leaders for this epoch.
+        check();
+        return finishTaskSignIn();
       }
-      return null;
     }
+    return captureAndPublish(false);
+  }
+
+  async function captureAndPublish(
+    captureForSharedState: boolean,
+  ): Promise<string | null> {
+    if (options.completion === 'task_sign_in') return finishTaskSignIn();
     if (requirePort().renewAuthority) {
       try {
         await requirePort().renewAuthority!();
@@ -790,6 +833,22 @@ export async function runAuthFlow(
       state = await requirePort().exportAuthState(granted, signal);
     } catch (error) {
       throw failure(error, 'EXPORT_FAILED');
+    }
+    if (captureForSharedState) {
+      if (!runtime.captureAndFinishSharedState)
+        throw new Stop('blocked', 'SERVICE_UNAVAILABLE');
+      try {
+        const receipt = await runtime.captureAndFinishSharedState(
+          granted,
+          state,
+        );
+        const stateRef = receipt?.stateRef;
+        if (typeof stateRef !== 'string' || stateRef.length === 0)
+          throw new Stop('blocked', 'CAPTURE_RECEIPT_INVALID');
+        return stateRef;
+      } catch (error) {
+        throw failure(error, 'CAPTURE_FAILED');
+      }
     }
     let receipt: AuthCaptureReceipt;
     try {
@@ -1099,20 +1158,48 @@ export async function runAuthFlow(
     for (let round = 0; round < AGENT_LOGIN_MAX_DECISIONS; round++) {
       check();
       let decision: AgentLoginDecision;
-      try {
-        decision = await driver.decide(
-          {
-            instructions: config.instructions,
-            variables: config.variables,
-            snapshot: current,
-            history,
-            issue,
-            ...(notices.length > 0 ? { notices: [...notices] } : {}),
-          },
-          signal,
-        );
-      } catch (error) {
-        throw failure(error, 'AGENT_DECISION_FAILED');
+      let retries = 0;
+      for (;;) {
+        try {
+          decision = await driver.decide(
+            {
+              instructions: config.instructions,
+              variables: config.variables,
+              snapshot: current,
+              history,
+              issue,
+              ...(notices.length > 0 ? { notices: [...notices] } : {}),
+            },
+            signal,
+          );
+          break;
+        } catch (error) {
+          const stopped = failure(error, 'AGENT_DECISION_FAILED');
+          const afterSubmit = history.some((entry) => entry.action === 'click');
+          const transient =
+            stopped.code === 'MODEL_TIMEOUT' ||
+            stopped.code === 'SERVICE_UNAVAILABLE';
+          if (afterSubmit && transient && retries < 2) {
+            const backoffMs = retries === 0 ? 300 : 900;
+            retries += 1;
+            try {
+              await delay(backoffMs, undefined, { signal });
+            } catch {
+              throw new Stop('cancelled', 'CANCELLED');
+            }
+            check();
+            continue;
+          }
+          if (afterSubmit && transient)
+            throw new Stop(
+              'blocked',
+              stopped.code,
+              stopped.detail,
+              false,
+              true,
+            );
+          throw stopped;
+        }
       }
       check();
       issue = null;
@@ -1320,6 +1407,7 @@ export async function runAuthFlow(
       null,
       stop.detail,
       stop.credentialRisk,
+      stop.transientModelFailure,
     );
   } finally {
     // The private authority ends on every path; task-local browser state stays

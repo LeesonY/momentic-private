@@ -442,6 +442,114 @@ test('task-local sign-in verifies once and never captures or imports run state',
   assert.ok(!browser.calls.some((call) => call.kind === 'export_state'));
 });
 
+test('shared-state task sign-in publishes after the frozen criterion then ends only private authority', async () => {
+  const { port, browser } = newPort();
+  const { value, runtime } = options({ port });
+  const order = [];
+  runtime.runtime.finishSignIn = async () => {
+    order.push('initializer-ended');
+  };
+  runtime.runtime.captureAndFinishSharedState = async (...args) => {
+    const receipt = await runtime.runtime.captureAuthState(...args);
+    order.push('state-published');
+    await runtime.runtime.finishSignIn();
+    return receipt;
+  };
+  const outcome = await runAuthFlow(
+    { ...value, completion: 'shared_state' },
+    new AbortController().signal,
+  );
+  assert.equal(outcome.status, 'succeeded');
+  assert.equal(outcome.stateRef, stateRef);
+  assert.deepEqual(order, ['state-published', 'initializer-ended']);
+  assert.equal(runtime.log.criteria.length, 1);
+  assert.equal(runtime.log.captureGrants, 1);
+  assert.equal(runtime.log.captures.length, 1);
+  assert.deepEqual(runtime.log.finishes, [], 'do not finish the child task');
+  assert.ok(browser.calls.some((call) => call.kind === 'export_state'));
+});
+
+test('a refused shared-state capture publishes nothing and keeps the verified login task-local', async () => {
+  for (const refusal of [
+    { at: 'capture', code: 'SERVICE_UNAVAILABLE' },
+    { at: 'capture', code: 'TARGET_NOT_ALLOWED' },
+    { at: 'grant', code: 'POLICY_DENIED' },
+  ]) {
+    const { port } = newPort();
+    const { value, runtime } = options({ port });
+    const order = [];
+    if (refusal.at === 'grant')
+      runtime.runtime.issueCaptureGrant = async () => {
+        throw { code: refusal.code };
+      };
+    runtime.runtime.captureAndFinishSharedState = async () => {
+      order.push('capture-refused');
+      throw { code: refusal.code };
+    };
+    runtime.runtime.finishSignIn = async () => {
+      order.push('task-local-signed-in');
+    };
+    const outcome = await runAuthFlow(
+      { ...value, completion: 'shared_state' },
+      new AbortController().signal,
+    );
+    assert.equal(outcome.status, 'succeeded', refusal.code);
+    assert.equal(outcome.stateRef, null, 'nothing was published');
+    assert.deepEqual(
+      order,
+      refusal.at === 'grant'
+        ? ['task-local-signed-in']
+        : ['capture-refused', 'task-local-signed-in'],
+    );
+    assert.equal(runtime.log.criteria.length, 1, 'after the same criterion');
+    assert.deepEqual(runtime.log.finishes, []);
+  }
+});
+
+test('lease loss or cancellation during shared-state capture never falls back to signed in', async () => {
+  for (const code of ['LEASE_EXPIRED', 'CANCELLED']) {
+    const { port } = newPort();
+    const { value, runtime } = options({ port });
+    let ended = false;
+    runtime.runtime.captureAndFinishSharedState = async () => {
+      throw { code };
+    };
+    runtime.runtime.finishSignIn = async () => {
+      ended = true;
+    };
+    const outcome = await runAuthFlow(
+      { ...value, completion: 'shared_state' },
+      new AbortController().signal,
+    );
+    assert.notEqual(outcome.status, 'succeeded', code);
+    assert.equal(outcome.stateRef, null);
+    assert.equal(ended, false, code);
+  }
+});
+
+test('shared-state finish failure does not mark the task signed in', async () => {
+  const { port } = newPort();
+  const { value, runtime } = options({ port });
+  let published = false;
+  runtime.runtime.captureAuthState = async () => ({ stateRef });
+  runtime.runtime.finishSignIn = async () => {
+    throw { code: 'LEASE_EXPIRED' };
+  };
+  runtime.runtime.captureAndFinishSharedState = async (...args) => {
+    const receipt = await runtime.runtime.captureAuthState(...args);
+    published = true;
+    await runtime.runtime.finishSignIn();
+    return receipt;
+  };
+  const outcome = await runAuthFlow(
+    { ...value, completion: 'shared_state' },
+    new AbortController().signal,
+  );
+  assert.equal(published, true);
+  assert.equal(outcome.status, 'blocked');
+  assert.equal(outcome.stateRef, null);
+});
+
 test('task-local sign-in cannot skip a missing or rejected success ending', async () => {
   for (const finishSignIn of [
     undefined,

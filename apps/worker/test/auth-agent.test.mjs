@@ -342,6 +342,50 @@ function run(config = {}) {
   };
 }
 
+test('post-submit transient model errors retry only the read-only confirmation decision', async () => {
+  const { browser, runtime, model, outcome } = run({
+    steps: [
+      ...signIn.slice(0, 3),
+      { requestResult: 'timeout', errorCode: 'MODEL_TIMEOUT' },
+      { requestResult: 'timeout', errorCode: 'SERVICE_UNAVAILABLE' },
+      { action: 'done' },
+    ],
+  });
+  const result = await outcome;
+  assert.equal(result.status, 'succeeded', result.reasonCode);
+  assert.equal(model.requests.length, 6);
+  assert.equal(
+    browser.calls.filter((call) => call.kind === 'click').length,
+    1,
+    'the submit is not repeated during model retries',
+  );
+  assert.equal(
+    browser.calls.filter((call) => call.kind === 'fill').length,
+    2,
+    'credentials are not refilled during model retries',
+  );
+  assert.equal(runtime.log.criteria.length, 1);
+});
+
+test('exhausted post-submit transient model retries preserve the provider code', async () => {
+  const { browser, runtime, model, outcome } = run({
+    steps: [
+      ...signIn.slice(0, 3),
+      { requestResult: 'timeout', errorCode: 'MODEL_TIMEOUT' },
+      { requestResult: 'timeout', errorCode: 'SERVICE_UNAVAILABLE' },
+      { requestResult: 'timeout', errorCode: 'SERVICE_UNAVAILABLE' },
+    ],
+  });
+  const result = await outcome;
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.reasonCode, 'SERVICE_UNAVAILABLE');
+  assert.equal(result.transientModelFailure, true);
+  assert.equal(model.requests.length, 6, 'initial decision plus two retries');
+  assert.equal(browser.calls.filter((call) => call.kind === 'click').length, 1);
+  assert.equal(browser.calls.filter((call) => call.kind === 'fill').length, 2);
+  assert.equal(runtime.log.criteria.length, 0);
+});
+
 test('agent sign-in fills named variables, clicks, and captures on the oracle', async () => {
   const { browser, runtime, outcome } = run();
   const result = await outcome;

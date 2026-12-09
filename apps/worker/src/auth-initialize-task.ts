@@ -90,8 +90,9 @@ const same = (allocated: AuthSessionBinding, active: AuthSessionBinding) =>
  * context, either created here or supplied by the task. Form and storage-state
  * profiles are fixed adapters; agent profiles propose steps over redacted
  * observations. Credentials, private tickets and browser state never reach
- * ordinary task output or the model. finishAuth settles legacy auth jobs;
- * signed_in ends only the private authority of a task-local login.
+ * ordinary task output or the model. Legacy auth jobs finish their job;
+ * task-local sign-ins end only private authority, and shared-state leaders
+ * publish approved state before ending that authority.
  */
 export async function initializeBrowserAuthentication(
   options: {
@@ -103,11 +104,13 @@ export async function initializeBrowserAuthentication(
     runId: string;
     tlsPolicy?: 'strict' | 'allow_self_signed';
     /**
-     * Mo-style self sign-in: the task's own, already opened browser. The
-     * sign-in happens in it and it stays open for the task's work; only the
-     * private port and the server session end here. No state is captured.
+     * Mo-style self sign-in uses the task's own, already opened browser and
+     * keeps it open for the task's work. Shared-state leaders publish only
+     * after the same server-verified success criterion has passed.
      */
     session?: BrowserSessionImpl;
+    /** Capture run-level shared_state after the same verified login criterion. */
+    captureSharedState?: boolean;
     /** The leased role whose model binding and budget the sign-in uses. */
     role?: 'explorer' | 'executor' | 'reproducer';
     /** Trusted Worker-only notice of the first server-authorized login URL.
@@ -343,7 +346,13 @@ export async function initializeBrowserAuthentication(
         : undefined;
     outcome = await runAuthFlow(
       {
-        ...(own ? { completion: 'task_sign_in' as const } : {}),
+        ...(own
+          ? {
+              completion: options.captureSharedState
+                ? ('shared_state' as const)
+                : ('task_sign_in' as const),
+            }
+          : {}),
         profile,
         binding: active,
         runtime: flowRuntime,
@@ -354,7 +363,11 @@ export async function initializeBrowserAuthentication(
       },
       signal,
     );
-    finished = outcome.status === 'succeeded' && (!own || signedIn);
+    finished =
+      outcome.status === 'succeeded' &&
+      (!own ||
+        signedIn ||
+        (options.captureSharedState === true && outcome.stateRef !== null));
     if (outcome.status === 'succeeded' && !finished) outcome = blocked;
   } catch (error) {
     // No raw exceptions or secrets enter ordinary task results. Preserve only
@@ -390,7 +403,12 @@ export async function initializeBrowserAuthentication(
             ? 'cancelled'
             : outcome.credentialRisk
               ? 'credentials_invalid'
-              : 'failed',
+              : outcome.transientModelFailure === true &&
+                  ['MODEL_TIMEOUT', 'SERVICE_UNAVAILABLE'].includes(
+                    outcome.reasonCode,
+                  )
+                ? 'model_transient'
+                : 'failed',
         )
         .catch(() => {});
     }

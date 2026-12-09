@@ -33,7 +33,10 @@ import {
   type AgentRoleName,
 } from './model.js';
 import { deferTaskForModelOutage } from './model-circuit.js';
-import { deferTaskForSignInRetry } from './sign-in-retry.js';
+import {
+  deferTaskForInvalidImportedAuth,
+  deferTaskForSignInRetry,
+} from './sign-in-retry.js';
 import { ArtifactStore, type ReplayAssetUpload } from './artifacts.js';
 import {
   authRecognitionPayload,
@@ -307,6 +310,21 @@ export class RuntimeClient {
       this.#scope,
       proof,
       failure,
+    );
+  }
+  deferInvalidImportedAuth(
+    proof: LeaseProof,
+    input: {
+      sessionId: string;
+      authStateId: string;
+      reason: 'login_redirect' | 'http_unauthorized' | 'state_superseded';
+    },
+  ): Promise<boolean> {
+    return deferTaskForInvalidImportedAuth(
+      this.#coordinator,
+      this.#scope,
+      proof,
+      input,
     );
   }
   input(
@@ -589,6 +607,22 @@ export class RuntimeClient {
     state: import('@localqa/browser').ApprovedAuthState,
   ): Promise<import('./auth-state-service.js').AuthStateRef> {
     return this.#coordinator.captureAuthState(
+      this.#scope,
+      proof,
+      sessionId,
+      grantId,
+      ticket,
+      state,
+    );
+  }
+  captureAndFinishSharedAuthState(
+    proof: LeaseProof,
+    sessionId: string,
+    grantId: string,
+    ticket: string,
+    state: import('@localqa/browser').ApprovedAuthState,
+  ): Promise<import('./auth-state-service.js').AuthStateRef> {
+    return this.#coordinator.captureAndFinishSharedAuthState(
       this.#scope,
       proof,
       sessionId,

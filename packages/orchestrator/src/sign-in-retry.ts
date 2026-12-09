@@ -8,6 +8,128 @@ import { signInKind } from './auth-execution.js';
 import { isRunStopping, type Coordinator } from './core.js';
 import { releaseTaskForRequeue } from './model-circuit.js';
 
+export async function deferTaskForInvalidImportedAuth(
+  coordinator: Coordinator,
+  scope: WorkerScope,
+  proof: LeaseProof,
+  input: {
+    sessionId: string;
+    authStateId: string;
+    /** state_superseded: AUTH_FAILED after another task already rejected it. */
+    reason: 'login_redirect' | 'http_unauthorized' | 'state_superseded';
+  },
+): Promise<boolean> {
+  const deferred = await coordinator.tx(async (client) => {
+    let job;
+    let run;
+    try {
+      ({ job, run } = await coordinator.validateLease(
+        client,
+        scope,
+        proof,
+        true,
+      ));
+    } catch {
+      return false;
+    }
+    if (
+      run.executionMode !== 'smoke' ||
+      TERMINAL.has(run.status) ||
+      run.status === 'cancelling' ||
+      isRunStopping(run.terminationReason) ||
+      (job.role !== 'explorer' &&
+        job.role !== 'executor' &&
+        job.role !== 'reproducer') ||
+      (await signInKind(coordinator, client, job, run)) !== 'self'
+    )
+      return false;
+    const prior = job.result?.['sharedAuthStateRetryCount'];
+    const retryCount =
+      typeof prior === 'number' && Number.isSafeInteger(prior) && prior >= 0
+        ? prior
+        : 0;
+    if (retryCount >= 1) return false;
+    // A sibling may already have rejected and replaced the state this task
+    // imported (its import is fenced by that). Requeue it once as well, so it
+    // signs in by itself or imports the new state instead of being blocked.
+    const imported = (
+      await client.query<{
+        session_ok: boolean;
+        state_status: string | null;
+        current_state_id: string | null;
+        writes: boolean;
+      }>(
+        `SELECT EXISTS (SELECT 1 FROM auth_execution_sessions s
+                  WHERE s.id=$4 AND s.project_id=$1 AND s.run_id=$2
+                    AND s.task_id=$3 AND s.fencing_token=$5
+                    AND s.purpose='importer' AND s.import_auth_state_id=$6
+                ) AS session_ok,
+                (SELECT a.status FROM run_auth_states a
+                  WHERE a.id=$6 AND a.project_id=$1 AND a.run_id=$2
+                ) AS state_status,
+                (SELECT c.current_state_id FROM run_auth_scopes c
+                  WHERE c.project_id=$1 AND c.run_id=$2
+                ) AS current_state_id,
+                EXISTS (SELECT 1 FROM action_intents i
+                  WHERE i.project_id=$1 AND i.run_id=$2 AND i.task_id=$3
+                    AND i.auth_session_id IS NULL
+                    AND i.business_write_kind IS NOT NULL
+                ) AS writes`,
+        [
+          scope.projectId,
+          run.id,
+          proof.taskId,
+          input.sessionId,
+          proof.fencingToken,
+          input.authStateId,
+        ],
+      )
+    ).rows[0];
+    if (!imported?.session_ok || imported.writes) return false;
+    const superseded =
+      imported.state_status !== 'granted' ||
+      imported.current_state_id !== input.authStateId;
+    if (!superseded) {
+      if (input.reason === 'state_superseded') return false;
+      try {
+        await coordinator.authImportService.invalidateImportedState(
+          client,
+          scope,
+          proof,
+          input.sessionId,
+          input.authStateId,
+          input.reason,
+        );
+      } catch {
+        return false;
+      }
+    }
+    await releaseTaskForRequeue(coordinator, client, run, job, {
+      stepSummary:
+        'Task paused: shared sign-in state expired and will be recaptured',
+      releaseRunInitializingLocks: false,
+    });
+    await client.query(
+      `UPDATE jobs SET status='queued',worker_id=NULL,lease_until=NULL,
+         available_at=clock_timestamp()+15*interval '1 second',
+         result=COALESCE(result,'{}'::jsonb)||$3::jsonb
+       WHERE project_id=$1 AND id=$2`,
+      [
+        scope.projectId,
+        job.id,
+        JSON.stringify({ sharedAuthStateRetryCount: retryCount + 1 }),
+      ],
+    );
+    await coordinator.pulse(client, scope.projectId, run.id);
+    await appendEvent(client, scope.projectId, run.id, 'task.updated', {
+      ...job.document,
+      status: 'queued',
+    });
+    return true;
+  });
+  return deferred;
+}
+
 /**
  * Task-local sign-in failures that say nothing about the credentials: the
  * sign-in agent's model call timed out, the provider was unavailable or rate

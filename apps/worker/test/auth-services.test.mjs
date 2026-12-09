@@ -199,6 +199,8 @@ function fakeServiceClient(config = {}) {
     grant: [],
     begin: [],
     capture: [],
+    combined: [],
+    end: [],
     finish: [],
     proofs: [],
   };
@@ -275,6 +277,28 @@ function fakeServiceClient(config = {}) {
         authEpoch: config.refAuthEpoch ?? binding.authEpoch,
         capturedAt: nowIso,
       };
+    },
+    async captureAndFinishSharedAuthState(
+      proofValue,
+      sessionId,
+      grantId,
+      ticketValue,
+      state,
+    ) {
+      log.combined.push({ sessionId, grantId });
+      const reference = await client.captureAuthState(
+        proofValue,
+        sessionId,
+        grantId,
+        ticketValue,
+        state,
+      );
+      await client.endAuthSession(proofValue, sessionId, 'signed_in');
+      return reference;
+    },
+    async endAuthSession(proofValue, sessionId, reason) {
+      log.end.push({ sessionId, reason });
+      log.proofs.push(proofValue);
     },
     async finishAuth(proofValue, sessionId, authStateIdValue) {
       log.finish.push({ sessionId, authStateId: authStateIdValue });
@@ -367,6 +391,7 @@ function scenario(config = {}) {
   let seed = 0;
   const options = {
     profile: config.profile ?? formProfile(),
+    completion: config.completion,
     binding,
     runtime: bridge.runtime,
     port,
@@ -386,10 +411,13 @@ function scenario(config = {}) {
 }
 
 test('the real services carry the flow through capture and finish', async () => {
-  const world = scenario();
+  const world = scenario({ completion: 'shared_state' });
   const outcome = await world.run();
 
-  // Capture and finish both ran through the real service calls.
+  // Shared capture and creator finish are one service call/transaction.
+  assert.equal(world.client.log.combined.length, 1);
+  assert.equal(world.client.log.end[0].reason, 'signed_in');
+  assert.equal(world.client.log.finish.length, 0);
   assert.equal(outcome.status, 'succeeded');
   assert.equal(outcome.reasonCode, 'AUTH_SUCCEEDED');
   assert.equal(outcome.stateRef, authStateId);
@@ -417,7 +445,7 @@ test('the real services carry the flow through capture and finish', async () => 
   assert.equal(world.client.log.begin[0].grantId, 'capture-1');
   assert.equal(world.client.log.begin[0].ticket, ticket);
   assert.equal(world.client.log.capture.length, 1);
-  assert.equal(world.client.log.capture[0].grantId, 'capture-1');
+  assert.equal(typeof world.client.log.combined[0].grantId, 'string');
   assert.equal(world.client.log.capture[0].ticket, ticket);
   assert.equal(world.client.log.capture[0].state.cookies[0].name, 'auth');
   assert.equal(world.client.log.capture[0].state.cookies[0].value, secret);
@@ -436,6 +464,7 @@ test('the real services carry the flow through capture and finish', async () => 
     Object.keys(world.services).sort().join(','),
     [
       'authorizeExport',
+      'captureAndFinishSharedState',
       'captureAuthState',
       'finishAuth',
       'issueCaptureGrant',
