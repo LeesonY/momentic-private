@@ -1399,6 +1399,259 @@ test('sign-in retry on PostgreSQL: contention requeues without touching the hold
   assert.equal(second.taskId, waiterTask);
 });
 
+test('sign-in retry ignores submit_auth history from a prior fencing token after a requeue', async () => {
+  await reset();
+  const run = await seedRun({ jobs: 2 });
+  const leases = await claimAll(2);
+  const waiterTask = run.taskIds[0];
+  const holderTask = run.taskIds[1];
+  const oldWaiter = leases.get(waiterTask);
+  const holder = leases.get(holderTask);
+  const oldSession = await allocate(oldWaiter);
+  const reservationId = randomUUID();
+  await root.query(
+    `INSERT INTO budget_reservations
+       (id,project_id,run_id,task_id,request_id,fencing_token,kind,reserved,charged,status)
+     VALUES ($1,$2,$3,$4,$5,$6,'action','{}'::jsonb,'{}'::jsonb,'settled')`,
+    [
+      reservationId,
+      project.id,
+      run.runId,
+      waiterTask,
+      randomUUID(),
+      oldWaiter.lease.fencingToken,
+    ],
+  );
+  await root.query(
+    `INSERT INTO action_intents
+       (id,project_id,run_id,task_id,fencing_token,context_version,reservation_id,
+        tool_call,outcome,auth_session_id,auth_epoch,execution_state)
+     VALUES ($1,$2,$3,$4,$5,1,$6,$7,'succeeded',$8,$9,'completed')`,
+    [
+      randomUUID(),
+      project.id,
+      run.runId,
+      waiterTask,
+      oldWaiter.lease.fencingToken,
+      reservationId,
+      { name: 'submit_auth', args: { slot: 'submit' } },
+      oldSession.sessionId,
+      oldSession.authEpoch,
+    ],
+  );
+  await coordinator.endAuthSession(
+    oldWaiter.scope,
+    proofOf(oldWaiter.lease),
+    oldSession.sessionId,
+    'failed',
+  );
+  await coordinator.tx(async (client) => {
+    await coordinator.releaseSlots(client, project.id, waiterTask);
+    await client.query(
+      'UPDATE task_leases SET released_at=clock_timestamp() WHERE task_id=$1 AND fencing_token=$2 AND released_at IS NULL',
+      [waiterTask, oldWaiter.lease.fencingToken],
+    );
+    await client.query(
+      `UPDATE jobs SET status='queued',worker_id=NULL,lease_until=NULL,
+         available_at=clock_timestamp()-interval '1 second'
+       WHERE project_id=$1 AND id=$2`,
+      [project.id, waiterTask],
+    );
+  });
+  const holderSession = await allocate(holder);
+  const current = await coordinator.claim(scope('fenced-contention-retry'), 45);
+  assert.equal(current?.task.id, waiterTask);
+  assert.ok(current.fencingToken > oldWaiter.lease.fencingToken);
+  const proof = proofOf(current);
+  await assert.rejects(
+    coordinator.allocateAuthSession(scope('fenced-contention-retry'), proof),
+    { code: 'RATE_LIMITED' },
+  );
+  assert.equal(
+    await deferTaskForSignInRetry(
+      coordinator,
+      scope('fenced-contention-retry'),
+      proof,
+      { code: 'RATE_LIMITED' },
+    ),
+    true,
+    'old-fence submit must not suppress current-fence pure contention retry',
+  );
+  const requeued = (
+    await root.query(
+      `SELECT status,result->'signInRetry' AS retry,
+              extract(epoch FROM available_at-clock_timestamp()) AS wait
+       FROM jobs WHERE id=$1`,
+      [waiterTask],
+    )
+  ).rows[0];
+  assert.equal(requeued.status, 'queued');
+  assert.equal(requeued.retry.providerRetries, 0);
+  assert.equal(typeof requeued.retry.contentionSince, 'string');
+  assert.ok(
+    requeued.wait > SIGN_IN_CONTENTION_RETRY_SECONDS - 5 &&
+      requeued.wait <= SIGN_IN_CONTENTION_RETRY_SECONDS,
+  );
+  await coordinator.endAuthSession(
+    holder.scope,
+    proofOf(holder.lease),
+    holderSession.sessionId,
+    'interrupted',
+  );
+});
+
+test('sign-in retry refuses an unresolved submit_auth from a prior fencing token', async () => {
+  await reset();
+  const run = await seedRun({ jobs: 2 });
+  const leases = await claimAll(2);
+  const waiterTask = run.taskIds[0];
+  const holderTask = run.taskIds[1];
+  const oldWaiter = leases.get(waiterTask);
+  const holder = leases.get(holderTask);
+  const oldSession = await allocate(oldWaiter);
+  const reservationId = randomUUID();
+  const intentId = randomUUID();
+  await root.query(
+    `INSERT INTO budget_reservations
+       (id,project_id,run_id,task_id,request_id,fencing_token,kind,reserved,status)
+     VALUES ($1,$2,$3,$4,$5,$6,'action','{}'::jsonb,'reserved')`,
+    [
+      reservationId,
+      project.id,
+      run.runId,
+      waiterTask,
+      randomUUID(),
+      oldWaiter.lease.fencingToken,
+    ],
+  );
+  await root.query(
+    `INSERT INTO action_intents
+       (id,project_id,run_id,task_id,fencing_token,context_version,reservation_id,
+        tool_call,outcome,auth_session_id,auth_epoch,execution_state)
+     VALUES ($1,$2,$3,$4,$5,1,$6,$7,'pending',$8,$9,'started')`,
+    [
+      intentId,
+      project.id,
+      run.runId,
+      waiterTask,
+      oldWaiter.lease.fencingToken,
+      reservationId,
+      { name: 'submit_auth', args: { slot: 'submit' } },
+      oldSession.sessionId,
+      oldSession.authEpoch,
+    ],
+  );
+  await coordinator.endAuthSession(
+    oldWaiter.scope,
+    proofOf(oldWaiter.lease),
+    oldSession.sessionId,
+    'failed',
+  );
+  assert.equal(
+    (
+      await root.query('SELECT outcome FROM action_intents WHERE id=$1', [
+        intentId,
+      ])
+    ).rows[0].outcome,
+    'unknown',
+  );
+  await coordinator.tx(async (client) => {
+    await coordinator.releaseSlots(client, project.id, waiterTask);
+    await client.query(
+      'UPDATE task_leases SET released_at=clock_timestamp() WHERE task_id=$1 AND fencing_token=$2 AND released_at IS NULL',
+      [waiterTask, oldWaiter.lease.fencingToken],
+    );
+    await client.query(
+      `UPDATE jobs SET status='queued',worker_id=NULL,lease_until=NULL,
+         available_at=clock_timestamp()-interval '1 second'
+       WHERE project_id=$1 AND id=$2`,
+      [project.id, waiterTask],
+    );
+  });
+  const holderSession = await allocate(holder);
+  const reclaimed = await coordinator.claim(
+    scope('unknown-submit-contention'),
+    45,
+  );
+  assert.equal(reclaimed?.task.id, waiterTask);
+  assert.ok(reclaimed.fencingToken > oldWaiter.lease.fencingToken);
+  const proof = proofOf(reclaimed);
+  await assert.rejects(
+    coordinator.allocateAuthSession(scope('unknown-submit-contention'), proof),
+    { code: 'RATE_LIMITED' },
+  );
+  assert.equal(
+    await deferTaskForSignInRetry(
+      coordinator,
+      scope('unknown-submit-contention'),
+      proof,
+      { code: 'RATE_LIMITED' },
+    ),
+    false,
+    'unknown submit outcome is never retried across fencing tokens',
+  );
+  assert.equal(
+    (await root.query('SELECT status FROM jobs WHERE id=$1', [waiterTask]))
+      .rows[0].status,
+    'running',
+  );
+  await coordinator.endAuthSession(
+    holder.scope,
+    proofOf(holder.lease),
+    holderSession.sessionId,
+    'interrupted',
+  );
+});
+
+test('reproducer is admitted to pure sign-in contention backoff without spending provider or reproduction retries', async () => {
+  await reset();
+  const holderRun = await seedRun({ jobs: 1 });
+  const reproducerRun = await seedRun({ jobs: 1 });
+  const reproducerTask = reproducerRun.taskIds[0];
+  await root.query(
+    `UPDATE jobs SET role='reproducer',
+       document=document||jsonb_build_object('role','reproducer','summary','reproduce')
+     WHERE id=$1`,
+    [reproducerTask],
+  );
+  const leases = await claimAll(2);
+  const holder = leases.get(holderRun.taskIds[0]);
+  const reproducer = leases.get(reproducerTask);
+  const held = await allocate(holder);
+  await assert.rejects(allocate(reproducer), { code: 'RATE_LIMITED' });
+  assert.equal(
+    await deferTaskForSignInRetry(
+      coordinator,
+      reproducer.scope,
+      proofOf(reproducer.lease),
+      { code: 'RATE_LIMITED' },
+    ),
+    true,
+  );
+  const result = (
+    await root.query(
+      `SELECT attempt,status,result->'signInRetry' AS retry,
+              extract(epoch FROM available_at-clock_timestamp()) AS wait
+       FROM jobs WHERE id=$1`,
+      [reproducerTask],
+    )
+  ).rows[0];
+  assert.equal(result.attempt, reproducer.lease.task.attempt);
+  assert.equal(result.status, 'queued');
+  assert.equal(result.retry.providerRetries, 0);
+  assert.equal(typeof result.retry.contentionSince, 'string');
+  assert.ok(
+    result.wait > SIGN_IN_CONTENTION_RETRY_SECONDS - 5 &&
+      result.wait <= SIGN_IN_CONTENTION_RETRY_SECONDS,
+  );
+  await coordinator.endAuthSession(
+    holder.scope,
+    proofOf(holder.lease),
+    held.sessionId,
+    'interrupted',
+  );
+});
+
 test('an expired lease releases the in-flight sign-in lock so the account is not stuck', async () => {
   await reset();
   const run = await seedRun({ jobs: 1 });

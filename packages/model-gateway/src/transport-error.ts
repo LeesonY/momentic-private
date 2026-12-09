@@ -16,6 +16,11 @@ const TRANSIENT_TIMEOUT_CODES = new Set([
   'UND_ERR_CONNECT_TIMEOUT',
   'UND_ERR_HEADERS_TIMEOUT',
 ]);
+const TRANSIENT_CONNECT_TIMEOUT_CODES = new Set([
+  'ERR_TLS_HANDSHAKE_TIMEOUT',
+  'ETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
 const MAX_CAUSE_DEPTH = 8;
 
 function codeOf(value: unknown): string | null {
@@ -87,15 +92,21 @@ export function providerTransportError(
 ): Error {
   const aborted =
     signal.aborted || (error instanceof Error && error.name === 'AbortError');
+  const connectTimeout =
+    !responseReceived && hasCauseCode(error, TRANSIENT_CONNECT_TIMEOUT_CODES);
   const timeout =
     aborted ||
     codeOf(error) === 'MODEL_TIMEOUT' ||
-    hasCauseCode(error, TRANSIENT_TIMEOUT_CODES);
+    (hasCauseCode(error, TRANSIENT_TIMEOUT_CODES) && !connectTimeout);
   const mapped = Object.assign(
     new Error(timeout ? 'MODEL_TIMEOUT' : 'SERVICE_UNAVAILABLE'),
     { code: timeout ? 'MODEL_TIMEOUT' : 'SERVICE_UNAVAILABLE' },
   );
-  if (!timeout && !responseReceived && transientConnectFailure(error))
+  if (
+    !timeout &&
+    !responseReceived &&
+    (connectTimeout || transientConnectFailure(error))
+  )
     Object.assign(mapped, { retryableTransport: true });
   return mapped;
 }

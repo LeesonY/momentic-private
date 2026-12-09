@@ -6,10 +6,12 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { parseContract } from '@localqa/contracts';
+import { StorageError } from '@localqa/storage';
 import {
   CIRCUIT_COOLDOWN_SECONDS,
   CIRCUIT_FAILURE_THRESHOLD,
   MAX_FINALIZER_OUTAGE_DEFERRALS,
+  PLAN_ATTEMPT_LIMIT,
 } from '@localqa/orchestrator';
 import { Worker } from '../dist/index.js';
 
@@ -864,7 +866,78 @@ test('self-signing session executor hitting SERVICE_UNAVAILABLE during sign-in d
   assert.equal(stopCalls, 0);
 });
 
-test('finalizer keeps the original stop with the real reason for billing, configuration and timeout errors', async (t) => {
+test('finalizer persistence VALIDATION_ERROR falls back to deterministic server evidence', async (t) => {
+  const scratch = mkdtempSync(join(tmpdir(), 'localqa-finalize-validation-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const projectId = randomUUID();
+  const run = makeRun(projectId, randomUUID(), 'finalize');
+  const taskId = randomUUID();
+  let claimed = false;
+  let finishes = 0;
+  let finished;
+  const runtime = {
+    async claim() {
+      if (claimed) return null;
+      claimed = true;
+      return {
+        task: { id: taskId, runId: run.id, role: 'finalizer' },
+        fencingToken: 1,
+        leaseToken: 'tok',
+        contextVersion: 1,
+      };
+    },
+    async heartbeat() {
+      return { cancelRequested: false };
+    },
+    async work() {
+      return {
+        stage: 'finalize',
+        task: { id: taskId, role: 'finalizer', attempt: 1 },
+        run,
+        targetUrl: run.targetUrl,
+        contextId: randomUUID(),
+        tlsPolicy: 'strict',
+        session: emptySessionContext(run.targetUrl),
+      };
+    },
+    async model() {
+      return {
+        requestResult: 'ok',
+        errorCode: null,
+        data: {
+          overview: '总结已完成',
+          caseComments: [{ caseId: randomUUID(), comment: '幻觉用例' }],
+          coverageGaps: [],
+        },
+      };
+    },
+    async finish(_proof, result) {
+      finishes += 1;
+      if (finishes === 1) throw new StorageError('VALIDATION_ERROR');
+      finished = result;
+    },
+    async stop(_proof, reason, failure) {
+      assert.fail(`unexpected finalizer stop: ${reason}/${failure?.code}`);
+    },
+  };
+  const worker = new Worker({
+    runtime,
+    browser: { async close() {} },
+    scratch,
+    pollMs: 10,
+    heartbeatMs: 5000,
+  });
+  assert.equal(await worker.once(), true);
+  assert.equal(finishes, 2);
+  assert.ok(finished.conclusion);
+  assert.match(
+    finished.conclusion.overview,
+    /模型服务异常（VALIDATION_ERROR）/u,
+  );
+  assert.deepEqual(finished.conclusion.caseComments, []);
+});
+
+test('finalizer keeps other stop reasons, but turns an exhausted MODEL_TIMEOUT into a deterministic evidence summary', async (t) => {
   for (const errorCode of [
     'MODEL_BILLING_REQUIRED',
     'MODEL_NOT_CONFIGURED',
@@ -897,7 +970,11 @@ test('finalizer keeps the original stop with the real reason for billing, config
       async work() {
         return {
           stage: 'finalize',
-          task: { id: taskId, role: 'finalizer' },
+          task: {
+            id: taskId,
+            role: 'finalizer',
+            attempt: errorCode === 'MODEL_TIMEOUT' ? PLAN_ATTEMPT_LIMIT : 1,
+          },
           run,
           targetUrl: run.targetUrl,
           contextId: randomUUID(),
@@ -932,8 +1009,17 @@ test('finalizer keeps the original stop with the real reason for billing, config
       heartbeatMs: 5000,
     });
     assert.equal(await worker.once(), true);
-    assert.equal(finished, null, errorCode);
     assert.deepEqual(deferRequests, [], errorCode);
-    assert.deepEqual(stops, [{ reason: 'model_failure', code: errorCode }]);
+    if (errorCode === 'MODEL_TIMEOUT') {
+      assert.ok(finished?.conclusion);
+      assert.match(
+        finished.conclusion.overview,
+        /模型服务异常（MODEL_TIMEOUT）/u,
+      );
+      assert.deepEqual(stops, []);
+    } else {
+      assert.equal(finished, null, errorCode);
+      assert.deepEqual(stops, [{ reason: 'model_failure', code: errorCode }]);
+    }
   }
 });

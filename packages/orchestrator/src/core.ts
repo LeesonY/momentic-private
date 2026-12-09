@@ -230,8 +230,9 @@ function redactedConclusion(input: unknown, parked = false): SessionConclusion {
   const conclusion = parseContract('SessionConclusion', input);
   const redact = (text: string, max: number) =>
     safeWriteText(text, max, parked);
+  const overview = redact(conclusion.overview, 4000).trim();
   return parseContract('SessionConclusion', {
-    overview: redact(conclusion.overview, 4000),
+    overview: overview || '总结内容不可用；请以系统记录的用例结果和证据为准。',
     caseComments: conclusion.caseComments.map(({ caseId, comment }) => ({
       caseId,
       comment: redact(comment, 1000),

@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { parseContract } from '@localqa/contracts';
 import { DomainError } from '@localqa/domain';
 import { createGateway, createOpenAIAdapter } from '@localqa/model-gateway';
-import { compileRegression } from '@localqa/orchestrator';
+import { compileRegression, PLAN_ATTEMPT_LIMIT } from '@localqa/orchestrator';
 import { StorageError } from '@localqa/storage';
 import {
   DEFAULT_TRANSIENT_MODEL_RETRY_DELAYS_MS,
@@ -1020,7 +1020,7 @@ test('exhausted retries preserve original error code and existing settlement sem
     assert.equal(h.events.finishes.length, 1);
     assert.equal(h.events.finishes[0].reasonCode, 'MODEL_TIMEOUT');
     assert.equal(h.events.finishes[0].result.agentReport, null);
-    assert.equal(Object.hasOwn(h.events.finishes[0].result, 'failure'), false);
+    assert.equal(h.events.finishes[0].result.failure.code, 'MODEL_TIMEOUT');
     assert.equal(h.events.finishes[0].results[0].result, 'unknown');
     assert.equal(h.events.finishes[0].results[0].evidenceRefs.length, 1);
   }
@@ -1591,7 +1591,7 @@ test('isolation boundaries: work.signIn, planner, finalizer, regression assertio
     assert.equal(stops[0].failure.code, 'MODEL_TIMEOUT');
   }
 
-  // 2. finalizer (stage: 'finalize') -> no transient retry (single model call)
+  // 2. finalizer (stage: 'finalize') -> no transient retry, deterministic timeout fallback
   {
     const scratch = mkdtempSync(join(tmpdir(), 'localqa-p24-finalize-'));
     t.after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -1599,6 +1599,7 @@ test('isolation boundaries: work.signIn, planner, finalizer, regression assertio
     const run = makeRun(projectId, randomUUID(), { phase: 'finalize' });
     const taskId = randomUUID();
     let modelCalls = 0;
+    let finished;
     const stops = [];
     const worker = new Worker({
       runtime: {
@@ -1616,7 +1617,11 @@ test('isolation boundaries: work.signIn, planner, finalizer, regression assertio
         async work() {
           return {
             stage: 'finalize',
-            task: { id: taskId, role: 'finalizer' },
+            task: {
+              id: taskId,
+              role: 'finalizer',
+              attempt: PLAN_ATTEMPT_LIMIT,
+            },
             run,
             targetUrl: run.targetUrl,
             contextId: randomUUID(),
@@ -1648,6 +1653,9 @@ test('isolation boundaries: work.signIn, planner, finalizer, regression assertio
           modelCalls += 1;
           return timeoutRecord();
         },
+        async finish(_proof, result) {
+          finished = result;
+        },
         async stop(_proof, reason, failure) {
           stops.push({ reason, failure });
         },
@@ -1659,8 +1667,12 @@ test('isolation boundaries: work.signIn, planner, finalizer, regression assertio
     });
     assert.equal(await worker.once(), true);
     assert.equal(modelCalls, 1);
-    assert.equal(stops.length, 1);
-    assert.equal(stops[0].failure.code, 'MODEL_TIMEOUT');
+    assert.deepEqual(stops, []);
+    assert.ok(finished.conclusion);
+    assert.match(
+      finished.conclusion.overview,
+      /模型服务异常（MODEL_TIMEOUT）/u,
+    );
   }
 
   // 3. work.signIn (P21 #5) -> untouched, defers via sign-in path only once

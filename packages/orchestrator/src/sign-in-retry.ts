@@ -176,19 +176,21 @@ function retryState(value: unknown): SignInRetryState {
 }
 
 /**
- * Requeues a session executor/explorer whose task-local sign-in stopped on a
+ * Requeues a session executor/explorer/reproducer whose task-local sign-in stopped on a
  * transient failure before any credential was submitted, instead of ending
  * the case as blocked. The same job (and case attempt) is claimed again after
  * a backoff, with its lease, slot and auth session released here.
  *
  * Refused (false: the ordinary blocked report follows) when the run is
- * stopping, the task is not a self sign-in, any submit_auth intent or business
- * action was recorded under the task (an unknown login outcome is never
- * replayed: it could count against the account), the profile version's
- * credential breaker is open, or the bounded allowance is spent: at most
+ * stopping, the task is not a self sign-in, a current-fence submit/business
+ * action or any unresolved historical submit is recorded (an unknown login
+ * outcome is never replayed), the profile version's credential breaker is open,
+ * or the bounded allowance is spent: at most
  * three provider-failure retries (20 s, 60 s, 180 s), and at most
  * SIGN_IN_CONTENTION_WAIT_LIMIT_SECONDS of waiting for another task's
  * in-flight sign-in (an allocation refused before any session was created).
+ * Reproducers are admitted only to that pure-contention path, never to the
+ * provider-failure retry budget.
  */
 export async function deferTaskForSignInRetry(
   coordinator: Coordinator,
@@ -218,18 +220,27 @@ export async function deferTaskForSignInRetry(
         run.effectiveConfig.budget.maxActiveSeconds
     )
       return false;
-    if (job.role !== 'executor' && job.role !== 'explorer') return false;
+    if (
+      job.role !== 'executor' &&
+      job.role !== 'explorer' &&
+      job.role !== 'reproducer'
+    )
+      return false;
     if ((await signInKind(coordinator, client, job, run)) !== 'self')
       return false;
 
-    // Once a submit was issued the login outcome is unknown: never replay it.
-    // Business actions mean the task was already past its sign-in.
+    // Only a current-fence submit/business action or any unresolved historical
+    // submit makes replay unsafe. Older settled submit intents are harmless to
+    // the contention-only path after P10 requeues the task on a new fence.
     const acted = await client.query(
       `SELECT 1 FROM action_intents
        WHERE project_id=$1 AND run_id=$2 AND task_id=$3
-         AND (auth_session_id IS NULL OR tool_call->>'name'='submit_auth')
+         AND ((fencing_token=$4
+               AND (auth_session_id IS NULL OR tool_call->>'name'='submit_auth'))
+           OR (tool_call->>'name'='submit_auth'
+               AND outcome IN ('pending','unknown')))
        LIMIT 1`,
-      [scope.projectId, run.id, job.id],
+      [scope.projectId, run.id, job.id, proof.fencingToken],
     );
     if ((acted.rowCount ?? acted.rows.length) > 0) return false;
 
@@ -255,6 +266,7 @@ export async function deferTaskForSignInRetry(
     const contention =
       failure.code === 'RATE_LIMITED' &&
       (attempt.rowCount ?? attempt.rows.length) === 0;
+    if (job.role === 'reproducer' && !contention) return false;
     const prior = retryState(job.result?.['signInRetry']);
     let delaySeconds: number;
     let next: SignInRetryState;

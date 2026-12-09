@@ -15,6 +15,8 @@ function harness({
   executionMode = 'smoke',
   status = 'running',
   acted = false,
+  actedFence = 3,
+  historicalUnknownSubmit = false,
   breaker = false,
   session = true,
   signInRetry = undefined,
@@ -56,8 +58,14 @@ function harness({
     async query(sql, values = []) {
       current.push(sql);
       params.push({ sql, values });
-      if (sql.includes("tool_call->>'name'='submit_auth'"))
-        return { rows: acted ? [{}] : [], rowCount: acted ? 1 : 0 };
+      if (
+        sql.includes("tool_call->>'name'='submit_auth'") &&
+        sql.includes('fencing_token=$4')
+      ) {
+        const found =
+          (acted && values[3] === actedFence) || historicalUnknownSubmit;
+        return { rows: found ? [{}] : [], rowCount: found ? 1 : 0 };
+      }
       if (sql.includes('auth_profile_login_breakers'))
         return { rows: breaker ? [{}] : [], rowCount: breaker ? 1 : 0 };
       if (
@@ -137,8 +145,12 @@ test('sign-in retry: only transient codes of a self sign-in executor/explorer ar
     assert.equal(await h.defer(code), false, code);
     assert.equal(h.txs.length, 0);
   }
-  for (const role of ['reproducer', 'finalizer', 'coordinator'])
+  for (const role of ['finalizer', 'coordinator'])
     assert.equal(await harness({ role }).defer('MODEL_TIMEOUT'), false, role);
+  assert.equal(
+    await harness({ role: 'reproducer' }).defer('MODEL_TIMEOUT'),
+    false,
+  );
   assert.equal(
     await harness({ sessionManaged: false }).defer('MODEL_TIMEOUT'),
     false,
@@ -161,14 +173,58 @@ test('sign-in retry: only transient codes of a self sign-in executor/explorer ar
 });
 
 test('sign-in retry never replays an attempt that issued a submit, nor one behind an open credential breaker', async () => {
-  const submitted = harness({ acted: true });
+  const submitted = harness({ acted: true, session: true });
   assert.equal(await submitted.defer('MODEL_TIMEOUT'), false);
   assert.equal(requeueOf(submitted), undefined);
+  const historicalSubmit = harness({
+    acted: true,
+    actedFence: 2,
+    session: false,
+  });
+  assert.equal(
+    await historicalSubmit.defer('RATE_LIMITED'),
+    true,
+    'a submit from an earlier fence must not block current-fence contention',
+  );
+  assert.equal(
+    requeueOf(historicalSubmit).values[2],
+    SIGN_IN_CONTENTION_RETRY_SECONDS,
+  );
   const contended = harness({ acted: true, session: false });
   assert.equal(await contended.defer('RATE_LIMITED'), false);
+  const unknownHistoricalSubmit = harness({
+    historicalUnknownSubmit: true,
+    session: false,
+  });
+  assert.equal(
+    await unknownHistoricalSubmit.defer('RATE_LIMITED'),
+    false,
+    'an unresolved submit from an older fence must never be replayed',
+  );
   const broken = harness({ breaker: true });
   assert.equal(await broken.defer('SERVICE_UNAVAILABLE'), false);
   assert.equal(requeueOf(broken), undefined);
+});
+
+test('reproducer receives only bounded pure-contention retries, without provider retry budget', async () => {
+  const first = harness({
+    role: 'reproducer',
+    summary: 'reproduce',
+    session: false,
+    signInRetry: { providerRetries: 3 },
+  });
+  assert.equal(await first.defer('RATE_LIMITED'), true);
+  const requeue = requeueOf(first);
+  assert.equal(requeue.values[2], SIGN_IN_CONTENTION_RETRY_SECONDS);
+  assert.equal(JSON.parse(requeue.values[1]).signInRetry.providerRetries, 3);
+
+  const provider = harness({
+    role: 'reproducer',
+    summary: 'reproduce',
+    session: true,
+  });
+  assert.equal(await provider.defer('RATE_LIMITED'), false);
+  assert.equal(requeueOf(provider), undefined);
 });
 
 test('provider failures retry at most three times with 20/60/180 s backoff', async () => {

@@ -756,15 +756,15 @@ test('6. OPENAI_RESPONSE_CHAR_LIMIT enforces semantic & raw SSE caps early, reda
   const overRecord = await gwOver.generateDecision(makeDecisionInput());
   assert.equal(semanticCancelled, true);
   assert.ok(semanticPulled <= 70, `pulled ${semanticPulled} chunks`);
-  assert.equal(overRecord.requestResult, 'budget_exceeded');
-  assert.equal(overRecord.errorCode, 'BUDGET_EXCEEDED');
+  assert.equal(overRecord.requestResult, 'malformed');
+  assert.equal(overRecord.errorCode, 'MODEL_OUTPUT_TRUNCATED');
   assert.equal(overRecord.providerCalls, 1);
   assert.equal(overRecord.repairCount, 0);
   assert.equal(overRecord.data, null);
   assert.equal(overRecord.rawOutput.includes(API_KEY), false);
   assert.equal(overRecord.rawOutput.includes(secretPrefix), false);
 
-  // 6b. Exact reconstructed JSON boundary: 65,536 passes, 65,537 fails with BUDGET_EXCEEDED
+  // 6b. Exact reconstructed JSON boundary: 65,536 passes, 65,537 is truncation.
   const skeleton = JSON.stringify({
     id: 'chatcmpl-bound',
     object: 'chat.completion',
@@ -780,7 +780,7 @@ test('6. OPENAI_RESPONSE_CHAR_LIMIT enforces semantic & raw SSE caps early, reda
   const exactContentLen = OPENAI_RESPONSE_CHAR_LIMIT - skeleton.length;
   for (const [deltaLen, expectError] of [
     [0, null],
-    [1, 'BUDGET_EXCEEDED'],
+    [1, 'MODEL_OUTPUT_TRUNCATED'],
   ]) {
     const content = 'x'.repeat(exactContentLen + deltaLen);
     const res = await createOpenAIAdapter(async () =>
@@ -836,7 +836,7 @@ test('6. OPENAI_RESPONSE_CHAR_LIMIT enforces semantic & raw SSE caps early, reda
     },
     new AbortController().signal,
   );
-  assert.equal(floodRes.errorCode, 'BUDGET_EXCEEDED');
+  assert.equal(floodRes.errorCode, 'MODEL_OUTPUT_TRUNCATED');
   assert.equal(floodRes.raw, '');
   assert.equal(floodRes.logSample.includes(API_KEY), false);
   assert.equal(floodRes.logSample.includes(secretPrefix), false);
@@ -1310,6 +1310,34 @@ function decisionGateway(fetchImpl, options) {
   });
 }
 
+test('6e. non-streaming OpenAI JSON body over the output cap is MODEL_OUTPUT_TRUNCATED', async () => {
+  const body = JSON.stringify({
+    choices: [
+      {
+        message: {
+          role: 'assistant',
+          content: 'x'.repeat(OPENAI_RESPONSE_CHAR_LIMIT + 1),
+        },
+      },
+    ],
+  });
+  const response = Response.json(JSON.parse(body));
+  const result = await rawCreateOpenAIAdapter(async () => response, {
+    stream: false,
+  }).send(
+    {
+      model: 'kimi-for-coding',
+      endpoint: 'https://aigw.fixture.test/v1/chat/completions',
+      body: { model: 'kimi-for-coding' },
+      apiKey: API_KEY,
+    },
+    new AbortController().signal,
+  );
+  assert.equal(result.errorCode, 'MODEL_OUTPUT_TRUNCATED');
+  assert.equal(result.raw, '');
+  assert.equal(result.usage, null);
+});
+
 test('11. without [DONE], a secondary finish cannot publish the unfinished primary decision', async () => {
   const stream = (finishReason) =>
     sseResponseFromStrings([
@@ -1591,7 +1619,7 @@ test('17. a complete usage block survives a partial trailer or local size refusa
         terminal,
       ]),
     ).generateDecision(makeDecisionInput());
-    assert.equal(record.errorCode, limit ? 'BUDGET_EXCEEDED' : null);
+    assert.equal(record.errorCode, limit ? 'MODEL_OUTPUT_TRUNCATED' : null);
     assert.equal(record.usageSource, 'reported');
     assert.equal(record.inputTokens, 31);
     assert.equal(record.outputTokens, 420);
@@ -1733,7 +1761,7 @@ test('19. escaped output and structural entries hit the SSE cap before another n
         streamSendInput,
         abort.signal,
       );
-      assert.equal(result.errorCode, 'BUDGET_EXCEEDED');
+      assert.equal(result.errorCode, 'MODEL_OUTPUT_TRUNCATED');
       assert.equal(result.raw, '');
       assert.equal(pulls, 1);
       assert.equal(cancelled, 1);

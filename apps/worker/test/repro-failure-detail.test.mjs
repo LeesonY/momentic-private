@@ -245,11 +245,17 @@ test('executor agentReport stays null on model infrastructure errors but names t
     (error) => error.code === 'BUDGET_EXCEEDED',
   );
 
-  // 4. Empty, malformed or refused output has no infrastructure code.
-  for (const record of [
-    { requestResult: 'ok', data: {} },
-    { requestResult: 'malformed', errorCode: 'VALIDATION_ERROR', data: null },
-    { requestResult: 'refused', errorCode: 'MODEL_FAILURE', data: null },
+  // 4. Empty/refused output has no report-specific code; malformed schema is a model failure.
+  for (const [record, missingReason] of [
+    [{ requestResult: 'ok', data: {} }, null],
+    [
+      { requestResult: 'malformed', errorCode: 'VALIDATION_ERROR', data: null },
+      'MODEL_FAILURE',
+    ],
+    [
+      { requestResult: 'refused', errorCode: 'MODEL_FAILURE', data: null },
+      null,
+    ],
   ]) {
     const worker = new Worker({
       runtime: { model: async () => record },
@@ -258,7 +264,7 @@ test('executor agentReport stays null on model infrastructure errors but names t
     });
     assert.deepEqual(await outcomeOf(worker), {
       report: null,
-      missingReason: null,
+      missingReason,
     });
   }
 });
@@ -310,186 +316,202 @@ test('reproducer report: an unknown thrown code stays the retryable WORKER_FAILU
   }
 });
 
-test('executor Worker.once() keeps a MODEL_TIMEOUT report inconclusive, names the code, and keeps its evidence', async () => {
-  const scratch = mkdtempSync(join(tmpdir(), 'localqa-report-timeout-'));
-  const pageId = randomUUID();
-  const taskId = randomUUID();
-  const runId = randomUUID();
-  const projectId = randomUUID();
-  const caseId = randomUUID();
-  const definition = parseContract('CaseDefinition', {
-    id: caseId,
-    runId,
-    projectId,
-    title: '结案模型超时用例',
-    summary: '结案调用 MODEL_TIMEOUT 时保留真实错误码',
-    preconditions: [],
-    outline: ['打开页面'],
-    criteria: [
-      {
-        id: 'c_1',
-        kind: 'semantic',
-        description: '页面正常渲染',
-        sourceRef: 'session:planner',
-        sourceKind: 'inferred',
-      },
-    ],
-    version: 1,
-  });
-  const snap = parseContract('BrowserSnapshot', {
-    snapshotId: randomUUID(),
-    pageId,
-    frameIds: ['main'],
-    displayUrl: 'http://fixture.local/list',
-    title: '列表',
-    responseStatus: 200,
-    capturedAt: '2026-10-17T00:00:00.000Z',
-    stateVersion: 1,
-    viewport: { width: 1280, height: 720 },
-    nodes: [
-      {
-        nodeId: 'main_1',
-        frameId: 'main',
-        role: 'button',
-        name: '查询',
-        text: '查询',
-        visible: true,
-        enabled: true,
-        bounds: { left: 0, top: 0, width: 60, height: 32 },
-      },
-    ],
-    screenshotRef: null,
-    networkSummary: [],
-    consoleSummary: [],
-    truncated: false,
-    redacted: true,
-  });
-  const finishes = [];
-  try {
-    const worker = new Worker({
-      runtime: {
-        async claim() {
-          return {
-            task: { id: taskId, role: 'executor' },
-            fencingToken: 1,
-            leaseToken: 't',
-            contextVersion: 1,
-          };
+test('executor Worker.once() records a failure code when a report is missing', async () => {
+  const runScenario = async (
+    reportRecord,
+    expectedFailureCode,
+    expectedReasonCode,
+  ) => {
+    const scratch = mkdtempSync(join(tmpdir(), 'localqa-report-timeout-'));
+    const pageId = randomUUID();
+    const taskId = randomUUID();
+    const runId = randomUUID();
+    const projectId = randomUUID();
+    const caseId = randomUUID();
+    const definition = parseContract('CaseDefinition', {
+      id: caseId,
+      runId,
+      projectId,
+      title: '结案模型超时用例',
+      summary: '结案调用 MODEL_TIMEOUT 时保留真实错误码',
+      preconditions: [],
+      outline: ['打开页面'],
+      criteria: [
+        {
+          id: 'c_1',
+          kind: 'semantic',
+          description: '页面正常渲染',
+          sourceRef: 'session:planner',
+          sourceKind: 'inferred',
         },
-        async work() {
-          return {
-            stage: 'execute',
-            task: { id: taskId, role: 'executor' },
-            definition,
-            targetUrl: 'http://fixture.local/list',
-            contextId: randomUUID(),
-            run: {
-              projectId,
-              id: runId,
-              executionMode: 'smoke',
-              effectiveConfig: {
-                authProfileVersion: null,
-                actionPolicy: 'non_submitting',
-                allowedOrigins: ['http://fixture.local'],
-                budget: { maxActionsPerCase: 5, maxPages: 2, maxDepth: 1 },
-              },
-            },
-          };
-        },
-        async requireAnonymousOrInput() {
-          return true;
-        },
-        async grant() {
-          return { step: { id: randomUUID(), seq: 1 } };
-        },
-        async record() {},
-        async upload(_proof, artifact) {
-          return { ...artifact, id: randomUUID() };
-        },
-        async model(_proof, _role, payload) {
-          const schema = payload.outputSchema ?? {};
-          if (
-            Array.isArray(schema.required) &&
-            schema.required.includes('bug')
-          ) {
-            return {
-              requestResult: 'timeout',
-              errorCode: 'MODEL_TIMEOUT',
-              data: null,
-            };
-          }
-          return { requestResult: 'ok', data: { done: true, toolCalls: [] } };
-        },
-        async finish(_proof, result, results, reasonCode) {
-          finishes.push({ result, results, reasonCode });
-        },
-        async stop() {
-          assert.fail('smoke executor blocks its own case, not the whole run');
-        },
-        async heartbeat() {
-          return { contextVersion: 1, cancelRequested: false };
-        },
-      },
-      browser: {
-        async createSession() {
-          return {
-            id: randomUUID(),
-            activePageId: pageId,
-            getPageById() {
-              return undefined;
-            },
-            async executeTool(call) {
-              if (call.name === 'capture') {
-                const file = join(scratch, taskId, 'shot.png');
-                writeFileSync(file, Buffer.from([137, 80, 78, 71]));
-                return {
-                  status: 'succeeded',
-                  reasonCode: null,
-                  data: {
-                    id: randomUUID(),
-                    projectId,
-                    runId,
-                    kind: 'screenshot',
-                    status: 'available',
-                    bytes: 4,
-                    sha256: null,
-                    contentUrl: pathToFileURL(file).href,
-                    redaction: 'not_needed',
-                    error: null,
-                    createdAt: new Date().toISOString(),
-                    taskId,
-                    stepId: null,
-                    caseId,
-                    snapshotId: null,
-                  },
-                };
-              }
-              return { status: 'succeeded', reasonCode: null, data: snap };
-            },
-            async close() {},
-          };
-        },
-        async close() {},
-      },
-      scratch,
-      heartbeatMs: 10000,
-      // Keep the transient-retry path (P24) but without real back-off sleeps.
-      transientModelRetryDelaysMs: [0, 0],
+      ],
+      version: 1,
     });
-    assert.equal(await worker.once(), true);
-    assert.equal(finishes.length, 1);
-    // Not blocked: no report means inconclusive, with the real code as reason.
-    assert.equal(finishes[0].reasonCode, 'MODEL_TIMEOUT');
-    assert.equal(finishes[0].result.agentReport, null);
-    assert.equal(Object.hasOwn(finishes[0].result, 'failure'), false);
-    assert.equal(finishes[0].results[0].result, 'unknown');
-    assert.equal(
-      finishes[0].results[0].reason,
-      '执行代理没有提交报告（MODEL_TIMEOUT）',
-    );
-    // The captured screenshot still backs the result.
-    assert.equal(finishes[0].results[0].evidenceRefs.length, 1);
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
+    const snap = parseContract('BrowserSnapshot', {
+      snapshotId: randomUUID(),
+      pageId,
+      frameIds: ['main'],
+      displayUrl: 'http://fixture.local/list',
+      title: '列表',
+      responseStatus: 200,
+      capturedAt: '2026-10-17T00:00:00.000Z',
+      stateVersion: 1,
+      viewport: { width: 1280, height: 720 },
+      nodes: [
+        {
+          nodeId: 'main_1',
+          frameId: 'main',
+          role: 'button',
+          name: '查询',
+          text: '查询',
+          visible: true,
+          enabled: true,
+          bounds: { left: 0, top: 0, width: 60, height: 32 },
+        },
+      ],
+      screenshotRef: null,
+      networkSummary: [],
+      consoleSummary: [],
+      truncated: false,
+      redacted: true,
+    });
+    const finishes = [];
+    try {
+      const worker = new Worker({
+        runtime: {
+          async claim() {
+            return {
+              task: { id: taskId, role: 'executor' },
+              fencingToken: 1,
+              leaseToken: 't',
+              contextVersion: 1,
+            };
+          },
+          async work() {
+            return {
+              stage: 'execute',
+              task: { id: taskId, role: 'executor' },
+              definition,
+              targetUrl: 'http://fixture.local/list',
+              contextId: randomUUID(),
+              run: {
+                projectId,
+                id: runId,
+                executionMode: 'smoke',
+                effectiveConfig: {
+                  authProfileVersion: null,
+                  actionPolicy: 'non_submitting',
+                  allowedOrigins: ['http://fixture.local'],
+                  budget: { maxActionsPerCase: 5, maxPages: 2, maxDepth: 1 },
+                },
+              },
+            };
+          },
+          async requireAnonymousOrInput() {
+            return true;
+          },
+          async grant() {
+            return { step: { id: randomUUID(), seq: 1 } };
+          },
+          async record() {},
+          async upload(_proof, artifact) {
+            return { ...artifact, id: randomUUID() };
+          },
+          async model(_proof, _role, payload) {
+            const schema = payload.outputSchema ?? {};
+            if (
+              Array.isArray(schema.required) &&
+              schema.required.includes('bug')
+            )
+              return reportRecord;
+            return { requestResult: 'ok', data: { done: true, toolCalls: [] } };
+          },
+          async finish(_proof, result, results, reasonCode) {
+            finishes.push({ result, results, reasonCode });
+          },
+          async stop() {
+            assert.fail(
+              'smoke executor blocks its own case, not the whole run',
+            );
+          },
+          async heartbeat() {
+            return { contextVersion: 1, cancelRequested: false };
+          },
+        },
+        browser: {
+          async createSession() {
+            return {
+              id: randomUUID(),
+              activePageId: pageId,
+              getPageById() {
+                return undefined;
+              },
+              async executeTool(call) {
+                if (call.name === 'capture') {
+                  const file = join(scratch, taskId, 'shot.png');
+                  writeFileSync(file, Buffer.from([137, 80, 78, 71]));
+                  return {
+                    status: 'succeeded',
+                    reasonCode: null,
+                    data: {
+                      id: randomUUID(),
+                      projectId,
+                      runId,
+                      kind: 'screenshot',
+                      status: 'available',
+                      bytes: 4,
+                      sha256: null,
+                      contentUrl: pathToFileURL(file).href,
+                      redaction: 'not_needed',
+                      error: null,
+                      createdAt: new Date().toISOString(),
+                      taskId,
+                      stepId: null,
+                      caseId,
+                      snapshotId: null,
+                    },
+                  };
+                }
+                return { status: 'succeeded', reasonCode: null, data: snap };
+              },
+              async close() {},
+            };
+          },
+          async close() {},
+        },
+        scratch,
+        heartbeatMs: 10000,
+        // Keep the transient-retry path (P24) but without real back-off sleeps.
+        transientModelRetryDelaysMs: [0, 0],
+      });
+      assert.equal(await worker.once(), true);
+      assert.equal(finishes.length, 1);
+      // Not blocked: no report means inconclusive, with the real code as reason.
+      assert.equal(finishes[0].reasonCode, expectedReasonCode);
+      assert.equal(finishes[0].result.agentReport, null);
+      assert.equal(finishes[0].result.failure.code, expectedFailureCode);
+      assert.equal(finishes[0].results[0].result, 'unknown');
+      assert.equal(
+        finishes[0].results[0].reason,
+        expectedReasonCode
+          ? `执行代理没有提交报告（${expectedReasonCode}）`
+          : '执行代理没有提交报告',
+      );
+      // The captured screenshot still backs the result.
+      assert.equal(finishes[0].results[0].evidenceRefs.length, 1);
+      return finishes[0];
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  };
+  await runScenario(
+    { requestResult: 'malformed', errorCode: 'VALIDATION_ERROR', data: null },
+    'MODEL_FAILURE',
+    'MODEL_FAILURE',
+  );
+  await runScenario(
+    { requestResult: 'refused', errorCode: 'MODEL_FAILURE', data: null },
+    'AGENT_REPORT_MISSING',
+    undefined,
+  );
 });

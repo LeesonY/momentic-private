@@ -402,7 +402,7 @@ export function createOpenAIAdapter(
                 ? null
                 : redactText(streamRead.reportedModelId, [input.apiKey]),
             usage: streamRead.usage,
-            errorCode: 'BUDGET_EXCEEDED',
+            errorCode: 'MODEL_OUTPUT_TRUNCATED',
           };
         }
         if (streamRead.kind === 'sse_error') {
@@ -441,7 +441,7 @@ export function createOpenAIAdapter(
           httpStatus: response.status,
           reportedModelId: null,
           usage: null,
-          errorCode: statusError ?? 'BUDGET_EXCEEDED',
+          errorCode: statusError ?? 'MODEL_OUTPUT_TRUNCATED',
         };
       }
       if (statusError) {

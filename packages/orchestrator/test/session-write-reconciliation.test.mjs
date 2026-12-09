@@ -591,6 +591,23 @@ test('a held explicitly requested finding remains visible after it was claimed',
   });
 });
 
+test('final conclusion filters case comments for case ids outside the current session', async () => {
+  const f = fixture();
+  const known = f.addCase('passed');
+  const unknownCaseId = randomUUID();
+  await f.agent.conclude(f.client, f.run, {
+    overview: '最终结果以实际用例记录为准',
+    caseComments: [
+      { caseId: known.definition.id, comment: '合法用例备注' },
+      { caseId: unknownCaseId, comment: '模型生成的未知 id' },
+    ],
+    coverageGaps: [],
+  });
+  assert.equal(f.state.session.status, 'complete');
+  assert.equal(f.state.session.summary, '最终结果以实际用例记录为准');
+  assert.equal(JSON.stringify(f.state.session).includes(unknownCaseId), false);
+});
+
 test('closure projects unknown but does not persist a pending-only downgrade of a completed retest', async (t) => {
   for (const scope of ['case', 'source'])
     for (const status of ['unknown', 'pending'])

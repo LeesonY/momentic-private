@@ -66,9 +66,12 @@ function fixture(statuses, retry = { delaysMs: [0, 0] }) {
       status === 'refused' ||
       status === 'tls' ||
       status === 'timeout' ||
+      status === 'connect-timeout' ||
       status === 'undici-reset' ||
       status === 'undici-after-bytes' ||
       status === 'tls-timeout' ||
+      status === 'body-timeout' ||
+      status === 'headers-timeout' ||
       status === 'abort-timeout'
     ) {
       const code =
@@ -80,11 +83,17 @@ function fixture(statuses, retry = { delaysMs: [0, 0] }) {
               ? 'ERR_SSL_UNEXPECTED_EOF_WHILE_READING'
               : status === 'timeout'
                 ? 'ETIMEDOUT'
-                : status === 'tls-timeout'
-                  ? 'ERR_TLS_HANDSHAKE_TIMEOUT'
-                  : status === 'abort-timeout'
-                    ? 'ECONNABORTED'
-                    : 'UND_ERR_SOCKET';
+                : status === 'connect-timeout'
+                  ? 'UND_ERR_CONNECT_TIMEOUT'
+                  : status === 'tls-timeout'
+                    ? 'ERR_TLS_HANDSHAKE_TIMEOUT'
+                    : status === 'body-timeout'
+                      ? 'UND_ERR_BODY_TIMEOUT'
+                      : status === 'headers-timeout'
+                        ? 'UND_ERR_HEADERS_TIMEOUT'
+                        : status === 'abort-timeout'
+                          ? 'ECONNABORTED'
+                          : 'UND_ERR_SOCKET';
       const cause = Object.assign(new Error('connection failure'), {
         code,
         ...(status === 'undici-reset' || status === 'undici-after-bytes'
@@ -128,8 +137,16 @@ test('502, 503 and 504 retry within the shared delay budget and preserve usage p
   }
 });
 
-test('ECONNRESET, ECONNREFUSED and an interrupted TLS connection retry; timeouts do not', async () => {
-  for (const failure of ['reset', 'refused', 'tls', 'undici-reset']) {
+test('allowlisted connection failures and pre-response timeouts retry; model timeouts do not', async () => {
+  for (const failure of [
+    'reset',
+    'refused',
+    'tls',
+    'undici-reset',
+    'connect-timeout',
+    'tls-timeout',
+    'timeout',
+  ]) {
     const f = fixture([failure, 200]);
     const record = await f.gateway.generateDecision(retryInput);
     assert.equal(record.requestResult, 'ok', failure);
@@ -143,7 +160,11 @@ test('ECONNRESET, ECONNREFUSED and an interrupted TLS connection retry; timeouts
       'failed attempt output usage is unknown',
     );
   }
-  for (const timeoutKind of ['timeout', 'tls-timeout', 'abort-timeout']) {
+  for (const timeoutKind of [
+    'abort-timeout',
+    'body-timeout',
+    'headers-timeout',
+  ]) {
     const timeout = fixture([timeoutKind, 200]);
     assert.equal(
       (await timeout.gateway.generateDecision(retryInput)).errorCode,
@@ -205,6 +226,32 @@ test('a 5xx after the upstream timeout window is terminal even when local deadli
   } finally {
     Date.now = originalNow;
   }
+});
+
+test('ETIMEDOUT while reading a response body remains MODEL_TIMEOUT and is not retried', async () => {
+  let calls = 0;
+  const gateway = createGateway({
+    profiles: [profile],
+    decryptKey: () => 'fixture-key',
+    rateLimitRetry: { delaysMs: [0, 0] },
+    adapter: createOpenAIAdapter(async () => {
+      calls++;
+      return new Response(
+        new ReadableStream({
+          pull(controller) {
+            controller.error(
+              Object.assign(new Error('read timed out'), { code: 'ETIMEDOUT' }),
+            );
+          },
+        }),
+        { status: 200 },
+      );
+    }),
+  });
+  const record = await gateway.generateDecision(retryInput);
+  assert.equal(record.errorCode, 'MODEL_TIMEOUT');
+  assert.equal(calls, 1);
+  assert.equal(record.providerCalls, 1);
 });
 
 test('a streaming response that has started is never replayed after a mid-stream failure', async () => {

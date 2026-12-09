@@ -505,11 +505,20 @@ test('worker login failure blocks only its case and normally finishes the task',
     { blockedReason: '页面提示账号已停用' },
     { allocateError: new DomainError('RATE_LIMITED') },
     { modelError: new Error(password) },
+    { modelError: new DomainError('MODEL_TIMEOUT') },
+    { modelError: new DomainError('SERVICE_UNAVAILABLE') },
     {
       modelErrorsAfterSubmit: [
         Object.assign(new Error('transient'), { code: 'MODEL_TIMEOUT' }),
         Object.assign(new Error('transient'), { code: 'SERVICE_UNAVAILABLE' }),
         Object.assign(new Error('transient'), { code: 'SERVICE_UNAVAILABLE' }),
+      ],
+    },
+    {
+      modelErrorsAfterSubmit: [
+        Object.assign(new Error('transient'), { code: 'MODEL_TIMEOUT' }),
+        Object.assign(new Error('transient'), { code: 'MODEL_TIMEOUT' }),
+        Object.assign(new Error('transient'), { code: 'MODEL_TIMEOUT' }),
       ],
     },
     { cleanupError: true },
@@ -518,6 +527,12 @@ test('worker login failure blocks only its case and normally finishes the task',
   ]) {
     const fixture = signInFixture(config);
     let deferrals = 0;
+    if (config.role === 'reproducer' && config.allocateError) {
+      fixture.runtime.deferSignInRetry = async () => {
+        deferrals += 1;
+        return false;
+      };
+    }
     if (config.modelErrorsAfterSubmit) {
       fixture.runtime.deferModelOutage = async () => {
         deferrals += 1;
@@ -543,16 +558,18 @@ test('worker login failure blocks only its case and normally finishes the task',
       assert.equal(result.agentReport.bug, null);
       assert.equal(
         code,
-        config.modelErrorsAfterSubmit
-          ? 'SERVICE_UNAVAILABLE'
-          : config.role === 'reproducer' && config.allocateError
-            ? 'RATE_LIMITED'
-            : 'AUTH_FAILED',
+        config.allocateError?.code ??
+          config.modelErrorsAfterSubmit?.at(-1)?.code ??
+          config.modelError?.code ??
+          'AUTH_FAILED',
       );
       if (code === 'RATE_LIMITED')
         assert.equal(result.failure.code, 'RATE_LIMITED');
       if (config.modelErrorsAfterSubmit) {
-        assert.equal(result.failure.code, 'SERVICE_UNAVAILABLE');
+        assert.equal(
+          result.failure.code,
+          config.modelErrorsAfterSubmit.at(-1).code,
+        );
         assert.deepEqual(fixture.ends, ['model_transient']);
         assert.equal(
           deferrals,
@@ -571,6 +588,12 @@ test('worker login failure blocks only its case and normally finishes the task',
       assertPrivate(result.signInFailure);
       if (config.allocateError)
         assert.match(result.agentReport.gaps[0], /账号.*占用/);
+      if (config.role === 'reproducer' && config.allocateError)
+        assert.equal(
+          deferrals,
+          1,
+          'reproducer asks the server for pure contention retry',
+        );
       if (config.blockedReason)
         assert.match(result.agentReport.summary, /账号已停用/);
       assert.ok(

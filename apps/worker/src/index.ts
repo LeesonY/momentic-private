@@ -41,6 +41,7 @@ import {
   sessionOutputSchema,
   sessionModelContext,
   parseSessionDecision,
+  PLAN_ATTEMPT_LIMIT,
   EXPLORE_WRITE_REFUSAL_LIMIT,
   EXPLORE_WRITE_STOP_NOTE,
   explorerWriteRefusalKey,
@@ -2280,10 +2281,19 @@ export class Worker {
               error instanceof StorageError || error instanceof DomainError
                 ? error.code
                 : 'MODEL_FAILURE';
-            // Only a provider outage gets the evidence-only summary. Other
-            // failures keep the original stop, with their real reason.
-            if (signal.aborted || !MODEL_OUTAGE_DEFER_CODES.has(code))
-              throw error;
+            // A finalizer timeout is not evidence that already-completed
+            // cases are unusable. Retry the finalizer within the bounded
+            // control-task budget; only its last attempt degrades to evidence.
+            if (signal.aborted) throw error;
+            if (code === 'MODEL_TIMEOUT') {
+              if ((work.task.attempt ?? 1) < PLAN_ATTEMPT_LIMIT) throw error;
+              await finishTask(proof, {
+                stage: 'finalize',
+                conclusion: deterministicSessionConclusion(work.session, code),
+              });
+              return true;
+            }
+            if (!MODEL_OUTAGE_DEFER_CODES.has(code)) throw error;
             if (await deferOutage({ code })) return true;
             await finishTask(proof, {
               stage: 'finalize',
@@ -2313,11 +2323,21 @@ export class Worker {
               record.errorCode === 'BUDGET_EXCEEDED'
                 ? 'MODEL_CONTEXT_EXCEEDED'
                 : (record.errorCode ?? 'MODEL_FAILURE');
-            // Billing, configuration, timeout and other errors still fail
+            if (signal.aborted) throw new DomainError(code);
+            if (code === 'MODEL_TIMEOUT') {
+              if ((work.task.attempt ?? 1) < PLAN_ATTEMPT_LIMIT)
+                throw new DomainError(code);
+              await finishTask(proof, {
+                stage: 'finalize',
+                conclusion: deterministicSessionConclusion(work.session, code),
+              });
+              return true;
+            }
+            // Billing, configuration and other non-outage errors still fail
             // normally. A provider outage (or a call the open breaker refused)
             // waits for recovery a bounded number of times, then finishes on
             // server-owned evidence alone.
-            if (signal.aborted || !MODEL_OUTAGE_DEFER_CODES.has(code))
+            if (!MODEL_OUTAGE_DEFER_CODES.has(code))
               throw new DomainError(code);
             if (
               await deferOutage({
@@ -2332,10 +2352,25 @@ export class Worker {
             });
             return true;
           }
-          await finishTask(proof, {
-            stage: 'finalize',
-            conclusion: record.data,
-          });
+          try {
+            await finishTask(proof, {
+              stage: 'finalize',
+              conclusion: record.data,
+            });
+          } catch (error) {
+            const code =
+              error instanceof StorageError || error instanceof DomainError
+                ? error.code
+                : errorCodeOf(error);
+            if (signal.aborted || code !== 'VALIDATION_ERROR') throw error;
+            await finishTask(proof, {
+              stage: 'finalize',
+              conclusion: deterministicSessionConclusion(
+                work.session,
+                'VALIDATION_ERROR',
+              ),
+            });
+          }
           return true;
         }
         await finishTask(proof, {
@@ -3965,6 +4000,11 @@ export class Worker {
             stage: work.stage,
             oracle: 'agent_report',
             agentReport: report as unknown as JsonValue,
+            ...(!report
+              ? {
+                  failure: taskFailure(missingReason ?? 'AGENT_REPORT_MISSING'),
+                }
+              : {}),
             ...(taskRecording ? { taskRecording } : {}),
             ...(modelActionDenialCount
               ? {
@@ -4258,7 +4298,8 @@ export class Worker {
             if (
               !outcome.transientModelFailure &&
               !signal.aborted &&
-              work.task.role !== 'reproducer' &&
+              (work.task.role !== 'reproducer' ||
+                outcome.reasonCode === 'RATE_LIMITED') &&
               signInRetryable(outcome) &&
               (await deferSignIn({ code: outcome.reasonCode }))
             ) {
@@ -4278,10 +4319,11 @@ export class Worker {
               outcome.transientModelFailure === true &&
               (outcome.reasonCode === 'MODEL_TIMEOUT' ||
                 outcome.reasonCode === 'SERVICE_UNAVAILABLE');
-            const reportedCode = transientModelFailure
-              ? outcome.reasonCode
-              : work.task.role === 'reproducer' &&
-                  TRANSIENT_REPRODUCTION_FAILURES.has(outcome.reasonCode)
+            const reportedCode =
+              transientModelFailure ||
+              SIGN_IN_RETRY_CODES.has(outcome.reasonCode) ||
+              (work.task.role === 'reproducer' &&
+                TRANSIENT_REPRODUCTION_FAILURES.has(outcome.reasonCode))
                 ? outcome.reasonCode
                 : 'AUTH_FAILED';
             await reportBlockedSettled(
@@ -4295,12 +4337,12 @@ export class Worker {
                 ...(outcome.credentialRisk ? { credentialRisk: true } : {}),
               },
               signInBlockedRecording,
-              transientModelFailure
+              transientModelFailure ||
+                SIGN_IN_RETRY_CODES.has(outcome.reasonCode) ||
+                (work.task.role === 'reproducer' &&
+                  TRANSIENT_REPRODUCTION_FAILURES.has(outcome.reasonCode))
                 ? taskFailure(outcome.reasonCode)
-                : work.task.role === 'reproducer' &&
-                    TRANSIENT_REPRODUCTION_FAILURES.has(outcome.reasonCode)
-                  ? taskFailure(outcome.reasonCode)
-                  : undefined,
+                : undefined,
             );
             return true;
           }
@@ -4328,7 +4370,7 @@ export class Worker {
             return true;
           }
           if (
-            work.task.role !== 'reproducer' &&
+            (work.task.role !== 'reproducer' || code === 'RATE_LIMITED') &&
             SIGN_IN_RETRY_CODES.has(code) &&
             (await deferSignIn({ code }))
           ) {
@@ -4341,15 +4383,17 @@ export class Worker {
           await reportBlockedSettled(
             proof,
             work,
-            work.task.role === 'reproducer' &&
-              TRANSIENT_REPRODUCTION_FAILURES.has(code)
+            SIGN_IN_RETRY_CODES.has(code) ||
+              (work.task.role === 'reproducer' &&
+                TRANSIENT_REPRODUCTION_FAILURES.has(code))
               ? code
               : 'AUTH_FAILED',
             `登录未成功，没有执行：${reason}`,
             { reasonCode: code, text: reason },
             signInCatchRecording,
-            work.task.role === 'reproducer' &&
-              TRANSIENT_REPRODUCTION_FAILURES.has(code)
+            SIGN_IN_RETRY_CODES.has(code) ||
+              (work.task.role === 'reproducer' &&
+                TRANSIENT_REPRODUCTION_FAILURES.has(code))
               ? taskFailure(code)
               : undefined,
           );
@@ -4803,8 +4847,8 @@ export class Worker {
    * The report and, when an executor has none, why. A model-infrastructure
    * failure (timeout, unavailable, rate limit, context window, configuration)
    * still leaves the case inconclusive, but its real code becomes the
-   * verdict's reason instead of AGENT_REPORT_MISSING; malformed or refused
-   * output has no such code (missingReason null). A reproducer's failure
+   * verdict's reason instead of AGENT_REPORT_MISSING; malformed output is
+   * named MODEL_FAILURE and refused output has no report-specific code. A reproducer's failure
    * stays a task failure, as before.
    */
   private async agentReportOutcome(
@@ -4899,7 +4943,15 @@ export class Worker {
       const infrastructure =
         !['malformed', 'refused'].includes(outcome) ||
         (code !== 'MODEL_FAILURE' && MODEL_REPORT_INFRA_ERRORS.has(code));
-      return { report: null, missingReason: infrastructure ? code : null };
+      return {
+        report: null,
+        missingReason:
+          outcome === 'malformed'
+            ? 'MODEL_FAILURE'
+            : infrastructure
+              ? code
+              : null,
+      };
     }
     const report = parseAgentReport(record.data);
     if (!report && role === 'reproducer')

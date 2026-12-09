@@ -1560,7 +1560,7 @@ test('non-json, http errors, and over-limit bodies are not successful completion
   const huge = overLimitBody();
   assert.equal(huge.length, OPENAI_RESPONSE_CHAR_LIMIT + 1);
   const refused = await sendLocal(huge, 200);
-  assert.equal(refused.errorCode, 'BUDGET_EXCEEDED');
+  assert.equal(refused.errorCode, 'MODEL_OUTPUT_TRUNCATED');
   assert.equal(refused.raw, '');
   assert.equal(refused.usage, null);
   assert.equal(refused.reportedModelId, null);
@@ -1619,8 +1619,8 @@ test('non-json, http errors, and over-limit bodies are not successful completion
   );
   assert.equal(hugeCalls, 1);
   assert.deepEqual(models, ['deepseek-chat']);
-  assert.equal(hugeRecord.errorCode, 'BUDGET_EXCEEDED');
-  assert.equal(hugeRecord.requestResult, 'budget_exceeded');
+  assert.equal(hugeRecord.errorCode, 'MODEL_OUTPUT_TRUNCATED');
+  assert.equal(hugeRecord.requestResult, 'malformed');
   assert.equal(hugeRecord.data, null);
   assert.equal(hugeRecord.providerCalls, 1);
   assert.equal(hugeRecord.repairCount, 0);
@@ -1858,7 +1858,7 @@ test('secrets that cross the diagnostic sample are redacted before the cut', asy
     200,
     simulatedKey,
   );
-  assert.equal(refused.errorCode, 'BUDGET_EXCEEDED');
+  assert.equal(refused.errorCode, 'MODEL_OUTPUT_TRUNCATED');
   assert.equal(refused.raw, '');
   assert.equal(refused.usage, null);
   assert.equal(refused.reportedModelId, null);
@@ -1913,8 +1913,8 @@ test('secrets that cross the diagnostic sample are redacted before the cut', asy
     baseInput(profileId, { fallbackProfileId: fallbackId }),
   );
   assert.equal(overCalls, 1);
-  assert.equal(overRecord.errorCode, 'BUDGET_EXCEEDED');
-  assert.equal(overRecord.requestResult, 'budget_exceeded');
+  assert.equal(overRecord.errorCode, 'MODEL_OUTPUT_TRUNCATED');
+  assert.equal(overRecord.requestResult, 'malformed');
   assert.equal(overRecord.data, null);
   assert.equal(overRecord.providerCalls, 1);
   assert.equal(overRecord.repairCount, 0);

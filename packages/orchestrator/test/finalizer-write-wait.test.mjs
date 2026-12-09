@@ -301,6 +301,22 @@ function fixture() {
   };
 }
 
+test('redaction-empty overview is replaced and unknown case comments do not poison finalization', async () => {
+  const f = fixture();
+  const unknownCaseId = randomUUID();
+  await f.finish({
+    stage: 'finalize',
+    conclusion: {
+      overview: ' ',
+      caseComments: [{ caseId: unknownCaseId, comment: 'unknown case' }],
+      coverageGaps: [],
+    },
+  });
+  const conclusion = f.job.result.finalizerWriteWait.conclusion;
+  assert.ok(conclusion.overview.trim().length > 0);
+  assert.deepEqual(conclusion.caseComments, []);
+});
+
 test('late pending finalizer durably yields the only control slot and idle time, then publishes without a Worker lease', async () => {
   const f = fixture();
   const otherProject = { projectId: randomUUID(), workerId: 'another-worker' };

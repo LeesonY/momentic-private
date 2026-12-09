@@ -3020,8 +3020,9 @@ export class SessionAgent {
     const context = await this.context(client, run);
     if (!context) throw new StorageError('NOT_FOUND');
     const ids = new Set(context.cases.map((c) => c.definition.id));
-    if (conclusion.caseComments.some((comment) => !ids.has(comment.caseId)))
-      throw new StorageError('VALIDATION_ERROR');
+    conclusion.caseComments = conclusion.caseComments.filter((comment) =>
+      ids.has(comment.caseId),
+    );
     const { writeWait, ...session } = stripTransientSessionFields(
       context.session,
     );
