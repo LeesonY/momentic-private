@@ -203,7 +203,7 @@ export async function installSessionStorageMonitor(
       const originalRemoveItem = Storage.prototype.removeItem;
       const originalClear = Storage.prototype.clear;
       window.addEventListener('pagehide', () => {
-        void flushPending().catch(() => {});
+        if (pending.size > 0) void flushPending().catch(() => {});
       });
       Storage.prototype.setItem = function (name: string, value: string) {
         const result = Reflect.apply(originalSetItem, this, [name, value]);

@@ -290,9 +290,12 @@ interface MainDocumentTrackState {
    * 204/205 answer or an aborted request commits nothing, so the shown
    * document keeps its status. */
   pending: { request: object; response: MainDocumentStatus | null } | null;
+  /** Navigation request that committed the current main document, if known. */
+  committedRequest: object | null;
 }
 
 const pageMainDocumentStates = new WeakMap<object, MainDocumentTrackState>();
+const mainDocumentStateWaiters = new WeakMap<object, Set<() => void>>();
 const seenNavigationRequests = new WeakSet<object>();
 const handledNavigationRequests = new WeakSet<object>();
 const handledNavigationResponses = new WeakSet<object>();
@@ -304,6 +307,25 @@ const deferredNavResponses = new WeakMap<
   object,
   Array<{ req: Request; res: Response }>
 >();
+
+function notifyMainDocumentStateWaiters(page: object): void {
+  const waiters = mainDocumentStateWaiters.get(page);
+  if (!waiters || waiters.size === 0) return;
+  for (const notify of [...waiters]) notify();
+}
+
+function isPendingMainDocumentNavigationActive(
+  pending: MainDocumentTrackState['pending'],
+): boolean {
+  if (!pending) return false;
+  if (
+    pending.response &&
+    (pending.response.status === 204 || pending.response.status === 205)
+  ) {
+    return false;
+  }
+  return true;
+}
 
 function updateMainDocumentState(
   page: object,
@@ -318,8 +340,10 @@ function updateMainDocumentState(
     normalizedUrl: prev?.normalizedUrl ?? null,
     invalidated: prev?.invalidated ?? false,
     pending: prev?.pending ?? null,
+    committedRequest: prev?.committedRequest ?? null,
     ...next,
   });
+  notifyMainDocumentStateWaiters(page);
 }
 
 /**
@@ -336,6 +360,7 @@ export function clearTrackedMainDocumentStatus(page: Page): void {
       normalizedUrl: null,
       invalidated: true,
       pending: null,
+      committedRequest: null,
     },
     true,
   );
@@ -373,6 +398,110 @@ export function recordTrackedMainDocumentStatus(
 export function getTrackedMainDocumentGeneration(page: Page): number {
   if (!page || typeof page !== 'object') return 0;
   return pageMainDocumentStates.get(page)?.generation ?? 0;
+}
+
+/**
+ * True while a main-frame navigation that can commit a new document is still
+ * in flight (between `request` and `framenavigated` / `requestfailed`).
+ * 204/205 answers commit no document and are not treated as pending.
+ */
+export function hasPendingMainDocumentNavigation(page: Page): boolean {
+  if (!page || typeof page !== 'object') return false;
+  return isPendingMainDocumentNavigationActive(
+    pageMainDocumentStates.get(page)?.pending ?? null,
+  );
+}
+
+/**
+ * False when a newer main-frame navigation has already committed a different
+ * request on `page` than the response returned by `page.goto()`.
+ */
+export function isTrackedMainDocumentResponseCurrent(
+  page: Page,
+  response: Response | null | undefined,
+): boolean {
+  if (
+    !page ||
+    typeof page !== 'object' ||
+    !response ||
+    typeof (response as { request?: unknown }).request !== 'function'
+  ) {
+    return true;
+  }
+  const committed = pageMainDocumentStates.get(page)?.committedRequest ?? null;
+  if (!committed) return true;
+  try {
+    return committed === response.request();
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Waits until `predicate()` becomes true as tracked main-document transitions
+ * arrive on `page`, or until `timeoutMs` elapses, `signal` aborts, or `page`
+ * closes. Uses the existing main-document tracker notifications so listeners
+ * are never leaked.
+ */
+export async function waitForMainDocumentState(
+  page: Page,
+  predicate: () => boolean,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (!page || typeof page !== 'object') return predicate();
+  if (predicate()) return true;
+  if (signal?.aborted || timeoutMs <= 0) return false;
+  try {
+    if (
+      typeof (page as { isClosed?: unknown }).isClosed === 'function' &&
+      page.isClosed()
+    ) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let waiters = mainDocumentStateWaiters.get(page);
+    if (!waiters) {
+      waiters = new Set();
+      mainDocumentStateWaiters.set(page, waiters);
+    }
+    const finish = (result: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      waiters?.delete(check);
+      if (waiters && waiters.size === 0) mainDocumentStateWaiters.delete(page);
+      signal?.removeEventListener('abort', onAbort);
+      if (typeof (page as { off?: unknown }).off === 'function') {
+        try {
+          page.off('close', onClose);
+        } catch {
+          // Ignore mock pages without EventEmitter off()
+        }
+      }
+      resolve(result);
+    };
+    const check = () => {
+      if (predicate()) finish(true);
+    };
+    const onAbort = () => finish(false);
+    const onClose = () => finish(false);
+    const timer = setTimeout(() => finish(predicate()), timeoutMs);
+    waiters.add(check);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (typeof (page as { on?: unknown }).on === 'function') {
+      try {
+        page.on('close', onClose);
+      } catch {
+        // Ignore minimal mock pages without EventEmitter on()
+      }
+    }
+    check();
+  });
 }
 
 /**
@@ -551,7 +680,12 @@ function promotePendingMainDocumentStatus(page: Page, rawUrl?: string): void {
   ) {
     updateMainDocumentState(
       page,
-      { ...pendingResponse, invalidated: false, pending: null },
+      {
+        ...pendingResponse,
+        invalidated: false,
+        pending: null,
+        committedRequest: cached.pending?.request ?? null,
+      },
       true,
     );
   }
@@ -680,7 +814,12 @@ export function trackPageMainDocumentResponses(page: Page): void {
           // The navigation in flight committed its document.
           updateMainDocumentState(
             page,
-            { ...pending.response, invalidated: false, pending: null },
+            {
+              ...pending.response,
+              invalidated: false,
+              pending: null,
+              committedRequest: pending.request,
+            },
             true,
           );
           return;
@@ -702,6 +841,7 @@ export function trackPageMainDocumentResponses(page: Page): void {
               normalizedUrl,
               invalidated: true,
               pending: null,
+              committedRequest: pending.request,
             },
             true,
           );

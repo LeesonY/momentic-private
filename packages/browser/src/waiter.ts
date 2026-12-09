@@ -3,6 +3,11 @@ import { createHash } from 'node:crypto';
 import type { BrowserSnapshot, NodeTarget } from '@localqa/contracts';
 import { STABLE_REASON_CODES } from './types.js';
 import {
+  getTrackedMainDocumentGeneration,
+  hasPendingMainDocumentNavigation,
+  waitForMainDocumentState,
+} from './snapshot.js';
+import {
   beginWriteDomSettle,
   watchWriteNetwork,
   type WriteDomOptions,
@@ -14,6 +19,59 @@ export type {
   WriteDomSettle,
   WriteNetworkWatch,
 } from './write-observation.js';
+
+function isNavigationContextDestroyedError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /execution context was destroyed|cannot find context with specified id|inspected target navigated or closed/i.test(
+    message,
+  );
+}
+
+function isPageClosedSafe(page: Page): boolean {
+  if (typeof (page as { isClosed?: unknown }).isClosed !== 'function') {
+    return false;
+  }
+  try {
+    return page.isClosed();
+  } catch {
+    return true;
+  }
+}
+
+async function waitForDomContentLoadedBounded(
+  page: Page,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (
+    timeoutMs <= 0 ||
+    signal?.aborted ||
+    isPageClosedSafe(page) ||
+    typeof (page as { waitForLoadState?: unknown }).waitForLoadState !==
+      'function'
+  ) {
+    return;
+  }
+  const wait = page
+    .waitForLoadState('domcontentloaded', { timeout: timeoutMs })
+    .catch(() => {});
+  if (!signal) {
+    await wait;
+    return;
+  }
+  let onAbort!: () => void;
+  try {
+    await Promise.race([
+      wait,
+      new Promise<void>((resolve) => {
+        onAbort = () => resolve();
+        signal.addEventListener('abort', onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
 
 export interface WaitOptions {
   timeoutMs?: number | undefined;
@@ -282,6 +340,66 @@ export class WaitAndRecoveryManager {
     const network = options.network;
     const streamGraceMs = options.streamGraceMs ?? 1500;
     const pollMs = 50;
+    const navGenAtInstall = getTrackedMainDocumentGeneration(page);
+
+    // Chromium fires Runtime.executionContextsCleared (destroying the old
+    // document's probe handle) milliseconds before Page.frameNavigated updates
+    // page.url() and main-document responseStatus. Returning immediately on
+    // probe loss during a commit produces a torn snapshot (old URL/status with
+    // new DOM). Wait for any in-flight main-document navigation to finish
+    // committing and reach domcontentloaded within the remaining settle budget.
+    const waitForNavigationCommit = async (
+      startedAt: number,
+      signal: AbortSignal | undefined,
+      error: unknown,
+    ): Promise<{ stable: boolean; waitedMs: number }> => {
+      const remaining = () => Math.max(0, maxMs - (Date.now() - startedAt));
+      const contextDestroyed = isNavigationContextDestroyedError(error);
+      let navigated =
+        hasPendingMainDocumentNavigation(page) ||
+        getTrackedMainDocumentGeneration(page) > navGenAtInstall;
+
+      if (!navigated && !contextDestroyed) {
+        return { stable: true, waitedMs: Date.now() - startedAt };
+      }
+
+      if (!navigated && contextDestroyed && !isPageClosedSafe(page)) {
+        navigated = await waitForMainDocumentState(
+          page,
+          () =>
+            hasPendingMainDocumentNavigation(page) ||
+            getTrackedMainDocumentGeneration(page) > navGenAtInstall,
+          Math.min(remaining(), 250),
+          signal,
+        );
+      }
+
+      while (!signal?.aborted && !isPageClosedSafe(page) && remaining() > 0) {
+        if (hasPendingMainDocumentNavigation(page)) {
+          const committed = await waitForMainDocumentState(
+            page,
+            () => !hasPendingMainDocumentNavigation(page),
+            remaining(),
+            signal,
+          );
+          if (!committed) break;
+        }
+        if (navigated && !signal?.aborted && !isPageClosedSafe(page)) {
+          await waitForDomContentLoadedBounded(page, remaining(), signal);
+        }
+        if (!hasPendingMainDocumentNavigation(page)) break;
+      }
+
+      const elapsed = Date.now() - startedAt;
+      if (
+        signal?.aborted ||
+        (hasPendingMainDocumentNavigation(page) && elapsed >= maxMs)
+      ) {
+        return { stable: false, waitedMs: elapsed };
+      }
+      return { stable: true, waitedMs: elapsed };
+    };
+
     let installed: JSHandle<{
       state: () => { structural: number; lastAt: number; now: number };
       stop: () => void;
@@ -306,11 +424,13 @@ export class WaitAndRecoveryManager {
           stop: () => observer.disconnect(),
         };
       });
-    } catch {
+    } catch (installError) {
       // A page that cannot be instrumented (closing, detached) simply does not
-      // settle; the action still returns its own snapshot.
+      // settle; if a navigation destroyed the execution context mid-commit,
+      // wait for the replacement document to commit before returning.
       return {
-        settle: async () => ({ stable: true, waitedMs: 0 }),
+        settle: async (signal?: AbortSignal) =>
+          waitForNavigationCommit(Date.now(), signal, installError),
         stop: async () => {},
       };
     }
@@ -335,12 +455,27 @@ export class WaitAndRecoveryManager {
                 stable: false,
                 waitedMs: observedAt - startedAt,
               };
-            const state = await installed
-              .evaluate((probe) => probe.state())
-              .catch(() => null);
+            let state: {
+              structural: number;
+              lastAt: number;
+              now: number;
+            } | null;
+            let evalError: unknown;
+            try {
+              state = await installed.evaluate((probe) => probe.state());
+            } catch (error) {
+              state = null;
+              evalError = error;
+            }
             const now = Date.now();
             const elapsed = now - startedAt;
-            if (!state) return { stable: true, waitedMs: elapsed };
+            if (!state) {
+              return await waitForNavigationCommit(
+                startedAt,
+                signal,
+                evalError,
+              );
+            }
             // With no structural change yet the page is already as it will be
             // (a value change does not rearrange anything): wait out the quiet
             // window once and stop. After a change, wait for the UI to finish.
@@ -357,7 +492,13 @@ export class WaitAndRecoveryManager {
                       now - requestStartedAt < streamGraceMs,
                   )
               : false;
-            if (quietFor >= quietMs && networkQuiet && !requestInFlight)
+            const navPending = hasPendingMainDocumentNavigation(page);
+            if (
+              quietFor >= quietMs &&
+              networkQuiet &&
+              !requestInFlight &&
+              !navPending
+            )
               return { stable: true, waitedMs: elapsed };
             if (elapsed >= maxMs) return { stable: false, waitedMs: elapsed };
             await new Promise((resolve) => setTimeout(resolve, pollMs));

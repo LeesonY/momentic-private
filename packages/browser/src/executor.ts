@@ -32,6 +32,7 @@ import {
   clearTrackedMainDocumentStatus,
   getTrackedMainDocumentGeneration,
   isSameOriginOwnedFrame,
+  isTrackedMainDocumentResponseCurrent,
   normalizeMainDocumentUrl,
   recordTrackedMainDocumentStatus,
   resolveFallbackMainDocumentStatus,
@@ -1081,10 +1082,10 @@ export class ToolExecutor {
           const previousUrl = ctx.page.url();
           const navGenBefore = getTrackedMainDocumentGeneration(ctx.page);
           let navGenAfterGoto = navGenBefore;
+          let response: Awaited<ReturnType<typeof ctx.waiter.navigate>> = null;
           let responseStatus: number | null;
           let settled: { stable: boolean; waitedMs: number };
           try {
-            let response;
             try {
               response = await dispatchWithDialogAnswer(
                 ctx,
@@ -1126,7 +1127,8 @@ export class ToolExecutor {
           // restricted origin.
           const finalUrl = ctx.page.url();
           const navigatedDuringSettle =
-            getTrackedMainDocumentGeneration(ctx.page) > navGenAfterGoto;
+            getTrackedMainDocumentGeneration(ctx.page) > navGenAfterGoto ||
+            !isTrackedMainDocumentResponseCurrent(ctx.page, response);
           const sameDocumentHashNav =
             responseStatus === null &&
             url.includes('#') &&

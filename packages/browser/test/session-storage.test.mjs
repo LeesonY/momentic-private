@@ -658,3 +658,84 @@ test('runtime observation does not apply auth-state export limits', async () => 
     code: 'VALIDATION_ERROR',
   });
 });
+
+test('sessionStorage monitor pagehide skips barrier binding when idle and flushes when writes are in flight', async () => {
+  let exposedName = '';
+  let exposedHandler;
+  let initScript;
+  const context = {
+    async exposeBinding(name, handler) {
+      exposedName = name;
+      exposedHandler = handler;
+    },
+    async addInitScript(callback, argument) {
+      initScript = { callback, argument };
+    },
+  };
+  await installSessionStorageMonitor(context, () => true);
+
+  const pageStorage = storage();
+  const listeners = new Map();
+  const bindingCalls = [];
+  let releasePendingWrite;
+  const fakeWindow = {
+    sessionStorage: pageStorage,
+    addEventListener(name, listener) {
+      listeners.set(name, listener);
+    },
+    [exposedName]: (payload) => {
+      bindingCalls.push(payload);
+      if (payload && payload.name === 'token') {
+        return new Promise((resolve) => {
+          releasePendingWrite = () =>
+            resolve(
+              exposedHandler(
+                { frame: { url: () => `${APPROVED}/app` } },
+                payload,
+              ),
+            );
+        });
+      }
+      return Promise.resolve(
+        exposedHandler({ frame: { url: () => `${APPROVED}/app` } }, payload),
+      );
+    },
+  };
+  const oldWindow = globalThis.window;
+  const oldStorage = globalThis.Storage;
+  globalThis.window = fakeWindow;
+  globalThis.Storage = {
+    prototype: {
+      setItem: pageStorage.setItem,
+      removeItem: pageStorage.removeItem,
+      clear: pageStorage.clear,
+    },
+  };
+  try {
+    initScript.callback(initScript.argument);
+    const pagehide = listeners.get('pagehide');
+    assert.equal(typeof pagehide, 'function');
+
+    // Idle unload: no pending writes -> no spurious barrier binding call.
+    pagehide();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(bindingCalls, []);
+
+    // In-flight write: pagehide flushes pending write and sends barrier.
+    fakeWindow.sessionStorage.token = TOKEN;
+    assert.equal(bindingCalls.length, 1);
+    assert.deepEqual(bindingCalls[0], { name: 'token', value: TOKEN });
+    pagehide();
+    releasePendingWrite();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(bindingCalls, [
+      { name: 'token', value: TOKEN },
+      { barrier: true },
+    ]);
+  } finally {
+    if (oldWindow === undefined) delete globalThis.window;
+    else globalThis.window = oldWindow;
+    if (oldStorage === undefined) delete globalThis.Storage;
+    else globalThis.Storage = oldStorage;
+  }
+});
