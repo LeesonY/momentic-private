@@ -270,6 +270,115 @@ export function normalizeMainDocumentOrigin(rawUrl: string): string | null {
   }
 }
 
+/**
+ * Formats a page URL into a safe origin-only summary string.
+ * Never exposes path, query, hash, or userinfo for HTTP(S)/blob URLs.
+ */
+export function formatOriginSummaryUrl(rawUrl: string): string {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed || /^about:blank(?:[?#].*)?$/i.test(trimmed)) {
+    return 'about:blank';
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const protocol = parsed.protocol.toLowerCase();
+    if (protocol === 'http:' || protocol === 'https:') {
+      return parsed.origin.slice(0, 8192);
+    }
+    if (protocol === 'blob:') {
+      if (parsed.origin && parsed.origin !== 'null') {
+        return parsed.origin.slice(0, 8192);
+      }
+      return 'blob:';
+    }
+    if (protocol === 'about:' && parsed.pathname.toLowerCase() === 'blank') {
+      return 'about:blank';
+    }
+    return (protocol || '[non-http]').slice(0, 8192);
+  } catch {
+    return '[non-http]';
+  }
+}
+
+export interface OriginSummarySnapshotOptions {
+  pageId: string;
+  stateVersion: number;
+  collectOpenPages?: SnapshotOptions['collectOpenPages'] | undefined;
+  /** Optional raw URL override (defaults to safely reading page.url()). */
+  rawUrl?: string | undefined;
+}
+
+/**
+ * Builds a contract-valid BrowserSnapshot carrying ONLY the origin summary
+ * for a page outside allowedOrigins. Never reads DOM, title, or page content.
+ */
+export async function buildOriginSummarySnapshot(
+  page: Page | null | undefined,
+  options: OriginSummarySnapshotOptions,
+): Promise<BrowserSnapshot> {
+  let rawUrl = options.rawUrl ?? '';
+  if (
+    !rawUrl &&
+    page &&
+    typeof (page as { url?: unknown }).url === 'function'
+  ) {
+    try {
+      rawUrl = page.url() || '';
+    } catch {
+      rawUrl = '';
+    }
+  }
+  let viewport = { width: 1280, height: 720 };
+  if (
+    page &&
+    typeof (page as { viewportSize?: unknown }).viewportSize === 'function'
+  ) {
+    try {
+      viewport = page.viewportSize() || viewport;
+    } catch {
+      // Keep default viewport when page/browser is unavailable.
+    }
+  }
+  const openPages = options.collectOpenPages
+    ? await options
+        .collectOpenPages({ skipWait: true, activeTitle: '' })
+        .catch(() => undefined)
+    : undefined;
+  const snapshot: BrowserSnapshot = {
+    snapshotId: randomUUID(),
+    pageId: options.pageId,
+    frameIds: ['main'],
+    displayUrl: formatOriginSummaryUrl(rawUrl),
+    title: '',
+    responseStatus: null,
+    capturedAt: new Date().toISOString(),
+    stateVersion: options.stateVersion,
+    viewport: {
+      width: Math.max(100, Math.min(10000, viewport.width)),
+      height: Math.max(100, Math.min(10000, viewport.height)),
+    },
+    nodes: [],
+    screenshotRef: null,
+    networkSummary: [],
+    consoleSummary: [],
+    truncated: false,
+    ...(openPages && openPages.length >= 2
+      ? { openPages: openPages.slice(0, 20) }
+      : {}),
+    redacted: true,
+  };
+  const validation = validateContract('BrowserSnapshot', snapshot);
+  if (!validation.success) {
+    const errorDetails = validation.errors
+      .map((e) => `${e.instancePath} ${e.message}`)
+      .join(', ');
+    throw new Error(
+      `Generated origin summary BrowserSnapshot violated contract schema: ${errorDetails}`,
+    );
+  }
+  return snapshot;
+}
+
 interface MainDocumentStatus {
   status: number;
   origin: string;

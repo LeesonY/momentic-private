@@ -162,6 +162,56 @@ function extractResultSnapshot(data: unknown): BrowserSnapshot | null {
   }
 }
 
+function isCrossOriginSummarySnapshot(
+  candidate: BrowserSnapshot,
+  allowedOrigins: readonly string[] | undefined,
+): boolean {
+  if (
+    candidate.title !== '' ||
+    candidate.nodes.length !== 0 ||
+    candidate.responseStatus !== null
+  ) {
+    return false;
+  }
+  const raw = candidate.displayUrl.trim();
+  if (
+    !raw ||
+    /^about:(?:blank|srcdoc)(?:[?#].*)?$/i.test(raw) ||
+    /^data:/i.test(raw) ||
+    /^chrome-error:/i.test(raw)
+  ) {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return true;
+  }
+  const scheme = parsed.protocol.toLowerCase();
+  if (scheme !== 'http:' && scheme !== 'https:') {
+    return true;
+  }
+  if (!allowedOrigins || allowedOrigins.length === 0) {
+    return false;
+  }
+  const normalizedAllowed = new Set<string>();
+  for (const entry of allowedOrigins) {
+    try {
+      const parsedAllowed = new URL(entry);
+      if (
+        parsedAllowed.protocol === 'http:' ||
+        parsedAllowed.protocol === 'https:'
+      ) {
+        normalizedAllowed.add(parsedAllowed.origin.toLowerCase());
+      }
+    } catch {
+      // Ignore malformed origin entries.
+    }
+  }
+  return !normalizedAllowed.has(parsed.origin.toLowerCase());
+}
+
 function applyDocumentStatus(
   next: BrowserSnapshot,
   toolName: ToolCall['name'],
@@ -364,7 +414,7 @@ export function denialGuidance(
   if (reasonCode === 'TARGET_NOT_ALLOWED') {
     return isSwitchPageCall(rejectedCall)
       ? '目标标签页超出 allowedOrigins 或属于受限页面（switchable=false），禁止切换，动作没有执行。跨源或受限标签页仅提供摘要，不要重复切换；如需说明无法访问请写入 gaps。'
-      : '目标页面或地址超出 allowedOrigins 允许范围，动作没有执行。不要重复访问该目标；请改用允许范围内的页面，或将限制写入 gaps。';
+      : '当前或目标页面超出 allowedOrigins 允许范围，动作未执行且跨源页面仅提供 origin 摘要。不要重复在跨源页面上操作；请调用 navigate 导航回 allowedOrigins 允许范围内的地址，或使用 switch_page 切回 openPages 中 switchable=true 的允许标签页；如需说明无法访问请写入 gaps。';
   }
   if (reasonCode === 'TARGET_AMBIGUOUS')
     return '这个目标在页面上匹配到多个元素，动作没有执行。请换一个唯一的目标，或改用其他方式。';
@@ -2802,7 +2852,9 @@ export class Worker {
             if (writeOutcomeUnknown())
               throw new DomainError('ACTION_OUTCOME_UNKNOWN');
             const failedSnapshot =
-              actual.name !== 'capture'
+              actual.name !== 'capture' ||
+              (result.status === 'denied' &&
+                result.reasonCode === 'TARGET_NOT_ALLOWED')
                 ? extractResultSnapshot(result.data)
                 : null;
             let refreshedSnapshot: BrowserSnapshot | null = null;
@@ -3770,36 +3822,45 @@ export class Worker {
                 if (isActiveOrDefaultObserve && taskBrowserGone(session)) {
                   throw new DomainError('BROWSER_UNAVAILABLE');
                 }
-                let refreshedObservation: BrowserSnapshot | null = null;
-                try {
-                  refreshedObservation = await observeForPlatform(
-                    { name: 'observe', args: {} },
-                    'recovery_observation',
+                const skipRecoveryObserve =
+                  reasonCode === 'TARGET_NOT_ALLOWED' &&
+                  failedSnapshot !== null &&
+                  isCrossOriginSummarySnapshot(
+                    failedSnapshot,
+                    work.run.effectiveConfig.allowedOrigins,
                   );
-                } catch (error) {
-                  const code = (error as { code?: unknown } | null)?.code;
-                  // The recovery observation is opportunistic: an exhausted
-                  // action budget must not turn it into a run-level stop.
-                  if (
-                    error instanceof ScopedBrowserActionFailure
-                      ? taskBrowserGone(session)
-                      : !(error instanceof StorageError) &&
-                        !(error instanceof DomainError) &&
-                        code !== 'BUDGET_EXCEEDED' &&
-                        code !== 'CASE_ACTION_LIMIT' &&
-                        code !== 'EXPLORE_PAGE_LIMIT'
-                  )
-                    throw new DomainError('BROWSER_UNAVAILABLE');
-                  if (
-                    !(error instanceof ScopedBrowserActionFailure) &&
-                    code !== 'BUDGET_EXCEEDED' &&
-                    code !== 'CASE_ACTION_LIMIT' &&
-                    code !== 'EXPLORE_PAGE_LIMIT'
-                  )
-                    throw error;
-                  // A spent case allowance also ends the action loop and sends
-                  // the agent to its report with the evidence it already has.
-                  if (code === 'CASE_ACTION_LIMIT') caseLimitReached = true;
+                let refreshedObservation: BrowserSnapshot | null = null;
+                if (!skipRecoveryObserve) {
+                  try {
+                    refreshedObservation = await observeForPlatform(
+                      { name: 'observe', args: {} },
+                      'recovery_observation',
+                    );
+                  } catch (error) {
+                    const code = (error as { code?: unknown } | null)?.code;
+                    // The recovery observation is opportunistic: an exhausted
+                    // action budget must not turn it into a run-level stop.
+                    if (
+                      error instanceof ScopedBrowserActionFailure
+                        ? taskBrowserGone(session)
+                        : !(error instanceof StorageError) &&
+                          !(error instanceof DomainError) &&
+                          code !== 'BUDGET_EXCEEDED' &&
+                          code !== 'CASE_ACTION_LIMIT' &&
+                          code !== 'EXPLORE_PAGE_LIMIT'
+                    )
+                      throw new DomainError('BROWSER_UNAVAILABLE');
+                    if (
+                      !(error instanceof ScopedBrowserActionFailure) &&
+                      code !== 'BUDGET_EXCEEDED' &&
+                      code !== 'CASE_ACTION_LIMIT' &&
+                      code !== 'EXPLORE_PAGE_LIMIT'
+                    )
+                      throw error;
+                    // A spent case allowance also ends the action loop and sends
+                    // the agent to its report with the evidence it already has.
+                    if (code === 'CASE_ACTION_LIMIT') caseLimitReached = true;
+                  }
                 }
                 const latestObservation =
                   refreshedObservation ?? failedSnapshot;
@@ -3814,8 +3875,9 @@ export class Worker {
                       ...(work.definition
                         ? { caseBudget: caseActionBudget() }
                         : {}),
-                      instruction:
-                        '这是平台重新采集的最新观察。上一步没有执行；下一轮只在此观察里选择目标。',
+                      instruction: skipRecoveryObserve
+                        ? '当前活动页面已超出 allowedOrigins 允许范围，上述观察仅为 origin 摘要且不包含跨源页面内容。请调用 navigate 导航回允许范围内的地址，或使用 switch_page 切回 openPages 中 switchable=true 的允许标签页。'
+                        : '这是平台重新采集的最新观察。上一步没有执行；下一轮只在此观察里选择目标。',
                     }),
                   });
                 }

@@ -217,6 +217,8 @@ const files = [
   'packages/browser/test/snapshot-dead-browser.test.mjs',
   'apps/worker/test/p26-spa-explore-and-scratch.test.mjs',
   'packages/orchestrator/test/outage-waits-cleanup.test.mjs',
+  'packages/browser/test/cross-origin-drift.test.mjs',
+  'packages/browser/test/cross-origin-popup-isolation.test.mjs',
 ];
 
 const result = spawnSync(

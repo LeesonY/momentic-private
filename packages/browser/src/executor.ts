@@ -22,14 +22,17 @@ import {
 import {
   STABLE_REASON_CODES,
   type ActionTargetMetadata,
+  type PolicyCheckResult,
   type StableReasonCode,
 } from './types.js';
 import { PolicyInterceptor, isButtonLikeNode } from './policy.js';
 import { resolveTarget } from './resolver.js';
 import { selectCustomOption } from './custom-select.js';
 import {
+  buildOriginSummarySnapshot,
   captureBrowserSnapshot,
   clearTrackedMainDocumentStatus,
+  formatOriginSummaryUrl,
   getTrackedMainDocumentGeneration,
   isSameOriginOwnedFrame,
   isTrackedMainDocumentResponseCurrent,
@@ -77,6 +80,7 @@ export interface ExecutorContext {
   ) => Promise<SwitchPageResult>;
   reconcileActivePage?: () => { pageId: string; page: Page } | null;
   restoreActivePage?: (pageId: string) => boolean;
+  privateAuthentication?: boolean | undefined;
 }
 
 function getTargetPage(ctx: ExecutorContext, pageId?: string): Page | null {
@@ -112,6 +116,15 @@ function isBrowserDisconnected(
   return false;
 }
 
+function isTargetNotAllowedError(error: unknown): boolean {
+  return (
+    (error instanceof Error &&
+      error.message === STABLE_REASON_CODES.TARGET_NOT_ALLOWED) ||
+    (error as { code?: unknown } | null)?.code ===
+      STABLE_REASON_CODES.TARGET_NOT_ALLOWED
+  );
+}
+
 async function captureScreenshotSafely(
   ctx: ExecutorContext,
   page: Page,
@@ -122,7 +135,8 @@ async function captureScreenshotSafely(
     if (
       ctx.signal?.aborted ||
       isBrowserDisconnected(ctx, page) ||
-      isPageClosed(page)
+      isPageClosed(page) ||
+      isTargetNotAllowedError(error)
     )
       throw error;
     // Page/driver errors may contain page data; expose only the fixed code.
@@ -154,6 +168,11 @@ function missingPageReasonCode(
 
 function buildUnavailableSnapshot(ctx: ExecutorContext): BrowserSnapshot {
   const rawUrl = safePageUrl(ctx.page) || 'about:blank';
+  const displayUrl =
+    !ctx.privateAuthentication &&
+    !ctx.policy.checkActivePageOrigin(rawUrl).allowed
+      ? formatOriginSummaryUrl(rawUrl)
+      : sanitizeUrl(rawUrl).slice(0, 8192);
   let viewport = { width: 1280, height: 720 };
   if (
     ctx.page &&
@@ -169,7 +188,7 @@ function buildUnavailableSnapshot(ctx: ExecutorContext): BrowserSnapshot {
     snapshotId: randomUUID(),
     pageId: ctx.pageId,
     frameIds: ['main'],
-    displayUrl: sanitizeUrl(rawUrl).slice(0, 8192),
+    displayUrl,
     title: '',
     responseStatus: null,
     capturedAt: new Date().toISOString(),
@@ -185,6 +204,104 @@ function buildUnavailableSnapshot(ctx: ExecutorContext): BrowserSnapshot {
     truncated: false,
     redacted: true,
   };
+}
+
+function checkActivePageOriginPolicy(
+  ctx: ExecutorContext,
+  page: Page | null | undefined,
+): PolicyCheckResult {
+  if (ctx.privateAuthentication) return { allowed: true };
+  if (!page || isBrowserDisconnected(ctx, page) || isPageClosed(page)) {
+    return { allowed: true };
+  }
+  return ctx.policy.checkActivePageOrigin(safePageUrl(page));
+}
+
+function checkCapturedSnapshotOriginPolicy(
+  ctx: ExecutorContext,
+  page: Page,
+  snapshot: BrowserSnapshot,
+): { allowed: boolean; reasonCode?: StableReasonCode; rawUrl?: string } {
+  if (ctx.privateAuthentication) return { allowed: true };
+  const liveUrl = safePageUrl(page);
+  const liveCheck = ctx.policy.checkActivePageOrigin(liveUrl);
+  if (!liveCheck.allowed) {
+    return {
+      allowed: false,
+      reasonCode:
+        liveCheck.reasonCode ?? STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
+      rawUrl: liveUrl,
+    };
+  }
+  const snapCheck = ctx.policy.checkActivePageOrigin(snapshot.displayUrl);
+  if (!snapCheck.allowed) {
+    return {
+      allowed: false,
+      reasonCode:
+        snapCheck.reasonCode ?? STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
+      rawUrl: snapshot.displayUrl,
+    };
+  }
+  return { allowed: true };
+}
+
+function checkNavigatedUrlPolicy(
+  ctx: ExecutorContext,
+  url: string,
+): PolicyCheckResult {
+  if (ctx.privateAuthentication) return { allowed: true };
+  const originCheck = ctx.policy.checkActivePageOrigin(url);
+  if (!originCheck.allowed) return originCheck;
+  if (/^https?:\/\//i.test(url)) {
+    return ctx.policy.checkNavigationUrl(url);
+  }
+  return { allowed: true };
+}
+
+function buildCrossOriginDenialReason(
+  displayUrl: string,
+  reasonCode: StableReasonCode,
+): string {
+  if (reasonCode === STABLE_REASON_CODES.POLICY_DENIED) {
+    return `当前活动页面（${displayUrl}）触发了运行策略限制，已拒绝执行该操作且不暴露页面内容。请调用 navigate 导航回允许范围内的地址，或使用 switch_page 切回允许范围内的标签页。`;
+  }
+  return `当前活动页面（${displayUrl}）已超出 allowedOrigins 允许范围，已拒绝执行该操作且不暴露跨源页面内容。请调用 navigate 导航回允许范围内的地址，或使用 switch_page 切回允许范围内的标签页。`;
+}
+
+async function captureBaselineOrSummarySnapshot(
+  ctx: ExecutorContext,
+  page: Page | null | undefined,
+  pageId: string,
+): Promise<BrowserSnapshot> {
+  if (!page || isBrowserDisconnected(ctx, page) || isPageClosed(page)) {
+    return buildUnavailableSnapshot(ctx);
+  }
+  const originCheck = checkActivePageOriginPolicy(ctx, page);
+  if (!originCheck.allowed) {
+    clearTrackedMainDocumentStatus(page);
+    return buildOriginSummarySnapshot(page, {
+      pageId,
+      stateVersion: ctx.stateVersion,
+      collectOpenPages: ctx.collectOpenPages,
+    });
+  }
+  const captured = await captureBrowserSnapshot(page, {
+    pageId,
+    stateVersion: ctx.stateVersion,
+    recorder: ctx.recorder,
+    ...(ctx.collectOpenPages ? { collectOpenPages: ctx.collectOpenPages } : {}),
+  }).catch(() => buildUnavailableSnapshot(ctx));
+  const postCheck = checkCapturedSnapshotOriginPolicy(ctx, page, captured);
+  if (!postCheck.allowed) {
+    clearTrackedMainDocumentStatus(page);
+    return buildOriginSummarySnapshot(page, {
+      pageId,
+      stateVersion: ctx.stateVersion,
+      collectOpenPages: ctx.collectOpenPages,
+      ...(postCheck.rawUrl ? { rawUrl: postCheck.rawUrl } : {}),
+    });
+  }
+  return captured;
 }
 
 function checkNonActivePagePolicy(
@@ -489,6 +606,48 @@ export class ToolExecutor {
     return { result, snapshot };
   }
 
+  private async denyDriftedPage(
+    requestId: string,
+    actionId: string | null,
+    toolCall: ToolCall,
+    ctx: ExecutorContext,
+    page: Page | null | undefined,
+    pageId: string,
+    reasonCode?: StableReasonCode,
+    rawUrlOverride?: string,
+  ): Promise<{ result: ToolResult; snapshot: BrowserSnapshot }> {
+    if (page && !isPageClosed(page)) {
+      clearTrackedMainDocumentStatus(page);
+    }
+    const code = reasonCode ?? STABLE_REASON_CODES.TARGET_NOT_ALLOWED;
+    const summarySnapshot = await buildOriginSummarySnapshot(page, {
+      pageId,
+      stateVersion: ++ctx.stateVersion,
+      collectOpenPages: ctx.collectOpenPages,
+      ...(rawUrlOverride ? { rawUrl: rawUrlOverride } : {}),
+    });
+    const reason = buildCrossOriginDenialReason(
+      summarySnapshot.displayUrl,
+      code,
+    );
+    return this.finalizeResult(
+      {
+        requestId,
+        actionId,
+        status: 'denied',
+        // SAFETY: { reason, snapshot } is JSON-serializable; ToolResult types data as JsonValue.
+        data: {
+          reason,
+          snapshot: summarySnapshot,
+        } as unknown as JsonValue,
+        reasonCode: code,
+        evidenceRefs: [],
+      },
+      toolCall,
+      summarySnapshot,
+    );
+  }
+
   /**
    * Validates and executes a ToolCall on the active browser session.
    */
@@ -502,13 +661,7 @@ export class ToolExecutor {
     if (ctx.signal?.aborted) {
       const snapshot =
         ctx.currentSnapshot ||
-        (isBrowserDisconnected(ctx) || isPageClosed(ctx.page)
-          ? buildUnavailableSnapshot(ctx)
-          : await captureBrowserSnapshot(ctx.page, {
-              pageId: ctx.pageId,
-              stateVersion: ctx.stateVersion,
-              recorder: ctx.recorder,
-            }).catch(() => buildUnavailableSnapshot(ctx)));
+        (await captureBaselineOrSummarySnapshot(ctx, ctx.page, ctx.pageId));
       return this.finalizeResult(
         {
           requestId,
@@ -537,7 +690,7 @@ export class ToolExecutor {
     if (prohibited.has(toolName as string)) {
       const snapshot =
         ctx.currentSnapshot ||
-        (await captureBrowserSnapshot(ctx.page, { recorder: ctx.recorder }));
+        (await captureBaselineOrSummarySnapshot(ctx, ctx.page, ctx.pageId));
       return this.finalizeResult(
         {
           requestId,
@@ -558,7 +711,7 @@ export class ToolExecutor {
     if (!isValid) {
       const snapshot =
         ctx.currentSnapshot ||
-        (await captureBrowserSnapshot(ctx.page, { recorder: ctx.recorder }));
+        (await captureBaselineOrSummarySnapshot(ctx, ctx.page, ctx.pageId));
       return this.finalizeResult(
         {
           requestId,
@@ -576,17 +729,11 @@ export class ToolExecutor {
 
     // Ensure we have a fresh baseline snapshot for target-based tools
     if (!ctx.currentSnapshot) {
-      ctx.currentSnapshot =
-        isBrowserDisconnected(ctx) || isPageClosed(ctx.page)
-          ? buildUnavailableSnapshot(ctx)
-          : await captureBrowserSnapshot(ctx.page, {
-              pageId: ctx.pageId,
-              stateVersion: ctx.stateVersion,
-              recorder: ctx.recorder,
-              ...(ctx.collectOpenPages
-                ? { collectOpenPages: ctx.collectOpenPages }
-                : {}),
-            }).catch(() => buildUnavailableSnapshot(ctx));
+      ctx.currentSnapshot = await captureBaselineOrSummarySnapshot(
+        ctx,
+        ctx.page,
+        ctx.pageId,
+      );
     }
 
     const actionId = randomUUID();
@@ -875,6 +1022,22 @@ export class ToolExecutor {
             );
           }
 
+          const observeOriginCheck = checkActivePageOriginPolicy(
+            ctx,
+            targetPage,
+          );
+          if (!observeOriginCheck.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              targetPageId,
+              observeOriginCheck.reasonCode,
+            );
+          }
+
           const snapshot = await captureBrowserSnapshot(targetPage, {
             pageId: targetPageId,
             stateVersion: ++ctx.stateVersion,
@@ -919,6 +1082,23 @@ export class ToolExecutor {
               },
               toolCall,
               ctx.currentSnapshot,
+            );
+          }
+          const postObserveOrigin = checkCapturedSnapshotOriginPolicy(
+            ctx,
+            targetPage,
+            snapshot,
+          );
+          if (!postObserveOrigin.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              targetPageId,
+              postObserveOrigin.reasonCode,
+              postObserveOrigin.rawUrl,
             );
           }
           return this.finalizeResult(
@@ -1010,10 +1190,12 @@ export class ToolExecutor {
             throw captureErr;
           }
 
-          const postCheck = ctx.policy.checkNavigationUrl(
-            safePageUrl(switched.page),
-          );
-          if (!postCheck.allowed) {
+          const postUrl = safePageUrl(switched.page);
+          const postCheck = ctx.policy.checkNavigationUrl(postUrl);
+          const snapshotUrlCheck = postCheck.allowed
+            ? ctx.policy.checkNavigationUrl(snapshot.displayUrl)
+            : postCheck;
+          if (!postCheck.allowed || !snapshotUrlCheck.allowed) {
             ctx.restoreActivePage?.(switched.previousPageId);
             return this.finalizeResult(
               {
@@ -1022,7 +1204,9 @@ export class ToolExecutor {
                 status: 'denied',
                 data: ctx.currentSnapshot as unknown as JsonValue,
                 reasonCode:
-                  postCheck.reasonCode ??
+                  (!postCheck.allowed
+                    ? postCheck.reasonCode
+                    : snapshotUrlCheck.reasonCode) ??
                   STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
                 evidenceRefs: [],
               },
@@ -1098,6 +1282,21 @@ export class ToolExecutor {
               clearTrackedMainDocumentStatus(ctx.page);
               throw navErr;
             }
+            const landedCheck = checkNavigatedUrlPolicy(
+              ctx,
+              safePageUrl(ctx.page),
+            );
+            if (!landedCheck.allowed) {
+              return await this.denyDriftedPage(
+                requestId,
+                actionId,
+                toolCall,
+                ctx,
+                ctx.page,
+                ctx.pageId,
+                landedCheck.reasonCode,
+              );
+            }
             responseStatus = response ? response.status() : null;
             navGenAfterGoto = getTrackedMainDocumentGeneration(ctx.page);
             if (responseStatus !== null && navGenAfterGoto === navGenBefore) {
@@ -1122,10 +1321,9 @@ export class ToolExecutor {
             network.stop();
           }
 
-          // Navigation may follow redirects. Re-check the URL that actually
-          // loaded so a redirect cannot move the session onto a disallowed or
-          // restricted origin.
-          const finalUrl = ctx.page.url();
+          // Navigation may follow redirects or script jumps during settle.
+          // Re-check the URL that actually loaded without reading cross-origin DOM.
+          const finalUrl = safePageUrl(ctx.page);
           const navigatedDuringSettle =
             getTrackedMainDocumentGeneration(ctx.page) > navGenAfterGoto ||
             !isTrackedMainDocumentResponseCurrent(ctx.page, response);
@@ -1149,34 +1347,18 @@ export class ToolExecutor {
                     ctx.pageId,
                   )
                 : { lastResponseStatus: null };
-          if (/^https?:\/\//i.test(finalUrl)) {
-            const finalCheck = ctx.policy.checkNavigationUrl(finalUrl);
-            if (!finalCheck.allowed) {
-              const redirectSnapshot = await captureSettledSnapshot(
-                ctx,
-                ctx.page,
-                ctx.pageId,
-                settled,
-                navigationStatusOptions,
-              );
-              return this.finalizeResult(
-                {
-                  requestId,
-                  actionId,
-                  status: 'denied',
-                  // SAFETY: BrowserSnapshot is the JSON-serializable payload the
-                  // ToolResult envelope carries; the contract types it as JsonValue.
-                  // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
-                  data: redirectSnapshot as unknown as JsonValue,
-                  reasonCode:
-                    finalCheck.reasonCode ??
-                    STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
-                  evidenceRefs: [],
-                },
-                toolCall,
-                redirectSnapshot,
-              );
-            }
+          const finalCheck = checkNavigatedUrlPolicy(ctx, finalUrl);
+          if (!finalCheck.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              ctx.page,
+              ctx.pageId,
+              finalCheck.reasonCode,
+              finalUrl,
+            );
           }
 
           const snapshot = await captureSettledSnapshot(
@@ -1186,6 +1368,30 @@ export class ToolExecutor {
             settled,
             navigationStatusOptions,
           );
+          const postCaptureLive = checkNavigatedUrlPolicy(
+            ctx,
+            safePageUrl(ctx.page),
+          );
+          const postCaptureSnap = postCaptureLive.allowed
+            ? checkNavigatedUrlPolicy(ctx, snapshot.displayUrl)
+            : postCaptureLive;
+          if (!postCaptureLive.allowed || !postCaptureSnap.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              ctx.page,
+              ctx.pageId,
+              (!postCaptureLive.allowed
+                ? postCaptureLive.reasonCode
+                : postCaptureSnap.reasonCode) ??
+                STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
+              !postCaptureLive.allowed
+                ? safePageUrl(ctx.page)
+                : snapshot.displayUrl,
+            );
+          }
 
           // Check action repetition loop
           const fingerprint = ctx.waiter.computeFingerprint(snapshot);
@@ -1244,6 +1450,19 @@ export class ToolExecutor {
               },
               toolCall,
               ctx.currentSnapshot!,
+            );
+          }
+
+          const clickOriginCheck = checkActivePageOriginPolicy(ctx, targetPage);
+          if (!clickOriginCheck.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              target.pageId,
+              clickOriginCheck.reasonCode,
             );
           }
 
@@ -1404,6 +1623,33 @@ export class ToolExecutor {
             }
           }
 
+          const clickSnapshotPage = closedWithFallback
+            ? closedWithFallback.page
+            : targetPage;
+          const clickSnapshotPageId = closedWithFallback
+            ? closedWithFallback.pageId
+            : target.pageId;
+          const postClickOrigin = checkActivePageOriginPolicy(
+            ctx,
+            clickSnapshotPage,
+          );
+          if (!postClickOrigin.allowed) {
+            if (writeDom) {
+              await writeDom.stop().catch(() => undefined);
+              writeDom = undefined;
+            }
+            if (writeNetwork) ctx.onWritePhase?.('unconfirmed');
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              clickSnapshotPage,
+              clickSnapshotPageId,
+              postClickOrigin.reasonCode,
+            );
+          }
+
           let snapshot: BrowserSnapshot;
           if (closedWithFallback) {
             if (writeDom) {
@@ -1416,6 +1662,24 @@ export class ToolExecutor {
               closedWithFallback.pageId,
               { stable: true },
             );
+            const postCaptureClickOrigin = checkCapturedSnapshotOriginPolicy(
+              ctx,
+              closedWithFallback.page,
+              snapshot,
+            );
+            if (!postCaptureClickOrigin.allowed) {
+              if (writeNetwork) ctx.onWritePhase?.('unconfirmed');
+              return this.denyDriftedPage(
+                requestId,
+                actionId,
+                toolCall,
+                ctx,
+                closedWithFallback.page,
+                closedWithFallback.pageId,
+                postCaptureClickOrigin.reasonCode,
+                postCaptureClickOrigin.rawUrl,
+              );
+            }
             ctx.waiter.recordStateChange('click', target.nodeId);
           } else {
             snapshot = await captureWriteSnapshot(
@@ -1423,6 +1687,24 @@ export class ToolExecutor {
               target.pageId,
               settled,
             );
+            const postCaptureClickOrigin = checkCapturedSnapshotOriginPolicy(
+              ctx,
+              targetPage,
+              snapshot,
+            );
+            if (!postCaptureClickOrigin.allowed) {
+              if (writeNetwork) ctx.onWritePhase?.('unconfirmed');
+              return this.denyDriftedPage(
+                requestId,
+                actionId,
+                toolCall,
+                ctx,
+                targetPage,
+                target.pageId,
+                postCaptureClickOrigin.reasonCode,
+                postCaptureClickOrigin.rawUrl,
+              );
+            }
             const fingerprint = ctx.waiter.computeFingerprint(snapshot);
             ctx.waiter.recordAction('click', target.nodeId, fingerprint);
           }
@@ -1470,6 +1752,21 @@ export class ToolExecutor {
                 },
                 toolCall,
                 ctx.currentSnapshot!,
+              );
+            }
+            const hoverOriginCheck = checkActivePageOriginPolicy(
+              ctx,
+              targetPage,
+            );
+            if (!hoverOriginCheck.allowed) {
+              return this.denyDriftedPage(
+                requestId,
+                actionId,
+                toolCall,
+                ctx,
+                targetPage,
+                target.pageId,
+                hoverOriginCheck.reasonCode,
               );
             }
           }
@@ -1523,12 +1820,41 @@ export class ToolExecutor {
           } finally {
             await domSettle.stop();
           }
+          const postHoverOrigin = checkActivePageOriginPolicy(ctx, targetPage);
+          if (!postHoverOrigin.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              target.pageId,
+              postHoverOrigin.reasonCode,
+            );
+          }
           const snapshot = await captureSettledSnapshot(
             ctx,
             targetPage,
             target.pageId,
             settled,
           );
+          const postHoverCaptureOrigin = checkCapturedSnapshotOriginPolicy(
+            ctx,
+            targetPage,
+            snapshot,
+          );
+          if (!postHoverCaptureOrigin.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              target.pageId,
+              postHoverCaptureOrigin.reasonCode,
+              postHoverCaptureOrigin.rawUrl,
+            );
+          }
           ctx.waiter.recordStateChange('hover', hoverKey(snapshot));
           return this.finalizeResult(
             {
@@ -1585,6 +1911,19 @@ export class ToolExecutor {
               },
               toolCall,
               ctx.currentSnapshot!,
+            );
+          }
+
+          const typeOriginCheck = checkActivePageOriginPolicy(ctx, targetPage);
+          if (!typeOriginCheck.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              target.pageId,
+              typeOriginCheck.reasonCode,
             );
           }
 
@@ -1673,11 +2012,47 @@ export class ToolExecutor {
           // must break a run of identical clicks, not count as one.
           ctx.waiter.recordStateChange('type_text', target.nodeId);
 
+          const postTypeOrigin = checkActivePageOriginPolicy(ctx, targetPage);
+          if (!postTypeOrigin.allowed) {
+            if (writeDom) {
+              await writeDom.stop().catch(() => undefined);
+              writeDom = undefined;
+            }
+            if (writeNetwork) ctx.onWritePhase?.('unconfirmed');
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              target.pageId,
+              postTypeOrigin.reasonCode,
+            );
+          }
+
           const snapshot = await captureWriteSnapshot(
             targetPage,
             target.pageId,
             settled,
           );
+          const postTypeCaptureOrigin = checkCapturedSnapshotOriginPolicy(
+            ctx,
+            targetPage,
+            snapshot,
+          );
+          if (!postTypeCaptureOrigin.allowed) {
+            if (writeNetwork) ctx.onWritePhase?.('unconfirmed');
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              target.pageId,
+              postTypeCaptureOrigin.reasonCode,
+              postTypeCaptureOrigin.rawUrl,
+            );
+          }
 
           return finalizeWriteResult(
             {
@@ -1734,6 +2109,22 @@ export class ToolExecutor {
             );
           }
 
+          const selectOriginCheck = checkActivePageOriginPolicy(
+            ctx,
+            targetPage,
+          );
+          if (!selectOriginCheck.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              target.pageId,
+              selectOriginCheck.reasonCode,
+            );
+          }
+
           const resolved = await resolveTarget(
             targetPage,
             target,
@@ -1782,12 +2173,58 @@ export class ToolExecutor {
           const settle = async () =>
             (observation ??= await settleWrite(domSettle));
           let captured: BrowserSnapshot | undefined;
-          const capture = async () =>
-            (captured ??= await captureWriteSnapshot(
+          const selectPostOrigin: {
+            denial: {
+              reasonCode?: StableReasonCode | undefined;
+              rawUrl?: string | undefined;
+            } | null;
+          } = { denial: null };
+          const capture = async () => {
+            if (captured) return captured;
+            const settledState = await settle();
+            const originCheck = checkActivePageOriginPolicy(ctx, targetPage);
+            if (!originCheck.allowed) {
+              selectPostOrigin.denial = {
+                reasonCode: originCheck.reasonCode,
+                rawUrl: safePageUrl(targetPage),
+              };
+              if (writeDom) {
+                await writeDom.stop().catch(() => undefined);
+                writeDom = undefined;
+              }
+              captured = await buildOriginSummarySnapshot(targetPage, {
+                pageId: target.pageId,
+                stateVersion: ctx.stateVersion,
+                collectOpenPages: ctx.collectOpenPages,
+              });
+              return captured;
+            }
+            const nextSnapshot = await captureWriteSnapshot(
               targetPage,
               target.pageId,
-              await settle(),
-            ));
+              settledState,
+            );
+            const postCapture = checkCapturedSnapshotOriginPolicy(
+              ctx,
+              targetPage,
+              nextSnapshot,
+            );
+            if (!postCapture.allowed) {
+              selectPostOrigin.denial = {
+                reasonCode: postCapture.reasonCode,
+                rawUrl: postCapture.rawUrl,
+              };
+              captured = await buildOriginSummarySnapshot(targetPage, {
+                pageId: target.pageId,
+                stateVersion: ctx.stateVersion,
+                collectOpenPages: ctx.collectOpenPages,
+                ...(postCapture.rawUrl ? { rawUrl: postCapture.rawUrl } : {}),
+              });
+              return captured;
+            }
+            captured = nextSnapshot;
+            return captured;
+          };
           let dispatched = false;
           let outcome: Awaited<ReturnType<typeof selectCustomOption>> = {
             status: 'succeeded',
@@ -1904,6 +2341,30 @@ export class ToolExecutor {
             await resolved.elementHandle.dispose().catch(() => undefined);
             if (!writeDom) await domSettle.stop();
           }
+          const postSelectOrigin = selectPostOrigin.denial
+            ? {
+                allowed: false,
+                reasonCode: selectPostOrigin.denial.reasonCode,
+                rawUrl: selectPostOrigin.denial.rawUrl,
+              }
+            : checkCapturedSnapshotOriginPolicy(ctx, targetPage, snapshot);
+          if (!postSelectOrigin.allowed) {
+            if (writeDom) {
+              await writeDom.stop().catch(() => undefined);
+              writeDom = undefined;
+            }
+            if (writeNetwork) ctx.onWritePhase?.('unconfirmed');
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              target.pageId,
+              postSelectOrigin.reasonCode,
+              postSelectOrigin.rawUrl,
+            );
+          }
           if (outcome.status === 'succeeded' && !ctx.signal?.aborted)
             ctx.waiter.recordStateChange('select_option', target.nodeId);
 
@@ -1969,6 +2430,19 @@ export class ToolExecutor {
               },
               toolCall,
               ctx.currentSnapshot!,
+            );
+          }
+
+          const pressOriginCheck = checkActivePageOriginPolicy(ctx, targetPage);
+          if (!pressOriginCheck.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              targetPageId,
+              pressOriginCheck.reasonCode,
             );
           }
 
@@ -2209,6 +2683,33 @@ export class ToolExecutor {
             }
           }
 
+          const pressSnapshotPage = closedWithFallback
+            ? closedWithFallback.page
+            : targetPage;
+          const pressSnapshotPageId = closedWithFallback
+            ? closedWithFallback.pageId
+            : targetPageId;
+          const postPressOrigin = checkActivePageOriginPolicy(
+            ctx,
+            pressSnapshotPage,
+          );
+          if (!postPressOrigin.allowed) {
+            if (writeDom) {
+              await writeDom.stop().catch(() => undefined);
+              writeDom = undefined;
+            }
+            if (writeNetwork) ctx.onWritePhase?.('unconfirmed');
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              pressSnapshotPage,
+              pressSnapshotPageId,
+              postPressOrigin.reasonCode,
+            );
+          }
+
           let snapshot: BrowserSnapshot;
           if (closedWithFallback) {
             if (writeDom) {
@@ -2226,6 +2727,24 @@ export class ToolExecutor {
               targetPage,
               targetPageId,
               settled,
+            );
+          }
+          const postPressCaptureOrigin = checkCapturedSnapshotOriginPolicy(
+            ctx,
+            pressSnapshotPage,
+            snapshot,
+          );
+          if (!postPressCaptureOrigin.allowed) {
+            if (writeNetwork) ctx.onWritePhase?.('unconfirmed');
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              pressSnapshotPage,
+              pressSnapshotPageId,
+              postPressCaptureOrigin.reasonCode,
+              postPressCaptureOrigin.rawUrl,
             );
           }
 
@@ -2284,8 +2803,37 @@ export class ToolExecutor {
             );
           }
 
+          const scrollOriginCheck = checkActivePageOriginPolicy(
+            ctx,
+            targetPage,
+          );
+          if (!scrollOriginCheck.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              pageId,
+              scrollOriginCheck.reasonCode,
+            );
+          }
+
           const deltaY = direction === 'down' ? pixels : -pixels;
           await targetPage.mouse.wheel(0, deltaY);
+
+          const postScrollOrigin = checkActivePageOriginPolicy(ctx, targetPage);
+          if (!postScrollOrigin.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              pageId,
+              postScrollOrigin.reasonCode,
+            );
+          }
 
           const snapshot = await captureBrowserSnapshot(targetPage, {
             pageId,
@@ -2300,6 +2848,23 @@ export class ToolExecutor {
               pageId,
             ),
           });
+          const postScrollCaptureOrigin = checkCapturedSnapshotOriginPolicy(
+            ctx,
+            targetPage,
+            snapshot,
+          );
+          if (!postScrollCaptureOrigin.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              pageId,
+              postScrollCaptureOrigin.reasonCode,
+              postScrollCaptureOrigin.rawUrl,
+            );
+          }
 
           return this.finalizeResult(
             {
@@ -2357,6 +2922,19 @@ export class ToolExecutor {
             );
           }
 
+          const waitOriginCheck = checkActivePageOriginPolicy(ctx, targetPage);
+          if (!waitOriginCheck.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              pageId,
+              waitOriginCheck.reasonCode,
+            );
+          }
+
           try {
             if (condition === 'element_visible' && target) {
               const resolved = await resolveTarget(
@@ -2400,6 +2978,21 @@ export class ToolExecutor {
               );
             }
           } catch {
+            const timeoutOriginCheck = checkActivePageOriginPolicy(
+              ctx,
+              targetPage,
+            );
+            if (!timeoutOriginCheck.allowed) {
+              return this.denyDriftedPage(
+                requestId,
+                actionId,
+                toolCall,
+                ctx,
+                targetPage,
+                pageId,
+                timeoutOriginCheck.reasonCode,
+              );
+            }
             return this.finalizeResult(
               {
                 requestId,
@@ -2412,6 +3005,19 @@ export class ToolExecutor {
               },
               toolCall,
               ctx.currentSnapshot!,
+            );
+          }
+
+          const postWaitOrigin = checkActivePageOriginPolicy(ctx, targetPage);
+          if (!postWaitOrigin.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              pageId,
+              postWaitOrigin.reasonCode,
             );
           }
 
@@ -2428,6 +3034,23 @@ export class ToolExecutor {
               pageId,
             ),
           });
+          const postWaitCaptureOrigin = checkCapturedSnapshotOriginPolicy(
+            ctx,
+            targetPage,
+            snapshot,
+          );
+          if (!postWaitCaptureOrigin.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              pageId,
+              postWaitCaptureOrigin.reasonCode,
+              postWaitCaptureOrigin.rawUrl,
+            );
+          }
 
           return this.finalizeResult(
             {
@@ -2515,13 +3138,62 @@ export class ToolExecutor {
             );
           }
 
+          const captureOriginCheck = checkActivePageOriginPolicy(
+            ctx,
+            targetPage,
+          );
+          if (!captureOriginCheck.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              pageId,
+              captureOriginCheck.reasonCode,
+            );
+          }
+
           // A capture is read-only evidence. It must not replace the
           // observation the model is acting on: the model only receives the
           // screenshot artifact, so a new snapshot id would silently
           // invalidate every target it still holds (the action ledger already
           // excludes capture from its "latest snapshot" rule for the same
           // reason). Keep the current snapshot and its DOM witness/registry.
-          const artifact = await captureScreenshotSafely(ctx, targetPage);
+          let artifact: Artifact;
+          try {
+            artifact = await captureScreenshotSafely(ctx, targetPage);
+          } catch (captureErr) {
+            if (isTargetNotAllowedError(captureErr)) {
+              return this.denyDriftedPage(
+                requestId,
+                actionId,
+                toolCall,
+                ctx,
+                targetPage,
+                pageId,
+                STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
+              );
+            }
+            throw captureErr;
+          }
+
+          const postCaptureOrigin = checkActivePageOriginPolicy(
+            ctx,
+            targetPage,
+          );
+          if (!postCaptureOrigin.allowed) {
+            ctx.recorder.discardScreenshotArtifact(artifact);
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              pageId,
+              postCaptureOrigin.reasonCode,
+            );
+          }
 
           return this.finalizeResult(
             {
@@ -2579,6 +3251,22 @@ export class ToolExecutor {
             );
           }
 
+          const networkOriginCheck = checkActivePageOriginPolicy(
+            ctx,
+            targetPage,
+          );
+          if (!networkOriginCheck.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              targetPage,
+              pageId,
+              networkOriginCheck.reasonCode,
+            );
+          }
+
           let entries = ctx.recorder.getRawNetwork();
           if (urlContains) {
             entries = entries.filter((e) => e.url.includes(urlContains));
@@ -2602,7 +3290,54 @@ export class ToolExecutor {
 
         case 'assert_criterion': {
           const { criterionId } = toolCall.args;
-          const evidenceArtifact = await captureScreenshotSafely(ctx, ctx.page);
+          const criterionOriginCheck = checkActivePageOriginPolicy(
+            ctx,
+            ctx.page,
+          );
+          if (!criterionOriginCheck.allowed) {
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              ctx.page,
+              ctx.pageId,
+              criterionOriginCheck.reasonCode,
+            );
+          }
+          let evidenceArtifact: Artifact;
+          try {
+            evidenceArtifact = await captureScreenshotSafely(ctx, ctx.page);
+          } catch (captureErr) {
+            if (isTargetNotAllowedError(captureErr)) {
+              return this.denyDriftedPage(
+                requestId,
+                actionId,
+                toolCall,
+                ctx,
+                ctx.page,
+                ctx.pageId,
+                STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
+              );
+            }
+            throw captureErr;
+          }
+          const postCriterionOrigin = checkActivePageOriginPolicy(
+            ctx,
+            ctx.page,
+          );
+          if (!postCriterionOrigin.allowed) {
+            ctx.recorder.discardScreenshotArtifact(evidenceArtifact);
+            return this.denyDriftedPage(
+              requestId,
+              actionId,
+              toolCall,
+              ctx,
+              ctx.page,
+              ctx.pageId,
+              postCriterionOrigin.reasonCode,
+            );
+          }
           const evidenceRefs = [evidenceArtifact.id];
 
           const status = ctx.currentSnapshot?.responseStatus;
@@ -2833,17 +3568,24 @@ export class ToolExecutor {
       const active = ctx.reconcileActivePage?.();
       const fallbackPage = active?.page ?? ctx.page;
       const fallbackPageId = active?.pageId ?? ctx.pageId;
+      if (!ctx.signal?.aborted && isTargetNotAllowedError(err)) {
+        return this.denyDriftedPage(
+          requestId,
+          actionId,
+          toolCall,
+          ctx,
+          fallbackPage,
+          fallbackPageId,
+          STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
+        );
+      }
       const snapshot =
         ctx.currentSnapshot ||
-        (isBrowserDisconnected(ctx, fallbackPage) || isPageClosed(fallbackPage)
-          ? buildUnavailableSnapshot(ctx)
-          : await captureBrowserSnapshot(fallbackPage, {
-              pageId: fallbackPageId,
-              recorder: ctx.recorder,
-              ...(ctx.collectOpenPages
-                ? { collectOpenPages: ctx.collectOpenPages }
-                : {}),
-            }).catch(() => buildUnavailableSnapshot(ctx)));
+        (await captureBaselineOrSummarySnapshot(
+          ctx,
+          fallbackPage,
+          fallbackPageId,
+        ));
 
       return this.finalizeResult(
         {

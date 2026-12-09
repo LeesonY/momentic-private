@@ -33,13 +33,15 @@ import { WaitAndRecoveryManager } from './waiter.js';
 import { watchWriteEvidence } from './write-evidence.js';
 import { ToolExecutor } from './executor.js';
 import {
+  buildOriginSummarySnapshot,
   captureBrowserSnapshot,
+  clearTrackedMainDocumentStatus,
   resolveFallbackMainDocumentStatus,
   scrubSnapshotNodeCaptions,
   trackContextMainDocumentResponses,
   trackPageMainDocumentResponses,
 } from './snapshot.js';
-import { PageTabManager, isPageClosed } from './page-tabs.js';
+import { PageTabManager, isPageClosed, safePageUrl } from './page-tabs.js';
 import { sanitizeText, sanitizeUrl } from './redaction.js';
 import { AuthStateError, validateApprovedAuthState } from './auth-state.js';
 import {
@@ -111,14 +113,55 @@ const RRWEB_RECORDER_SCRIPT = `
 })();
 `;
 
+interface OriginTelemetryFilter {
+  isPageAllowed: (page: Page) => boolean;
+  isUrlAllowed: (url: string) => boolean;
+}
+
+function createOriginTelemetryFilter(
+  allowedOrigins?: readonly string[] | undefined,
+): OriginTelemetryFilter | undefined {
+  if (!allowedOrigins || allowedOrigins.length === 0) return undefined;
+  const allowedSet = new Set<string>();
+  for (const entry of allowedOrigins) {
+    try {
+      const parsed = new URL(entry);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        allowedSet.add(parsed.origin.toLowerCase());
+      }
+    } catch {
+      // Ignore malformed origin entries; non-empty allowedOrigins still fails closed.
+    }
+  }
+  const isUrlAllowed = (url: string): boolean => {
+    if (!url) return false;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return false;
+      }
+      return allowedSet.has(parsed.origin.toLowerCase());
+    } catch {
+      return false;
+    }
+  };
+  const isPageAllowed = (page: Page): boolean => {
+    if (!page || isPageClosed(page)) return false;
+    return isUrlAllowed(safePageUrl(page));
+  };
+  return { isPageAllowed, isUrlAllowed };
+}
+
 function createSessionRecorder(
   options: BrowserSessionOptions,
 ): SessionRecorder {
+  const filter = createOriginTelemetryFilter(options.allowedOrigins);
   return new SessionRecorder({
     projectId: options.projectId,
     runId: options.runId,
     taskId: options.taskId,
     artifactsDir: options.artifactsDir,
+    ...(filter ?? {}),
   });
 }
 
@@ -439,10 +482,12 @@ export class BrowserSessionImpl implements BrowserSession {
     trackPageMainDocumentResponses(page);
     this.trackSocketFrames(page);
 
+    const telemetryFilter = createOriginTelemetryFilter(options.allowedOrigins);
     if (this.recordingEnabled) {
       this.replayAssets = new ReplayAssetCollector({
         isSensitiveUrl: (url) =>
           this.recorder.redactAuthenticationText(url) !== url,
+        ...(telemetryFilter ?? {}),
       });
       this.replayAssets.attach(context);
     } else this.replayAssets = null;
@@ -907,6 +952,7 @@ export class BrowserSessionImpl implements BrowserSession {
           switchPage: (pageId, opts) => this.tabs.switchPage(pageId, opts),
           reconcileActivePage: () => this.tabs.reconcileActivePage(),
           restoreActivePage: (pageId) => this.tabs.restoreActivePage(pageId),
+          privateAuthentication: this.privateAuthentication,
           onWritePhase: onWritePhase
             ? (phase) => {
                 if (phase === 'unconfirmed') writeUnconfirmed = true;
@@ -936,7 +982,6 @@ export class BrowserSessionImpl implements BrowserSession {
             snapshot,
           ) as unknown as ToolResult['data'];
         } else if (
-          toolCall.name === 'select_option' &&
           result.data &&
           typeof result.data === 'object' &&
           !Array.isArray(result.data) &&
@@ -1045,6 +1090,23 @@ export class BrowserSessionImpl implements BrowserSession {
       this.tabs.reconcileActivePage();
       assertBrowserAndPageLive(true);
       if (
+        !this.privateAuthentication &&
+        !this.policy.checkActivePageOrigin(safePageUrl(this.page)).allowed
+      ) {
+        clearTrackedMainDocumentStatus(this.page);
+        const summarySnapshot = await buildOriginSummarySnapshot(this.page, {
+          pageId: this.activePageId,
+          stateVersion: ++this.stateVersion,
+          collectOpenPages: (opts) =>
+            this.tabs.collectOpenPages({
+              ...opts,
+              includeOpenedByAction: false,
+            }),
+        });
+        this.currentSnapshot = summarySnapshot;
+        return this.redactAuthenticationSnapshot(summarySnapshot);
+      }
+      if (
         !this.currentSnapshot ||
         options?.forceFresh ||
         !this.tabs.isPageAlive(this.currentSnapshot.pageId) ||
@@ -1078,6 +1140,32 @@ export class BrowserSessionImpl implements BrowserSession {
           throw error;
         }
         assertBrowserAndPageLive(true);
+        if (!this.privateAuthentication) {
+          const liveUrl = safePageUrl(this.page);
+          const liveAllowed =
+            this.policy.checkActivePageOrigin(liveUrl).allowed;
+          const snapAllowed = this.policy.checkActivePageOrigin(
+            freshSnapshot.displayUrl,
+          ).allowed;
+          if (!liveAllowed || !snapAllowed) {
+            clearTrackedMainDocumentStatus(this.page);
+            const summarySnapshot = await buildOriginSummarySnapshot(
+              this.page,
+              {
+                pageId: this.activePageId,
+                stateVersion: ++this.stateVersion,
+                collectOpenPages: (opts) =>
+                  this.tabs.collectOpenPages({
+                    ...opts,
+                    includeOpenedByAction: false,
+                  }),
+                rawUrl: !liveAllowed ? liveUrl : freshSnapshot.displayUrl,
+              },
+            );
+            this.currentSnapshot = summarySnapshot;
+            return this.redactAuthenticationSnapshot(summarySnapshot);
+          }
+        }
         this.currentSnapshot = freshSnapshot;
         await this.rememberCurrentSessionStorage();
       }
@@ -1266,10 +1354,23 @@ export class BrowserSessionImpl implements BrowserSession {
       throw new Error(`BrowserSession '${this.id}' is closed.`);
     }
     this.tabs.reconcileActivePage();
+    if (
+      !this.privateAuthentication &&
+      !this.policy.checkActivePageOrigin(safePageUrl(page)).allowed
+    ) {
+      throw new AuthStateError(STABLE_REASON_CODES.TARGET_NOT_ALLOWED);
+    }
     if (!(await this.rememberCurrentSessionStorage({ page })))
       throw new AuthStateError('BROWSER_UNAVAILABLE');
     const valueVersion = this.sessionStorageValueVersion;
     const verify = async (artifact: Artifact): Promise<Artifact> => {
+      if (
+        !this.privateAuthentication &&
+        !this.policy.checkActivePageOrigin(safePageUrl(page)).allowed
+      ) {
+        this.recorder.discardScreenshotArtifact(artifact);
+        throw new AuthStateError(STABLE_REASON_CODES.TARGET_NOT_ALLOWED);
+      }
       const stable = await this.rememberCurrentSessionStorage({ page });
       if (!stable || valueVersion !== this.sessionStorageValueVersion) {
         this.recorder.discardScreenshotArtifact(artifact);
@@ -1474,11 +1575,23 @@ export class BrowserSessionImpl implements BrowserSession {
       throw new Error('Invalid bounded body wait');
     if (this.isClosed) return false;
     this.tabs.reconcileActivePage();
+    if (
+      !this.privateAuthentication &&
+      !this.policy.checkActivePageOrigin(safePageUrl(this.page)).allowed
+    ) {
+      return false;
+    }
     try {
       await this.page
         .locator('body')
         .filter({ hasText: /\S/ })
         .waitFor({ state: 'visible', timeout: timeoutMs });
+      if (
+        !this.privateAuthentication &&
+        !this.policy.checkActivePageOrigin(safePageUrl(this.page)).allowed
+      ) {
+        return false;
+      }
       return !this.isClosed;
     } catch {
       // The caller must record a fresh snapshot and produce an unknown result

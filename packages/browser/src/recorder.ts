@@ -72,7 +72,15 @@ const DOWNLOAD_SETTLE_WAIT_MS = 150;
 const MAX_FULL_PAGE_SCREENSHOT_HEIGHT_PX = 12_000;
 const MAX_FULL_PAGE_SCREENSHOT_PIXELS = 32_000_000;
 
+export interface SessionRecorderOptions extends RecorderOptions {
+  isPageAllowed?: ((page: Page) => boolean) | undefined;
+  isUrlAllowed?: ((url: string) => boolean) | undefined;
+}
+
 export class SessionRecorder {
+  private readonly isPageAllowed: ((page: Page) => boolean) | undefined;
+  private readonly isUrlAllowed: ((url: string) => boolean) | undefined;
+  private blockedRequests = new WeakSet<Request>();
   private dialogAnswers = new WeakMap<Page, DialogWindow>();
   private dialogRecords = new WeakMap<Page, DialogRecord[]>();
   private writeDialogReplies = new WeakMap<Page, WriteDialogReplies>();
@@ -196,6 +204,7 @@ export class SessionRecorder {
     this.downloadQueues = new WeakMap();
     this.pendingDownloads = new WeakMap();
     this.closedDialogs = new WeakSet();
+    this.blockedRequests = new WeakSet();
     this.requestStartedAt = new WeakMap();
     this.recordingNetworkByRequest = new WeakMap();
     this.consoleLogs = [];
@@ -233,7 +242,7 @@ export class SessionRecorder {
   private readonly runId: string;
   private readonly taskId: string | null;
 
-  constructor(options: RecorderOptions) {
+  constructor(options: SessionRecorderOptions) {
     if (!options?.projectId || !isValidUuid(options.projectId)) {
       throw new Error(
         `SessionRecorder requires a valid UUID 'projectId', got: ${options?.projectId}`,
@@ -253,6 +262,8 @@ export class SessionRecorder {
     this.projectId = options.projectId;
     this.runId = options.runId;
     this.taskId = options.taskId ?? null;
+    this.isPageAllowed = options.isPageAllowed;
+    this.isUrlAllowed = options.isUrlAllowed;
     this.maxConsoleSummary = options.maxConsoleSummary || 50;
     this.maxNetworkSummary = options.maxNetworkSummary || 100;
     this.maxConsoleBuffer = options.maxConsoleBuffer || 500;
@@ -604,8 +615,9 @@ export class SessionRecorder {
         reason = '按这一步的要求点了取消';
       }
     }
+    const pageAllowed = !page || this.isPageTelemetryAllowed(page);
     let message = '';
-    if (page) {
+    if (page && pageAllowed) {
       try {
         message = this.suppressPrivateTelemetry
           ? '（登录过程中的弹窗，内容不记录）'
@@ -640,8 +652,9 @@ export class SessionRecorder {
       writeReplies.pending--;
       if (!confirmed) writeReplies.failed = true;
     }
-    // A dialog without a page has no safe snapshot to attribute it to.
-    if (!page) return;
+    // A dialog without a page or from a disallowed origin has no safe snapshot
+    // to attribute it to, and must not linger into a later allowed navigation.
+    if (!page || !pageAllowed) return;
     const records = this.dialogRecords.get(page) ?? [];
     records.push({
       type,
@@ -656,6 +669,90 @@ export class SessionRecorder {
     return this.actionAuditPath;
   }
 
+  private isPageTelemetryAllowed(page: Page): boolean {
+    if (this.isPageAllowed) {
+      try {
+        return this.isPageAllowed(page);
+      } catch {
+        return false;
+      }
+    }
+    if (this.isUrlAllowed) {
+      try {
+        const url =
+          typeof (page as { url?: unknown }).url === 'function'
+            ? page.url()
+            : '';
+        return Boolean(url) && this.isUrlAllowed(url);
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private isAllowedUrl(url: string): boolean {
+    if (!this.isUrlAllowed) return true;
+    try {
+      return this.isUrlAllowed(url);
+    } catch {
+      return false;
+    }
+  }
+
+  private isMainFrameNavigationRequest(page: Page, req: Request): boolean {
+    let isNav: boolean;
+    try {
+      isNav =
+        typeof (req as { isNavigationRequest?: unknown })
+          .isNavigationRequest === 'function' && req.isNavigationRequest();
+    } catch {
+      return false;
+    }
+    if (!isNav) return false;
+    if (
+      typeof (req as { frame?: unknown }).frame !== 'function' ||
+      typeof (page as { mainFrame?: unknown }).mainFrame !== 'function'
+    ) {
+      return true;
+    }
+    try {
+      return req.frame() === page.mainFrame();
+    } catch {
+      // Playwright 1.63 popup race: a newly opened popup's initial navigation
+      // request may throw on req.frame() before the frame is attached. Treat
+      // it as a main-frame navigation so target-URL filtering still runs.
+      return true;
+    }
+  }
+
+  private isNetworkEventAllowed(
+    page: Page,
+    req: Request,
+    responseUrl?: string,
+  ): boolean {
+    if (!this.isPageAllowed && !this.isUrlAllowed) return true;
+    if (this.isMainFrameNavigationRequest(page, req) && this.isUrlAllowed) {
+      let requestUrl: string;
+      try {
+        requestUrl = req.url();
+      } catch {
+        return false;
+      }
+      if (!this.isAllowedUrl(requestUrl)) return false;
+      if (responseUrl !== undefined && !this.isAllowedUrl(responseUrl)) {
+        return false;
+      }
+      return true;
+    }
+    return this.isPageTelemetryAllowed(page);
+  }
+
+  private discardTrackedRequest(req: Request): void {
+    this.requestStartedAt.delete(req);
+    this.recordingNetworkByRequest.delete(req);
+  }
+
   /** Attaches telemetry, with page-level dialog handling for standalone use. */
   public attachToPage(page: Page): void {
     if (!this.dialogContext) {
@@ -667,14 +764,21 @@ export class SessionRecorder {
     }
     page.on('download', (download: Download) => {
       try {
-        if (this.suppressPrivateTelemetry) this.discardDownload(download);
-        else this.recordDownload(page, download);
+        if (
+          this.suppressPrivateTelemetry ||
+          !this.isPageTelemetryAllowed(page)
+        ) {
+          this.discardDownload(download);
+        } else {
+          this.recordDownload(page, download);
+        }
       } catch {
         this.discardDownload(download);
       }
     });
     page.on('console', (msg) => {
-      if (this.suppressPrivateTelemetry) return;
+      if (this.suppressPrivateTelemetry || !this.isPageTelemetryAllowed(page))
+        return;
       try {
         const rawText = msg.text();
         const redacted = this.redactAuthenticationText(rawText);
@@ -707,7 +811,8 @@ export class SessionRecorder {
     });
 
     page.on('pageerror', (err) => {
-      if (this.suppressPrivateTelemetry) return;
+      if (this.suppressPrivateTelemetry || !this.isPageTelemetryAllowed(page))
+        return;
       try {
         const rawText = err.message || String(err);
         const redacted = this.redactAuthenticationText(rawText);
@@ -735,6 +840,10 @@ export class SessionRecorder {
     page.on('request', (req: Request) => {
       if (this.suppressPrivateTelemetry) return;
       try {
+        if (!this.isNetworkEventAllowed(page, req)) {
+          this.blockedRequests.add(req);
+          return;
+        }
         const sanitizedUrl = sanitizeUrl(
           this.redactAuthenticationText(req.url()),
         );
@@ -759,11 +868,18 @@ export class SessionRecorder {
     page.on('response', (res: Response) => {
       if (this.suppressPrivateTelemetry) return;
       try {
-        const sanitizedUrl = sanitizeUrl(
-          this.redactAuthenticationText(res.url()),
-        );
-        const durationMs = this.durationFor(res.request());
-        this.finishRecordingNetworkEntry(res.request(), {
+        const req = res.request();
+        const resUrl = res.url();
+        if (
+          this.blockedRequests.has(req) ||
+          !this.isNetworkEventAllowed(page, req, resUrl)
+        ) {
+          this.discardTrackedRequest(req);
+          return;
+        }
+        const sanitizedUrl = sanitizeUrl(this.redactAuthenticationText(resUrl));
+        const durationMs = this.durationFor(req);
+        this.finishRecordingNetworkEntry(req, {
           status: res.status(),
           failed: !res.ok(),
           durationMs,
@@ -771,16 +887,15 @@ export class SessionRecorder {
         this.appendNetworkEntry({
           at: new Date().toISOString(),
           url: sanitizedUrl.slice(0, 8192),
-          method: res.request().method().slice(0, 20),
+          method: req.method().slice(0, 20),
           status: res.status(),
           failed: !res.ok(),
           durationMs,
-          resourceType: res.request().resourceType().slice(0, 40),
-          summary:
-            `[${res.status()}] ${res.request().method()} ${sanitizedUrl}`.slice(
-              0,
-              1000,
-            ),
+          resourceType: req.resourceType().slice(0, 40),
+          summary: `[${res.status()}] ${req.method()} ${sanitizedUrl}`.slice(
+            0,
+            1000,
+          ),
         });
       } catch {
         // Non-blocking
@@ -790,6 +905,13 @@ export class SessionRecorder {
     page.on('requestfailed', (req: Request) => {
       if (this.suppressPrivateTelemetry) return;
       try {
+        if (
+          this.blockedRequests.has(req) ||
+          !this.isNetworkEventAllowed(page, req)
+        ) {
+          this.discardTrackedRequest(req);
+          return;
+        }
         const sanitizedUrl = sanitizeUrl(
           this.redactAuthenticationText(req.url()),
         );

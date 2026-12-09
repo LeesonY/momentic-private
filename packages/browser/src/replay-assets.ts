@@ -1,5 +1,11 @@
 import { createHash } from 'node:crypto';
-import type { BrowserContext, Request, Response } from 'playwright';
+import type {
+  BrowserContext,
+  Frame,
+  Page,
+  Request,
+  Response,
+} from 'playwright';
 
 /**
  * The images, fonts and stylesheets a recorded page loaded, saved by content.
@@ -140,6 +146,10 @@ export interface ReplayAssetCapture {
 export interface ReplayAssetCollectorOptions {
   /** True when a URL carries a saved credential; such a URL is never kept. */
   isSensitiveUrl: (url: string) => boolean;
+  /** Optional page-origin isolation predicate; responses from disallowed pages are dropped. */
+  isPageAllowed?: ((page: Page) => boolean) | undefined;
+  /** Optional URL-origin isolation predicate used for child iframes and frame-less responses. */
+  isUrlAllowed?: ((url: string) => boolean) | undefined;
   maxAssetBytes?: number;
   maxTotalBytes?: number;
   maxUrls?: number;
@@ -164,6 +174,8 @@ export class ReplayAssetCollector {
   readonly #onResponse = (response: Response): void =>
     this.#collectResponse(response);
   readonly #isSensitiveUrl: (url: string) => boolean;
+  readonly #isPageAllowed: ((page: Page) => boolean) | undefined;
+  readonly #isUrlAllowed: ((url: string) => boolean) | undefined;
   readonly #maxAssetBytes: number;
   readonly #maxTotalBytes: number;
   readonly #maxUrls: number;
@@ -174,6 +186,8 @@ export class ReplayAssetCollector {
 
   constructor(options: ReplayAssetCollectorOptions) {
     this.#isSensitiveUrl = options.isSensitiveUrl;
+    this.#isPageAllowed = options.isPageAllowed;
+    this.#isUrlAllowed = options.isUrlAllowed;
     this.#maxAssetBytes = options.maxAssetBytes ?? REPLAY_ASSET_MAX_BYTES;
     this.#maxTotalBytes =
       options.maxTotalBytes ?? REPLAY_ASSETS_MAX_TOTAL_BYTES;
@@ -227,6 +241,121 @@ export class ReplayAssetCollector {
     };
   }
 
+  #isBlankOrSrcdocUrl(url: string): boolean {
+    return /^about:(?:blank|srcdoc)(?:[?#].*)?$/i.test(url.trim());
+  }
+
+  #checkUrlAllowed(url: string): boolean {
+    if (!this.#isUrlAllowed) return true;
+    try {
+      return this.#isUrlAllowed(url);
+    } catch {
+      return false;
+    }
+  }
+
+  #checkPageAllowed(page: Page): boolean {
+    if (this.#isPageAllowed) {
+      try {
+        return this.#isPageAllowed(page);
+      } catch {
+        return false;
+      }
+    }
+    if (this.#isUrlAllowed) {
+      try {
+        const pageUrl =
+          typeof (page as { url?: unknown }).url === 'function'
+            ? page.url()
+            : '';
+        return Boolean(pageUrl) && this.#checkUrlAllowed(pageUrl);
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  #isResponseAllowed(response: Response, finalUrl: string): boolean {
+    if (!this.#isPageAllowed && !this.#isUrlAllowed) return true;
+    if (typeof (response as { frame?: unknown }).frame === 'function') {
+      let frame: Frame;
+      try {
+        frame = response.frame();
+      } catch {
+        // Fail closed when Playwright cannot attribute a response to a live
+        // frame (detached frame or newly opened popup navigation race).
+        return false;
+      }
+      if (!frame) return false;
+      let page: Page | null;
+      try {
+        page =
+          typeof (frame as { page?: unknown }).page === 'function'
+            ? frame.page()
+            : null;
+      } catch {
+        return false;
+      }
+      if (page) {
+        if (!this.#checkPageAllowed(page)) return false;
+        let mainFrame: Frame | null;
+        try {
+          mainFrame =
+            typeof (page as { mainFrame?: unknown }).mainFrame === 'function'
+              ? page.mainFrame()
+              : null;
+        } catch {
+          return false;
+        }
+        if (mainFrame && frame !== mainFrame && this.#isUrlAllowed) {
+          const visited = new Set<Frame>();
+          let cursor: Frame | null = frame;
+          while (cursor && cursor !== mainFrame && !visited.has(cursor)) {
+            visited.add(cursor);
+            let frameUrl: string;
+            try {
+              frameUrl =
+                typeof (cursor as { url?: unknown }).url === 'function'
+                  ? cursor.url()
+                  : '';
+            } catch {
+              return false;
+            }
+            if (
+              !this.#isBlankOrSrcdocUrl(frameUrl) &&
+              !this.#checkUrlAllowed(frameUrl)
+            ) {
+              return false;
+            }
+            try {
+              cursor =
+                typeof (cursor as { parentFrame?: unknown }).parentFrame ===
+                'function'
+                  ? cursor.parentFrame()
+                  : null;
+            } catch {
+              return false;
+            }
+          }
+        }
+        return true;
+      }
+      if (
+        this.#isUrlAllowed &&
+        typeof (frame as { url?: unknown }).url === 'function'
+      ) {
+        try {
+          return this.#checkUrlAllowed(frame.url());
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    }
+    return this.#isUrlAllowed ? this.#checkUrlAllowed(finalUrl) : true;
+  }
+
   #collectResponse(response: Response): void {
     if (this.#stopped) return;
     try {
@@ -236,6 +365,7 @@ export class ReplayAssetCollector {
         return;
       if (response.status() !== 200) return;
       const finalUrl = response.url();
+      if (!this.#isResponseAllowed(response, finalUrl)) return;
       const urls = requestUrls(request, finalUrl).filter(
         (url) =>
           /^https?:\/\//i.test(url) &&

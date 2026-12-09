@@ -685,8 +685,18 @@ for (const redirect of [
       name: 'press',
       args: { key: 'Enter', target },
     });
-    assert.equal(result.status, 'succeeded');
-    assert.equal(result.data.displayUrl, state.url);
+    if (redirect === 'foreign origin') {
+      assert.equal(result.status, 'denied');
+      assert.equal(result.reasonCode, 'TARGET_NOT_ALLOWED');
+      assert.equal(typeof result.data.reason, 'string');
+      assert.match(result.data.reason, /allowedOrigins|navigate/);
+      assert.equal(result.data.snapshot.displayUrl, 'https://unowned.test');
+      assert.equal(result.data.snapshot.title, '');
+      assert.deepEqual(result.data.snapshot.nodes, []);
+    } else {
+      assert.equal(result.status, 'succeeded');
+      assert.equal(result.data.displayUrl, state.url);
+    }
     assert.equal(
       state.domProbes,
       confirmed || stalls || redirect === 'later unproven document' ? 2 : 1,

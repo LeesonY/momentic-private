@@ -229,6 +229,7 @@ async function runExecutor({
   role = 'executor',
   grantDenial,
   maxActionsPerCase = 8,
+  customCapture = false,
 }) {
   const ids = {
     project: randomUUID(),
@@ -373,9 +374,14 @@ async function runExecutor({
         executeTool: (call, options) => {
           toolCalls.push(call.name);
           toolOptions.push(options);
-          return call.name === 'capture'
-            ? captureResult(ids, scratch)
-            : executeTool(call, options, session);
+          if (call.name === 'capture') {
+            if (customCapture) {
+              const custom = executeTool(call, options, session);
+              if (custom !== undefined) return custom;
+            }
+            return captureResult(ids, scratch);
+          }
+          return executeTool(call, options, session);
         },
         async close() {},
       };
@@ -3218,4 +3224,174 @@ test('P20: documentStatus stays isolated per pageId across switch_page, failed n
       m.highlights?.some((line) => line.includes('新开标签页：同源新页')),
     ),
   );
+});
+
+test('P28 F3: worker skips redundant recovery observe on TARGET_NOT_ALLOWED origin summary for click and capture, and guides model to navigate back', async () => {
+  const genericGuide = denialGuidance('TARGET_NOT_ALLOWED', {
+    name: 'observe',
+    args: {},
+  });
+  assert.match(genericGuide, /allowedOrigins/);
+  assert.match(genericGuide, /origin/);
+  assert.match(genericGuide, /navigate/);
+  assert.match(genericGuide, /switch_page/);
+
+  const entry = snapshot([account]);
+  const driftedClickSummary = parseContract('BrowserSnapshot', {
+    ...snapshot([]),
+    pageId,
+    displayUrl: 'https://evil.example.test',
+    title: '',
+    responseStatus: null,
+    stateVersion: 2,
+    nodes: [],
+  });
+  const driftedCaptureSummary = parseContract('BrowserSnapshot', {
+    ...snapshot([]),
+    pageId,
+    displayUrl: 'https://evil.example.test',
+    title: '',
+    responseStatus: null,
+    stateVersion: 3,
+    nodes: [],
+  });
+  const recovered = parseContract('BrowserSnapshot', {
+    ...snapshot([account]),
+    pageId,
+    displayUrl: 'http://fixture.local/login',
+    title: '登录',
+    responseStatus: 200,
+    stateVersion: 4,
+  });
+
+  let navCalls = 0;
+  let observeCalls = 0;
+  const result = await runExecutor({
+    maxActionsPerCase: 10,
+    customCapture: true,
+    proposedRounds: [
+      [clickOn(entry)],
+      [{ name: 'capture', args: { pageId, reason: 'check' } }],
+      [{ name: 'navigate', args: { url: 'http://fixture.local/login' } }],
+    ],
+    executeTool(call) {
+      if (call.name === 'navigate') {
+        navCalls += 1;
+        return success(navCalls === 1 ? entry : recovered);
+      }
+      if (call.name === 'click') {
+        return {
+          status: 'denied',
+          reasonCode: 'TARGET_NOT_ALLOWED',
+          data: {
+            reason:
+              '当前活动页面（https://evil.example.test）已超出 allowedOrigins 允许范围，请调用 navigate 导航回允许范围内的地址。',
+            snapshot: driftedClickSummary,
+          },
+        };
+      }
+      if (call.name === 'capture') {
+        if (navCalls < 2) {
+          return {
+            status: 'denied',
+            reasonCode: 'TARGET_NOT_ALLOWED',
+            data: {
+              reason:
+                '当前活动页面（https://evil.example.test）已超出 allowedOrigins 允许范围，请调用 navigate 导航回允许范围内的地址。',
+              snapshot: driftedCaptureSummary,
+            },
+          };
+        }
+        return undefined;
+      }
+      if (call.name === 'observe') {
+        observeCalls += 1;
+        return success(recovered);
+      }
+      assert.fail(`unexpected tool: ${call.name}`);
+    },
+  });
+
+  // Only the final report observation should call observe — NOT recovery_observation after the two TARGET_NOT_ALLOWED denials.
+  assert.equal(observeCalls, 1);
+
+  const toolMessages = result.modelPayloads
+    .at(-2)
+    .messages.filter(({ role }) => role === 'tool');
+  // Round 1 denied click: carries origin summary + navigate recovery instruction.
+  assert.match(toolMessages[0].content[0].text, /TARGET_NOT_ALLOWED/);
+  assert.equal(toolMessages[0].content.length, 3);
+  const clickRecovery = JSON.parse(toolMessages[0].content[2].text);
+  assert.equal(clickRecovery.observation.url, 'https://evil.example.test');
+  assert.equal(clickRecovery.observation.title, '');
+  assert.deepEqual(clickRecovery.observation.nodes, []);
+  assert.match(clickRecovery.instruction, /allowedOrigins.*navigate/);
+
+  // Round 2 denied capture: also extracts origin summary and skips recovery observe.
+  assert.match(toolMessages[1].content[0].text, /TARGET_NOT_ALLOWED/);
+  assert.equal(toolMessages[1].content.length, 3);
+  const captureRecovery = JSON.parse(toolMessages[1].content[2].text);
+  assert.equal(captureRecovery.observation.url, 'https://evil.example.test');
+  assert.match(captureRecovery.instruction, /allowedOrigins.*navigate/);
+
+  // Round 3 navigate back to allowed URL succeeds.
+  assert.match(toolMessages[2].content[0].text, /"executed":true/);
+});
+
+test('P28 F3: worker does NOT treat an allowed-origin failedSnapshot on TARGET_NOT_ALLOWED as a drifted active page', async () => {
+  const tab3Id = '99999999-9999-4999-8999-999999999999';
+  const entry = snapshot([account]);
+  const allowedFailedSnap = parseContract('BrowserSnapshot', {
+    ...snapshot([account]),
+    pageId,
+    displayUrl: 'http://fixture.local/login',
+    title: '登录',
+    responseStatus: 200,
+    stateVersion: 2,
+  });
+  const allowedRefreshed = parseContract('BrowserSnapshot', {
+    ...snapshot([account]),
+    pageId,
+    displayUrl: 'http://fixture.local/login',
+    title: '登录',
+    responseStatus: 200,
+    stateVersion: 3,
+  });
+
+  let observeCalls = 0;
+  const result = await runExecutor({
+    maxActionsPerCase: 8,
+    proposedRounds: [[{ name: 'switch_page', args: { pageId: tab3Id } }]],
+    executeTool(call) {
+      if (call.name === 'navigate') return success(entry);
+      if (call.name === 'switch_page') {
+        return {
+          status: 'denied',
+          reasonCode: 'TARGET_NOT_ALLOWED',
+          data: allowedFailedSnap,
+        };
+      }
+      if (call.name === 'observe') {
+        observeCalls += 1;
+        return success(allowedRefreshed);
+      }
+      assert.fail(`unexpected tool: ${call.name}`);
+    },
+  });
+
+  // Both recovery_observation after denied switch_page AND final report observe must run (2 total).
+  assert.equal(observeCalls, 2);
+
+  const toolMessages = result.modelPayloads
+    .at(-2)
+    .messages.filter(({ role }) => role === 'tool');
+  assert.match(toolMessages[0].content[0].text, /TARGET_NOT_ALLOWED/);
+  assert.match(toolMessages[0].content[1].text, /switchable=false/);
+  const recoveryPayload = JSON.parse(toolMessages[0].content[2].text);
+  assert.equal(recoveryPayload.observation.url, 'http://fixture.local/login');
+  assert.doesNotMatch(
+    recoveryPayload.instruction,
+    /当前活动页面已超出 allowedOrigins/,
+  );
+  assert.match(recoveryPayload.instruction, /平台重新采集的最新观察/);
 });

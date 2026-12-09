@@ -234,6 +234,79 @@ export class PolicyInterceptor {
     }
   }
 
+  /** True when this policy pins one or more explicit allowed origins. */
+  public hasAllowedOrigins(): boolean {
+    return this.allowedOrigins.size > 0;
+  }
+
+  /**
+   * Validates whether the active page's current URL origin is within
+   * `allowedOrigins`. Transitional/blank pages (`about:blank`, `about:srcdoc`,
+   * `data:`, `chrome-error:`) follow existing rules and are allowed; when no
+   * `allowedOrigins` are configured, HTTP(S)/blob active pages are allowed.
+   */
+  public checkActivePageOrigin(urlStr: string): PolicyCheckResult {
+    const raw = typeof urlStr === 'string' ? urlStr.trim() : '';
+    if (
+      !raw ||
+      /^about:(?:blank|srcdoc)(?:[?#].*)?$/i.test(raw) ||
+      /^data:/i.test(raw) ||
+      /^chrome-error:/i.test(raw)
+    ) {
+      return { allowed: true };
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return {
+        allowed: false,
+        reasonCode: STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
+        reason: 'Active page URL is malformed and outside permitted origins.',
+      };
+    }
+
+    const scheme = parsed.protocol.toLowerCase();
+    if (scheme === 'blob:') {
+      if (this.allowedOrigins.size === 0) {
+        return { allowed: true };
+      }
+      if (
+        parsed.origin !== 'null' &&
+        this.allowedOrigins.has(parsed.origin.toLowerCase())
+      ) {
+        return { allowed: true };
+      }
+      return {
+        allowed: false,
+        reasonCode: STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
+        reason: `Active page origin '${parsed.origin}' is outside permitted origins.`,
+      };
+    }
+
+    if (scheme !== 'http:' && scheme !== 'https:') {
+      return {
+        allowed: false,
+        reasonCode: STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
+        reason: `Active page protocol '${scheme}' is outside permitted origins.`,
+      };
+    }
+
+    if (this.allowedOrigins.size > 0) {
+      const origin = parsed.origin.toLowerCase();
+      if (!this.allowedOrigins.has(origin)) {
+        return {
+          allowed: false,
+          reasonCode: STABLE_REASON_CODES.TARGET_NOT_ALLOWED,
+          reason: `Active page origin '${parsed.origin}' is outside permitted origins.`,
+        };
+      }
+    }
+
+    return { allowed: true };
+  }
+
   /**
    * True when the run's action policy restricts keyboard activation on this
    * page: a non-submitting run, or an approved-workflow run outside its frozen
