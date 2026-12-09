@@ -24,6 +24,7 @@ import {
   readClaimableProjectRows,
 } from './project-scheduling.mjs';
 import { workerPoolMax } from './worker-pool.mjs';
+import { probePersistentBrowserHealth } from './worker-browser-health.mjs';
 import { loadDatabaseUrl } from './database-url.mjs';
 
 if (process.getuid() === 0) throw new Error('Refusing to run browser as root');
@@ -99,15 +100,22 @@ const options = createWorkerModelOptions({
     return modelRepo.readVersion(actor, id, version);
   },
 });
+const shutdownController = new AbortController();
+const browserHealthState = { lastLoggedDisconnectedAt: null };
 let running = true;
 let nextProject = 0;
 let stopCandidateVerifier = null;
 for (const signal of ['SIGTERM', 'SIGINT'])
   process.once(signal, () => {
     running = false;
+    if (!shutdownController.signal.aborted) shutdownController.abort(signal);
     stopCandidateVerifier?.();
   });
 async function capacityProbe() {
+  await probePersistentBrowserHealth(browser, {
+    scratch,
+    state: browserHealthState,
+  });
   const browserInstance = await chromium.launch({ chromiumSandbox: true });
   try {
     const page = await browserInstance.newPage();
@@ -272,7 +280,7 @@ try {
           leaseSeconds: Number(process.env.JOB_LEASE_SECONDS || 45),
         });
         await writeFile(`${scratch}/task-ready`, String(Date.now()));
-        const flight = worker.once().catch((error) => {
+        const flight = worker.once(shutdownController.signal).catch((error) => {
           console.error('Worker leased task failed:', error.message);
           throw error;
         });
@@ -328,9 +336,13 @@ try {
       if (Date.now() - capacityAt > 60000)
         await rm(`${scratch}/browser-ready`, { force: true });
     }
-    if (running) await delay(Number(process.env.JOB_POLL_INTERVAL_MS || 1000));
+    if (running)
+      await delay(Number(process.env.JOB_POLL_INTERVAL_MS || 1000), undefined, {
+        signal: shutdownController.signal,
+      }).catch(() => {});
   }
 } finally {
+  if (!shutdownController.signal.aborted) shutdownController.abort('SHUTDOWN');
   await rm(`${scratch}/task-ready`, { force: true });
   await Promise.allSettled([...active]);
   await browser.close();

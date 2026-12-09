@@ -54,6 +54,7 @@ import {
   safePageUrl,
   type SwitchPageResult,
 } from './page-tabs.js';
+import { sanitizeUrl } from './redaction.js';
 
 export interface ExecutorContext {
   page: Page;
@@ -82,6 +83,86 @@ function getTargetPage(ctx: ExecutorContext, pageId?: string): Page | null {
     if (found) return isPageClosed(found) ? null : found;
   }
   return pageId === ctx.pageId && !isPageClosed(ctx.page) ? ctx.page : null;
+}
+
+function isBrowserDisconnected(
+  ctx: ExecutorContext,
+  page?: Page | null,
+): boolean {
+  const candidates = [page, ctx.page];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const contextFn = (candidate as { context?: unknown }).context;
+    if (typeof contextFn !== 'function') continue;
+    try {
+      const context = (candidate as { context: () => unknown }).context() as
+        { browser?: unknown } | null | undefined;
+      if (!context || typeof context.browser !== 'function') continue;
+      const browser = context.browser() as
+        { isConnected?: unknown } | null | undefined;
+      if (!browser || typeof browser.isConnected !== 'function') continue;
+      if (!browser.isConnected()) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasAnyLivePage(ctx: ExecutorContext): boolean {
+  if (typeof ctx.reconcileActivePage === 'function') {
+    const active = ctx.reconcileActivePage();
+    return active !== null && !isPageClosed(active.page);
+  }
+  return !isPageClosed(ctx.page);
+}
+
+function missingPageReasonCode(
+  ctx: ExecutorContext,
+  requestedPageId?: string,
+): StableReasonCode {
+  if (isBrowserDisconnected(ctx) || !hasAnyLivePage(ctx)) {
+    return STABLE_REASON_CODES.BROWSER_UNAVAILABLE;
+  }
+  if (requestedPageId && requestedPageId !== ctx.pageId) {
+    return STABLE_REASON_CODES.TARGET_NOT_FOUND;
+  }
+  return STABLE_REASON_CODES.TARGET_NOT_FOUND;
+}
+
+function buildUnavailableSnapshot(ctx: ExecutorContext): BrowserSnapshot {
+  const rawUrl = safePageUrl(ctx.page) || 'about:blank';
+  let viewport = { width: 1280, height: 720 };
+  if (
+    ctx.page &&
+    typeof (ctx.page as { viewportSize?: unknown }).viewportSize === 'function'
+  ) {
+    try {
+      viewport = ctx.page.viewportSize() || viewport;
+    } catch {
+      // Keep default viewport when the page/browser is already unavailable.
+    }
+  }
+  return {
+    snapshotId: randomUUID(),
+    pageId: ctx.pageId,
+    frameIds: ['main'],
+    displayUrl: sanitizeUrl(rawUrl).slice(0, 8192),
+    title: '',
+    responseStatus: null,
+    capturedAt: new Date().toISOString(),
+    stateVersion: ctx.stateVersion,
+    viewport: {
+      width: Math.max(100, Math.min(10000, viewport.width)),
+      height: Math.max(100, Math.min(10000, viewport.height)),
+    },
+    nodes: [],
+    screenshotRef: null,
+    networkSummary: [],
+    consoleSummary: [],
+    truncated: false,
+    redacted: true,
+  };
 }
 
 function checkNonActivePagePolicy(
@@ -399,7 +480,13 @@ export class ToolExecutor {
     if (ctx.signal?.aborted) {
       const snapshot =
         ctx.currentSnapshot ||
-        (await captureBrowserSnapshot(ctx.page, { recorder: ctx.recorder }));
+        (isBrowserDisconnected(ctx) || isPageClosed(ctx.page)
+          ? buildUnavailableSnapshot(ctx)
+          : await captureBrowserSnapshot(ctx.page, {
+              pageId: ctx.pageId,
+              stateVersion: ctx.stateVersion,
+              recorder: ctx.recorder,
+            }).catch(() => buildUnavailableSnapshot(ctx)));
       return this.finalizeResult(
         {
           requestId,
@@ -467,14 +554,17 @@ export class ToolExecutor {
 
     // Ensure we have a fresh baseline snapshot for target-based tools
     if (!ctx.currentSnapshot) {
-      ctx.currentSnapshot = await captureBrowserSnapshot(ctx.page, {
-        pageId: ctx.pageId,
-        stateVersion: ctx.stateVersion,
-        recorder: ctx.recorder,
-        ...(ctx.collectOpenPages
-          ? { collectOpenPages: ctx.collectOpenPages }
-          : {}),
-      });
+      ctx.currentSnapshot =
+        isBrowserDisconnected(ctx) || isPageClosed(ctx.page)
+          ? buildUnavailableSnapshot(ctx)
+          : await captureBrowserSnapshot(ctx.page, {
+              pageId: ctx.pageId,
+              stateVersion: ctx.stateVersion,
+              recorder: ctx.recorder,
+              ...(ctx.collectOpenPages
+                ? { collectOpenPages: ctx.collectOpenPages }
+                : {}),
+            }).catch(() => buildUnavailableSnapshot(ctx));
     }
 
     const actionId = randomUUID();
@@ -483,7 +573,7 @@ export class ToolExecutor {
     const generalPolicy = ctx.policy.checkAction(
       toolCall,
       undefined,
-      ctx.page.url(),
+      safePageUrl(ctx.page),
     );
     if (!generalPolicy.allowed) {
       return this.finalizeResult(
@@ -692,6 +782,21 @@ export class ToolExecutor {
       // 4. Dispatch Tool Execution
       switch (toolCall.name) {
         case 'observe': {
+          if (isBrowserDisconnected(ctx)) {
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'failed',
+                // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode: STABLE_REASON_CODES.BROWSER_UNAVAILABLE,
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot,
+            );
+          }
           const targetPageId = toolCall.args?.pageId || ctx.pageId;
           const targetPage = getTargetPage(ctx, toolCall.args?.pageId);
           if (!targetPage) {
@@ -702,7 +807,22 @@ export class ToolExecutor {
                 status: 'failed',
                 // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
                 data: ctx.currentSnapshot as unknown as JsonValue,
-                reasonCode: STABLE_REASON_CODES.TARGET_NOT_FOUND,
+                reasonCode: missingPageReasonCode(ctx, toolCall.args?.pageId),
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot,
+            );
+          }
+          if (isBrowserDisconnected(ctx, targetPage)) {
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'failed',
+                // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode: STABLE_REASON_CODES.BROWSER_UNAVAILABLE,
                 evidenceRefs: [],
               },
               toolCall,
@@ -746,6 +866,39 @@ export class ToolExecutor {
               targetPageId,
             ),
           });
+          if (
+            isBrowserDisconnected(ctx, targetPage) ||
+            (isPageClosed(targetPage) && !hasAnyLivePage(ctx))
+          ) {
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'failed',
+                // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode: STABLE_REASON_CODES.BROWSER_UNAVAILABLE,
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot,
+            );
+          }
+          if (isPageClosed(targetPage)) {
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'failed',
+                // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode: STABLE_REASON_CODES.TARGET_NOT_FOUND,
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot,
+            );
+          }
           return this.finalizeResult(
             {
               requestId,
@@ -2243,6 +2396,21 @@ export class ToolExecutor {
         }
 
         case 'capture': {
+          if (isBrowserDisconnected(ctx)) {
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'failed',
+                // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode: STABLE_REASON_CODES.BROWSER_UNAVAILABLE,
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot!,
+            );
+          }
           const { pageId } = toolCall.args;
           const targetPage = getTargetPage(ctx, pageId);
           if (!targetPage) {
@@ -2253,7 +2421,22 @@ export class ToolExecutor {
                 status: 'failed',
                 // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
                 data: ctx.currentSnapshot as unknown as JsonValue,
-                reasonCode: STABLE_REASON_CODES.TARGET_NOT_FOUND,
+                reasonCode: missingPageReasonCode(ctx, pageId),
+                evidenceRefs: [],
+              },
+              toolCall,
+              ctx.currentSnapshot!,
+            );
+          }
+          if (isBrowserDisconnected(ctx, targetPage)) {
+            return this.finalizeResult(
+              {
+                requestId,
+                actionId,
+                status: 'failed',
+                // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
+                data: ctx.currentSnapshot as unknown as JsonValue,
+                reasonCode: STABLE_REASON_CODES.BROWSER_UNAVAILABLE,
                 evidenceRefs: [],
               },
               toolCall,
@@ -2583,6 +2766,17 @@ export class ToolExecutor {
         reasonCode = STABLE_REASON_CODES.REPEATED_ACTION_LIMIT;
       } else if (errStr.includes(STABLE_REASON_CODES.USER_CANCELLED)) {
         reasonCode = STABLE_REASON_CODES.USER_CANCELLED;
+      } else if (isBrowserDisconnected(ctx) || !hasAnyLivePage(ctx)) {
+        reasonCode = STABLE_REASON_CODES.BROWSER_UNAVAILABLE;
+      } else if (isTargetClosedError(err)) {
+        const requestedPageId =
+          toolCall.name === 'observe' || toolCall.name === 'capture'
+            ? (toolCall.args as { pageId?: string } | undefined)?.pageId
+            : undefined;
+        reasonCode =
+          requestedPageId && requestedPageId !== ctx.pageId
+            ? STABLE_REASON_CODES.TARGET_NOT_FOUND
+            : STABLE_REASON_CODES.BROWSER_UNAVAILABLE;
       } else if (errStr.includes('Timeout') || errStr.includes('timed out')) {
         reasonCode = STABLE_REASON_CODES.ACTION_TIMEOUT;
       }
@@ -2592,13 +2786,15 @@ export class ToolExecutor {
       const fallbackPageId = active?.pageId ?? ctx.pageId;
       const snapshot =
         ctx.currentSnapshot ||
-        (await captureBrowserSnapshot(fallbackPage, {
-          pageId: fallbackPageId,
-          recorder: ctx.recorder,
-          ...(ctx.collectOpenPages
-            ? { collectOpenPages: ctx.collectOpenPages }
-            : {}),
-        }));
+        (isBrowserDisconnected(ctx, fallbackPage) || isPageClosed(fallbackPage)
+          ? buildUnavailableSnapshot(ctx)
+          : await captureBrowserSnapshot(fallbackPage, {
+              pageId: fallbackPageId,
+              recorder: ctx.recorder,
+              ...(ctx.collectOpenPages
+                ? { collectOpenPages: ctx.collectOpenPages }
+                : {}),
+            }).catch(() => buildUnavailableSnapshot(ctx)));
 
       return this.finalizeResult(
         {

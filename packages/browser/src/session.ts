@@ -735,29 +735,188 @@ export class BrowserSessionImpl implements BrowserSession {
   }
 }
 
+export interface BrowserHealthStatus {
+  status: 'idle' | 'starting' | 'connected' | 'disconnected';
+  connected: boolean;
+  hasBrowser: boolean;
+  lastDisconnectedAt: string | null;
+}
+
+export interface BrowserManagerOptions {
+  launchBrowser?: () => Promise<Browser>;
+}
+
+function isBrowserLive(browser: Browser | null | undefined): boolean {
+  if (!browser) return false;
+  if (typeof browser.isConnected === 'function') {
+    try {
+      return browser.isConnected();
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isBrowserDisconnectError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /target.*closed|page.*closed|context.*closed|browser.*closed|browser.*disconnected|connection closed|pipe closed|epipe|econnreset|execution context was destroyed/i.test(
+    message,
+  );
+}
+
 /**
  * BrowserManager implements BrowserPort, managing Chromium process and session isolation.
  */
 export class BrowserManager implements BrowserPort {
   private browser: Browser | null = null;
   private browserFlight: Promise<Browser> | null = null;
+  private lastDisconnectedAt: string | null = null;
+  private closing = false;
+  private readonly launchBrowserFn: () => Promise<Browser>;
   private readonly sessions = new Map<string, BrowserSessionImpl>();
 
+  constructor(options: BrowserManagerOptions = {}) {
+    this.launchBrowserFn =
+      options.launchBrowser ??
+      (() =>
+        chromium.launch({
+          headless: true,
+          chromiumSandbox: true,
+          args: [], // DO NOT pass --no-sandbox
+        }));
+  }
+
+  public isBrowserConnected(): boolean {
+    return isBrowserLive(this.browser);
+  }
+
+  public getBrowserHealth(): BrowserHealthStatus {
+    if (this.browser) {
+      if (isBrowserLive(this.browser)) {
+        return {
+          status: 'connected',
+          connected: true,
+          hasBrowser: true,
+          lastDisconnectedAt: this.lastDisconnectedAt,
+        };
+      }
+      return {
+        status: 'disconnected',
+        connected: false,
+        hasBrowser: true,
+        lastDisconnectedAt: this.lastDisconnectedAt,
+      };
+    }
+    if (this.browserFlight) {
+      return {
+        status: 'starting',
+        connected: false,
+        hasBrowser: false,
+        lastDisconnectedAt: this.lastDisconnectedAt,
+      };
+    }
+    return {
+      status: 'idle',
+      connected: false,
+      hasBrowser: false,
+      lastDisconnectedAt: this.lastDisconnectedAt,
+    };
+  }
+
+  public resetDisconnectedBrowser(): boolean {
+    if (!this.browser || isBrowserLive(this.browser)) {
+      return false;
+    }
+    const dead = this.browser;
+    this.browser = null;
+    if (!this.closing) {
+      this.lastDisconnectedAt ??= new Date().toISOString();
+    }
+    void dead.close?.().catch(() => {});
+    return true;
+  }
+
+  private invalidateBrowser(browser: Browser): void {
+    if (this.browser === browser) {
+      this.browser = null;
+      if (!this.closing) {
+        this.lastDisconnectedAt = new Date().toISOString();
+      }
+      void browser.close?.().catch(() => {});
+    }
+  }
+
   private async ensureBrowser(): Promise<Browser> {
-    if (this.browser) return this.browser;
+    if (this.browser) {
+      if (isBrowserLive(this.browser)) return this.browser;
+      this.invalidateBrowser(this.browser);
+    }
+    if (this.closing) {
+      throw new Error('BrowserManager is closing');
+    }
     // Concurrent agents share one launch, while keeping separate contexts.
     // Without this promise each first caller can launch an untracked process.
-    const flight = (this.browserFlight ??= chromium.launch({
-      headless: true,
-      chromiumSandbox: true,
-      args: [], // DO NOT pass --no-sandbox
-    }));
-    try {
-      this.browser = await flight;
-      return this.browser;
-    } finally {
-      if (this.browserFlight === flight) this.browserFlight = null;
+    let flight = this.browserFlight;
+    if (!flight) {
+      const created = this.launchBrowserFn()
+        .then((launched) => {
+          if (typeof launched.once === 'function') {
+            launched.once('disconnected', () => {
+              if (this.browser === launched) {
+                this.browser = null;
+                if (!this.closing) {
+                  this.lastDisconnectedAt = new Date().toISOString();
+                }
+              }
+            });
+          }
+          if (this.closing || !isBrowserLive(launched)) {
+            if (!this.closing) {
+              this.lastDisconnectedAt = new Date().toISOString();
+            }
+            void launched.close?.().catch(() => {});
+            throw new Error('Browser disconnected during launch');
+          }
+          this.browser = launched;
+          this.lastDisconnectedAt = null;
+          return launched;
+        })
+        .finally(() => {
+          if (this.browserFlight === created) this.browserFlight = null;
+        });
+      this.browserFlight = created;
+      flight = created;
     }
+    return await flight;
+  }
+
+  private async withBrowserRecovery<T>(
+    operation: (browser: Browser) => Promise<T>,
+  ): Promise<T> {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const browser = await this.ensureBrowser();
+      try {
+        return await operation(browser);
+      } catch (error) {
+        lastError = error;
+        // Discard only a browser that reports itself disconnected. A
+        // session-local error that merely reads like one (a page navigating
+        // away while auth state is seeded) must never close the Chromium
+        // every other task on this worker shares.
+        const disconnected = !isBrowserLive(browser);
+        if (disconnected) this.invalidateBrowser(browser);
+        if (
+          (disconnected || isBrowserDisconnectError(error)) &&
+          attempt === 0 &&
+          !this.closing
+        )
+          continue;
+        throw error;
+      }
+    }
+    throw lastError;
   }
 
   public async createSession(
@@ -779,7 +938,6 @@ export class BrowserManager implements BrowserPort {
       );
     }
 
-    const browser = await this.ensureBrowser();
     const sessionId = options.sessionId || randomUUID();
 
     // 1. Task-isolated context: completely fresh, zero state leakage
@@ -809,6 +967,17 @@ export class BrowserManager implements BrowserPort {
     if (options.userAgent) {
       contextOptions.userAgent = options.userAgent;
     }
+    return this.withBrowserRecovery((browser) =>
+      this.createSessionInBrowser(browser, options, sessionId, contextOptions),
+    );
+  }
+
+  private async createSessionInBrowser(
+    browser: Browser,
+    options: BrowserSessionOptions,
+    sessionId: string,
+    contextOptions: Parameters<Browser['newContext']>[0],
+  ): Promise<BrowserSession> {
     const context = await browser.newContext(contextOptions);
 
     let session: BrowserSessionImpl;
@@ -894,15 +1063,22 @@ export class BrowserManager implements BrowserPort {
   }
 
   public async close(): Promise<void> {
-    await this.browserFlight?.catch(() => {});
-    for (const session of this.sessions.values()) {
-      await session.close().catch(() => {});
-    }
-    this.sessions.clear();
+    this.closing = true;
+    try {
+      await this.browserFlight?.catch(() => {});
+      for (const session of this.sessions.values()) {
+        await session.close().catch(() => {});
+      }
+      this.sessions.clear();
 
-    if (this.browser) {
-      await this.browser.close().catch(() => {});
-      this.browser = null;
+      if (this.browser) {
+        const current = this.browser;
+        this.browser = null;
+        await current.close().catch(() => {});
+      }
+      this.lastDisconnectedAt = null;
+    } finally {
+      this.closing = false;
     }
   }
 }

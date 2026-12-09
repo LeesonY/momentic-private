@@ -200,6 +200,8 @@ const files = [
   'packages/agents/test/prompts-write-scope.test.mjs',
   'packages/browser/test/snapshot-href.test.mjs',
   'packages/browser/test/page-tabs.test.mjs',
+  'packages/browser/test/browser-recovery-resolver.test.mjs',
+  'apps/worker/test/browser-crash-recovery.test.mjs',
   'packages/orchestrator/test/session-zero-case-p1.test.mjs',
   'packages/orchestrator/test/session-zero-case-finish-review.test.mjs',
   'packages/storage/test/run-waiting-migration.test.mjs',

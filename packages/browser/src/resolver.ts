@@ -241,11 +241,12 @@ function candidateLocatorsFor(
     node.role !== 'generic' &&
     node.role !== 'div'
   ) {
+    const ariaRole = node.role === 'textarea' ? 'textbox' : node.role;
     try {
       candidateLocators.push({
         strategy: 'role_and_name',
         locator: frame.getByRole(
-          node.role as Parameters<typeof frame.getByRole>[0],
+          ariaRole as Parameters<typeof frame.getByRole>[0],
           {
             name: node.name,
             exact: true,
@@ -261,6 +262,7 @@ function candidateLocatorsFor(
   if (
     node.name &&
     (node.role === 'textbox' ||
+      node.role === 'textarea' ||
       ['text', 'email', 'tel', 'url', 'search', 'number', 'password'].includes(
         node.role,
       ) ||
@@ -283,6 +285,7 @@ function candidateLocatorsFor(
     node.name &&
     [
       'textbox',
+      'textarea',
       'text',
       'email',
       'tel',
@@ -296,9 +299,15 @@ function candidateLocatorsFor(
       strategy: 'placeholder',
       locator: frame.getByPlaceholder(node.name, { exact: true }),
     });
+    const nameSelector =
+      node.role === 'textarea'
+        ? `textarea[name=${JSON.stringify(node.name)}]`
+        : node.role === 'textbox'
+          ? `input[name=${JSON.stringify(node.name)}], textarea[name=${JSON.stringify(node.name)}]`
+          : `input[name=${JSON.stringify(node.name)}]`;
     candidateLocators.push({
       strategy: 'input_name',
-      locator: frame.locator(`input[name=${JSON.stringify(node.name)}]`),
+      locator: frame.locator(nameSelector),
     });
     if (node.role === 'password')
       candidateLocators.push({
@@ -403,6 +412,11 @@ async function pinnedLocatorFor(
   }
   if (node.role === 'option' || node.role === 'menuitem') {
     const locator = frame.locator(ELEMENT_PLUS_DROPDOWN_OPTION);
+    const index = await indexIn(locator);
+    if (index >= 0) return locator.nth(index);
+  }
+  if (node.role === 'textarea') {
+    const locator = frame.locator('textarea');
     const index = await indexIn(locator);
     if (index >= 0) return locator.nth(index);
   }

@@ -1997,7 +1997,7 @@ async function extractNodesFromFrame(
             elPlusField?.getAttribute('aria-label'))) ||
         '';
       const fieldLabels =
-        el instanceof HTMLInputElement
+        el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
           ? Array.from(el.labels ?? [])
               .map((label) => label.textContent ?? '')
               .join(' ')
@@ -2009,7 +2009,7 @@ async function extractNodesFromFrame(
                 .trim()
             : '';
       const fieldName =
-        el instanceof HTMLInputElement
+        el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
           ? el.name
           : elPlusControl && !elPlusWrapper && !isSensitive
             ? (elPlusField?.name ?? '')

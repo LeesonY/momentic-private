@@ -138,6 +138,7 @@ const RUN_LEVEL_STOPS: ReadonlySet<string> = new Set([
   'VERSION_CONFLICT',
   'IDEMPOTENCY_CONFLICT',
   'FORBIDDEN',
+  'BROWSER_UNAVAILABLE',
 ]);
 
 /**
@@ -371,7 +372,12 @@ export function taskStopReason(
   code: string;
   reason: 'budget_limit' | 'model_failure' | 'worker_failure' | 'setup_failure';
 } {
-  const code = rawCode === 'USER_CANCELLED' ? 'CANCELLED' : rawCode;
+  const code =
+    rawCode === 'USER_CANCELLED'
+      ? 'CANCELLED'
+      : role === 'reproducer' && rawCode === 'BROWSER_UNAVAILABLE'
+        ? 'WORKER_FAILURE'
+        : rawCode;
   const reason =
     code === 'BUDGET_EXCEEDED'
       ? 'budget_limit'
@@ -379,6 +385,8 @@ export function taskStopReason(
         ? 'model_failure'
         : code === 'LEASE_EXPIRED' ||
             code === 'CANCELLED' ||
+            code === 'BROWSER_UNAVAILABLE' ||
+            code === 'WORKER_FAILURE' ||
             (role === 'reproducer' && TRANSIENT_REPRODUCTION_FAILURES.has(code))
           ? 'worker_failure'
           : 'setup_failure';
@@ -718,6 +726,30 @@ function errorCodeOf(error: unknown): string {
   return typeof code === 'string' && /^[A-Z0-9_]{1,64}$/.test(code)
     ? code
     : 'UNKNOWN';
+}
+
+/**
+ * Whether a task's browser is gone: its Chromium disconnected or its context
+ * has no open page. The executor also reports BROWSER_UNAVAILABLE for ordinary
+ * action errors (a refused navigation, a detached frame) that the agent handles
+ * itself; only a gone browser ends the task. A session that exposes no context
+ * is taken at its word.
+ */
+function taskBrowserGone(session: BrowserSession | null): boolean {
+  const read = (session as { getContext?: () => unknown } | null)?.getContext;
+  if (typeof read !== 'function') return true;
+  try {
+    const context = read.call(session) as {
+      browser?: () => { isConnected?: () => boolean } | null;
+      pages?: () => Array<{ isClosed?: () => boolean }>;
+    } | null;
+    if (!context) return true;
+    if (context.browser?.()?.isConnected?.() === false) return true;
+    const pages = context.pages?.();
+    return Array.isArray(pages) && pages.every((page) => page.isClosed?.());
+  } catch {
+    return true;
+  }
 }
 
 export const HEARTBEAT_SLOW_THRESHOLD_MS = 10_000;
@@ -1781,7 +1813,10 @@ export class Worker {
       settle(() => this.runtime.finish(...args));
     const reportBlockedSettled = (
       ...args: Parameters<Worker['reportBlocked']>
-    ) => settle(() => this.reportBlocked(...args));
+    ) => {
+      if (signal.aborted) throw new DomainError('CANCELLED');
+      return settle(() => this.reportBlocked(...args));
+    };
     const deferOutage = async (failure: {
       code: string;
       outcome?: string;
@@ -2550,16 +2585,16 @@ export class Worker {
               documentStatus.delete(targetPageIdBefore);
             const errorCode = (error as { code?: unknown } | null)?.code;
             await recordNonSuccess(
-              write && signal.aborted ? 'cancelled' : 'failed',
+              signal.aborted ? 'cancelled' : 'failed',
               typeof errorCode === 'string'
                 ? errorCode
-                : !write
-                  ? undefined
-                  : signal.aborted
-                    ? 'CANCELLED'
+                : signal.aborted
+                  ? 'CANCELLED'
+                  : !write
+                    ? undefined
                     : 'BROWSER_FAILED',
             ).catch(() => {});
-            if (write && signal.aborted) throw new DomainError('CANCELLED');
+            if (signal.aborted) throw new DomainError('CANCELLED');
             if (writeOutcomeUnknown())
               throw new DomainError('ACTION_OUTCOME_UNKNOWN');
             throw error;
@@ -2572,8 +2607,7 @@ export class Worker {
           ) {
             if (actual.name === 'navigate')
               documentStatus.delete(targetPageIdBefore);
-            const cancelled =
-              result.status === 'cancelled' || (write && signal.aborted);
+            const cancelled = result.status === 'cancelled' || signal.aborted;
             const code =
               result.reasonCode ??
               (cancelled
@@ -3366,6 +3400,11 @@ export class Worker {
             if (authResponseDenied) throw new DomainError('AUTH_FAILED');
             if (work.authStateId && dispatch.reasonCode === 'AUTH_FAILED')
               throw new DomainError('AUTH_FAILED');
+            if (
+              dispatch.reasonCode === 'BROWSER_UNAVAILABLE' &&
+              taskBrowserGone(session)
+            )
+              throw new DomainError('BROWSER_UNAVAILABLE');
             const executed = dispatch.status === 'succeeded';
             // `snapshot` may be reassigned by the dispatcher callback. Capture
             // returns an artifact and leaves that snapshot (and its IDs) intact.
@@ -3449,10 +3488,29 @@ export class Worker {
               // A stale observation is a platform condition, not the model's
               // mistake: refresh it once so the next decision starts from a
               // snapshot whose ids the action ledger will accept.
+              const isObserveCall =
+                !!call &&
+                typeof call === 'object' &&
+                (call as { name?: unknown }).name === 'observe';
+              const observePageId =
+                isObserveCall &&
+                (call as { args?: unknown }).args &&
+                typeof (call as { args?: unknown }).args === 'object'
+                  ? (call as { args: { pageId?: unknown } }).args.pageId
+                  : undefined;
+              const isActiveOrDefaultObserve =
+                isObserveCall &&
+                (typeof observePageId !== 'string' ||
+                  !observePageId ||
+                  observePageId === after?.pageId ||
+                  observePageId === session?.activePageId);
               if (
                 reasonCode === 'VERSION_CONFLICT' ||
                 reasonCode === 'TARGET_NOT_FOUND'
               ) {
+                if (isActiveOrDefaultObserve && taskBrowserGone(session)) {
+                  throw new DomainError('BROWSER_UNAVAILABLE');
+                }
                 try {
                   const refreshed = await observeForPlatform(
                     { name: 'observe', args: {} },
@@ -3476,6 +3534,16 @@ export class Worker {
                   const code = (error as { code?: unknown } | null)?.code;
                   // The recovery observation is opportunistic: an exhausted
                   // action budget must not turn it into a run-level stop.
+                  if (
+                    error instanceof ScopedBrowserActionFailure
+                      ? taskBrowserGone(session)
+                      : !(error instanceof StorageError) &&
+                        !(error instanceof DomainError) &&
+                        code !== 'BUDGET_EXCEEDED' &&
+                        code !== 'CASE_ACTION_LIMIT' &&
+                        code !== 'EXPLORE_PAGE_LIMIT'
+                  )
+                    throw new DomainError('BROWSER_UNAVAILABLE');
                   if (
                     !(error instanceof ScopedBrowserActionFailure) &&
                     code !== 'BUDGET_EXCEEDED' &&
@@ -3700,7 +3768,9 @@ export class Worker {
             const code =
               error instanceof StorageError || error instanceof DomainError
                 ? error.code
-                : 'WORKER_FAILURE';
+                : errorCodeOf(error) === 'BROWSER_UNAVAILABLE'
+                  ? 'BROWSER_UNAVAILABLE'
+                  : 'WORKER_FAILURE';
             if (
               !reported &&
               !signal.aborted &&
@@ -3749,6 +3819,12 @@ export class Worker {
           // The failed browser action was already settled in the action ledger.
           // Do not retry it or turn a single inaccessible control into a
           // run-wide setup error. Case criteria remain not_evaluated.
+          if (signal.aborted) throw new DomainError('CANCELLED');
+          if (
+            error.reasonCode === 'BROWSER_UNAVAILABLE' &&
+            taskBrowserGone(session)
+          )
+            throw new DomainError('BROWSER_UNAVAILABLE');
           if (work.run.executionMode === 'smoke' && !reported) {
             const blockedRecording = await recordingForFinish();
             await reportBlockedSettled(
@@ -3790,6 +3866,47 @@ export class Worker {
         // signs in there, and carries on in that SAME context. No state
         // hand-off: an explorer that only ever sees the login page cannot tell
         // the main AI what the signed-in pages look like.
+        const readBrowserHealth = () => {
+          const candidate = this.browser as {
+            getBrowserHealth?: () => {
+              status: 'idle' | 'starting' | 'connected' | 'disconnected';
+              connected: boolean;
+              hasBrowser: boolean;
+              lastDisconnectedAt: string | null;
+            };
+          };
+          return typeof candidate.getBrowserHealth === 'function'
+            ? candidate.getBrowserHealth()
+            : null;
+        };
+        const initialBrowserHealth = readBrowserHealth();
+        let wasBrowserConnected = initialBrowserHealth?.connected === true;
+        const disconnectedAtBefore =
+          initialBrowserHealth?.lastDisconnectedAt ?? null;
+        const browserDisconnectedDuringSignIn = () => {
+          if (session instanceof BrowserSessionImpl) {
+            try {
+              const boundBrowser = session.getContext()?.browser?.();
+              if (
+                boundBrowser &&
+                typeof boundBrowser.isConnected === 'function' &&
+                !boundBrowser.isConnected()
+              ) {
+                return true;
+              }
+            } catch {
+              // Pure Node mocks may omit BrowserContext.browser().
+            }
+          }
+          const health = readBrowserHealth();
+          if (!health) return false;
+          return (
+            health.status === 'disconnected' ||
+            (health.lastDisconnectedAt !== null &&
+              health.lastDisconnectedAt !== disconnectedAtBefore) ||
+            (wasBrowserConnected && !health.connected)
+          );
+        };
         try {
           const profile = await this.runtime.authProfile(proof);
           if (
@@ -3810,25 +3927,34 @@ export class Worker {
               ...profile.allowedOrigins,
             ]),
           ];
-          const created = await this.browser.createSession({
-            sessionId: work.contextId,
-            taskId: work.task.id,
-            projectId: work.run.projectId,
-            runId: work.run.id,
-            allowedOrigins: origins,
-            tlsPolicy: work.tlsPolicy,
-            mode: work.run.effectiveConfig.actionPolicy,
-            writeScope: work.run.effectiveConfig.writeScope,
-            artifactsDir: directory,
-            enableTrace: false,
-            enableRecording:
-              work.run.executionMode === 'smoke' &&
-              ['explorer', 'executor', 'reproducer'].includes(work.task.role),
-            navigationTimeoutMs: 5000,
-          });
+          let created: BrowserSession;
+          try {
+            created = await this.browser.createSession({
+              sessionId: work.contextId,
+              taskId: work.task.id,
+              projectId: work.run.projectId,
+              runId: work.run.id,
+              allowedOrigins: origins,
+              tlsPolicy: work.tlsPolicy,
+              mode: work.run.effectiveConfig.actionPolicy,
+              writeScope: work.run.effectiveConfig.writeScope,
+              artifactsDir: directory,
+              enableTrace: false,
+              enableRecording:
+                work.run.executionMode === 'smoke' &&
+                ['explorer', 'executor', 'reproducer'].includes(work.task.role),
+              navigationTimeoutMs: 5000,
+            });
+          } catch (error) {
+            if (error instanceof StorageError || error instanceof DomainError)
+              throw error;
+            throw new DomainError('BROWSER_UNAVAILABLE');
+          }
           session = created;
           if (!(created instanceof BrowserSessionImpl))
             throw new DomainError('AUTH_FAILED');
+          if (readBrowserHealth()?.connected === true)
+            wasBrowserConnected = true;
           const outcome = await initializeBrowserAuthentication(
             {
               runtime: this.runtime,
@@ -3849,7 +3975,14 @@ export class Worker {
           if (signal.aborted || outcome.status === 'cancelled')
             throw new DomainError('CANCELLED');
           if (outcome.status !== 'succeeded') {
-            if (RUN_LEVEL_STOPS.has(outcome.reasonCode))
+            if (browserDisconnectedDuringSignIn())
+              throw new DomainError('BROWSER_UNAVAILABLE');
+            // A sign-in outcome's BROWSER_UNAVAILABLE is an unreachable login
+            // host, reported like any other sign-in block.
+            if (
+              outcome.reasonCode !== 'BROWSER_UNAVAILABLE' &&
+              RUN_LEVEL_STOPS.has(outcome.reasonCode)
+            )
               throw new DomainError(outcome.reasonCode);
             if (
               !signal.aborted &&
@@ -3902,11 +4035,19 @@ export class Worker {
           }
           taskSignedIn = true;
         } catch (error) {
+          if (reported) throw error;
+          if (signal.aborted) {
+            if (error instanceof StorageError || error instanceof DomainError)
+              throw error;
+            throw new DomainError('CANCELLED');
+          }
+          if (browserDisconnectedDuringSignIn())
+            throw new DomainError('BROWSER_UNAVAILABLE');
           const code =
             error instanceof StorageError || error instanceof DomainError
               ? error.code
               : 'AUTH_FAILED';
-          if (reported || signal.aborted || RUN_LEVEL_STOPS.has(code))
+          if (RUN_LEVEL_STOPS.has(code) || code === 'WORKER_FAILURE')
             throw error;
           if (
             MODEL_OUTAGE_DEFER_CODES.has(code) &&
@@ -3982,6 +4123,10 @@ export class Worker {
           signal,
         );
         if (outcome.status !== 'imported') {
+          // A cancelled or shut-down task stops as a worker stop; it never
+          // ends the run as a setup failure.
+          if (!reported && (signal.aborted || outcome.status === 'cancelled'))
+            throw new DomainError('CANCELLED');
           // The run's sign-in state could not be loaded for this agent: its
           // work is blocked, the session goes on (Mo-style).
           if (
@@ -4042,7 +4187,9 @@ export class Worker {
       const { code, reason } = taskStopReason(
         error instanceof StorageError || error instanceof DomainError
           ? error.code
-          : 'WORKER_FAILURE',
+          : errorCodeOf(error) === 'BROWSER_UNAVAILABLE'
+            ? 'BROWSER_UNAVAILABLE'
+            : 'WORKER_FAILURE',
         lease.task.role,
       );
       if (
