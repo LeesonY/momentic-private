@@ -122,7 +122,7 @@ after(async () => {
   await db?.close();
 });
 
-test('058 clear/update RLS, scoped runtime reads, audit, and trigger reopen', async () => {
+test('058/060 clear, audit, scoped runtime reads, and trigger reopen', async () => {
   const firstSessionId = randomUUID();
   await root.query(
     `INSERT INTO auth_profile_login_breakers(
@@ -161,6 +161,44 @@ test('058 clear/update RLS, scoped runtime reads, audit, and trigger reopen', as
     'RLS still hides breaker rows and history',
   );
 
+  const clearPrivileges = (
+    await root.query(
+      `SELECT has_column_privilege(
+         'localqa_app','auth_profile_login_breakers','cleared_at','UPDATE'
+       ) AS can_update,
+       has_function_privilege(
+         'localqa_app',
+         'public.clear_auth_profile_login_breaker_admin(uuid)',
+         'EXECUTE'
+       ) AS can_call_clear`,
+    )
+  ).rows[0];
+  assert.deepEqual(clearPrivileges, {
+    can_update: false,
+    can_call_clear: true,
+  });
+  await assert.rejects(
+    db.actor(admin, (client) =>
+      client.query(
+        `UPDATE auth_profile_login_breakers SET cleared_at=clock_timestamp()
+         WHERE project_id=$1 AND auth_profile_id=$2 AND auth_profile_version=$3`,
+        [project.id, profile.id, profile.version],
+      ),
+    ),
+    (error) => error instanceof StorageError,
+    'localqa_app cannot bypass the audited clear function with a direct UPDATE',
+  );
+  await assert.rejects(
+    db.actor(asActor(owner), (client) =>
+      client.query(
+        'SELECT * FROM public.clear_auth_profile_login_breaker_admin($1)',
+        [profile.id],
+      ),
+    ),
+    (error) => error instanceof StorageError,
+    'the SECURITY DEFINER function independently rejects non-admin callers',
+  );
+
   await assert.rejects(
     configs.clearAuthProfileLoginBreaker(asActor(owner), profile.id),
     (error) => error instanceof StorageError && error.code === 'FORBIDDEN',
@@ -171,8 +209,9 @@ test('058 clear/update RLS, scoped runtime reads, audit, and trigger reopen', as
     'denied clear leaves the breaker open',
   );
 
-  // This goes through Database.actor(): SET LOCAL ROLE localqa_app plus the
-  // global-admin actor. It catches UPDATE/SELECT RLS interactions on new rows.
+  // Call through Database.actor() as localqa_app. The SECURITY DEFINER
+  // routine checks the actor, locks the profile and performs the RLS-safe update;
+  // direct table UPDATE was explicitly denied above.
   await configs.clearAuthProfileLoginBreaker(admin, profile.id);
   const cleared = (
     await root.query(

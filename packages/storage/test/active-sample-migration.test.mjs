@@ -17,18 +17,28 @@ const migrationSql = readFileSync(
 
 const rows = (values = []) => ({ rows: values, rowCount: values.length });
 
-test('059 migration skips 058, adds hot indexes and run_budgets.active_sample without deleting history or using CONCURRENTLY', () => {
+test('058 breaker clear, 059 active-sample indexes, and 060 RLS fix remain ordered without rewriting history', () => {
   const files = readdirSync(migrationsDir).filter((name) =>
     name.endsWith('.sql'),
+  );
+  assert.ok(
+    files.includes('058_auth_profile_login_breaker_clear.sql'),
+    'migration 058 contains the breaker-clear support',
   );
   assert.ok(
     files.includes('059_audit_log_indexes_and_active_sample.sql'),
     'migration 059 must exist',
   );
-  assert.equal(
-    files.some((name) => name.startsWith('058_')),
-    false,
-    'migration 058 is reserved for pi-a and must remain unoccupied',
+  assert.ok(
+    files.includes('060_auth_profile_login_breaker_function.sql'),
+    'migration 060 contains the RLS-safe admin clear function',
+  );
+  assert.ok(
+    files.indexOf('058_auth_profile_login_breaker_clear.sql') <
+      files.indexOf('059_audit_log_indexes_and_active_sample.sql') &&
+      files.indexOf('059_audit_log_indexes_and_active_sample.sql') <
+        files.indexOf('060_auth_profile_login_breaker_function.sql'),
+    'migration numbering preserves breaker-clear, agy indexes, then the RLS fix',
   );
   assert.match(
     migrationSql,

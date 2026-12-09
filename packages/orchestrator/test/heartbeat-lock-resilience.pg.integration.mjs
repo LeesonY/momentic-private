@@ -265,18 +265,13 @@ after(async () => {
   await db?.close();
 });
 
-test('1. migration 059 applies cleanly without 058 and EXPLAIN confirms index usage (no Seq Scan) on audit_log, action_intents, and steps', async () => {
+test('1. migration 059 applies cleanly and EXPLAIN confirms index usage (no Seq Scan) on audit_log, action_intents, and steps', async () => {
   const migrations = (
     await root.query('SELECT name FROM storage_migrations ORDER BY name')
   ).rows.map((r) => r.name);
   assert.ok(
     migrations.includes('059_audit_log_indexes_and_active_sample.sql'),
     '059 migration must be applied',
-  );
-  assert.equal(
-    migrations.some((name) => name.startsWith('058_')),
-    false,
-    '058 must remain unoccupied',
   );
 
   const indexes = (

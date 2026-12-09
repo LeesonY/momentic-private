@@ -10,8 +10,15 @@ const migration = readFileSync(
   ),
   'utf8',
 );
+const migration060 = readFileSync(
+  new URL(
+    '../migrations/060_auth_profile_login_breaker_function.sql',
+    import.meta.url,
+  ),
+  'utf8',
+);
 
-test('058 preserves breaker history, limits runtime reads to open rows, and permits admin updates', () => {
+test('058 preserves breaker history, limits runtime reads to open rows, and defines admin-only updates later revoked by 060', () => {
   assert.match(
     migration,
     /ALTER TABLE auth_profile_login_breakers\s+ADD COLUMN cleared_at timestamptz/,
@@ -60,7 +67,30 @@ test('058 preserves breaker history, limits runtime reads to open rows, and perm
   assert.doesNotMatch(migration, /UPDATE\s+auth_profiles/i);
 });
 
-function repositoryHarness({ admin = true, profile, changedRows = 0 } = {}) {
+test('060 routes clear through a least-privilege admin SECURITY DEFINER function', () => {
+  assert.match(
+    migration060,
+    /REVOKE UPDATE \(cleared_at\) ON auth_profile_login_breakers FROM localqa_app/,
+  );
+  assert.match(
+    migration060,
+    /DROP POLICY auth_profile_login_breakers_admin_update\s+ON auth_profile_login_breakers/,
+  );
+  assert.match(
+    migration060,
+    /CREATE FUNCTION public\.clear_auth_profile_login_breaker_admin\(\s*requested_auth_profile_id uuid\s*\)[\s\S]*?RETURNS TABLE\(project_id uuid, auth_profile_version integer\)[\s\S]*?SECURITY DEFINER[\s\S]*?SET search_path TO pg_catalog, public[\s\S]*?SET row_security TO off[\s\S]*?public\.is_admin\(\)[\s\S]*?FROM public\.auth_profiles ap[\s\S]*?FOR UPDATE[\s\S]*?UPDATE public\.auth_profile_login_breakers[\s\S]*?cleared_at = clock_timestamp\(\)/,
+  );
+  assert.match(
+    migration060,
+    /REVOKE ALL ON FUNCTION public\.clear_auth_profile_login_breaker_admin\(uuid\)\s+FROM PUBLIC/,
+  );
+  assert.match(
+    migration060,
+    /GRANT EXECUTE ON FUNCTION public\.clear_auth_profile_login_breaker_admin\(uuid\)\s+TO localqa_app/,
+  );
+});
+
+function repositoryHarness({ admin = true, profile } = {}) {
   const calls = [];
   const client = {
     async query(sql, params = []) {
@@ -68,10 +98,22 @@ function repositoryHarness({ admin = true, profile, changedRows = 0 } = {}) {
       calls.push({ sql: compact, params });
       if (compact === 'SELECT is_admin() AS allowed')
         return { rows: [{ allowed: admin }], rowCount: 1 };
-      if (compact.startsWith('SELECT project_id,version FROM auth_profiles'))
-        return { rows: profile ? [profile] : [], rowCount: profile ? 1 : 0 };
-      if (compact.startsWith('UPDATE auth_profile_login_breakers'))
-        return { rows: [], rowCount: changedRows };
+      if (
+        compact.startsWith(
+          'SELECT project_id,auth_profile_version FROM public.clear_auth_profile_login_breaker_admin',
+        )
+      )
+        return {
+          rows: profile
+            ? [
+                {
+                  project_id: profile.project_id,
+                  auth_profile_version: profile.version,
+                },
+              ]
+            : [],
+          rowCount: profile ? 1 : 0,
+        };
       if (compact.startsWith('INSERT INTO audit_log'))
         return { rows: [], rowCount: 1 };
       throw new Error(`Unexpected SQL: ${compact}`);
@@ -96,23 +138,19 @@ test('repository clear requires a platform admin before reading or mutating a pr
   assert.equal(calls[0].sql, 'SELECT is_admin() AS allowed');
 });
 
-test('repository locks the current active profile version, clears only that row, and audits even an absent breaker', async () => {
+test('repository clears through the admin function and audits the version even without an open row', async () => {
   const profile = { project_id: 'project-1', version: 7 };
   const { calls, repository } = repositoryHarness({ profile });
   await repository.clearAuthProfileLoginBreaker(
     { userId: 'admin' },
     'profile-1',
   );
-  const lock = calls.find((call) =>
-    call.sql.startsWith('SELECT project_id,version FROM auth_profiles'),
+  const clear = calls.find((call) =>
+    call.sql.startsWith(
+      'SELECT project_id,auth_profile_version FROM public.clear_auth_profile_login_breaker_admin',
+    ),
   );
-  assert.match(lock.sql, /deleted_at IS NULL AND NOT revoked FOR UPDATE/);
-  assert.deepEqual(lock.params, ['profile-1']);
-  const update = calls.find((call) =>
-    call.sql.startsWith('UPDATE auth_profile_login_breakers'),
-  );
-  assert.match(update.sql, /auth_profile_version=\$3 AND cleared_at IS NULL/);
-  assert.deepEqual(update.params, ['project-1', 'profile-1', 7]);
+  assert.deepEqual(clear.params, ['profile-1']);
   const audit = calls.find((call) =>
     call.sql.startsWith('INSERT INTO audit_log'),
   );
@@ -122,18 +160,27 @@ test('repository locks the current active profile version, clears only that row,
     'profile-1',
     7,
   ]);
+  assert.ok(
+    !calls.some((call) =>
+      call.sql.startsWith('UPDATE auth_profile_login_breakers'),
+    ),
+  );
   assert.ok(!calls.some((call) => call.sql.startsWith('UPDATE auth_profiles')));
 });
 
-test('repository hides deleted, revoked, or missing profiles without clearing history', async () => {
+test('repository reports NOT_FOUND for deleted, revoked, or missing profiles without auditing', async () => {
   const { calls, repository } = repositoryHarness({ profile: undefined });
   await assert.rejects(
     repository.clearAuthProfileLoginBreaker({ userId: 'admin' }, 'profile-1'),
     (error) => error instanceof StorageError && error.code === 'NOT_FOUND',
   );
-  assert.ok(
-    calls.every(
-      (call) => !call.sql.startsWith('UPDATE auth_profile_login_breakers'),
+  const clear = calls.find((call) =>
+    call.sql.startsWith(
+      'SELECT project_id,auth_profile_version FROM public.clear_auth_profile_login_breaker_admin',
     ),
+  );
+  assert.deepEqual(clear.params, ['profile-1']);
+  assert.ok(
+    !calls.some((call) => call.sql.startsWith('INSERT INTO audit_log')),
   );
 });
