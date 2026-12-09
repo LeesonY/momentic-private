@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { BrowserManager } from '../dist/index.js';
@@ -25,7 +26,11 @@ test('P25: oversized full-page capture degrades to viewport and launch uses /dev
   assert.match(artifact.error ?? '', /FULL_PAGE_SCREENSHOT_DOWNGRADED/);
   assert.ok(artifact.bytes !== null && artifact.bytes > 0);
 
-  await page.goto('chrome://version');
-  const commandLine = await page.locator('#command_line').innerText();
+  const browser = page.context().browser();
+  const browserPid = browser?.process()?.pid;
+  assert.ok(browserPid, 'Playwright must expose the Chromium process');
+  const commandLine = (
+    await readFile(`/proc/${browserPid}/cmdline`, 'utf8')
+  ).replaceAll('\0', ' ');
   assert.doesNotMatch(commandLine, /--disable-dev-shm-usage/);
 });
