@@ -14,7 +14,12 @@ import {
 } from '../dist/index.js';
 
 function identity() {
-  return { projectId: randomUUID(), runId: randomUUID(), taskId: randomUUID() };
+  return {
+    projectId: randomUUID(),
+    runId: randomUUID(),
+    taskId: randomUUID(),
+    allowedOrigins: ['https://fixture.test'],
+  };
 }
 
 function fakePage(context = fakeContext()) {
@@ -592,7 +597,10 @@ test('close revokes the active press grant before recording flush finishes, but 
   page.mainFrame = () => frame;
   page.frames = () => [frame];
   let flushing = false;
-  page.evaluate = () => {
+  page.evaluate = (_callback, input) => {
+    // Session storage discovery runs before each executor action; this fake
+    // page is empty except when the recording flush is intentionally blocked.
+    if (input?.limits) return Promise.resolve([]);
     flushing = true;
     return finishFlush.promise;
   };
@@ -785,6 +793,25 @@ test('manager subscribes before cookies, the temporary auth page and the main pa
   const manager = managerWithContext(context);
   const temporary = fakePage();
   const main = fakePage();
+  main.evaluate = async (callback, input) => {
+    const oldWindow = globalThis.window;
+    globalThis.window = {
+      sessionStorage: {
+        get length() {
+          return 0;
+        },
+        key: () => null,
+        getItem: () => null,
+      },
+    };
+    try {
+      return await callback(input);
+    } finally {
+      if (oldWindow === undefined) delete globalThis.window;
+      else globalThis.window = oldWindow;
+    }
+  };
+  context.pages = () => [main];
   const cookies = [
     { name: 'session', value: 'test', domain: 'fixture.test', path: '/' },
   ];

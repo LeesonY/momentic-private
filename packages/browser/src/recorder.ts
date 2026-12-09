@@ -105,6 +105,7 @@ export class SessionRecorder {
   >();
   private privateAuthentication = false;
   private readonly sensitiveValues: string[] = [];
+  private recordingFrozen = false;
 
   /** Login diagnostics must never survive into a task's later observations. */
   public beginPrivateAuthentication(): void {
@@ -123,10 +124,61 @@ export class SessionRecorder {
     this.privateAuthentication = false;
   }
 
+  public freezeRecording(): void {
+    this.recordingFrozen = true;
+  }
+
+  private get suppressPrivateTelemetry(): boolean {
+    return this.privateAuthentication || this.recordingFrozen;
+  }
+
   /** Trusted auth material only, retained privately for this browser's lifetime. */
   public rememberAuthenticationValue(value: string): void {
-    if (value && !this.sensitiveValues.includes(value))
+    if (value && !this.sensitiveValues.includes(value)) {
       this.sensitiveValues.push(value);
+      this.redactExistingDiagnostics();
+    }
+  }
+
+  private redactExistingDiagnostics(): void {
+    const redact = (text: string) => this.redactAuthenticationText(text);
+    this.consoleLogs = this.consoleLogs.map(redact);
+    for (const entry of this.consoleEntries) entry.text = redact(entry.text);
+    for (const entry of [
+      ...this.networkEntries,
+      ...this.recordingNetworkEntries,
+    ]) {
+      entry.url = redact(entry.url);
+      if (entry.summary !== undefined) entry.summary = redact(entry.summary);
+    }
+  }
+
+  /** Replace the current private material set (used for rotating storage tokens). */
+  public replaceAuthenticationValues(values: readonly string[]): void {
+    const previous = [...this.sensitiveValues];
+    this.sensitiveValues.splice(
+      0,
+      this.sensitiveValues.length,
+      ...new Set(values.filter(Boolean)),
+    );
+    const redact = (text: string) => this.redactAuthenticationText(text);
+    this.consoleLogs = this.consoleLogs.map((line) => {
+      let output = line;
+      for (const value of previous) {
+        output = output.split(value).join(value);
+        const encoded = encodeURIComponent(value);
+        if (encoded !== value) output = output.split(encoded).join(encoded);
+      }
+      return redact(output);
+    });
+    for (const entry of [
+      ...this.networkEntries,
+      ...this.recordingNetworkEntries,
+    ]) {
+      entry.url = redact(entry.url);
+      if (entry.summary !== undefined) entry.summary = redact(entry.summary);
+    }
+    for (const entry of this.consoleEntries) entry.text = redact(entry.text);
   }
 
   public clearAuthenticationValues(): void {
@@ -144,6 +196,7 @@ export class SessionRecorder {
   }
 
   private isTracing = false;
+  private traceDiscardPromise: Promise<void> | null = null;
   private traceDegraded = false;
   private rrwebDegraded = true; // rrweb gracefully marked degraded by default unless explicit injector active
   private degradationReasons: string[] = [];
@@ -392,7 +445,9 @@ export class SessionRecorder {
     };
     this.enqueueDownload(page, record);
     const pending = this.pendingDownloads.get(page) ?? new Set<Promise<void>>();
+    // The self-reference is used after await to remove the pending marker.
     let task!: Promise<void>;
+    // eslint-disable-next-line prefer-const -- promise cleanup closes over task
     task = (async () => {
       try {
         const failure = await download.failure();
@@ -500,7 +555,7 @@ export class SessionRecorder {
     let message = '';
     if (page) {
       try {
-        message = this.privateAuthentication
+        message = this.suppressPrivateTelemetry
           ? '（登录过程中的弹窗，内容不记录）'
           : sanitizeText(this.redactAuthenticationText(dialog.message()));
       } catch {
@@ -560,14 +615,14 @@ export class SessionRecorder {
     }
     page.on('download', (download: Download) => {
       try {
-        if (this.privateAuthentication) this.discardDownload(download);
+        if (this.suppressPrivateTelemetry) this.discardDownload(download);
         else this.recordDownload(page, download);
       } catch {
         this.discardDownload(download);
       }
     });
     page.on('console', (msg) => {
-      if (this.privateAuthentication) return;
+      if (this.suppressPrivateTelemetry) return;
       try {
         const rawText = msg.text();
         const redacted = this.redactAuthenticationText(rawText);
@@ -600,7 +655,7 @@ export class SessionRecorder {
     });
 
     page.on('pageerror', (err) => {
-      if (this.privateAuthentication) return;
+      if (this.suppressPrivateTelemetry) return;
       try {
         const rawText = err.message || String(err);
         const redacted = this.redactAuthenticationText(rawText);
@@ -626,7 +681,7 @@ export class SessionRecorder {
     });
 
     page.on('request', (req: Request) => {
-      if (this.privateAuthentication) return;
+      if (this.suppressPrivateTelemetry) return;
       try {
         const sanitizedUrl = sanitizeUrl(
           this.redactAuthenticationText(req.url()),
@@ -650,7 +705,7 @@ export class SessionRecorder {
     });
 
     page.on('response', (res: Response) => {
-      if (this.privateAuthentication) return;
+      if (this.suppressPrivateTelemetry) return;
       try {
         const sanitizedUrl = sanitizeUrl(
           this.redactAuthenticationText(res.url()),
@@ -681,7 +736,7 @@ export class SessionRecorder {
     });
 
     page.on('requestfailed', (req: Request) => {
-      if (this.privateAuthentication) return;
+      if (this.suppressPrivateTelemetry) return;
       try {
         const sanitizedUrl = sanitizeUrl(
           this.redactAuthenticationText(req.url()),
@@ -736,7 +791,7 @@ export class SessionRecorder {
   }
 
   private appendRecordingConsole(entry: ConsoleEntry): void {
-    if (this.privateAuthentication) return;
+    if (this.suppressPrivateTelemetry) return;
     if (this.consoleEntries.length >= this.maxRecordingEntries) {
       this.consoleEntries.shift();
       this.consoleRecordingTruncated = true;
@@ -755,7 +810,7 @@ export class SessionRecorder {
   }
 
   private startRecordingNetworkEntry(req: Request): void {
-    if (this.privateAuthentication) return;
+    if (this.suppressPrivateTelemetry) return;
     const url = this.recordingNetworkUrl(req.url());
     if (!url) return;
     if (this.recordingNetworkEntries.length >= this.maxRecordingEntries) {
@@ -829,6 +884,22 @@ export class SessionRecorder {
         `Failed to start Playwright trace: ${(err as Error).message}`,
       );
     }
+  }
+
+  /** Stop and discard traces once storage makes page pixels/DOM sensitive. */
+  public discardTrace(context: BrowserContext): Promise<void> {
+    if (this.traceDiscardPromise) return this.traceDiscardPromise;
+    if (!this.isTracing) return Promise.resolve();
+    this.isTracing = false;
+    this.traceDegraded = true;
+    this.recordDegradation(
+      'Playwright trace was discarded because sensitive sessionStorage was present.',
+    );
+    this.traceDiscardPromise = context.tracing.stop().then(
+      () => {},
+      () => {},
+    );
+    return this.traceDiscardPromise;
   }
 
   /**
@@ -908,7 +979,7 @@ export class SessionRecorder {
    */
   public async captureScreenshot(
     page: Page,
-    options: { fullPage?: boolean } = {},
+    options: { fullPage?: boolean; timeout?: number } = {},
   ): Promise<Artifact> {
     const screenshotId = randomUUID();
     // `caret: 'hide'` (Playwright's default) writes `caret-color` into the
@@ -918,6 +989,7 @@ export class SessionRecorder {
     const buffer = await page.screenshot({
       fullPage: options.fullPage ?? true,
       caret: 'initial',
+      ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
     });
     const sha256 = createHash('sha256').update(buffer).digest('hex');
 
@@ -963,6 +1035,24 @@ export class SessionRecorder {
     }
 
     return artifact;
+  }
+
+  public discardScreenshotArtifact(artifact: Artifact): void {
+    if (
+      artifact.kind !== 'screenshot' ||
+      !isValidUuid(artifact.id) ||
+      !this.artifactsDir
+    )
+      return;
+    const filePath = path.join(
+      this.artifactsDir,
+      `screenshot-${artifact.id}.png`,
+    );
+    try {
+      fs.rmSync(filePath, { force: true });
+    } catch {
+      // A privacy cleanup must not replace the fixed screenshot refusal.
+    }
   }
 
   /**

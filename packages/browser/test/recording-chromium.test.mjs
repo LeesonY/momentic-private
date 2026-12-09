@@ -61,6 +61,7 @@ const flush = async (browser) => {
     .evaluate(() => globalThis.__localqa_rrweb_flush?.())
     .catch(() => {});
   await new Promise((resolve) => setTimeout(resolve, 250));
+  await browser.flushRecording?.();
 };
 
 test('recording keeps replay snapshots but no input, hidden or URL secrets', async () => {
@@ -108,7 +109,7 @@ test('recording keeps replay snapshots but no input, hidden or URL secrets', asy
       },
     });
     await flush(browser);
-    const recording = browser.getRecording();
+    const recording = await browser.getRecording();
     assert.ok(recording);
     assert.notEqual(recording.status, 'degraded');
     assert.ok(recording.events.length > 0);
@@ -181,7 +182,7 @@ test('a recording binding failure degrades the recording without failing the bro
     });
     assert.equal(result.status, 'succeeded');
     await flush(browser);
-    const recording = browser.getRecording();
+    const recording = await browser.getRecording();
     assert.equal(recording.status, 'degraded');
     assert.match(recording.error, /binding failed/);
     await browser.close();
@@ -206,7 +207,7 @@ test('an over-limit recording stops and keeps the recorded part as degraded', as
       args: { url: host.origin },
     });
     await flush(browser);
-    const recording = browser.getRecording();
+    const recording = await browser.getRecording();
     assert.equal(recording.status, 'degraded');
     assert.match(recording.error, /exceeded 1000 bytes/);
     assert.ok(recording.events.length > 0);
@@ -265,7 +266,7 @@ test('recording keeps the images, fonts and stylesheets the page loaded', async 
     });
     await new Promise((resolve) => setTimeout(resolve, 500));
     await browser.flushRecording();
-    const { assets } = browser.getRecording();
+    const { assets } = await browser.getRecording();
     const byUrl = new Map(
       assets.urls.map((entry) => [entry.url, entry.sha256]),
     );

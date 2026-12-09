@@ -513,6 +513,7 @@ test('ToolExecutor observe and capture return BROWSER_UNAVAILABLE when browser d
       );
     },
   });
+  const captureRecorder = makeRecorder();
   const { result: midCaptureRes } = await executor.execute(
     { name: 'capture', args: { pageId: tab1Id, reason: 'evidence' } },
     {
@@ -522,7 +523,8 @@ test('ToolExecutor observe and capture return BROWSER_UNAVAILABLE when browser d
       stateVersion: 1,
       currentSnapshot: baseline,
       policy,
-      recorder: makeRecorder(),
+      recorder: captureRecorder,
+      captureScreenshot: (page) => captureRecorder.captureScreenshot(page),
       waiter,
       reconcileActivePage: () => null,
     },
@@ -577,6 +579,7 @@ test('ToolExecutor observe and capture return BROWSER_UNAVAILABLE when browser d
       );
     },
   });
+  const abortRecorder = makeRecorder();
   const { result: abortedRes } = await executor.execute(
     { name: 'capture', args: { pageId: tab1Id, reason: 'evidence' } },
     {
@@ -586,7 +589,8 @@ test('ToolExecutor observe and capture return BROWSER_UNAVAILABLE when browser d
       stateVersion: 1,
       currentSnapshot: baseline,
       policy,
-      recorder: makeRecorder(),
+      recorder: abortRecorder,
+      captureScreenshot: (page) => abortRecorder.captureScreenshot(page),
       waiter,
       signal: ac.signal,
     },

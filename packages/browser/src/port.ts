@@ -86,7 +86,7 @@ export interface BrowserSession {
   flushRecording?(): Promise<void>;
 
   /** rrweb events plus timestamped console/network evidence, when enabled. */
-  getRecording?(): SessionRecording | null;
+  getRecording?(): Promise<SessionRecording | null>;
 
   /**
    * Aborts active actions in this session with a reason.

@@ -53,6 +53,8 @@ export interface ApprovedAuthState {
   origins?: Array<{
     origin: string;
     localStorage: Array<{ name: string; value: string }>;
+    /** Optional for backward compatibility with previously captured state. */
+    sessionStorage?: Array<{ name: string; value: string }>;
   }>;
 }
 

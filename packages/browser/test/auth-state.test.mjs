@@ -43,6 +43,136 @@ function rejects(input, origins, code, leak = SECRET) {
   assert.equal(blob.includes(leak), false);
 }
 
+test('legacy storage states remain valid and omit optional sessionStorage', () => {
+  const legacy = {
+    cookies: [cookie()],
+    origins: [{ origin: APPROVED, localStorage: [{ name: 'k', value: 'v' }] }],
+  };
+  const result = validateApprovedAuthState(legacy, [APPROVED]);
+  assert.deepEqual(result, legacy);
+  assert.equal(Object.hasOwn(result.origins[0], 'sessionStorage'), false);
+});
+
+test('sessionStorage is detached, origin scoped and included in the bounded approved format', () => {
+  const input = {
+    origins: [
+      {
+        origin: APPROVED,
+        localStorage: [{ name: 'local-token', value: 'local-secret' }],
+        sessionStorage: [{ name: 'session-token', value: SECRET }],
+      },
+    ],
+  };
+  const result = validateApprovedAuthState(input, [APPROVED]);
+  assert.notEqual(
+    result.origins[0].sessionStorage,
+    input.origins[0].sessionStorage,
+  );
+  assert.notEqual(
+    result.origins[0].sessionStorage[0],
+    input.origins[0].sessionStorage[0],
+  );
+  assert.equal(result.origins[0].sessionStorage[0].value, SECRET);
+  result.origins[0].sessionStorage[0].value = 'changed';
+  assert.equal(input.origins[0].sessionStorage[0].value, SECRET);
+  assert.equal(
+    validateApprovedAuthState(JSON.stringify(input), [APPROVED]).origins[0]
+      .sessionStorage[0].value,
+    SECRET,
+  );
+});
+
+test('sessionStorage rejects unauthorized origins, duplicate names and over-limit data without leaking values', () => {
+  rejects(
+    {
+      origins: [
+        {
+          origin: 'https://other.fixture.local.test:8080',
+          localStorage: [],
+          sessionStorage: [{ name: 'token', value: SECRET }],
+        },
+      ],
+    },
+    [APPROVED],
+    'TARGET_NOT_ALLOWED',
+  );
+  rejects(
+    {
+      origins: [
+        {
+          origin: APPROVED,
+          localStorage: [],
+          sessionStorage: [
+            { name: 'token', value: 'first' },
+            { name: 'token', value: SECRET },
+          ],
+        },
+      ],
+    },
+    [APPROVED],
+    'VALIDATION_ERROR',
+  );
+  const atLimit = Array.from({ length: 32 }, (_, index) => ({
+    name: `session-${index}`,
+    value: 'v',
+  }));
+  assert.equal(
+    validateApprovedAuthState(
+      {
+        origins: [
+          { origin: APPROVED, localStorage: [], sessionStorage: atLimit },
+        ],
+      },
+      [APPROVED],
+    ).origins[0].sessionStorage.length,
+    32,
+  );
+  rejects(
+    {
+      origins: [
+        {
+          origin: APPROVED,
+          localStorage: [],
+          sessionStorage: [...atLimit, { name: 'session-32', value: SECRET }],
+        },
+      ],
+    },
+    [APPROVED],
+    'VALIDATION_ERROR',
+  );
+  rejects(
+    {
+      origins: [
+        {
+          origin: APPROVED,
+          localStorage: [],
+          sessionStorage: [{ name: 'token', value: 'x'.repeat(4097) }],
+        },
+      ],
+    },
+    [APPROVED],
+    'VALIDATION_ERROR',
+    SECRET,
+  );
+  const totalOverLimit = Array.from({ length: 22 }, (_, index) => ({
+    name: `total-${index}`,
+    value: 'x'.repeat(3000),
+  }));
+  rejects(
+    {
+      origins: [
+        {
+          origin: APPROVED,
+          localStorage: [],
+          sessionStorage: totalOverLimit,
+        },
+      ],
+    },
+    [APPROVED],
+    'VALIDATION_ERROR',
+  );
+});
+
 test('empty object is allowed and is not an authenticated proof', () => {
   const result = validateApprovedAuthState({}, [APPROVED]);
   assert.deepEqual(result, {});

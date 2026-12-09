@@ -5,6 +5,10 @@ import { STABLE_REASON_CODES, type ApprovedAuthState } from './types.js';
 import { AuthStateError, validateApprovedAuthState } from './auth-state.js';
 import { resolveTarget } from './resolver.js';
 import type { BrowserSessionImpl } from './session.js';
+import {
+  captureApprovedSessionStorage,
+  installApprovedSessionStorage,
+} from './session-storage.js';
 
 const AUTH_URL_BLOCKED = STABLE_REASON_CODES.POLICY_DENIED;
 const AUTH_HOST_UNREACHABLE = STABLE_REASON_CODES.BROWSER_UNAVAILABLE;
@@ -272,22 +276,63 @@ export function createTrustedBrowserAuthPrimitives(
       const state = validateApprovedAuthState(raw, origins);
       // A failed import must not be replayed as a new authority attempt.
       prepared = true;
+      for (const entry of state.origins ?? [])
+        session.rememberSessionStorageValues(
+          entry.origin,
+          entry.sessionStorage ?? [],
+        );
       if (state.cookies?.length) await context.addCookies(state.cookies);
-      if (state.origins?.length) {
+      if (state.origins?.length)
         await context.addInitScript((entries) => {
           const entry = entries.find((item) => item.origin === location.origin);
           if (!entry) return;
-          for (const item of entry.localStorage) {
+          for (const item of entry.localStorage)
             localStorage.setItem(item.name, item.value);
-          }
         }, state.origins);
-      }
+      await installApprovedSessionStorage(context, state);
     },
     async exportState(): Promise<ApprovedAuthState> {
       await routeReady;
       checkPage();
       const state = await context.storageState();
-      return validateApprovedAuthState(
+      const allowedOrigins = new Set(allowed);
+      const approvedOriginEntries: NonNullable<ApprovedAuthState['origins']> =
+        state.origins
+          .filter((entry) => allowedOrigins.has(entry.origin))
+          .map((entry) => ({
+            origin: entry.origin,
+            localStorage: entry.localStorage.map((item) => ({
+              name: item.name,
+              value: item.value,
+            })),
+          }));
+      const sessionStorage = await captureApprovedSessionStorage(
+        context,
+        allowedOrigins,
+        (origin) => session.trackedSessionStorageNames(origin),
+      );
+      const entriesByOrigin = new Map<
+        string,
+        NonNullable<ApprovedAuthState['origins']>[number]
+      >(approvedOriginEntries.map((entry) => [entry.origin, entry]));
+      for (const entry of sessionStorage) {
+        const existing = entriesByOrigin.get(entry.origin);
+        if (existing) existing.sessionStorage = entry.sessionStorage;
+        else {
+          const added = {
+            origin: entry.origin,
+            localStorage: [],
+            sessionStorage: entry.sessionStorage,
+          };
+          approvedOriginEntries.push(added);
+          entriesByOrigin.set(entry.origin, added);
+        }
+        session.rememberSessionStorageValues(
+          entry.origin,
+          entry.sessionStorage,
+        );
+      }
+      const exported = validateApprovedAuthState(
         {
           cookies: state.cookies.map((cookie) => ({
             name: cookie.name,
@@ -299,16 +344,21 @@ export function createTrustedBrowserAuthPrimitives(
             secure: cookie.secure,
             sameSite: cookie.sameSite,
           })),
-          origins: state.origins.map((entry) => ({
-            origin: entry.origin,
-            localStorage: entry.localStorage.map((item) => ({
-              name: item.name,
-              value: item.value,
-            })),
-          })),
+          origins: approvedOriginEntries,
         },
         origins,
       );
+      for (const cookie of exported.cookies ?? [])
+        session.rememberAuthenticationValue(cookie.value);
+      for (const entry of exported.origins ?? []) {
+        for (const item of entry.localStorage)
+          session.rememberAuthenticationValue(item.value);
+        session.rememberSessionStorageValues(
+          entry.origin,
+          entry.sessionStorage ?? [],
+        );
+      }
+      return exported;
     },
   };
 }

@@ -887,7 +887,7 @@ test('dialogs on switched popup and rrweb recording compatibility exclude cross-
       await browser.flushRecording();
       await new Promise((r) => setTimeout(r, 250));
 
-      const recording = browser.getRecording();
+      const recording = await browser.getRecording();
       assert.ok(recording);
       assert.notEqual(recording.status, 'degraded');
       assert.ok(recording.events.length > 0);

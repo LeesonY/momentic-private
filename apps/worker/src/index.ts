@@ -4325,7 +4325,7 @@ export class Worker {
       } finally {
         if (flushTimer) clearTimeout(flushTimer);
       }
-      data = session.getRecording?.() ?? null;
+      data = (await session.getRecording?.()) ?? null;
     } catch (error) {
       return missingRecording(
         taskId,

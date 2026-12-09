@@ -714,6 +714,10 @@ export function createPrivateAuthPort(options: {
         for (const originState of state.origins ?? []) {
           for (const item of originState.localStorage)
             rememberMaterial(item.value);
+          for (const item of originState.sessionStorage ?? [])
+            rememberMaterial(item.name);
+          for (const item of originState.sessionStorage ?? [])
+            rememberMaterial(item.value);
         }
         await primitives.prepareState(state);
         assertActive(signal);

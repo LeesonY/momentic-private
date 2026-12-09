@@ -2,6 +2,8 @@ import {
   chromium,
   type Browser,
   type BrowserContext,
+  type ElementHandle,
+  type Frame,
   type Page,
 } from 'playwright';
 import { randomUUID } from 'node:crypto';
@@ -35,6 +37,14 @@ import {
 } from './snapshot.js';
 import { PageTabManager } from './page-tabs.js';
 import { sanitizeText, sanitizeUrl } from './redaction.js';
+import { AuthStateError, validateApprovedAuthState } from './auth-state.js';
+import {
+  approvedSessionStorageMarkerKeys,
+  captureSessionStorageFromPage,
+  installApprovedSessionStorage,
+  installSessionStorageMonitor,
+  sessionStorageMonitorKeys,
+} from './session-storage.js';
 import {
   resolveRegressionLocator,
   resolveCachedRegressionLocator,
@@ -108,6 +118,189 @@ function createSessionRecorder(
   });
 }
 
+const SCREENSHOT_FRAME_TIMEOUT_MS = 2000;
+const SCREENSHOT_CAPTURE_TIMEOUT_MS = 5000;
+const SCREENSHOT_MASK_TTL_MS = 10000;
+// A rotated-away login value can still be valid server-side, so it stays a
+// redaction value. Bounded so a rapidly rotating key cannot grow without end.
+const SESSION_STORAGE_VALUE_HISTORY = 16;
+
+async function withBoundedTimeout<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('BROWSER_UNAVAILABLE')),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function maskScreenshotFrame(input: {
+  values: string[];
+  key: string;
+  ttlMs: number;
+}): void {
+  const targetWindow = window as unknown as Record<string, unknown>;
+  const pageWindow = window;
+  const saved = new Map<
+    object,
+    Map<
+      string,
+      { original: string; masked: string; write(value: string): void }
+    >
+  >();
+  const savedMedia = new Map<HTMLElement, string>();
+  let active = true;
+  const observers: MutationObserver[] = [];
+  const observedRoots = new WeakSet<object>();
+  let animationFrame: number | undefined;
+  const redact = (value: string): string => {
+    let output = value;
+    for (const secret of input.values) {
+      output = output.split(secret).join('•'.repeat(secret.length));
+      const encoded = encodeURIComponent(secret);
+      if (encoded !== secret)
+        output = output.split(encoded).join('•'.repeat(encoded.length));
+    }
+    return output;
+  };
+  const protect = (
+    owner: object,
+    slot: string,
+    read: () => string | null,
+    write: (value: string) => void,
+  ) => {
+    const current = read();
+    if (current === null) return;
+    let fields = saved.get(owner);
+    if (!fields) {
+      fields = new Map();
+      saved.set(owner, fields);
+    }
+    let state = fields.get(slot);
+    if (!state) {
+      state = { original: current, masked: '', write };
+      fields.set(slot, state);
+    } else if (current !== state.masked) state.original = current;
+    state.masked = redact(state.original);
+    if (current !== state.masked) write(state.masked);
+  };
+  const scrub = () => {
+    if (!active) return;
+    const roots = new Set<Document | ShadowRoot | Element>();
+    const visit = (root: Document | ShadowRoot | Element) => {
+      if (roots.has(root)) return;
+      roots.add(root);
+      if (!observedRoots.has(root) && typeof MutationObserver === 'function') {
+        const observer = new MutationObserver(scrub);
+        observer.observe(root, {
+          subtree: true,
+          childList: true,
+          characterData: true,
+          attributes: true,
+        });
+        observedRoots.add(root);
+        observers.push(observer);
+      }
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const node = walker.currentNode as Text;
+        if (node.parentElement?.closest('script,style,noscript')) continue;
+        protect(
+          node,
+          'text',
+          () => node.data,
+          (value) => (node.data = value),
+        );
+      }
+      for (const field of root.querySelectorAll<
+        HTMLInputElement | HTMLTextAreaElement
+      >('input,textarea'))
+        protect(
+          field,
+          'value',
+          () => field.value,
+          (value) => (field.value = value),
+        );
+      for (const element of root.querySelectorAll<HTMLElement>(
+        '[placeholder],[title],[alt]',
+      ))
+        for (const attribute of ['placeholder', 'title', 'alt'] as const)
+          protect(
+            element,
+            attribute,
+            () => element.getAttribute(attribute),
+            (value) => element.setAttribute(attribute, value),
+          );
+      for (const media of root.querySelectorAll<HTMLElement>('canvas,video')) {
+        const current = media.style.visibility;
+        if (!savedMedia.has(media)) savedMedia.set(media, current);
+        else if (current !== 'hidden') savedMedia.set(media, current);
+        if (current !== 'hidden') media.style.visibility = 'hidden';
+      }
+      for (const element of root.querySelectorAll<HTMLElement>('*')) {
+        if (element.shadowRoot) visit(element.shadowRoot);
+        else if (
+          element.localName.includes('-') &&
+          globalThis.customElements?.get(element.localName)
+        ) {
+          // Closed-root Web Components cannot be inspected. Hide their host
+          // while masking, since its pixels may contain a tracked value.
+          const current = element.style.visibility;
+          if (!savedMedia.has(element)) savedMedia.set(element, current);
+          else if (current !== 'hidden') savedMedia.set(element, current);
+          if (current !== 'hidden') element.style.visibility = 'hidden';
+        }
+      }
+    };
+    visit(document);
+  };
+  const restore = () => {
+    if (!active) return;
+    active = false;
+    for (const observer of observers) observer.disconnect();
+    if (animationFrame !== undefined)
+      pageWindow.cancelAnimationFrame?.(animationFrame);
+    pageWindow.removeEventListener?.('input', scrub, true);
+    pageWindow.removeEventListener?.('change', scrub, true);
+    if (expiry !== undefined) pageWindow.clearTimeout?.(expiry);
+    for (const fields of saved.values())
+      for (const state of fields.values()) state.write(state.original);
+    for (const [media, visibility] of savedMedia)
+      media.style.visibility = visibility;
+    delete targetWindow[input.key];
+  };
+  targetWindow[input.key] = restore;
+  scrub();
+  pageWindow.addEventListener?.('input', scrub, true);
+  pageWindow.addEventListener?.('change', scrub, true);
+  if (typeof pageWindow.requestAnimationFrame === 'function') {
+    const poll = () => {
+      if (!active) return;
+      scrub();
+      animationFrame = pageWindow.requestAnimationFrame(poll);
+    };
+    animationFrame = pageWindow.requestAnimationFrame(poll);
+  }
+  const expiry = pageWindow.setTimeout?.(restore, input.ttlMs);
+}
+
+function restoreScreenshotFrame(key: string): void {
+  const target = window as unknown as Record<string, unknown>;
+  const restore = target[key];
+  if (typeof restore === 'function') (restore as () => void)();
+}
+
 export class BrowserSessionImpl implements BrowserSession {
   public readonly id: string;
   public readonly taskId: string;
@@ -125,6 +318,25 @@ export class BrowserSessionImpl implements BrowserSession {
   private readonly recordingEnabled: boolean;
   private readonly maxRecordingBytes: number;
   private readonly recordingViewport: { width: number; height: number };
+  private readonly nonSessionAuthenticationValues = new Set<string>();
+  private readonly sensitiveAuthenticationValues: string[] = [];
+  private readonly sessionStorageKeysByOrigin = new Map<string, Set<string>>();
+  private readonly sessionStorageValuesByOrigin = new Map<
+    string,
+    Map<string, string>
+  >();
+  private privateAuthentication = false;
+  private readonly sessionStorageHistoryByOrigin = new Map<
+    string,
+    Map<string, string[]>
+  >();
+  private sessionStorageValueVersion = 0;
+  private readonly screenshotMaskOrigins = new Set<string>();
+  private toolExecutionInProgress = false;
+  private recordingPublicationSynchronized = false;
+  private recordingBarrierFailed = false;
+  private pauseRecordingAfterPrivateAuthentication = false;
+  private dropRrwebThroughTimestamp = 0;
   private rrwebEvents: unknown[] = [];
   private rrwebRawBytes = 0;
   private recordingStatus: 'recording' | 'available' | 'degraded' = 'recording';
@@ -185,6 +397,23 @@ export class BrowserSessionImpl implements BrowserSession {
     this.context = context;
     this.recorder = recorder;
     this.recorder.attachDialogListener(context);
+    for (const origin of options.allowedOrigins ?? []) {
+      try {
+        this.screenshotMaskOrigins.add(new URL(origin).origin);
+      } catch {
+        // An invalid origin never becomes trusted for screenshot masking.
+      }
+    }
+    for (const cookie of options.approvedAuthState?.cookies ?? [])
+      this.rememberAuthenticationValue(cookie.value);
+    for (const entry of options.approvedAuthState?.origins ?? []) {
+      for (const item of entry.localStorage)
+        this.rememberAuthenticationValue(item.value);
+      this.rememberSessionStorageValues(
+        entry.origin,
+        entry.sessionStorage ?? [],
+      );
+    }
 
     this.policy = new PolicyInterceptor({
       mode: options.mode,
@@ -237,30 +466,223 @@ export class BrowserSessionImpl implements BrowserSession {
     });
   }
 
+  private async rememberCurrentSessionStorage(
+    options: {
+      allPages?: boolean;
+      page?: Page;
+    } = {},
+  ): Promise<boolean> {
+    if (typeof this.context.exposeBinding !== 'function') return true;
+    try {
+      const targets = (): Array<Page | Frame> => {
+        const pages = options.page
+          ? [options.page]
+          : options.allPages && typeof this.context.pages === 'function'
+            ? this.context.pages()
+            : [this.page];
+        const frames: Array<Page | Frame> = [];
+        for (const page of pages) {
+          const pageFrames =
+            typeof page.frames === 'function' ? page.frames() : [];
+          if (pageFrames.length) frames.push(...pageFrames);
+          else frames.push(page);
+        }
+        return [...new Set<Page | Frame>(frames)];
+      };
+      const monitorKeys = sessionStorageMonitorKeys(this.context);
+      const gone = (target: Page | Frame): boolean => {
+        try {
+          return 'isDetached' in target &&
+            typeof target.isDetached === 'function'
+            ? target.isDetached()
+            : typeof (target as Page).isClosed === 'function' &&
+                (target as Page).isClosed();
+        } catch {
+          return true;
+        }
+      };
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const before = targets();
+        const stableByTarget = await Promise.all(
+          before.map(async (target) => {
+            if (gone(target)) return true;
+            let origin = '';
+            try {
+              const url = new URL(target.url());
+              if (url.protocol === 'http:' || url.protocol === 'https:')
+                origin = url.origin;
+            } catch {
+              // Opaque origins have no sessionStorage.
+            }
+            try {
+              const tracked = this.sessionStorageKeysByOrigin.get(origin);
+              const items = await captureSessionStorageFromPage(
+                target,
+                approvedSessionStorageMarkerKeys(this.context),
+                monitorKeys,
+                tracked ? [...tracked] : this.privateAuthentication ? null : [],
+                false,
+              );
+              if (origin && items.length) {
+                if (this.privateAuthentication)
+                  this.rememberSessionStorageValues(origin, items);
+                else
+                  for (const item of items)
+                    this.noteSessionStorageMutation(
+                      origin,
+                      item.name,
+                      item.value,
+                    );
+              }
+              return true;
+            } catch {
+              // A busy or navigating target can invalidate only this observation.
+              return false;
+            }
+          }),
+        );
+        const after = targets();
+        if (
+          stableByTarget.every(Boolean) &&
+          before.length === after.length &&
+          before.every((target) => after.includes(target))
+        )
+          return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  private sessionStorageKeys(origin: string): string[] {
+    return [...(this.sessionStorageKeysByOrigin.get(origin) ?? [])];
+  }
+
+  private registerSessionStorageValue(
+    origin: string,
+    name: string,
+    value: string,
+  ): void {
+    let names = this.sessionStorageKeysByOrigin.get(origin);
+    if (!names) {
+      names = new Set<string>();
+      this.sessionStorageKeysByOrigin.set(origin, names);
+    }
+    names.add(name);
+    let values = this.sessionStorageValuesByOrigin.get(origin);
+    if (!values) {
+      values = new Map<string, string>();
+      this.sessionStorageValuesByOrigin.set(origin, values);
+    }
+    const previous = values.get(name);
+    if (value.length < 8) values.delete(name);
+    else {
+      values.set(name, value);
+      let histories = this.sessionStorageHistoryByOrigin.get(origin);
+      if (!histories) {
+        histories = new Map<string, string[]>();
+        this.sessionStorageHistoryByOrigin.set(origin, histories);
+      }
+      const history = (histories.get(name) ?? []).filter(
+        (item) => item !== value,
+      );
+      history.push(value);
+      histories.set(name, history.slice(-SESSION_STORAGE_VALUE_HISTORY));
+    }
+    if (previous !== values.get(name)) {
+      this.sessionStorageValueVersion += 1;
+      this.refreshAuthenticationValues();
+      if (values.has(name)) void this.recorder.discardTrace(this.context);
+    }
+  }
+
+  private refreshAuthenticationValues(): void {
+    const values = new Set(this.nonSessionAuthenticationValues);
+    for (const originValues of this.sessionStorageValuesByOrigin.values())
+      for (const value of originValues.values()) values.add(value);
+    for (const histories of this.sessionStorageHistoryByOrigin.values())
+      for (const history of histories.values())
+        for (const value of history) values.add(value);
+    this.sensitiveAuthenticationValues.splice(
+      0,
+      this.sensitiveAuthenticationValues.length,
+      ...values,
+    );
+    this.recorder.replaceAuthenticationValues(
+      this.sensitiveAuthenticationValues,
+    );
+    this.rrwebEvents = this.rrwebEvents.map((event) =>
+      this.redactRrwebValue(event),
+    );
+    this.rrwebRawBytes = 0;
+    for (const event of this.rrwebEvents)
+      this.rrwebRawBytes += JSON.stringify(event)?.length ?? 0;
+  }
+
+  private redactRrwebValue(value: unknown): unknown {
+    if (typeof value === 'string')
+      return this.recorder.redactAuthenticationText(value);
+    if (Array.isArray(value)) {
+      const redacted = value.map((item) => this.redactRrwebValue(item));
+      return redacted.some((item, index) => item !== value[index])
+        ? redacted
+        : value;
+    }
+    if (value && typeof value === 'object') {
+      let changed = false;
+      const entries = Object.entries(value).map(([key, item]) => {
+        const safeKey = this.recorder.redactAuthenticationText(key);
+        const safeValue = this.redactRrwebValue(item);
+        if (safeKey !== key || safeValue !== item) changed = true;
+        return [safeKey, safeValue];
+      });
+      return changed ? Object.fromEntries(entries) : value;
+    }
+    return value;
+  }
+
   /** Context binding target: bounded batches of rrweb events from any page. */
   public addRrwebEvents(batch: unknown): void {
-    if (!this.recordingEnabled || this.recordingStopped) return;
+    if (
+      !this.recordingEnabled ||
+      this.recordingStopped ||
+      this.recordingPublicationSynchronized ||
+      this.privateAuthentication ||
+      this.pauseRecordingAfterPrivateAuthentication
+    )
+      return;
     if (!Array.isArray(batch)) return;
     try {
       for (const item of batch) {
         if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-        const event = item as { timestamp?: unknown };
+        const safeItem = this.redactRrwebValue(item);
         if (
-          typeof event.timestamp !== 'number' ||
-          !Number.isFinite(event.timestamp)
+          !safeItem ||
+          typeof safeItem !== 'object' ||
+          Array.isArray(safeItem)
+        )
+          continue;
+        const event = safeItem as { timestamp?: unknown };
+        const timestamp = event.timestamp;
+        if (
+          typeof timestamp !== 'number' ||
+          !Number.isFinite(timestamp) ||
+          timestamp <= this.dropRrwebThroughTimestamp
         )
           continue;
         // Cross-document streams can restart their clock; keep one monotonic
         // timeline so replay and anchors cannot move backwards.
-        const timestamp = Math.max(
-          event.timestamp,
-          this.recordingEndedAt ?? event.timestamp,
+        const normalizedTimestamp = Math.max(
+          timestamp,
+          this.recordingEndedAt ?? timestamp,
         );
-        (event as { timestamp: number }).timestamp = timestamp;
-        this.recordingStartedAt ??= timestamp;
-        this.recordingEndedAt = timestamp;
-        this.rrwebEvents.push(event);
-        this.rrwebRawBytes += JSON.stringify(event).length;
+        (event as { timestamp: number }).timestamp = normalizedTimestamp;
+        this.recordingStartedAt ??= normalizedTimestamp;
+        this.recordingEndedAt = normalizedTimestamp;
+        this.rrwebEvents.push(safeItem);
+        this.rrwebRawBytes += JSON.stringify(safeItem).length;
         if (this.rrwebRawBytes > this.maxRecordingBytes) {
           this.recordingStatus = 'degraded';
           this.recordingError = `rrweb recording exceeded ${this.maxRecordingBytes} bytes; recording stopped and the recorded part was kept.`;
@@ -332,38 +754,61 @@ export class BrowserSessionImpl implements BrowserSession {
     } finally {
       if (timer) clearTimeout(timer);
     }
+    const storageStable = await this.rememberCurrentSessionStorage({
+      allPages: true,
+    });
+    // A flaky tab suppresses only this recording, not later session work.
+    this.recordingPublicationSynchronized = true;
+    this.recordingBarrierFailed = !storageStable;
+    this.stopRrwebRecording();
+    this.replayAssets?.stop();
+    this.recorder.freezeRecording();
   }
 
-  public getRecording(): SessionRecording | null {
+  public async getRecording(): Promise<SessionRecording | null> {
     if (!this.recordingEnabled) return null;
-    const assets = this.replayAssets?.snapshot() ?? {
-      urls: [],
-      files: [],
-      skipped: 0,
-    };
-    return {
-      events: this.rrwebEvents.map((event) => ({ ...(event as object) })),
-      consoleEntries: this.recorder.getRecordingConsoleEntries(),
-      networkEntries: this.recorder.getRecordingNetworkEntries(),
-      status: this.recordingStatus,
-      error: this.recordingError,
-      notes: [
-        ...this.recorder.getRecordingNotes(),
-        ...(assets.skipped > 0
-          ? [
-              `${assets.skipped} replay asset(s) over the size limits were not saved; the replay loads them from the target.`,
-            ]
-          : []),
-      ],
-      assets: { urls: assets.urls, files: assets.files },
-      startedAt: this.recordingStartedAt
-        ? new Date(this.recordingStartedAt).toISOString()
-        : null,
-      endedAt: this.recordingEndedAt
-        ? new Date(this.recordingEndedAt).toISOString()
-        : null,
-      viewport: { ...this.recordingViewport },
-    };
+    return this.withSessionLock(async () => {
+      const storageStable = await this.rememberCurrentSessionStorage({
+        allPages: true,
+      });
+      const storageCheckFailed = !storageStable || this.recordingBarrierFailed;
+      // Failure is scoped to this publication attempt; a later retry may work.
+      this.recordingBarrierFailed = false;
+      if (
+        storageCheckFailed ||
+        (sessionStorageMonitorKeys(this.context).bindingName !== null &&
+          !this.recordingPublicationSynchronized)
+      )
+        return null;
+      const assets = this.replayAssets?.snapshot() ?? {
+        urls: [],
+        files: [],
+        skipped: 0,
+      };
+      return {
+        events: this.rrwebEvents.map((event) => ({ ...(event as object) })),
+        consoleEntries: this.recorder.getRecordingConsoleEntries(),
+        networkEntries: this.recorder.getRecordingNetworkEntries(),
+        status: this.recordingStatus,
+        error: this.recordingError,
+        notes: [
+          ...this.recorder.getRecordingNotes(),
+          ...(assets.skipped > 0
+            ? [
+                `${assets.skipped} replay asset(s) over the size limits were not saved; the replay loads them from the target.`,
+              ]
+            : []),
+        ],
+        assets: { urls: assets.urls, files: assets.files },
+        startedAt: this.recordingStartedAt
+          ? new Date(this.recordingStartedAt).toISOString()
+          : null,
+        endedAt: this.recordingEndedAt
+          ? new Date(this.recordingEndedAt).toISOString()
+          : null,
+        viewport: { ...this.recordingViewport },
+      };
+    });
   }
 
   public getPageById(id: string): Page | undefined {
@@ -380,6 +825,8 @@ export class BrowserSessionImpl implements BrowserSession {
   ): Promise<ToolResult> {
     options?.onWritePhase?.('pre_dispatch');
     return this.withSessionLock(async () => {
+      if (!this.privateAuthentication)
+        this.pauseRecordingAfterPrivateAuthentication = false;
       this.tabs.reconcileActivePage();
       if (toolCall.name !== 'capture') this.tabs.beginAction();
       // Write-ahead intent is fsynced before any potentially mutating
@@ -420,6 +867,7 @@ export class BrowserSessionImpl implements BrowserSession {
         : undefined;
       // Subscribed before the first driver command. A watch that cannot start
       // gives no evidence, so the caller keeps its conservative settlement.
+      this.toolExecutionInProgress = true;
       const evidenceWatch =
         onWriteEvidence && !combinedController.signal.aborted
           ? await watchWriteEvidence(
@@ -428,6 +876,7 @@ export class BrowserSessionImpl implements BrowserSession {
             ).catch(() => undefined)
           : undefined;
       try {
+        await this.rememberCurrentSessionStorage();
         const onWritePhase = options?.onWritePhase;
         const { result, snapshot } = await this.executor.execute(toolCall, {
           page: this.page,
@@ -439,6 +888,7 @@ export class BrowserSessionImpl implements BrowserSession {
           recorder: this.recorder,
           waiter: this.waiter,
           signal: combinedController.signal,
+          captureScreenshot: async (page) => this.captureScreenshotSafely(page),
           collectOpenPages: (opts) =>
             this.tabs.collectOpenPages({
               ...opts,
@@ -454,6 +904,9 @@ export class BrowserSessionImpl implements BrowserSession {
               }
             : undefined,
         });
+        // Authentication may rotate its token during this action. Harvest it
+        // before exposing the executor-produced snapshot and diagnostics.
+        await this.rememberCurrentSessionStorage();
         this.currentSnapshot = snapshot;
         const evidence = await evidenceWatch?.finish();
         if (
@@ -487,6 +940,7 @@ export class BrowserSessionImpl implements BrowserSession {
             ) as unknown as ToolResult['data'],
           };
         }
+        result.data = this.redactRrwebValue(result.data) as ToolResult['data'];
         this.stateVersion = snapshot.stateVersion;
         if (mutating)
           this.recorder.recordActionAudit({
@@ -505,6 +959,7 @@ export class BrowserSessionImpl implements BrowserSession {
         await evidenceWatch?.finish().catch(() => undefined);
         sessionSignal.removeEventListener('abort', sessionAborted);
         callerSignal?.removeEventListener('abort', callerAborted);
+        this.toolExecutionInProgress = false;
       }
     });
   }
@@ -545,6 +1000,7 @@ export class BrowserSessionImpl implements BrowserSession {
     forceFresh?: boolean;
   }): Promise<BrowserSnapshot> {
     return this.withSessionLock(async () => {
+      await this.rememberCurrentSessionStorage();
       this.tabs.reconcileActivePage();
       if (
         !this.currentSnapshot ||
@@ -570,6 +1026,7 @@ export class BrowserSessionImpl implements BrowserSession {
             ? { lastResponseStatus: sameDocFallback }
             : {}),
         });
+        await this.rememberCurrentSessionStorage();
       }
       return this.redactAuthenticationSnapshot(this.currentSnapshot);
     });
@@ -577,15 +1034,53 @@ export class BrowserSessionImpl implements BrowserSession {
 
   /** Trusted Worker lifecycle only; not a model/browser tool. */
   public beginPrivateAuthentication(): void {
+    this.privateAuthentication = true;
     this.recorder.beginPrivateAuthentication();
+    this.replayAssets?.clear();
+    this.rrwebEvents = [];
+    this.rrwebRawBytes = 0;
+    this.recordingStartedAt = null;
+    this.recordingEndedAt = null;
   }
 
   public endPrivateAuthentication(): void {
+    this.privateAuthentication = false;
+    this.pauseRecordingAfterPrivateAuthentication = true;
+    this.dropRrwebThroughTimestamp = Date.now();
+    this.currentSnapshot = null;
     this.recorder.endPrivateAuthentication();
   }
 
   public rememberAuthenticationValue(value: string): void {
-    this.recorder.rememberAuthenticationValue(value);
+    if (value && !this.nonSessionAuthenticationValues.has(value)) {
+      this.nonSessionAuthenticationValues.add(value);
+      this.refreshAuthenticationValues();
+    }
+  }
+
+  public rememberSessionStorageValues(
+    origin: string,
+    values: readonly { name: string; value: string }[],
+  ): void {
+    for (const item of values)
+      this.registerSessionStorageValue(origin, item.name, item.value);
+  }
+
+  public trackedSessionStorageNames(origin: string): string[] {
+    return this.sessionStorageKeys(origin);
+  }
+
+  public noteSessionStorageMutation(
+    origin: string,
+    name: string,
+    value: string,
+  ): boolean {
+    const alreadyTracked = this.sessionStorageKeysByOrigin
+      .get(origin)
+      ?.has(name);
+    if (!this.privateAuthentication && !alreadyTracked) return false;
+    this.registerSessionStorageValue(origin, name, value);
+    return true;
   }
 
   private redactAuthenticationSnapshot(
@@ -672,11 +1167,158 @@ export class BrowserSessionImpl implements BrowserSession {
   public async captureScreenshot(options?: {
     fullPage?: boolean;
   }): Promise<Artifact> {
+    return this.withSessionLock(() =>
+      this.captureScreenshotSafely(this.page, options),
+    );
+  }
+
+  private async captureScreenshotBounded(
+    page: Page,
+    options?: { fullPage?: boolean },
+  ): Promise<Artifact> {
+    const capture = this.recorder.captureScreenshot(page, {
+      ...options,
+      timeout: SCREENSHOT_CAPTURE_TIMEOUT_MS,
+    });
+    try {
+      return await withBoundedTimeout(capture, SCREENSHOT_CAPTURE_TIMEOUT_MS);
+    } catch (error) {
+      void capture
+        .then((artifact) => this.recorder.discardScreenshotArtifact(artifact))
+        .catch(() => {});
+      throw error;
+    }
+  }
+
+  private async captureScreenshotSafely(
+    page: Page,
+    options?: { fullPage?: boolean },
+  ): Promise<Artifact> {
     if (this.isClosed) {
       throw new Error(`BrowserSession '${this.id}' is closed.`);
     }
     this.tabs.reconcileActivePage();
-    return this.recorder.captureScreenshot(this.page, options);
+    if (!(await this.rememberCurrentSessionStorage({ page })))
+      throw new AuthStateError('BROWSER_UNAVAILABLE');
+    const valueVersion = this.sessionStorageValueVersion;
+    const verify = async (artifact: Artifact): Promise<Artifact> => {
+      const stable = await this.rememberCurrentSessionStorage({ page });
+      if (!stable || valueVersion !== this.sessionStorageValueVersion) {
+        this.recorder.discardScreenshotArtifact(artifact);
+        throw new AuthStateError('BROWSER_UNAVAILABLE');
+      }
+      return artifact;
+    };
+    if (!this.sensitiveAuthenticationValues.length) {
+      const artifact = await this.captureScreenshotBounded(page, options);
+      return verify(artifact);
+    }
+
+    const restoreKey = `__localqa_screenshot_restore_${randomUUID()}`;
+    const allFrames: Array<Page | Frame> =
+      typeof page.frames === 'function' ? page.frames() : [page];
+    // Masking runs page-world JS with the plaintext values. Only frames of the
+    // session's approved origins (and about: frames they own) receive them; a
+    // third-party frame is hidden instead, so its script never sees a value.
+    const trustedOrigins = new Set(this.screenshotMaskOrigins);
+    if (!trustedOrigins.size) {
+      try {
+        trustedOrigins.add(new URL(page.url()).origin);
+      } catch {
+        // Nothing is trusted on a page without an origin.
+      }
+    }
+    const parentOf = (frame: Page | Frame): Page | Frame | null =>
+      'parentFrame' in frame && typeof frame.parentFrame === 'function'
+        ? frame.parentFrame()
+        : null;
+    const isTrusted = (frame: Page | Frame, depth = 0): boolean => {
+      let url: URL;
+      try {
+        url = new URL(frame.url());
+      } catch {
+        return false;
+      }
+      if (url.protocol === 'about:') {
+        const parent = parentOf(frame);
+        return parent !== null && depth < 16 && isTrusted(parent, depth + 1);
+      }
+      return (
+        (url.protocol === 'http:' || url.protocol === 'https:') &&
+        trustedOrigins.has(url.origin)
+      );
+    };
+    const screenshotFrames = allFrames.filter((frame) => isTrusted(frame));
+    const untrustedChildFrames = allFrames.filter((frame) => {
+      if (isTrusted(frame)) return false;
+      const parent = parentOf(frame);
+      return parent !== null && isTrusted(parent);
+    });
+    const hiddenFrames: Array<{
+      element: ElementHandle;
+      visibility: string;
+    }> = [];
+    const restoreKeys = screenshotFrames.map(
+      (_, index) => `${restoreKey}_${index}`,
+    );
+    let artifact: Artifact;
+    try {
+      await Promise.all(
+        untrustedChildFrames.map(async (frame) => {
+          const element = await withBoundedTimeout(
+            (frame as Frame).frameElement(),
+            SCREENSHOT_FRAME_TIMEOUT_MS,
+          );
+          const visibility = await withBoundedTimeout(
+            element.evaluate((node) => {
+              const host = node as HTMLElement;
+              const previous = host.style.visibility;
+              host.style.visibility = 'hidden';
+              return previous;
+            }),
+            SCREENSHOT_FRAME_TIMEOUT_MS,
+          );
+          hiddenFrames.push({ element, visibility });
+        }),
+      );
+      await Promise.all(
+        screenshotFrames.map((frame, index) =>
+          withBoundedTimeout(
+            frame.evaluate(maskScreenshotFrame, {
+              values: [...this.sensitiveAuthenticationValues],
+              key: restoreKeys[index]!,
+              ttlMs: SCREENSHOT_MASK_TTL_MS,
+            }),
+            SCREENSHOT_FRAME_TIMEOUT_MS,
+          ),
+        ),
+      );
+      artifact = await this.captureScreenshotBounded(page, options);
+    } catch {
+      throw new Error('SCREENSHOT_CAPTURE_FAILED');
+    } finally {
+      await Promise.all(
+        screenshotFrames.map((frame, index) =>
+          withBoundedTimeout(
+            frame.evaluate(restoreScreenshotFrame, restoreKeys[index]!),
+            SCREENSHOT_FRAME_TIMEOUT_MS,
+          ).catch(() => {}),
+        ),
+      );
+      await Promise.all(
+        hiddenFrames.map(({ element, visibility }) =>
+          withBoundedTimeout(
+            element.evaluate((node, previous) => {
+              (node as HTMLElement).style.visibility = previous;
+            }, visibility),
+            SCREENSHOT_FRAME_TIMEOUT_MS,
+          )
+            .catch(() => {})
+            .finally(() => element.dispose().catch(() => {})),
+        ),
+      );
+    }
+    return verify(artifact);
   }
 
   public async cancel(reason = 'Action cancelled by caller'): Promise<void> {
@@ -980,20 +1622,62 @@ export class BrowserManager implements BrowserPort {
   ): Promise<BrowserSession> {
     const context = await browser.newContext(contextOptions);
 
-    let session: BrowserSessionImpl;
+    let session: BrowserSessionImpl | null = null;
+    let importingAuthState = options.approvedAuthState !== undefined;
+    const importingSessionStorageKeys = new Map<string, Set<string>>();
+    const importedSessionStorageValues = new Map<string, Map<string, string>>();
     try {
       // Subscribe before any page or auth-state restoration can trigger a dialog.
       const recorder = createSessionRecorder(options);
       recorder.attachDialogListener(context);
+      if (
+        typeof context.exposeBinding === 'function' &&
+        typeof context.addInitScript === 'function'
+      ) {
+        await installSessionStorageMonitor(context, (origin, name, value) => {
+          if (!session) {
+            if (!importingAuthState) return false;
+            if (!importingSessionStorageKeys.get(origin)?.has(name))
+              return false;
+            let values = importedSessionStorageValues.get(origin);
+            if (!values) {
+              values = new Map<string, string>();
+              importedSessionStorageValues.set(origin, values);
+            }
+            values.set(name, value);
+            if (value.length >= 8) recorder.rememberAuthenticationValue(value);
+            return true;
+          }
+          return session.noteSessionStorageMutation(origin, name, value);
+        });
+      }
 
       // 2. Auth state: ONLY imported if explicitly approved
       if (options.approvedAuthState) {
         recorder.beginPrivateAuthentication();
-        if (options.approvedAuthState.cookies?.length) {
-          await context.addCookies(options.approvedAuthState.cookies);
+        const approvedAuthState = validateApprovedAuthState(
+          options.approvedAuthState,
+          options.allowedOrigins ?? [],
+        );
+        for (const originEntry of approvedAuthState.origins ?? [])
+          importingSessionStorageKeys.set(
+            originEntry.origin,
+            new Set(
+              (originEntry.sessionStorage ?? []).map((item) => item.name),
+            ),
+          );
+        for (const cookie of approvedAuthState.cookies ?? [])
+          recorder.rememberAuthenticationValue(cookie.value);
+        for (const originEntry of approvedAuthState.origins ?? []) {
+          for (const item of originEntry.localStorage)
+            recorder.rememberAuthenticationValue(item.value);
         }
-        if (options.approvedAuthState.origins?.length) {
-          for (const originEntry of options.approvedAuthState.origins) {
+        if (approvedAuthState.cookies?.length) {
+          await context.addCookies(approvedAuthState.cookies);
+        }
+        await installApprovedSessionStorage(context, approvedAuthState);
+        if (approvedAuthState.origins?.length) {
+          for (const originEntry of approvedAuthState.origins) {
             const page = await context.newPage();
             await page
               .goto(originEntry.origin, { waitUntil: 'domcontentloaded' })
@@ -1007,14 +1691,11 @@ export class BrowserManager implements BrowserPort {
           }
         }
         recorder.endPrivateAuthentication();
+        importingAuthState = false;
       }
 
       // 3. Optional Trace start
-      if (options.enableTrace) {
-        await context.tracing
-          .start({ screenshots: true, snapshots: true })
-          .catch(() => {});
-      }
+      if (options.enableTrace) await recorder.startTrace(context);
 
       const page = await context.newPage();
       session = new BrowserSessionImpl(
@@ -1025,12 +1706,19 @@ export class BrowserManager implements BrowserPort {
         randomUUID(),
         recorder,
       );
+      for (const [origin, values] of importedSessionStorageValues)
+        session.rememberSessionStorageValues(
+          origin,
+          [...values].map(([name, value]) => ({ name, value })),
+        );
     } catch (error) {
       // No session owns the new context if initialization fails.
       await context.close().catch(() => {});
       throw error;
     }
-    this.sessions.set(sessionId, session);
+    if (!session) throw new AuthStateError('BROWSER_UNAVAILABLE');
+    const activeSession = session;
+    this.sessions.set(sessionId, activeSession);
 
     if (options.enableRecording) {
       try {
@@ -1038,10 +1726,10 @@ export class BrowserManager implements BrowserPort {
           '__localqa_rrweb_emit',
           (source, batch: unknown) => {
             try {
-              if (!session.isPageAllowedForRecording(source.page)) return;
-              session.addRrwebEvents(batch);
+              if (!activeSession.isPageAllowedForRecording(source.page)) return;
+              activeSession.addRrwebEvents(batch);
             } catch (error) {
-              session.markRecordingDegraded(
+              activeSession.markRecordingDegraded(
                 `rrweb recording failed: ${(error as Error).message || 'unknown error'}`,
               );
             }
@@ -1053,13 +1741,13 @@ export class BrowserManager implements BrowserPort {
         await context.addInitScript({ content: RRWEB_RECORDER_SCRIPT });
       } catch (error) {
         // Missing/broken recording must not make the browser task fail.
-        session.markRecordingDegraded(
+        activeSession.markRecordingDegraded(
           `rrweb recording setup failed: ${(error as Error).message || 'unknown error'}`,
         );
       }
     }
 
-    return session;
+    return activeSession;
   }
 
   public async close(): Promise<void> {

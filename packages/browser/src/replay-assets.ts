@@ -167,6 +167,7 @@ export class ReplayAssetCollector {
   #totalBytes = 0;
   #skipped = 0;
   #stopped = false;
+  #generation = 0;
 
   constructor(options: ReplayAssetCollectorOptions) {
     this.#isSensitiveUrl = options.isSensitiveUrl;
@@ -183,6 +184,16 @@ export class ReplayAssetCollector {
   /** No new responses are kept; reads already started still finish. */
   stop(): void {
     this.#stopped = true;
+  }
+
+  /** Prevent in-flight body reads from publishing material after a privacy reset. */
+  clear(): void {
+    this.#stopped = true;
+    this.#generation += 1;
+    this.#byUrl.clear();
+    this.#files.clear();
+    this.#totalBytes = 0;
+    this.#skipped = 0;
   }
 
   /** Wait for the bodies being read (callers bound this with a timeout). */
@@ -226,7 +237,8 @@ export class ReplayAssetCollector {
         this.#skipped += 1;
         return;
       }
-      const read = this.#keep(response, urls, mediaType);
+      const generation = this.#generation;
+      const read = this.#keep(response, urls, mediaType, generation);
       this.#pending.add(read);
       void read.finally(() => this.#pending.delete(read));
     } catch {
@@ -238,6 +250,7 @@ export class ReplayAssetCollector {
     response: Response,
     urls: string[],
     mediaType: string,
+    generation: number,
   ): Promise<void> {
     let data: Buffer;
     try {
@@ -245,7 +258,12 @@ export class ReplayAssetCollector {
     } catch {
       return;
     }
-    if (data.byteLength === 0) return;
+    if (
+      data.byteLength === 0 ||
+      this.#stopped ||
+      generation !== this.#generation
+    )
+      return;
     if (data.byteLength > this.#maxAssetBytes) {
       this.#skipped += 1;
       return;

@@ -149,6 +149,7 @@ describe('T03 Browser Execution Layer Verification', () => {
     it('isolates cookies and auth state between separate sessions', async () => {
       // Session A with approved cookie
       const sessionA = await createSession({
+        allowedOrigins: [BASE_URL],
         approvedAuthState: {
           cookies: [
             {

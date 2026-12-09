@@ -22,7 +22,7 @@ function recordingSession() {
   );
 }
 
-test('same-millisecond rrweb events keep the last timestamp unchanged', () => {
+test('same-millisecond rrweb events keep the last timestamp unchanged', async () => {
   const session = recordingSession();
   const timestamp = 1_700_000_000_000;
   session.addRrwebEvents(
@@ -32,19 +32,19 @@ test('same-millisecond rrweb events keep the last timestamp unchanged', () => {
       timestamp,
     })),
   );
-  const events = session.getRecording().events;
+  const events = (await session.getRecording()).events;
   assert.equal(events.length, 100);
   assert.equal(events.at(-1).timestamp, timestamp);
   assert.equal(new Set(events.map((event) => event.timestamp)).size, 1);
 });
 
-test('a backwards rrweb timestamp is clamped without advancing equal ones', () => {
+test('a backwards rrweb timestamp is clamped without advancing equal ones', async () => {
   const session = recordingSession();
   session.addRrwebEvents([{ type: 4, data: {}, timestamp: 2000 }]);
   session.addRrwebEvents([{ type: 3, data: {}, timestamp: 1000 }]);
   session.addRrwebEvents([{ type: 3, data: {}, timestamp: 2000 }]);
-  const timestamps = session
-    .getRecording()
-    .events.map((event) => event.timestamp);
+  const timestamps = (await session.getRecording()).events.map(
+    (event) => event.timestamp,
+  );
   assert.deepEqual(timestamps, [2000, 2000, 2000]);
 });

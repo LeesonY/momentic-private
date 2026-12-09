@@ -216,6 +216,27 @@ test('caps: one large file and the per-task total are skipped and counted', asyn
   assert.equal(snapshot.skipped, 3);
 });
 
+test('privacy clear invalidates in-flight asset body reads', async () => {
+  const { context, assets } = collector();
+  let resolveBody;
+  const response = fakeResponse({ url: 'http://t/token.svg', body: '' });
+  response.body = () =>
+    new Promise((resolve) => {
+      resolveBody = resolve;
+    });
+  context.emit('response', response);
+  assets.clear();
+  resolveBody(Buffer.from('<svg>rotated-secret</svg>'));
+  await assets.settle();
+  assert.deepEqual(assets.snapshot(), { urls: [], files: [], skipped: 0 });
+  context.emit(
+    'response',
+    fakeResponse({ url: 'http://t/later.svg', body: '<svg />' }),
+  );
+  await assets.settle();
+  assert.deepEqual(assets.snapshot(), { urls: [], files: [], skipped: 0 });
+});
+
 test('after stop no new response is kept', async () => {
   const { context, assets } = collector();
   assets.stop();

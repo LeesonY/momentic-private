@@ -4,6 +4,7 @@ import type {
   ToolCall,
   ToolResult,
   BrowserSnapshot,
+  Artifact,
   CriterionResult,
   Verdict,
   InputRequest,
@@ -64,6 +65,7 @@ export interface ExecutorContext {
   currentSnapshot: BrowserSnapshot | null;
   policy: PolicyInterceptor;
   recorder: SessionRecorder;
+  captureScreenshot: (page: Page) => Promise<Artifact>;
   waiter: WaitAndRecoveryManager;
   signal?: AbortSignal;
   onWritePhase?: BrowserExecuteToolOptions['onWritePhase'];
@@ -2472,7 +2474,7 @@ export class ToolExecutor {
           // invalidate every target it still holds (the action ledger already
           // excludes capture from its "latest snapshot" rule for the same
           // reason). Keep the current snapshot and its DOM witness/registry.
-          const artifact = await ctx.recorder.captureScreenshot(targetPage);
+          const artifact = await ctx.captureScreenshot(targetPage);
 
           return this.finalizeResult(
             {
@@ -2553,9 +2555,7 @@ export class ToolExecutor {
 
         case 'assert_criterion': {
           const { criterionId } = toolCall.args;
-          const evidenceArtifact = await ctx.recorder.captureScreenshot(
-            ctx.page,
-          );
+          const evidenceArtifact = await ctx.captureScreenshot(ctx.page);
           const evidenceRefs = [evidenceArtifact.id];
 
           const status = ctx.currentSnapshot?.responseStatus;

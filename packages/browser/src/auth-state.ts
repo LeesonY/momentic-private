@@ -1,9 +1,10 @@
 import { STABLE_REASON_CODES, type ApprovedAuthState } from './types.js';
 
-const LIMITS = {
+export const AUTH_STATE_LIMITS = {
   cookies: 50,
   origins: 30,
   localStorageKeysPerOrigin: 32,
+  sessionStorageKeysPerOrigin: 32,
   maxValueUtf8Bytes: 4096,
   maxSerializedUtf8Bytes: 65536,
 } as const;
@@ -20,7 +21,7 @@ const COOKIE_KEYS = new Set([
   'sameSite',
 ]);
 const COOKIE_REQUIRED = ['name', 'value', 'domain', 'path'] as const;
-const ORIGIN_ENTRY_KEYS = new Set(['origin', 'localStorage']);
+const ORIGIN_ENTRY_KEYS = new Set(['origin', 'localStorage', 'sessionStorage']);
 const STORAGE_ITEM_KEYS = new Set(['name', 'value']);
 const SAME_SITE = new Set(['Strict', 'Lax', 'None']);
 const DANGEROUS_KEYS = new Set([
@@ -69,7 +70,7 @@ function utf8Bytes(text: string): number {
 function assertUtf8String(value: unknown, allowEmpty: boolean): string {
   if (typeof value !== 'string') fail();
   if (!allowEmpty && value.length === 0) fail();
-  if (utf8Bytes(value) > LIMITS.maxValueUtf8Bytes) fail();
+  if (utf8Bytes(value) > AUTH_STATE_LIMITS.maxValueUtf8Bytes) fail();
   return value;
 }
 
@@ -317,26 +318,44 @@ function readOriginEntry(
       fail(STABLE_REASON_CODES.TARGET_NOT_ALLOWED);
     const items = readArray(
       record.localStorage,
-      LIMITS.localStorageKeysPerOrigin,
+      AUTH_STATE_LIMITS.localStorageKeysPerOrigin,
       visiting,
       (item) => readStorageItem(item, visiting),
     );
-    const localStorage: { name: string; value: string }[] = [];
-    const names = new Set<string>();
-    for (const entry of items) {
-      if (names.has(entry.name)) fail();
-      names.add(entry.name);
-      localStorage.push(entry);
+    const localStorage = uniqueStorageItems(items);
+    const entry: NonNullable<ApprovedAuthState['origins']>[number] = {
+      origin,
+      localStorage,
+    };
+    if (Object.hasOwn(record, 'sessionStorage')) {
+      const sessionItems = readArray(
+        record.sessionStorage,
+        AUTH_STATE_LIMITS.sessionStorageKeysPerOrigin,
+        visiting,
+        (item) => readStorageItem(item, visiting),
+      );
+      entry.sessionStorage = uniqueStorageItems(sessionItems);
     }
-    return { origin, localStorage };
+    return entry;
   } finally {
     leave(visiting, value);
   }
 }
 
+function uniqueStorageItems(
+  items: Array<{ name: string; value: string }>,
+): Array<{ name: string; value: string }> {
+  const names = new Set<string>();
+  for (const item of items) {
+    if (names.has(item.name)) fail();
+    names.add(item.name);
+  }
+  return items;
+}
+
 function parseRoot(input: unknown): unknown {
   if (typeof input === 'string') {
-    if (utf8Bytes(input) > LIMITS.maxSerializedUtf8Bytes) fail();
+    if (utf8Bytes(input) > AUTH_STATE_LIMITS.maxSerializedUtf8Bytes) fail();
     try {
       return JSON.parse(input) as unknown;
     } catch {
@@ -369,8 +388,11 @@ export function validateApprovedAuthState(
     const root = assertPlainDataObject(rootValue, ROOT_KEYS);
     result = {};
     if (Object.hasOwn(root, 'cookies')) {
-      const cookies = readArray(root.cookies, LIMITS.cookies, visiting, (row) =>
-        readCookie(row, allowed.hosts, visiting),
+      const cookies = readArray(
+        root.cookies,
+        AUTH_STATE_LIMITS.cookies,
+        visiting,
+        (row) => readCookie(row, allowed.hosts, visiting),
       );
       const identities = new Set<string>();
       for (const cookie of cookies) {
@@ -385,8 +407,11 @@ export function validateApprovedAuthState(
       result.cookies = cookies;
     }
     if (Object.hasOwn(root, 'origins')) {
-      const origins = readArray(root.origins, LIMITS.origins, visiting, (row) =>
-        readOriginEntry(row, allowed.origins, visiting),
+      const origins = readArray(
+        root.origins,
+        AUTH_STATE_LIMITS.origins,
+        visiting,
+        (row) => readOriginEntry(row, allowed.origins, visiting),
       );
       const seenOrigins = new Set<string>();
       for (const entry of origins) {
@@ -401,7 +426,7 @@ export function validateApprovedAuthState(
   const serialized = JSON.stringify(result);
   if (
     typeof serialized !== 'string' ||
-    utf8Bytes(serialized) > LIMITS.maxSerializedUtf8Bytes
+    utf8Bytes(serialized) > AUTH_STATE_LIMITS.maxSerializedUtf8Bytes
   )
     fail();
   return result;
