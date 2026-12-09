@@ -1000,8 +1000,40 @@ export class BrowserSessionImpl implements BrowserSession {
     forceFresh?: boolean;
   }): Promise<BrowserSnapshot> {
     return this.withSessionLock(async () => {
+      const assertBrowserAndPageLive = (checkPage: boolean): void => {
+        if (this.isClosed) {
+          throw new AuthStateError('BROWSER_UNAVAILABLE');
+        }
+        const ctx = this.context as
+          { browser?: () => Browser | null } | null | undefined;
+        if (typeof ctx?.browser === 'function') {
+          let browser: Browser | null | undefined;
+          try {
+            browser = ctx.browser();
+          } catch {
+            throw new AuthStateError('BROWSER_UNAVAILABLE');
+          }
+          if (browser && !isBrowserLive(browser)) {
+            throw new AuthStateError('BROWSER_UNAVAILABLE');
+          }
+        }
+        if (checkPage) {
+          let pageClosed: boolean;
+          try {
+            pageClosed =
+              typeof this.page?.isClosed === 'function' && this.page.isClosed();
+          } catch {
+            pageClosed = true;
+          }
+          if (pageClosed) {
+            throw new AuthStateError('BROWSER_UNAVAILABLE');
+          }
+        }
+      };
+      assertBrowserAndPageLive(false);
       await this.rememberCurrentSessionStorage();
       this.tabs.reconcileActivePage();
+      assertBrowserAndPageLive(true);
       if (
         !this.currentSnapshot ||
         options?.forceFresh ||
@@ -1013,19 +1045,30 @@ export class BrowserSessionImpl implements BrowserSession {
           this.currentSnapshot,
           this.activePageId,
         );
-        this.currentSnapshot = await captureBrowserSnapshot(this.page, {
-          pageId: this.activePageId,
-          stateVersion: ++this.stateVersion,
-          recorder: this.recorder,
-          collectOpenPages: (opts) =>
-            this.tabs.collectOpenPages({
-              ...opts,
-              includeOpenedByAction: false,
-            }),
-          ...(sameDocFallback !== undefined
-            ? { lastResponseStatus: sameDocFallback }
-            : {}),
-        });
+        let freshSnapshot: BrowserSnapshot;
+        try {
+          freshSnapshot = await captureBrowserSnapshot(this.page, {
+            pageId: this.activePageId,
+            stateVersion: ++this.stateVersion,
+            recorder: this.recorder,
+            collectOpenPages: (opts) =>
+              this.tabs.collectOpenPages({
+                ...opts,
+                includeOpenedByAction: false,
+              }),
+            ...(sameDocFallback !== undefined
+              ? { lastResponseStatus: sameDocFallback }
+              : {}),
+          });
+        } catch (error) {
+          assertBrowserAndPageLive(true);
+          if (isBrowserDisconnectError(error)) {
+            throw new AuthStateError('BROWSER_UNAVAILABLE');
+          }
+          throw error;
+        }
+        assertBrowserAndPageLive(true);
+        this.currentSnapshot = freshSnapshot;
         await this.rememberCurrentSessionStorage();
       }
       return this.redactAuthenticationSnapshot(this.currentSnapshot);

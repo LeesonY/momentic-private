@@ -1202,3 +1202,124 @@ test('review: a shutdown abort during an imported-sign-in task stops as a worker
     rmSync(scratch, { recursive: true, force: true });
   }
 });
+
+test('P25 #6: real captureSnapshot on dead browser during agent sign-in done-confirmation never writes signed_in or inaccessible-main and stops with BROWSER_UNAVAILABLE', async () => {
+  let browserConnected = true;
+  const fixture = signInFixture({ role: 'executor' });
+  fixture.page.context = () => fixture.context;
+  fixture.context.browser = () => ({ isConnected: () => browserConnected });
+  const origEvaluate = fixture.page.evaluate.bind(fixture.page);
+  const origEvaluateHandle = fixture.page.evaluateHandle.bind(fixture.page);
+  let failOnFreshObserve = false;
+  fixture.page.evaluate = async (...args) => {
+    if (failOnFreshObserve) {
+      browserConnected = false;
+      throw new Error('Target page, context or browser has been closed');
+    }
+    return origEvaluate(...args);
+  };
+  fixture.page.evaluateHandle = async (...args) => {
+    if (failOnFreshObserve) {
+      browserConnected = false;
+      throw new Error('Target page, context or browser has been closed');
+    }
+    return origEvaluateHandle(...args);
+  };
+  const origModel = fixture.runtime.model.bind(fixture.runtime);
+  fixture.runtime.model = async (proof, role, request) => {
+    const res = await origModel(proof, role, request);
+    if (res?.data?.action === 'done') {
+      // Simulate browser crash right as auth-flow invokes observeFresh() ->
+      // real BrowserSessionImpl.getSnapshot({ forceFresh: true }) -> captureBrowserSnapshot().
+      failOnFreshObserve = true;
+    }
+    return res;
+  };
+  const stops = [];
+  fixture.runtime.stop = async (_proof, reason, failure) => {
+    stops.push({ reason, failure });
+  };
+  try {
+    const worker = new Worker({
+      runtime: fixture.runtime,
+      browser: fixture.browser,
+      scratch: fixture.scratch,
+      heartbeatMs: 10000,
+    });
+    assert.equal(await worker.once(), true);
+    assert.ok(
+      !fixture.ends.includes('signed_in'),
+      'dead browser on final login observation must never mark auth session signed_in',
+    );
+    assert.deepEqual(fixture.ends, ['failed']);
+    assert.ok(
+      fixture.observations.every((snap) =>
+        snap.nodes.every((node) => node.nodeId !== 'inaccessible-main'),
+      ),
+      'must never record an inaccessible-main fake snapshot',
+    );
+    assert.equal(fixture.finishes.length, 0);
+    assert.deepEqual(stops, [
+      { reason: 'worker_failure', failure: { code: 'BROWSER_UNAVAILABLE' } },
+    ]);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test('P25 #6: real captureSnapshot throwing during initial login observation spends zero auth model calls and aborts with BROWSER_UNAVAILABLE', async () => {
+  let browserConnected = true;
+  const fixture = signInFixture({ role: 'explorer' });
+  fixture.work.stage = 'explore';
+  fixture.work.definition = undefined;
+  fixture.page.context = () => fixture.context;
+  fixture.context.browser = () => ({ isConnected: () => browserConnected });
+  const origEvaluate = fixture.page.evaluate.bind(fixture.page);
+  const origEvaluateHandle = fixture.page.evaluateHandle.bind(fixture.page);
+  // navigate_auth records observation #1; crash mid-capture on the subsequent
+  // initial observeFresh() before any auth_agent LLM call runs.
+  fixture.page.evaluate = async (...args) => {
+    if (fixture.observations.length >= 1) {
+      browserConnected = false;
+      throw new Error('Target page, context or browser has been closed');
+    }
+    return origEvaluate(...args);
+  };
+  fixture.page.evaluateHandle = async (...args) => {
+    if (fixture.observations.length >= 1) {
+      browserConnected = false;
+      throw new Error('Target page, context or browser has been closed');
+    }
+    return origEvaluateHandle(...args);
+  };
+  const stops = [];
+  fixture.runtime.stop = async (_proof, reason, failure) => {
+    stops.push({ reason, failure });
+  };
+  try {
+    const worker = new Worker({
+      runtime: fixture.runtime,
+      browser: fixture.browser,
+      scratch: fixture.scratch,
+      heartbeatMs: 10000,
+    });
+    assert.equal(await worker.once(), true);
+    assert.equal(
+      fixture.models.length,
+      0,
+      'must abort before burning any auth_agent model calls on a fake snapshot',
+    );
+    assert.deepEqual(fixture.ends, ['failed']);
+    assert.ok(
+      fixture.observations.every((snap) =>
+        snap.nodes.every((node) => node.nodeId !== 'inaccessible-main'),
+      ),
+    );
+    assert.equal(fixture.finishes.length, 0);
+    assert.deepEqual(stops, [
+      { reason: 'worker_failure', failure: { code: 'BROWSER_UNAVAILABLE' } },
+    ]);
+  } finally {
+    await fixture.cleanup();
+  }
+});

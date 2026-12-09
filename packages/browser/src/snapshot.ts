@@ -452,6 +452,38 @@ function getPageContext(page: Page): BrowserContext | null {
   }
 }
 
+function isSnapshotPageOrBrowserGone(page: Page): boolean {
+  if (typeof (page as { isClosed?: unknown }).isClosed === 'function') {
+    try {
+      if (page.isClosed()) return true;
+    } catch {
+      return true;
+    }
+  }
+  if (typeof (page as { context?: unknown }).context === 'function') {
+    try {
+      const context = page.context();
+      if (
+        context &&
+        typeof (context as { browser?: unknown }).browser === 'function'
+      ) {
+        const browser = context.browser();
+        if (
+          browser &&
+          typeof (browser as { isConnected?: unknown }).isConnected ===
+            'function' &&
+          !browser.isConnected()
+        ) {
+          return true;
+        }
+      }
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Resolves any navigation responses queued before a popup's initial frame was
  * created. Every entry is bound strictly by real `res.frame().page()` identity
@@ -1258,6 +1290,7 @@ export async function captureBrowserSnapshot(
     : undefined;
   let isTruncated = false;
   let capturedMainFrame = false;
+  let mainModalBlocksSubframes = false;
 
   const frames = page.frames();
   const initialMainFrame =
@@ -1290,6 +1323,8 @@ export async function captureBrowserSnapshot(
     const frameId = isMain
       ? 'main'
       : `frame-${i}-${frame.name() || 'subframe'}`.slice(0, 120);
+
+    if (!isMain && mainModalBlocksSubframes) continue;
 
     if (!isMain && !frameIds.includes(frameId)) {
       frameIds.push(frameId);
@@ -1324,7 +1359,10 @@ export async function captureBrowserSnapshot(
         registry: frameExtract.registry,
       });
       prepare?.assertActive();
-      if (isMain) capturedMainFrame = true;
+      if (isMain) {
+        capturedMainFrame = true;
+        if (frameExtract.modalBlocksSubframes) mainModalBlocksSubframes = true;
+      }
       if (frameExtract.truncated) isTruncated = true;
       // Record which button a plain Enter in each text control would activate.
       // The witness runs the same rule live, so the grant and the executor
@@ -1362,8 +1400,13 @@ export async function captureBrowserSnapshot(
         const iconHint = frameHints.get(node.nodeId);
         allNodes.push(iconHint ? { ...node, iconHint } : node);
       }
-    } catch {
+    } catch (error) {
       assertActive?.();
+      if (isMain && isSnapshotPageOrBrowserGone(page)) {
+        if (prepare) discardWitnesses(domWitnesses);
+        else await disposeWitnesses(domWitnesses);
+        throw error;
+      }
       // Inaccessible frame (cross-origin or detached)
       if (!isMain && !frameIds.includes(frameId)) {
         frameIds.push(frameId);
@@ -1386,6 +1429,11 @@ export async function captureBrowserSnapshot(
       isTruncated = true;
       break;
     }
+  }
+  if (!capturedMainFrame && isSnapshotPageOrBrowserGone(page)) {
+    if (prepare) discardWitnesses(domWitnesses);
+    else await disposeWitnesses(domWitnesses);
+    throw new Error('BROWSER_UNAVAILABLE');
   }
 
   // A field may only point at a button that survived into this snapshot.
@@ -1578,6 +1626,7 @@ async function extractNodesFromFrame(
 ): Promise<{
   nodes: SnapshotNode[];
   truncated: boolean;
+  modalBlocksSubframes: boolean;
   registry: JSHandle<{ byNodeId: Map<string, Element> }>;
 }> {
   const args = {
@@ -1719,7 +1768,12 @@ async function extractNodesFromFrame(
     // Visible text candidates. A hidden element must never take a candidate
     // slot: a collapsed menu or an unexpanded select can hold hundreds of
     // invisible strings ahead of the one visible notice appended to the body.
-    const textCandidates: Array<{ el: Element; rect: DOMRect }> = [];
+    const textCandidates: Array<{
+      el: Element;
+      rect: DOMRect;
+      background?: true;
+      explicitRole?: string;
+    }> = [];
     let textCandidateOverflow = false;
     const directText = (el: Element): string => {
       let out = '';
@@ -1731,13 +1785,30 @@ async function extractNodesFromFrame(
     // ARIA state first; many component libraries mark the current page or tab
     // only with a class (Element UI: li.number.active), so a whole class token
     // that names the state counts too, on the element or its list item.
+    const hasClass = (el: Element | null, token: string): boolean =>
+      !!el && Array.from(el.classList ?? []).includes(token);
     const SELECTED_CLASS =
       /^(?:is-)?(?:active|selected|current|checked)$|[-_](?:active|selected|current|checked)$/;
     const hasSelectedClass = (el: Element | null): boolean =>
       !!el &&
-      Array.from(el.classList).some((token) =>
+      Array.from(el.classList ?? []).some((token) =>
         SELECTED_CLASS.test(token.toLowerCase()),
       );
+    const CASCADER_CHECKED_CONTROL =
+      'input[type="radio"]:checked,input[type="checkbox"]:checked,.el-radio.is-checked,.el-checkbox.is-checked,.el-radio__input.is-checked,.el-checkbox__input.is-checked,[role="radio"][aria-checked="true"],[role="checkbox"][aria-checked="true"]';
+    const isCascaderNodeSelected = (node: Element | null): boolean => {
+      if (!node || !hasClass(node, 'el-cascader-node')) return false;
+      if (
+        hasClass(node, 'in-active-path') ||
+        hasClass(node, 'in-checked-path') ||
+        hasSelectedClass(node)
+      )
+        return true;
+      if (typeof node.querySelectorAll !== 'function') return false;
+      return Array.from(node.querySelectorAll(CASCADER_CHECKED_CONTROL)).some(
+        (control) => control.closest('.el-cascader-node') === node,
+      );
+    };
     const isSelected = (el: Element): boolean => {
       if (
         el.getAttribute('aria-selected') === 'true' ||
@@ -1752,6 +1823,15 @@ async function extractNodesFromFrame(
         (el.type === 'checkbox' || el.type === 'radio')
       )
         return el.checked;
+      if (hasClass(el, 'el-cascader-node')) return isCascaderNodeSelected(el);
+      const cascaderAncestor =
+        el.getAttribute('aria-checked') !== 'false' &&
+        el.getAttribute('aria-selected') !== 'false' &&
+        !el.closest('.el-radio,.el-checkbox,[role="radio"],[role="checkbox"]')
+          ? el.closest('.el-cascader-node')
+          : null;
+      if (cascaderAncestor && isCascaderNodeSelected(cascaderAncestor))
+        return true;
       const parent = el.parentElement;
       return (
         hasSelectedClass(el) ||
@@ -1781,6 +1861,312 @@ async function extractNodesFromFrame(
     };
     const checkVisibility = (el: Element): boolean =>
       !el.closest('[aria-hidden="true"]') && checkRenderedVisibility(el);
+    // Active modal scoping: when a blocking modal overlay/dialog is open,
+    // background controls behind the backdrop are excluded so the model only
+    // sees and acts on the modal (plus any higher-layer teleported poppers,
+    // dropdowns or alerts mounted on body). Non-modal overlays, plain popups,
+    // and non-modal `<dialog open>` (without showModal()/:modal or aria-modal)
+    // do not activate modal scoping.
+    const MODAL_OVERLAY_CLASSES = new Set([
+      'el-overlay',
+      'el-dialog__wrapper',
+      'el-message-box__wrapper',
+      'el-drawer__wrapper',
+      'ant-modal-wrap',
+    ]);
+    const isModalOverlayWrapper = (el: Element): boolean =>
+      Array.from(el.classList ?? []).some((token) =>
+        MODAL_OVERLAY_CLASSES.has(token),
+      );
+    const MODAL_OVERLAY_SELECTOR =
+      '.el-overlay,.el-dialog__wrapper,.el-message-box__wrapper,.el-drawer__wrapper,.ant-modal-wrap';
+    const MODAL_SURFACE_SELECTOR =
+      '.el-dialog,.el-drawer,.el-message-box,.ant-modal,[role="dialog"],[role="alertdialog"]';
+    const MODAL_CANDIDATE_SELECTOR = `dialog[open],[aria-modal="true"],${MODAL_OVERLAY_SELECTOR}`;
+    const FLOATING_LAYER_SELECTOR = [
+      '.el-select__popper',
+      '.el-select-dropdown',
+      '.el-cascader__dropdown',
+      '.el-picker__popper',
+      '.el-dropdown__popper',
+      '.el-popper',
+      '.el-message',
+      '.el-notification',
+      '.ant-select-dropdown',
+      '.ant-cascader-dropdown',
+      '.ant-dropdown',
+      '.ant-picker-dropdown',
+      '.ant-message',
+      '.ant-notification',
+      '[role="listbox"]',
+      '[role="menu"]',
+      '[role="alertdialog"]',
+      '[role="alert"]',
+    ].join(',');
+    const POPPER_HOST_SELECTOR =
+      '.el-popper,.ant-select-dropdown,.ant-cascader-dropdown,.ant-dropdown,.ant-picker-dropdown';
+    const matchesSafe = (el: Element, css: string): boolean => {
+      try {
+        return typeof el.matches === 'function' && el.matches(css);
+      } catch {
+        return false;
+      }
+    };
+    const isNativeTopLayerModal = (el: Element): boolean =>
+      el.tagName.toLowerCase() === 'dialog' &&
+      el.hasAttribute('open') &&
+      matchesSafe(el, ':modal');
+    const containsAcrossShadow = (ancestor: Element, node: Node): boolean => {
+      let cur: Node | null = node;
+      while (cur) {
+        if (cur === ancestor) return true;
+        const parent: Node | null = cur.parentNode ?? null;
+        if (parent) cur = parent;
+        else if (typeof ShadowRoot !== 'undefined' && cur instanceof ShadowRoot)
+          cur = cur.host;
+        else break;
+      }
+      return false;
+    };
+    const isModalSurfaceVisible = (el: Element): boolean => {
+      if (el.isConnected === false || !checkVisibility(el)) return false;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      for (let cur: Element | null = el; cur; cur = cur.parentElement ?? null) {
+        if (
+          cur.hasAttribute('hidden') ||
+          cur.hasAttribute('inert') ||
+          cur.getAttribute('aria-hidden') === 'true'
+        )
+          return false;
+        const style = window.getComputedStyle(cur);
+        if (
+          style.display === 'none' ||
+          style.visibility === 'hidden' ||
+          style.opacity === '0'
+        )
+          return false;
+      }
+      return true;
+    };
+    const stackingChain = (
+      el: Element,
+    ): Array<{ el: Element; zIndex: number }> => {
+      const chain: Array<{ el: Element; zIndex: number }> = [];
+      for (
+        let cur: Element | null = el;
+        cur && cur !== document.documentElement;
+        cur = cur.parentElement ?? null
+      ) {
+        if (cur === document.body) continue;
+        const style = window.getComputedStyle(cur);
+        const parsed = Number.parseInt(String(style.zIndex ?? ''), 10);
+        if (!Number.isFinite(parsed)) continue;
+        const parentStyle = cur.parentElement
+          ? window.getComputedStyle(cur.parentElement)
+          : null;
+        const parentDisplay = String(parentStyle?.display ?? '');
+        const isFlexOrGridItem =
+          parentDisplay.includes('flex') || parentDisplay.includes('grid');
+        const position = String(style.position ?? 'static');
+        if (position !== 'static' || isFlexOrGridItem) {
+          chain.push({ el: cur, zIndex: parsed });
+        }
+      }
+      chain.reverse();
+      return chain;
+    };
+    const compareStackingZIndex = (a: Element, b: Element): number => {
+      const chainA = stackingChain(a);
+      const chainB = stackingChain(b);
+      let i = 0;
+      while (
+        i < chainA.length &&
+        i < chainB.length &&
+        chainA[i]!.el === chainB[i]!.el
+      ) {
+        i++;
+      }
+      const zA = i < chainA.length ? chainA[i]!.zIndex : 0;
+      const zB = i < chainB.length ? chainB[i]!.zIndex : 0;
+      return zA - zB;
+    };
+    const followsInDom = (first: Element, second: Element): boolean =>
+      typeof first.compareDocumentPosition === 'function' &&
+      Boolean(first.compareDocumentPosition(second) & 4);
+    const isFloatingPositioned = (el: Element): boolean => {
+      const pos = String(window.getComputedStyle(el).position ?? 'static');
+      if (pos === 'fixed' || pos === 'absolute') return true;
+      const host = el.closest(POPPER_HOST_SELECTOR);
+      if (!host) return false;
+      const hostPos = String(
+        window.getComputedStyle(host).position ?? 'static',
+      );
+      return hostPos === 'fixed' || hostPos === 'absolute';
+    };
+    const isModalBackdropBlocking = (overlay: Element): boolean =>
+      String(window.getComputedStyle(overlay).pointerEvents ?? 'auto') !==
+      'none';
+    const hasVisibleModalSurface = (overlay: Element): boolean => {
+      if (typeof overlay.querySelectorAll !== 'function') return false;
+      for (const surface of overlay.querySelectorAll(MODAL_SURFACE_SELECTOR)) {
+        if (isModalSurfaceVisible(surface)) return true;
+      }
+      return false;
+    };
+    // aria-modal and overlay classes do not prove that the page is blocked:
+    // Element Plus keeps aria-modal on modal-penetrable dialogs and drawers,
+    // and antd on mask={false} drawers, while the page stays clickable. Hide
+    // the page only when its controls cannot be hit: a few visible page
+    // controls in the viewport are hit-tested, and one control the user can
+    // still reach keeps the page. Without a sample the modal is kept.
+    const PAGE_CONTROL_SAMPLE =
+      'button,a[href],input:not([type="hidden"]),select,textarea,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="radio"],[tabindex]';
+    const pageControlsBlockedBy = (root: Element): boolean => {
+      if (typeof document.elementFromPoint !== 'function') return true;
+      const width = Number(window.innerWidth) || 0;
+      const height = Number(window.innerHeight) || 0;
+      if (width <= 0 || height <= 0) return true;
+      let sampled = 0;
+      let inspected = 0;
+      for (const el of document.querySelectorAll(PAGE_CONTROL_SAMPLE)) {
+        if (sampled >= 12 || ++inspected > 400) break;
+        if (
+          containsAcrossShadow(root, el) ||
+          containsAcrossShadow(el, root) ||
+          el.closest(FLOATING_LAYER_SELECTOR) ||
+          el.closest(MODAL_CANDIDATE_SELECTOR)
+        )
+          continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 2 || rect.height < 2) continue;
+        const x = rect.left + rect.width / 2;
+        const y = rect.top + rect.height / 2;
+        if (x < 0 || y < 0 || x >= width || y >= height) continue;
+        if (!checkVisibility(el)) continue;
+        sampled++;
+        const hit = document.elementFromPoint(x, y);
+        if (hit && (hit === el || el.contains(hit))) return false;
+      }
+      return true;
+    };
+    const findTopActiveModal = (): {
+      root: Element;
+      topLayer: boolean;
+    } | null => {
+      const seenRoots = new Set<Element>();
+      const active: Array<{ root: Element; topLayer: boolean }> = [];
+      for (const candidate of document.querySelectorAll(
+        MODAL_CANDIDATE_SELECTOR,
+      )) {
+        const tag = candidate.tagName.toLowerCase();
+        if (tag === 'html' || tag === 'body' || tag === 'main') continue;
+        let root: Element | null = null;
+        let topLayer = false;
+        if (isNativeTopLayerModal(candidate)) {
+          if (!isModalSurfaceVisible(candidate)) continue;
+          root = candidate;
+          topLayer = true;
+        } else if (isModalOverlayWrapper(candidate)) {
+          if (
+            !isModalSurfaceVisible(candidate) ||
+            !isModalBackdropBlocking(candidate) ||
+            !hasVisibleModalSurface(candidate)
+          )
+            continue;
+          root = candidate;
+        } else if (candidate.getAttribute('aria-modal') === 'true') {
+          if (!isModalSurfaceVisible(candidate)) continue;
+          const wrapper = candidate.closest(MODAL_OVERLAY_SELECTOR);
+          if (wrapper && isModalOverlayWrapper(wrapper)) {
+            if (!isModalBackdropBlocking(wrapper)) continue;
+            if (isModalSurfaceVisible(wrapper)) root = wrapper;
+            else continue;
+          } else {
+            root = candidate;
+          }
+        }
+        if (!root || seenRoots.has(root)) continue;
+        seenRoots.add(root);
+        if (!topLayer && !pageControlsBlockedBy(root)) continue;
+        active.push({ root, topLayer });
+      }
+      if (active.length === 0) return null;
+      let top = active[0]!;
+      for (let i = 1; i < active.length; i++) {
+        const next = active[i]!;
+        if (next.topLayer !== top.topLayer) {
+          if (next.topLayer) top = next;
+          continue;
+        }
+        const zDiff = compareStackingZIndex(next.root, top.root);
+        if (zDiff > 0) {
+          top = next;
+        } else if (zDiff === 0) {
+          if (
+            containsAcrossShadow(top.root, next.root) ||
+            followsInDom(top.root, next.root)
+          ) {
+            top = next;
+          }
+        }
+      }
+      return top;
+    };
+    const collectAllowedModalRoots = (modal: {
+      root: Element;
+      topLayer: boolean;
+    }): Element[] => {
+      const floating: Element[] = [];
+      if (modal.topLayer) {
+        for (const el of document.querySelectorAll('[popover]')) {
+          if (
+            !matchesSafe(el, ':popover-open') ||
+            containsAcrossShadow(modal.root, el) ||
+            containsAcrossShadow(el, modal.root) ||
+            !isModalSurfaceVisible(el)
+          )
+            continue;
+          floating.push(el);
+        }
+      } else {
+        for (const el of document.querySelectorAll(FLOATING_LAYER_SELECTOR)) {
+          if (
+            !matchesSafe(el, FLOATING_LAYER_SELECTOR) ||
+            containsAcrossShadow(modal.root, el) ||
+            containsAcrossShadow(el, modal.root) ||
+            !isModalSurfaceVisible(el) ||
+            !isFloatingPositioned(el)
+          )
+            continue;
+          const zDiff = compareStackingZIndex(el, modal.root);
+          if (zDiff > 0 || (zDiff === 0 && followsInDom(modal.root, el))) {
+            floating.push(el);
+          }
+        }
+      }
+      const dedupedFloating = floating.filter(
+        (candidate) =>
+          !floating.some(
+            (other) =>
+              other !== candidate && containsAcrossShadow(other, candidate),
+          ),
+      );
+      return [modal.root, ...dedupedFloating];
+    };
+    const activeModal = findTopActiveModal();
+    const allowedModalRoots = activeModal
+      ? collectAllowedModalRoots(activeModal)
+      : null;
+    const modalBlocksSubframes = Boolean(
+      allowedModalRoots &&
+      !allowedModalRoots.some(
+        (root) =>
+          root.tagName.toLowerCase() === 'iframe' ||
+          (typeof root.querySelector === 'function' &&
+            root.querySelector('iframe') !== null),
+      ),
+    );
     let scanned = 0;
     // Keyboard focus. `document.activeElement` names the shadow host, so an
     // input inside an open shadow root needs one more hop; a same-origin child
@@ -1812,46 +2198,164 @@ async function extractNodesFromFrame(
         };
       }
     >();
-    const scan = (root: Document | ShadowRoot): void => {
-      if (scanned >= MAX_SCAN || elements.length >= MAX_CONTROLS) return;
-      for (const el of root.querySelectorAll('*')) {
-        if (scanned++ >= MAX_SCAN || elements.length >= MAX_CONTROLS) return;
-        if (
-          el.matches(selector) ||
-          (el.matches(elOpt) && checkVisibility(el))
-        ) {
-          elements.push(el);
-          const submitter = isNativeSubmitter(el);
-          const blocker =
-            el instanceof HTMLInputElement &&
-            BLOCKS_IMPLICIT_SUBMISSION.has(el.type);
-          if (submitter || blocker) {
-            const form = el.form;
-            if (form && Element.prototype.getRootNode.call(form) === root) {
-              const controls = formControls.get(form) ?? { blockers: 0 };
-              if (submitter && !controls.first)
-                controls.first = { element: el };
-              if (blocker) controls.blockers++;
-              formControls.set(form, controls);
-            }
-          }
-        } else if (
-          !el.matches('script,style,noscript,template') &&
-          directText(el).length > 0 &&
-          checkVisibility(el)
-        ) {
-          const rect = el.getBoundingClientRect();
-          // Zero-size text is not readable, so it is not a candidate either.
-          if (rect.width > 0 && rect.height > 0) {
-            if (textCandidates.length < MAX_TEXT_CANDIDATES)
-              textCandidates.push({ el, rect });
-            else textCandidateOverflow = true;
+    const visitElement = (el: Element, root: Document | ShadowRoot): void => {
+      if (scanned++ >= MAX_SCAN || elements.length >= MAX_CONTROLS) return;
+      if (el.matches(selector) || (el.matches(elOpt) && checkVisibility(el))) {
+        elements.push(el);
+        const submitter = isNativeSubmitter(el);
+        const blocker =
+          el instanceof HTMLInputElement &&
+          BLOCKS_IMPLICIT_SUBMISSION.has(el.type);
+        if (submitter || blocker) {
+          const form = el.form;
+          if (form && Element.prototype.getRootNode.call(form) === root) {
+            const controls = formControls.get(form) ?? { blockers: 0 };
+            if (submitter && !controls.first) controls.first = { element: el };
+            if (blocker) controls.blockers++;
+            formControls.set(form, controls);
           }
         }
-        if (el.shadowRoot) scan(el.shadowRoot);
+      } else if (
+        !el.matches('script,style,noscript,template') &&
+        directText(el).length > 0 &&
+        checkVisibility(el)
+      ) {
+        const rect = el.getBoundingClientRect();
+        // Zero-size text is not readable, so it is not a candidate either.
+        if (rect.width > 0 && rect.height > 0) {
+          if (textCandidates.length < MAX_TEXT_CANDIDATES)
+            textCandidates.push({ el, rect });
+          else textCandidateOverflow = true;
+        }
+      }
+      if (el.shadowRoot) scan(el.shadowRoot);
+    };
+    const scan = (root: Document | ShadowRoot | Element): void => {
+      if (scanned >= MAX_SCAN || elements.length >= MAX_CONTROLS) return;
+      const isElementRoot = root instanceof Element;
+      const treeRoot = isElementRoot
+        ? (Element.prototype.getRootNode.call(root) as Document | ShadowRoot)
+        : root;
+      if (isElementRoot) visitElement(root, treeRoot);
+      if (typeof root.querySelectorAll !== 'function') return;
+      for (const el of root.querySelectorAll('*')) {
+        if (scanned >= MAX_SCAN || elements.length >= MAX_CONTROLS) return;
+        visitElement(el, treeRoot);
       }
     };
-    scan(document);
+    const PRIVATE_CONTROL =
+      '[data-sensitive="true"],[autocomplete="current-password"],[autocomplete="new-password"],input[type="password" i],input[type="hidden" i]';
+    const BACKGROUND_TEXT_ROLES = new Set([
+      'statictext',
+      'paragraph',
+      'label',
+      'cell',
+      'listitem',
+      'alert',
+      'status',
+      'log',
+      'tooltip',
+    ]);
+    const BACKGROUND_INTERACTIVE_SELECTOR = [
+      'button',
+      'a[href]',
+      'input',
+      'select',
+      'textarea',
+      'details',
+      'summary',
+      'canvas',
+      '[tabindex]',
+      ant,
+      elPlus,
+      elOpt,
+    ].join(',');
+    const isDropdownPopperTooltip = (el: Element): boolean =>
+      el.getAttribute('role') === 'tooltip' &&
+      (el.matches(ELEMENT_DROPDOWN_POPPER) ||
+        Boolean(
+          el.matches('.el-popper') &&
+          el.querySelector(
+            ':scope > .el-select-dropdown, :scope > .el-cascader-panel',
+          ),
+        ));
+    const isEditableElement = (el: Element): boolean => {
+      if ((el as HTMLElement).isContentEditable === true) return true;
+      const attr = el.getAttribute('contenteditable');
+      return attr !== null && attr.toLowerCase() !== 'false';
+    };
+    let bgScanned = 0;
+    const isInAllowedModalRoots = (el: Element): boolean =>
+      Boolean(
+        allowedModalRoots?.some((modalRoot) =>
+          containsAcrossShadow(modalRoot, el),
+        ),
+      );
+    const visitBackgroundTextElement = (el: Element): void => {
+      if (isInAllowedModalRoots(el)) return;
+      if (bgScanned++ >= MAX_SCAN) return;
+      if (el.matches(selector) || (el.matches(elOpt) && checkVisibility(el))) {
+        const explicitRole =
+          el.getAttribute('role')?.trim().toLowerCase() ?? '';
+        if (
+          BACKGROUND_TEXT_ROLES.has(explicitRole) &&
+          !el.matches(BACKGROUND_INTERACTIVE_SELECTOR) &&
+          !isEditableElement(el) &&
+          !isDropdownPopperTooltip(el) &&
+          !el.matches(PRIVATE_CONTROL) &&
+          !el.closest(PRIVATE_CONTROL) &&
+          !(
+            typeof el.querySelector === 'function' &&
+            el.querySelector(PRIVATE_CONTROL)
+          ) &&
+          checkVisibility(el)
+        ) {
+          const fullText = (el.textContent || '').trim().replace(/\s+/g, ' ');
+          if (fullText.length > 0) {
+            const rect = el.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+              if (textCandidates.length < MAX_TEXT_CANDIDATES)
+                textCandidates.push({
+                  el,
+                  rect,
+                  background: true,
+                  explicitRole,
+                });
+              else textCandidateOverflow = true;
+            }
+          }
+        }
+      } else if (
+        !el.matches('script,style,noscript,template') &&
+        directText(el).length > 0 &&
+        checkVisibility(el)
+      ) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          if (textCandidates.length < MAX_TEXT_CANDIDATES)
+            textCandidates.push({ el, rect, background: true });
+          else textCandidateOverflow = true;
+        }
+      }
+      if (el.shadowRoot) scanBackgroundText(el.shadowRoot);
+    };
+    const scanBackgroundText = (root: Document | ShadowRoot): void => {
+      if (bgScanned >= MAX_SCAN) return;
+      if (typeof root.querySelectorAll !== 'function') return;
+      for (const el of root.querySelectorAll('*')) {
+        if (bgScanned >= MAX_SCAN) return;
+        visitBackgroundTextElement(el);
+      }
+    };
+    if (allowedModalRoots) {
+      for (const root of allowedModalRoots) scan(root);
+      // P23 D1: keep background non-interactive visible text in the snapshot
+      // while suppressing background controls so textChanges never reports
+      // background list rows/cells/copy as disappearing on modal open.
+      scanBackgroundText(document);
+    } else {
+      scan(document);
+    }
     // A focused element the selector does not cover (a contenteditable block, an
     // iframe that owns the focus) is still where Tab went: report it, marked
     // focused, instead of dropping the only focus evidence the page has. Focus
@@ -1859,6 +2363,10 @@ async function extractNodesFromFrame(
     if (
       !pageLevelFocus &&
       focusedElement &&
+      (!allowedModalRoots ||
+        allowedModalRoots.some((root) =>
+          containsAcrossShadow(root, focusedElement),
+        )) &&
       !elements.includes(focusedElement) &&
       elements.length < MAX_CONTROLS
     )
@@ -1869,8 +2377,6 @@ async function extractNodesFromFrame(
     // id referenced by a control through ARIA -> that control.
     const referenceOwner = new Map<string, Element>();
 
-    const PRIVATE_CONTROL =
-      '[data-sensitive="true"],[autocomplete="current-password"],[autocomplete="new-password"],input[type="password" i],input[type="hidden" i]';
     let counter = 0;
 
     for (const el of elements) {
@@ -1881,15 +2387,7 @@ async function extractNodesFromFrame(
         el instanceof HTMLInputElement ? el.type.toLowerCase() : '';
       const isPassword = inputType === 'password';
       const isHiddenInput = inputType === 'hidden';
-      const isElementDropdownPopperTooltip =
-        el.getAttribute('role') === 'tooltip' &&
-        (el.matches(ELEMENT_DROPDOWN_POPPER) ||
-          Boolean(
-            el.matches('.el-popper') &&
-            el.querySelector(
-              ':scope > .el-select-dropdown, :scope > .el-cascader-panel',
-            ),
-          ));
+      const isElementDropdownPopperTooltip = isDropdownPopperTooltip(el);
       if (isElementDropdownPopperTooltip) continue;
 
       const promotedElTrigger =
@@ -2430,18 +2928,25 @@ async function extractNodesFromFrame(
     };
     type TextItem = {
       el: Element;
+      name: string;
       text: string;
       rect: DOMRect;
       order: number;
       related: Element | null;
       label: boolean;
+      background?: true;
+      explicitRole?: string;
     };
     // Admitted in this order, so a notice at the end of a long page is not lost
-    // to the labels and body copy that came before it.
+    // to the labels and body copy that came before it. When an active blocking
+    // modal is open, modal text always gets budget ahead of background text.
     const critical: TextItem[] = []; // live region / ARIA-referenced message
     const messages: TextItem[] = []; // field hint that is not just a label
     const labels: TextItem[] = []; // a field's label (its text is the name too)
     const ordinary: TextItem[] = []; // body copy
+    const bgCritical: TextItem[] = [];
+    const bgLabels: TextItem[] = [];
+    const bgOrdinary: TextItem[] = [];
     let order = 0;
     for (const candidate of textCandidates) {
       const el = candidate.el;
@@ -2452,6 +2957,7 @@ async function extractNodesFromFrame(
       const liveRegion = el.closest(LIVE_REGION);
       if (
         liveRegion &&
+        !(candidate.explicitRole && liveRegion === el) &&
         !(
           liveRegion.getAttribute('role') === 'tooltip' &&
           (liveRegion.matches(ELEMENT_DROPDOWN_POPPER) ||
@@ -2459,35 +2965,74 @@ async function extractNodesFromFrame(
         )
       )
         continue;
-      const text = directText(el);
+      const text = candidate.explicitRole
+        ? (el.textContent || '').trim().replace(/\s+/g, ' ')
+        : directText(el);
       if (!text) continue;
-      const related = relatedControl(el);
+      const name = candidate.explicitRole
+        ? (
+            el.getAttribute('data-testid') ||
+            el.getAttribute('data-test') ||
+            el.getAttribute('aria-label') ||
+            el.getAttribute('title') ||
+            text.slice(0, 100)
+          ).slice(0, 1000)
+        : text.slice(0, 1000);
+      const related = candidate.background ? null : relatedControl(el);
       const tag = el.tagName.toLowerCase();
-      const label = tag === 'label' || el.getAttribute('role') === 'label';
-      const item = {
+      const label =
+        tag === 'label' ||
+        candidate.explicitRole === 'label' ||
+        el.getAttribute('role') === 'label';
+      const item: TextItem = {
         el,
+        name,
         text,
         rect: candidate.rect,
         order: order++,
         related,
         label,
+        ...(candidate.background ? { background: true } : {}),
+        ...(candidate.explicitRole
+          ? { explicitRole: candidate.explicitRole }
+          : {}),
       };
-      if (el.closest('[aria-live]') || referenceOwner.has(el.id))
+      if (candidate.background) {
+        if (
+          el.closest('[aria-live]') ||
+          Boolean(
+            candidate.explicitRole &&
+            ['alert', 'status', 'log'].includes(candidate.explicitRole),
+          )
+        )
+          bgCritical.push(item);
+        else if (label) bgLabels.push(item);
+        else bgOrdinary.push(item);
+      } else if (el.closest('[aria-live]') || referenceOwner.has(el.id))
         critical.push(item);
       else if (related && !label) messages.push(item);
       else if (related) labels.push(item);
       else ordinary.push(item);
     }
-    const budget = (taken: number) => Math.max(0, MAX_TEXT_NODES - taken);
-    const keptText = [
-      ...critical.slice(0, MAX_TEXT_NODES),
-      ...messages.slice(0, budget(critical.length)),
-      ...labels.slice(0, budget(critical.length + messages.length)),
-      ...ordinary.slice(
-        0,
-        budget(critical.length + messages.length + labels.length),
-      ),
-    ].sort((left, right) => left.order - right.order);
+    const textBuckets = [
+      critical,
+      messages,
+      labels,
+      ordinary,
+      bgCritical,
+      bgLabels,
+      bgOrdinary,
+    ];
+    const admittedText: TextItem[] = [];
+    let totalTextItems = 0;
+    for (const bucket of textBuckets) {
+      totalTextItems += bucket.length;
+      const remaining = Math.max(0, MAX_TEXT_NODES - admittedText.length);
+      if (remaining > 0) admittedText.push(...bucket.slice(0, remaining));
+    }
+    const keptText = admittedText.sort(
+      (left, right) => left.order - right.order,
+    );
     let textCounter = 0;
     for (const item of keptText) {
       const relatedId = item.related
@@ -2495,7 +3040,8 @@ async function extractNodesFromFrame(
         : undefined;
       const tag = item.el.tagName.toLowerCase();
       const role =
-        tag === 'p'
+        item.explicitRole ||
+        (tag === 'p'
           ? 'paragraph'
           : tag === 'li'
             ? 'listitem'
@@ -2503,17 +3049,17 @@ async function extractNodesFromFrame(
               ? 'cell'
               : tag === 'label'
                 ? 'label'
-                : 'statictext';
+                : 'statictext');
       const nodeId = `${fId}_text_${textCounter++}`.slice(0, 120);
-      byNodeId.set(nodeId, item.el);
+      if (!item.background) byNodeId.set(nodeId, item.el);
       results.push({
         nodeId,
         frameId: fId,
-        role,
-        name: item.text.slice(0, 1000),
+        role: role.slice(0, 120),
+        name: item.name,
         text: item.text.slice(0, TEXT_LIMIT),
         visible: true,
-        enabled: true,
+        enabled: !item.background,
         bounds: {
           left: Math.round(item.rect.left),
           top: Math.round(item.rect.top),
@@ -2529,9 +3075,7 @@ async function extractNodesFromFrame(
     // Any visible text that did not make it in is a clipped observation, no
     // matter which cap dropped it.
     const textClipped =
-      textCandidateOverflow ||
-      keptText.length <
-        critical.length + messages.length + labels.length + ordinary.length;
+      textCandidateOverflow || keptText.length < totalTextItems;
     const baseUri =
       typeof (document as { baseURI?: unknown }).baseURI === 'string'
         ? (document as { baseURI: string }).baseURI
@@ -2539,7 +3083,11 @@ async function extractNodesFromFrame(
     return {
       results,
       truncated:
-        scanned >= MAX_SCAN || elements.length >= MAX_CONTROLS || textClipped,
+        scanned >= MAX_SCAN ||
+        bgScanned >= MAX_SCAN ||
+        elements.length >= MAX_CONTROLS ||
+        textClipped,
+      modalBlocksSubframes,
       byNodeId,
       baseUri,
     };
@@ -2548,6 +3096,7 @@ async function extractNodesFromFrame(
   let rawNodes: {
     results: ExtractedNode[];
     truncated: boolean;
+    modalBlocksSubframes?: boolean | undefined;
     baseUri?: string | undefined;
   };
   try {
@@ -2555,6 +3104,7 @@ async function extractNodesFromFrame(
     rawNodes = await handle.evaluate((value) => ({
       results: value.results,
       truncated: value.truncated,
+      modalBlocksSubframes: value.modalBlocksSubframes,
       baseUri: value.baseUri,
     }));
     assertActive?.();
@@ -2604,6 +3154,7 @@ async function extractNodesFromFrame(
       };
     }),
     truncated: rawNodes.truncated,
+    modalBlocksSubframes: Boolean(rawNodes.modalBlocksSubframes),
     registry: handle,
   };
 }

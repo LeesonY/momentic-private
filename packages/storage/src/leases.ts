@@ -282,10 +282,42 @@ export async function startHeldModelOutageWaits(
        exhausted_at=EXCLUDED.waiting_since
          + GREATEST(0, ${RUN_MODEL_OUTAGE_WAIT_LIMIT_SECONDS} - run_model_outage_waits.waited_seconds) * interval '1 second',
        updated_at=EXCLUDED.updated_at
-     WHERE run_model_outage_waits.waiting_since IS NULL`,
+     WHERE run_model_outage_waits.waiting_since IS NULL
+       AND EXISTS (
+         SELECT 1 FROM model_profile_circuit_breakers cb
+         WHERE cb.profile_id=EXCLUDED.profile_id AND cb.state <> 'closed'
+       )`,
     [projectId],
   );
   return started.rowCount ?? 0;
+}
+
+/**
+ * Clear residual open outage waits in this project whose breaker is already
+ * closed (or absent) or whose run is terminal. Preserves existing
+ * waited_seconds without adding post-close wall time, so an orphaned row
+ * cannot falsely exhaust the 60-minute outage wait allowance.
+ */
+export async function reconcileStaleModelOutageWaits(
+  client: PoolClient,
+  projectId: string,
+): Promise<number> {
+  const cleared = await client.query(
+    `UPDATE run_model_outage_waits w
+     SET waiting_since=NULL,exhausted_at=NULL,updated_at=clock_timestamp()
+     FROM runs r
+     WHERE w.project_id=$1 AND w.waiting_since IS NOT NULL
+       AND r.project_id=w.project_id AND r.id=w.run_id
+       AND (
+         r.status IN ('completed','cancelled','failed')
+         OR NOT EXISTS (
+           SELECT 1 FROM model_profile_circuit_breakers b
+           WHERE b.profile_id=w.profile_id AND b.state <> 'closed'
+         )
+       )`,
+    [projectId],
+  );
+  return cleared.rowCount ?? 0;
 }
 
 /**

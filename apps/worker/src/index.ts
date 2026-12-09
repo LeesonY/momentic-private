@@ -1,4 +1,4 @@
-import { readFile, realpath, mkdir } from 'node:fs/promises';
+import { readFile, realpath, mkdir, rm } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -25,11 +25,13 @@ import {
   type TaskRecording,
 } from '@localqa/contracts';
 import {
+  displayUrl,
   evaluateTechnical,
   PageGraph,
   DomainError,
   taskFailure,
   TRANSIENT_REPRODUCTION_FAILURES,
+  validateTarget,
 } from '@localqa/domain';
 import {
   RuntimeClient,
@@ -72,6 +74,7 @@ import { replayRegression, type ReplayPorts } from './regression-replay.js';
 import { suggestLocatorRepair } from './repair-suggestions.js';
 import { suggestSemanticLocatorRepairs } from './ai-locator-suggestions.js';
 import { startLiveFrameCapture, type LiveFrameCapture } from './live-frame.js';
+import { trackActiveScratchTask } from './scratch-cleanup.js';
 import { startLiveDiagnostics } from './live-diagnostics.js';
 import { createRegressionAiAction } from './regression-ai.js';
 import {
@@ -137,9 +140,52 @@ export { CandidateVerifier } from './candidate-verifier.js';
 
 /** Expected failed browser effects are scoped to their job, never the run. */
 class ScopedBrowserActionFailure extends Error {
-  constructor(readonly reasonCode: string) {
+  constructor(
+    readonly reasonCode: string,
+    readonly refreshedSnapshot: BrowserSnapshot | null = null,
+  ) {
     super('BROWSER_ACTION_FAILED');
   }
+}
+
+function extractResultSnapshot(data: unknown): BrowserSnapshot | null {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const candidate =
+    'snapshot' in data ? (data as { snapshot?: unknown }).snapshot : data;
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate))
+    return null;
+  try {
+    return parseContract('BrowserSnapshot', candidate);
+  } catch {
+    return null;
+  }
+}
+
+function applyDocumentStatus(
+  next: BrowserSnapshot,
+  toolName: ToolCall['name'],
+  documentStatus: Map<string, { origin: string; status: number }>,
+): BrowserSnapshot {
+  const docOrigin = normalizeDocumentStatusOrigin(next.displayUrl);
+  const knownStatus = documentStatus.get(next.pageId);
+  if (next.responseStatus !== null) {
+    if (docOrigin !== null)
+      documentStatus.set(next.pageId, {
+        origin: docOrigin,
+        status: next.responseStatus,
+      });
+    else documentStatus.delete(next.pageId);
+    return next;
+  }
+  if (
+    toolName !== 'navigate' &&
+    docOrigin !== null &&
+    knownStatus?.origin === docOrigin
+  ) {
+    return { ...next, responseStatus: knownStatus.status };
+  }
+  documentStatus.delete(next.pageId);
+  return next;
 }
 
 /** Codes that stop a task or the run, never just one agent's piece of work. */
@@ -323,6 +369,8 @@ export function denialGuidance(
     return '这个目标在页面上匹配到多个元素，动作没有执行。请换一个唯一的目标，或改用其他方式。';
   if (reasonCode === 'TARGET_HIDDEN' || reasonCode === 'TARGET_DISABLED')
     return '目标当前不可见或被禁用，动作没有执行。等待它可用，或换一个目标。';
+  if (reasonCode === 'SELECT_TARGET_UNSUPPORTED')
+    return '该目标不支持 select_option（常见于级联选择器、多选下拉，或已展开的 option/menuitem 选项）。若目标在已展开的下拉或级联菜单中，请直接 click 目标选项/菜单项；若需展开级联或多选控件，请先 click 触发器再逐项 click；仅对原生 <select> 或单选 combobox 触发器使用 select_option。';
   if (reasonCode === 'HIDDEN_INPUT_FORBIDDEN')
     return '这是隐藏输入框，按设计禁止操作，不会执行。不要再尝试这个目标。';
   if (reasonCode === 'SENSITIVE_INPUT_FORBIDDEN')
@@ -1716,6 +1764,8 @@ export class Worker {
     let persistStoppedRecording: ((code: string) => Promise<void>) | null =
       null;
     let liveFrame: LiveFrameCapture | null = null;
+    let taskScratchDir: string | null = null;
+    let releaseScratchTask: (() => void) | null = null;
     const liveDiagnosticsRef: { current: { stop(): Promise<void> } | null } = {
       current: null,
     };
@@ -2340,6 +2390,13 @@ export class Worker {
         }
       }
       const directory = resolve(this.scratch, work.task.id);
+      if (
+        directory !== this.scratch &&
+        directory.startsWith(`${this.scratch}${sep}`)
+      ) {
+        taskScratchDir = directory;
+        releaseScratchTask = trackActiveScratchTask(work.task.id);
+      }
       await mkdir(directory, { recursive: true, mode: 0o700 });
       // The login URL is part of the approved frozen auth profile, never
       // derived from model text or from the target's untrusted HTML.
@@ -2419,6 +2476,44 @@ export class Worker {
         // finding, a successful exploration or permission for AI decisions.
         const graph = new PageGraph(work.run.effectiveConfig.budget);
         let depth = 0;
+        const recordExploreVisit = (
+          url: string,
+          observed: BrowserSnapshot,
+          previousUrl?: string,
+        ): boolean => {
+          if (work.stage !== 'explore') return false;
+          let validated: URL;
+          try {
+            validated = validateTarget(
+              url,
+              work.run.effectiveConfig.allowedOrigins,
+            );
+          } catch {
+            return false;
+          }
+          let nextDepth = 0;
+          if (graph.pages.length) {
+            let parentDepth: number | undefined;
+            if (previousUrl) {
+              try {
+                const prevDisplay = displayUrl(previousUrl);
+                parentDepth = graph.pages.find(
+                  (page) => page.url === prevDisplay,
+                )?.depth;
+              } catch {
+                parentDepth = undefined;
+              }
+            }
+            nextDepth = parentDepth !== undefined ? parentDepth + 1 : depth + 1;
+          }
+          const visited = graph.visit(
+            validated.toString(),
+            nextDepth,
+            observed,
+          );
+          if (visited && nextDepth > depth) depth = nextDepth;
+          return visited;
+        };
         const knownEvidenceIds = new Set<string>();
         const maxCaseActions =
           work.run.effectiveConfig.budget.maxActionsPerCase;
@@ -2675,7 +2770,24 @@ export class Worker {
             // have happened. The case reports the hold; the ledger enforces it.
             if (writeOutcomeUnknown())
               throw new DomainError('ACTION_OUTCOME_UNKNOWN');
-            throw new ScopedBrowserActionFailure(code);
+            const failedSnapshot =
+              actual.name !== 'capture'
+                ? extractResultSnapshot(result.data)
+                : null;
+            let refreshedSnapshot: BrowserSnapshot | null = null;
+            if (
+              failedSnapshot &&
+              (failedSnapshot.snapshotId !== snapshot?.snapshotId ||
+                failedSnapshot.stateVersion > (snapshot?.stateVersion ?? -1))
+            ) {
+              refreshedSnapshot = applyDocumentStatus(
+                failedSnapshot,
+                actual.name,
+                documentStatus,
+              );
+              snapshot = refreshedSnapshot;
+            }
+            throw new ScopedBrowserActionFailure(code, refreshedSnapshot);
           }
           try {
             if (signal.aborted) throw new DomainError('CANCELLED');
@@ -2793,6 +2905,20 @@ export class Worker {
                 if (graph.pages.length) depth++;
                 graph.visit(actual.args.url, depth, snapshot);
               }
+            } else if (
+              work.stage === 'explore' &&
+              !authResponseDenied &&
+              (actual.name === 'click' ||
+                actual.name === 'press' ||
+                actual.name === 'switch_page') &&
+              previousObservation &&
+              snapshot.displayUrl !== previousObservation.displayUrl
+            ) {
+              recordExploreVisit(
+                snapshot.displayUrl,
+                snapshot,
+                previousObservation.displayUrl,
+              );
             }
             await this.runtime.record(
               proof,
@@ -3323,10 +3449,13 @@ export class Worker {
         if (taskSignedIn && sameLoginEntry(work.targetUrl, taskLoginPage)) {
           // Keep the page reached by sign-in (including sessionStorage). Going
           // back to the login entry can show the form even while signed in.
-          await observeForPlatform(
+          const initial = await observeForPlatform(
             { name: 'observe', args: {} },
             'initial_observation',
           );
+          if (work.stage === 'explore' && !authResponseDenied) {
+            recordExploreVisit(initial.displayUrl, initial);
+          }
         } else {
           await observeForPlatform(
             { name: 'navigate', args: { url: work.targetUrl } },
@@ -3481,6 +3610,7 @@ export class Worker {
             const before = snapshot as BrowserSnapshot | null;
             lastActionSeq = undefined;
             let dispatch: Pick<ToolResult, 'status' | 'reasonCode'>;
+            let failedSnapshot: BrowserSnapshot | null = null;
             try {
               dispatch = await dispatcher.dispatch({
                 role,
@@ -3492,6 +3622,7 @@ export class Worker {
               // it sees the failure and decides the next step, as in Mo.
               if (!(error instanceof ScopedBrowserActionFailure)) throw error;
               dispatch = { status: 'failed', reasonCode: error.reasonCode };
+              failedSnapshot = error.refreshedSnapshot;
             }
             if (authResponseDenied) throw new DomainError('AUTH_FAILED');
             if (work.authStateId && dispatch.reasonCode === 'AUTH_FAILED')
@@ -3602,30 +3733,18 @@ export class Worker {
                   observePageId === session?.activePageId);
               if (
                 reasonCode === 'VERSION_CONFLICT' ||
-                reasonCode === 'TARGET_NOT_FOUND'
+                reasonCode === 'TARGET_NOT_FOUND' ||
+                failedSnapshot !== null
               ) {
                 if (isActiveOrDefaultObserve && taskBrowserGone(session)) {
                   throw new DomainError('BROWSER_UNAVAILABLE');
                 }
+                let refreshedObservation: BrowserSnapshot | null = null;
                 try {
-                  const refreshed = await observeForPlatform(
+                  refreshedObservation = await observeForPlatform(
                     { name: 'observe', args: {} },
                     'recovery_observation',
                   );
-                  content.push({
-                    type: 'text',
-                    text: JSON.stringify({
-                      observation: actionObservation(refreshed),
-                      ...(work.definition
-                        ? { assignedCase: work.definition }
-                        : {}),
-                      ...(work.definition
-                        ? { caseBudget: caseActionBudget() }
-                        : {}),
-                      instruction:
-                        '这是平台重新采集的最新观察。上一步没有执行；下一轮只在此观察里选择目标。',
-                    }),
-                  });
                 } catch (error) {
                   const code = (error as { code?: unknown } | null)?.code;
                   // The recovery observation is opportunistic: an exhausted
@@ -3650,6 +3769,24 @@ export class Worker {
                   // A spent case allowance also ends the action loop and sends
                   // the agent to its report with the evidence it already has.
                   if (code === 'CASE_ACTION_LIMIT') caseLimitReached = true;
+                }
+                const latestObservation =
+                  refreshedObservation ?? failedSnapshot;
+                if (latestObservation) {
+                  content.push({
+                    type: 'text',
+                    text: JSON.stringify({
+                      observation: actionObservation(latestObservation),
+                      ...(work.definition
+                        ? { assignedCase: work.definition }
+                        : {}),
+                      ...(work.definition
+                        ? { caseBudget: caseActionBudget() }
+                        : {}),
+                      instruction:
+                        '这是平台重新采集的最新观察。上一步没有执行；下一轮只在此观察里选择目标。',
+                    }),
+                  });
                 }
               }
               messages = [...messages, { role: 'tool', content }];
@@ -4379,6 +4516,12 @@ export class Worker {
       await liveFrame?.stop().catch(() => {});
       await liveDiagnosticsRef.current?.stop().catch(() => {});
       await session?.close().catch(() => {});
+      if (taskScratchDir) {
+        await rm(taskScratchDir, { recursive: true, force: true }).catch(
+          () => {},
+        );
+      }
+      releaseScratchTask?.();
     }
   }
   /** Persist replay/console/network evidence before the finish transaction. */

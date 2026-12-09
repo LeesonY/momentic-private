@@ -10,7 +10,7 @@ import {
   makeExplorerWriteRefusal,
 } from '@localqa/orchestrator';
 import { StorageError } from '@localqa/storage';
-import { Worker } from '../dist/index.js';
+import { denialGuidance, Worker } from '../dist/index.js';
 
 const snapshot = (stateVersion, nodeId) =>
   parseContract('BrowserSnapshot', {
@@ -1627,4 +1627,484 @@ test('read visits A→B→A→C→A reset the stop streak but remember the refus
   assert.equal(finishes[0].grantDenials.length, 1);
   assert.deepEqual(finishes[0].modelActionDenialReasons, { [requiresCase]: 3 });
   assert.doesNotMatch(finishes[0].warnings.join('\n'), /已结束本次探索/);
+});
+
+test('P23 #7: denialGuidance provides dedicated guidance for SELECT_TARGET_UNSUPPORTED', () => {
+  const guidance = denialGuidance('SELECT_TARGET_UNSUPPORTED', {
+    name: 'select_option',
+    args: {
+      target: {
+        snapshotId: randomUUID(),
+        pageId: '22222222-2222-4222-8222-222222222222',
+        nodeId: 'main_node_cascader',
+      },
+      value: '华东',
+    },
+  });
+  assert.match(guidance, /select_option/);
+  assert.match(guidance, /级联/);
+  assert.match(guidance, /click/);
+  assert.match(guidance, /combobox/);
+  assert.doesNotMatch(guidance, /看 reasonCode 换一个可行的操作/);
+});
+
+test('P23 #7: non-mutating SELECT_TARGET_UNSUPPORTED keeps original snapshot so next click succeeds without VERSION_CONFLICT or extra observe', async () => {
+  const cascader = parseContract('BrowserSnapshot', {
+    ...snapshot(1, 'main_node_cascader'),
+    nodes: [
+      {
+        nodeId: 'main_node_cascader',
+        frameId: 'main',
+        role: 'combobox',
+        name: '所属区域',
+        text: '请选择',
+        visible: true,
+        enabled: true,
+        bounds: { left: 0, top: 0, width: 200, height: 36 },
+      },
+    ],
+  });
+  const expanded = parseContract('BrowserSnapshot', {
+    ...snapshot(2, 'main_node_menuitem'),
+    nodes: [
+      ...cascader.nodes,
+      {
+        nodeId: 'main_node_menuitem',
+        frameId: 'main',
+        role: 'menuitem',
+        name: '华东区',
+        text: '华东区',
+        visible: true,
+        enabled: true,
+        bounds: { left: 0, top: 40, width: 160, height: 32 },
+      },
+    ],
+  });
+  let browserCurrent = cascader;
+  const { records, modelPayloads, browserCalls, finishes } = await runExplorer({
+    first: cascader,
+    decisions: () => [
+      {
+        done: false,
+        toolCalls: [
+          {
+            name: 'select_option',
+            args: {
+              target: {
+                snapshotId: cascader.snapshotId,
+                pageId: cascader.pageId,
+                nodeId: 'main_node_cascader',
+              },
+              value: '华东区',
+            },
+          },
+        ],
+      },
+      {
+        done: false,
+        toolCalls: [
+          {
+            name: 'click',
+            args: {
+              target: {
+                snapshotId: cascader.snapshotId,
+                pageId: cascader.pageId,
+                nodeId: 'main_node_cascader',
+              },
+            },
+          },
+        ],
+      },
+      { done: true, toolCalls: [] },
+    ],
+    grant(call, { latestSnapshotId }) {
+      if (call.args.target)
+        assert.equal(call.args.target.snapshotId, latestSnapshotId);
+      return { step: { id: randomUUID() } };
+    },
+    executeTool(call) {
+      if (call.name === 'navigate') {
+        browserCurrent = cascader;
+        return { status: 'succeeded', reasonCode: null, data: cascader };
+      }
+      if (call.name === 'select_option') {
+        assert.equal(call.args.target.snapshotId, browserCurrent.snapshotId);
+        // Unchanged snapshotId/stateVersion: pre-check rejection did not mutate DOM.
+        return {
+          status: 'failed',
+          reasonCode: 'SELECT_TARGET_UNSUPPORTED',
+          data: {
+            reason: '级联选择器不支持 select_option',
+            snapshot: cascader,
+          },
+        };
+      }
+      if (call.name === 'click') {
+        assert.equal(call.args.target.snapshotId, browserCurrent.snapshotId);
+        browserCurrent = expanded;
+        return { status: 'succeeded', reasonCode: null, data: expanded };
+      }
+      throw new Error(`unexpected tool call: ${call.name}`);
+    },
+  });
+  assert.deepEqual(
+    browserCalls.map((c) => c.name),
+    ['navigate', 'select_option', 'click'],
+  );
+  assert.deepEqual(
+    records.map((r) => [r.status, r.reasonCode]),
+    [
+      ['succeeded', null],
+      ['failed', 'SELECT_TARGET_UNSUPPORTED'],
+      ['succeeded', null],
+    ],
+  );
+  const denialMessage = text(modelPayloads[1]);
+  assert.match(denialMessage, /SELECT_TARGET_UNSUPPORTED/);
+  assert.match(denialMessage, /级联选择器/);
+  assert.doesNotMatch(denialMessage, /这是平台重新采集的最新观察/);
+  assert.deepEqual(finishes[0].modelActionDenialReasons, {
+    SELECT_TARGET_UNSUPPORTED: 1,
+  });
+});
+
+test('P23 #7: OPTION_NOT_FOUND with advanced snapshot aligns ledger via recovery_observation so next click has zero VERSION_CONFLICT', async () => {
+  const s1 = parseContract('BrowserSnapshot', {
+    ...snapshot(1, 'main_node_select'),
+    responseStatus: 200,
+    nodes: [
+      {
+        nodeId: 'main_node_select',
+        frameId: 'main',
+        role: 'combobox',
+        name: '状态筛选',
+        text: '请选择',
+        visible: true,
+        enabled: true,
+        bounds: { left: 0, top: 0, width: 200, height: 36 },
+      },
+    ],
+  });
+  const optionNode = {
+    nodeId: 'main_node_opt_active',
+    frameId: 'main',
+    role: 'option',
+    name: '运行中',
+    text: '运行中',
+    visible: true,
+    enabled: true,
+    bounds: { left: 0, top: 44, width: 200, height: 32 },
+  };
+  const s2 = parseContract('BrowserSnapshot', {
+    ...s1,
+    snapshotId: randomUUID(),
+    stateVersion: 2,
+    responseStatus: null,
+    nodes: [...s1.nodes, optionNode],
+  });
+  const s3 = parseContract('BrowserSnapshot', {
+    ...s2,
+    snapshotId: randomUUID(),
+    stateVersion: 3,
+    responseStatus: null,
+  });
+  const s4 = parseContract('BrowserSnapshot', {
+    ...s1,
+    snapshotId: randomUUID(),
+    stateVersion: 4,
+    responseStatus: null,
+  });
+
+  let browserCurrent = s1;
+  const { records, modelPayloads, browserCalls, finishes } = await runExplorer({
+    first: s1,
+    maxActionsPerCase: 6,
+    decisions: () => [
+      {
+        done: false,
+        toolCalls: [
+          {
+            name: 'select_option',
+            args: {
+              target: {
+                snapshotId: s1.snapshotId,
+                pageId: s1.pageId,
+                nodeId: 'main_node_select',
+              },
+              value: '不存在的选项',
+            },
+          },
+        ],
+      },
+      {
+        done: false,
+        toolCalls: [
+          {
+            name: 'click',
+            args: {
+              target: {
+                snapshotId: s3.snapshotId,
+                pageId: s3.pageId,
+                nodeId: 'main_node_opt_active',
+              },
+            },
+          },
+        ],
+      },
+      { done: true, toolCalls: [] },
+    ],
+    grant(call, { latestSnapshotId }) {
+      if (call.args.target)
+        assert.equal(call.args.target.snapshotId, latestSnapshotId);
+      return { step: { id: randomUUID() } };
+    },
+    executeTool(call) {
+      if (call.name === 'navigate') {
+        browserCurrent = s1;
+        return { status: 'succeeded', reasonCode: null, data: s1 };
+      }
+      if (call.name === 'select_option') {
+        assert.equal(call.args.target.snapshotId, browserCurrent.snapshotId);
+        browserCurrent = s2;
+        return {
+          status: 'failed',
+          reasonCode: 'OPTION_NOT_FOUND',
+          data: {
+            reason: '下拉浮层内没有文字完全匹配的可见选项。',
+            snapshot: s2,
+          },
+        };
+      }
+      if (call.name === 'observe') {
+        browserCurrent = s3;
+        return { status: 'succeeded', reasonCode: null, data: s3 };
+      }
+      if (call.name === 'click') {
+        assert.equal(call.args.target.snapshotId, browserCurrent.snapshotId);
+        browserCurrent = s4;
+        return { status: 'succeeded', reasonCode: null, data: s4 };
+      }
+      throw new Error(`unexpected tool call: ${call.name}`);
+    },
+  });
+
+  assert.deepEqual(
+    browserCalls.map((c) => c.name),
+    ['navigate', 'select_option', 'observe', 'click'],
+  );
+  assert.deepEqual(
+    records.map((r) => [r.status, r.reasonCode]),
+    [
+      ['succeeded', null],
+      ['failed', 'OPTION_NOT_FOUND'],
+      ['succeeded', null],
+      ['succeeded', null],
+    ],
+  );
+  // SPA responseStatus=200 must stay preserved across failed S2 and recovery S3.
+  assert.equal(records[2].snapshot.responseStatus, 200);
+  const denialMessage = text(modelPayloads[1]);
+  assert.match(denialMessage, /OPTION_NOT_FOUND/);
+  assert.match(denialMessage, new RegExp(s3.snapshotId));
+  assert.match(denialMessage, /main_node_opt_active/);
+  assert.deepEqual(finishes[0].modelActionDenialReasons, {
+    OPTION_NOT_FOUND: 1,
+  });
+});
+
+test('P23 #7: ACTION_TIMEOUT returning a direct advanced BrowserSnapshot aligns ledger via recovery_observation and clears VERSION_CONFLICT', async () => {
+  const s1 = snapshot(1, 'main_node_0');
+  const s2 = snapshot(2, 'main_node_after_timeout');
+  const s3 = snapshot(3, 'main_node_after_timeout');
+  const s4 = snapshot(4, 'main_node_done');
+  let browserCurrent = s1;
+
+  const { records, modelPayloads, browserCalls, finishes } = await runExplorer({
+    first: s1,
+    maxActionsPerCase: 6,
+    decisions: () => [
+      {
+        done: false,
+        toolCalls: [
+          {
+            name: 'select_option',
+            args: {
+              target: {
+                snapshotId: s1.snapshotId,
+                pageId: s1.pageId,
+                nodeId: 'main_node_0',
+              },
+              value: '慢选项',
+            },
+          },
+        ],
+      },
+      {
+        done: false,
+        toolCalls: [
+          {
+            name: 'click',
+            args: {
+              target: {
+                snapshotId: s3.snapshotId,
+                pageId: s3.pageId,
+                nodeId: 'main_node_after_timeout',
+              },
+            },
+          },
+        ],
+      },
+      { done: true, toolCalls: [] },
+    ],
+    grant(call, { latestSnapshotId }) {
+      if (call.args.target)
+        assert.equal(call.args.target.snapshotId, latestSnapshotId);
+      return { step: { id: randomUUID() } };
+    },
+    executeTool(call) {
+      if (call.name === 'navigate') {
+        browserCurrent = s1;
+        return { status: 'succeeded', reasonCode: null, data: s1 };
+      }
+      if (call.name === 'select_option') {
+        assert.equal(call.args.target.snapshotId, browserCurrent.snapshotId);
+        browserCurrent = s2;
+        // Direct BrowserSnapshot shape (e.g. timeout catch fallback).
+        return {
+          status: 'failed',
+          reasonCode: 'ACTION_TIMEOUT',
+          data: s2,
+        };
+      }
+      if (call.name === 'observe') {
+        browserCurrent = s3;
+        return { status: 'succeeded', reasonCode: null, data: s3 };
+      }
+      if (call.name === 'click') {
+        assert.equal(call.args.target.snapshotId, browserCurrent.snapshotId);
+        browserCurrent = s4;
+        return { status: 'succeeded', reasonCode: null, data: s4 };
+      }
+      throw new Error(`unexpected tool call: ${call.name}`);
+    },
+  });
+
+  assert.deepEqual(
+    browserCalls.map((c) => c.name),
+    ['navigate', 'select_option', 'observe', 'click'],
+  );
+  assert.deepEqual(
+    records.map((r) => [r.status, r.reasonCode]),
+    [
+      ['succeeded', null],
+      ['failed', 'ACTION_TIMEOUT'],
+      ['succeeded', null],
+      ['succeeded', null],
+    ],
+  );
+  const denialMessage = text(modelPayloads[1]);
+  assert.match(denialMessage, /ACTION_TIMEOUT/);
+  assert.match(denialMessage, new RegExp(s3.snapshotId));
+  assert.match(denialMessage, /main_node_after_timeout/);
+  assert.deepEqual(finishes[0].modelActionDenialReasons, {
+    ACTION_TIMEOUT: 1,
+  });
+});
+
+test('P23 #7: when recovery_observation hits action budget exhaustion, worker falls back to synced S2 observation with preserved documentStatus', async () => {
+  for (const limitCode of [
+    'BUDGET_EXCEEDED',
+    'EXPLORE_PAGE_LIMIT',
+    'CASE_ACTION_LIMIT',
+  ]) {
+    const s1 = parseContract('BrowserSnapshot', {
+      ...snapshot(1, 'main_node_select'),
+      responseStatus: 200,
+    });
+    const s2 = parseContract('BrowserSnapshot', {
+      ...snapshot(2, 'main_node_opt_fallback'),
+      responseStatus: null,
+    });
+
+    const { records, modelPayloads, browserCalls, finishes } =
+      await runExplorer({
+        first: s1,
+        decisions: () => [
+          {
+            done: false,
+            toolCalls: [
+              {
+                name: 'select_option',
+                args: {
+                  target: {
+                    snapshotId: s1.snapshotId,
+                    pageId: s1.pageId,
+                    nodeId: 'main_node_select',
+                  },
+                  value: '不存在的选项',
+                },
+              },
+            ],
+          },
+          { done: true, toolCalls: [] },
+        ],
+        grant(call) {
+          if (call.name === 'observe') throw new StorageError(limitCode);
+          return { step: { id: randomUUID() } };
+        },
+        executeTool(call) {
+          if (call.name === 'navigate')
+            return { status: 'succeeded', reasonCode: null, data: s1 };
+          if (call.name === 'select_option')
+            return {
+              status: 'failed',
+              reasonCode: 'OPTION_NOT_FOUND',
+              data: {
+                reason: '下拉浮层内没有文字完全匹配的可见选项。',
+                snapshot: s2,
+              },
+            };
+          throw new Error(`unexpected tool call: ${call.name}`);
+        },
+      });
+
+    assert.deepEqual(
+      browserCalls.map((c) => c.name),
+      ['navigate', 'select_option'],
+    );
+    assert.deepEqual(
+      records.map((r) => [r.status, r.reasonCode]),
+      [
+        ['succeeded', null],
+        ['failed', 'OPTION_NOT_FOUND'],
+      ],
+    );
+    assert.deepEqual(finishes[0].modelActionDenialReasons, {
+      OPTION_NOT_FOUND: 1,
+    });
+    if (limitCode === 'CASE_ACTION_LIMIT') {
+      // CASE_ACTION_LIMIT sets caseLimitReached and exits the loop cleanly.
+      assert.equal(modelPayloads.length, 1);
+    } else {
+      assert.equal(modelPayloads.length, 2);
+      const denialMessage = text(modelPayloads[1]);
+      assert.match(denialMessage, /OPTION_NOT_FOUND/);
+      assert.match(denialMessage, new RegExp(s2.snapshotId));
+      assert.match(denialMessage, /main_node_opt_fallback/);
+      // Preserved SPA responseStatus=200 must appear in the fallback observation payload.
+      const toolMessage = modelPayloads[1].messages.at(-1);
+      const observationPart = toolMessage.content
+        .map((part) => part.text ?? '')
+        .find((part) => part.includes('"observation"'));
+      assert.ok(observationPart);
+      const parsedObservation = JSON.parse(observationPart).observation;
+      assert.equal(parsedObservation.snapshotId, s2.snapshotId);
+      assert.equal(parsedObservation.status, 200);
+      assert.ok(
+        parsedObservation.nodes.some(
+          (node) => node.nodeId === 'main_node_opt_fallback',
+        ),
+      );
+    }
+  }
 });

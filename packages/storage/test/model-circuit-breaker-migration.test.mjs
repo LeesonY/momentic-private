@@ -8,6 +8,8 @@ import {
   RUN_MODEL_OUTAGE_WAIT_LIMIT_SECONDS,
   claimGateSql,
   claimTask,
+  reconcileStaleModelOutageWaits,
+  startHeldModelOutageWaits,
 } from '../dist/index.js';
 
 const migrationPath = new URL(
@@ -30,7 +32,8 @@ function toSqlite(sql) {
     .replace(
       /\((\w+\.payload->>'updatedAt')\) \+ interval '45 seconds'/g,
       'add_seconds($1,45)',
-    );
+    )
+    .replace(/\bUPDATE (\w+) ([a-z])\s+SET/g, 'UPDATE $1 AS $2 SET');
 }
 
 function createSqliteHarness(t, initialIso = '2026-12-06T18:00:00.000Z') {
@@ -425,4 +428,140 @@ test('claimTask withholds model-bound jobs while circuit is open and admits a si
     true,
   );
   assert.equal(released?.task.id, planBId);
+});
+
+test('startHeldModelOutageWaits guards ON CONFLICT DO UPDATE on breaker state <> closed', () => {
+  const source = String(startHeldModelOutageWaits);
+  assert.match(source, /mb\.state <> 'closed'/);
+  assert.match(
+    source,
+    /WHERE run_model_outage_waits\.waiting_since IS NULL[\s\S]*model_profile_circuit_breakers cb[\s\S]*cb\.profile_id=EXCLUDED\.profile_id AND cb\.state <> 'closed'/,
+  );
+});
+
+test('reconcileStaleModelOutageWaits clears closed-breaker, missing-breaker, and terminal-run waits without inflating waited_seconds, while keeping active open waits', async (t) => {
+  const h = createSqliteHarness(t);
+  const projectId = randomUUID();
+  const otherProjectId = randomUUID();
+  const closedProfileId = randomUUID();
+  const openProfileId = randomUUID();
+  const missingProfileId = randomUUID();
+
+  for (const pid of [projectId, otherProjectId])
+    h.db
+      .prepare('INSERT INTO projects(id, deleted_at) VALUES (?, NULL)')
+      .run(pid);
+
+  h.db
+    .prepare(
+      `INSERT INTO model_profile_circuit_breakers(profile_id,state,consecutive_failures,trip_count,updated_at)
+       VALUES (?,'closed',0,0,?)`,
+    )
+    .run(closedProfileId, new Date(h.now() - 3_600_000).toISOString());
+  h.db
+    .prepare(
+      `INSERT INTO model_profile_circuit_breakers(profile_id,state,consecutive_failures,trip_count,opened_at,cooldown_until,updated_at)
+       VALUES (?,'open',3,1,?,?,?)`,
+    )
+    .run(
+      openProfileId,
+      new Date(h.now() - 60_000).toISOString(),
+      new Date(h.now() + 240_000).toISOString(),
+      new Date(h.now() - 60_000).toISOString(),
+    );
+
+  const seedRunAndWait = ({
+    pid = projectId,
+    status = 'running',
+    profileId,
+    waitedSeconds = 0,
+    waitingSinceOffsetMs = -3_900_000,
+    exhaustedAtOffsetMs = -300_000,
+  }) => {
+    const runId = randomUUID();
+    h.db
+      .prepare(
+        `INSERT INTO runs(id,project_id,status,phase,termination_reason,context_version,execution_mode,effective_config)
+         VALUES (?,?,?,?,?,?,?,?)`,
+      )
+      .run(runId, pid, status, 'execute', null, 1, 'smoke', '{}');
+    h.db
+      .prepare(
+        `INSERT INTO run_model_outage_waits(project_id,run_id,profile_id,waiting_since,exhausted_at,waited_seconds,updated_at)
+         VALUES (?,?,?,?,?,?,?)`,
+      )
+      .run(
+        pid,
+        runId,
+        profileId,
+        new Date(h.now() + waitingSinceOffsetMs).toISOString(),
+        new Date(h.now() + exhaustedAtOffsetMs).toISOString(),
+        waitedSeconds,
+        new Date(h.now() + waitingSinceOffsetMs).toISOString(),
+      );
+    return runId;
+  };
+
+  // 1) Active run with expired orphan wait on a closed breaker -> must clear without inflating waited_seconds.
+  const closedStaleRun = seedRunAndWait({
+    profileId: closedProfileId,
+    waitedSeconds: 45,
+  });
+  // 2) Active run with orphan wait whose breaker row does not exist -> must clear.
+  const missingBreakerRun = seedRunAndWait({
+    profileId: missingProfileId,
+    waitedSeconds: 12,
+  });
+  // 3) Terminal run with active wait on an OPEN breaker -> must clear.
+  const terminalOpenRun = seedRunAndWait({
+    status: 'completed',
+    profileId: openProfileId,
+    waitedSeconds: 30,
+    waitingSinceOffsetMs: -60_000,
+    exhaustedAtOffsetMs: 3_540_000,
+  });
+  // 4) Active run legitimately waiting on an OPEN breaker -> must remain intact.
+  const activeOpenRun = seedRunAndWait({
+    profileId: openProfileId,
+    waitedSeconds: 20,
+    waitingSinceOffsetMs: -60_000,
+    exhaustedAtOffsetMs: 3_540_000,
+  });
+  // 5) Stale wait in another project -> untouched by this project's tick.
+  const otherProjectRun = seedRunAndWait({
+    pid: otherProjectId,
+    profileId: closedProfileId,
+    waitedSeconds: 0,
+  });
+
+  const cleared = await reconcileStaleModelOutageWaits(h.client, projectId);
+  assert.equal(cleared, 3);
+
+  const rowOf = (runId) => ({
+    ...h.db
+      .prepare(
+        'SELECT waiting_since, exhausted_at, waited_seconds FROM run_model_outage_waits WHERE run_id=?',
+      )
+      .get(runId),
+  });
+
+  assert.deepEqual(rowOf(closedStaleRun), {
+    waiting_since: null,
+    exhausted_at: null,
+    waited_seconds: 45,
+  });
+  assert.deepEqual(rowOf(missingBreakerRun), {
+    waiting_since: null,
+    exhausted_at: null,
+    waited_seconds: 12,
+  });
+  assert.deepEqual(rowOf(terminalOpenRun), {
+    waiting_since: null,
+    exhausted_at: null,
+    waited_seconds: 30,
+  });
+  assert.ok(rowOf(activeOpenRun).waiting_since);
+  assert.ok(rowOf(activeOpenRun).exhausted_at);
+  assert.equal(rowOf(activeOpenRun).waited_seconds, 20);
+  assert.ok(rowOf(otherProjectRun).waiting_since);
 });

@@ -738,6 +738,7 @@ export function sessionFixture(extra = {}, options = {}) {
         return rows([{ allowed: true }]);
       if (sql.includes('model_profile_circuit_breakers'))
         return rows(sql.includes('AS blocked') ? [{ blocked: false }] : []);
+      if (sql.startsWith('UPDATE run_model_outage_waits')) return rows();
       if (sql.includes('INSERT INTO budget_reservations')) return rows();
       throw new Error(`Unhandled fixture query: ${sql}`);
     },

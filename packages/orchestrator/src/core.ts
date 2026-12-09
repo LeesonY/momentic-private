@@ -98,6 +98,7 @@ import {
   hashToken,
   hashPayload,
   reconcileExpiredOtpInputs,
+  reconcileStaleModelOutageWaits,
   startHeldModelOutageWaits,
   isLocalRecovery,
   isLocalRecoveryStop,
@@ -4683,6 +4684,9 @@ export class Coordinator {
         "UPDATE auth_profile_run_locks l SET status='released', released_at=clock_timestamp(), release_reason='run_finished' FROM runs r WHERE l.project_id=$1 AND r.project_id=l.project_id AND r.id=l.run_id AND l.status='held' AND r.status IN ('completed','cancelled','failed')",
         [projectId],
       );
+      // Clear residual outage waits whose breaker already closed or whose run
+      // is terminal before starting waits for currently open breakers.
+      await reconcileStaleModelOutageWaits(client, projectId);
       // Ready model work an open breaker holds starts its run's outage wait,
       // which is bounded (RUN_MODEL_OUTAGE_WAIT_LIMIT_SECONDS). One cheap
       // query while every breaker is closed.
@@ -6475,6 +6479,10 @@ export class Coordinator {
     // later run on the same profile fails auth with RATE_LIMITED.
     await client.query(
       "UPDATE auth_profile_run_locks SET status='released', released_at=clock_timestamp(), release_reason='run_finished' WHERE project_id=$1 AND run_id=$2 AND status='held'",
+      [run.projectId, run.id],
+    );
+    await client.query(
+      'UPDATE run_model_outage_waits SET waiting_since=NULL,exhausted_at=NULL,updated_at=clock_timestamp() WHERE project_id=$1 AND run_id=$2 AND waiting_since IS NOT NULL',
       [run.projectId, run.id],
     );
     await appendEvent(client, run.projectId, run.id, 'run.finished', final);

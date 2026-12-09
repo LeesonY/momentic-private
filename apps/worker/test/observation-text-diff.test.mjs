@@ -640,3 +640,129 @@ test('selectionChanges tracks pagination 1 -> 2 -> 1, tabs, options, and radios 
   assert.equal(capped.selected.length, 17);
   assert.equal(capped.selected.at(-1), '…（另有 4 条）');
 });
+
+test('P23 D1: opening and closing a blocking modal over a list page with preserved background text never reports list rows as disappeared or newly appeared', () => {
+  const rowText = (nodeId, role, text) => ({
+    nodeId,
+    frameId: 'main',
+    role,
+    name: text,
+    text,
+    visible: true,
+    enabled: true,
+    bounds: { left: 20, top: 80, width: 200, height: 32 },
+  });
+  const buttonNode = (nodeId, name) => ({
+    nodeId,
+    frameId: 'main',
+    role: 'button',
+    name,
+    text: name,
+    visible: true,
+    enabled: true,
+    bounds: { left: 240, top: 80, width: 64, height: 32 },
+  });
+
+  const makeListSnapshot = (nodes) => {
+    seed += 1;
+    return {
+      snapshotId: `11111111-1111-4111-8111-${String(seed).padStart(12, '0')}`,
+      pageId,
+      frameIds: ['main'],
+      displayUrl: 'http://192.168.111.114:38445/orders',
+      title: '订单列表',
+      responseStatus: 200,
+      capturedAt: '2026-12-09T12:00:00.000Z',
+      stateVersion: seed,
+      viewport: { width: 1280, height: 720 },
+      nodes,
+      screenshotRef: null,
+      networkSummary: [],
+      consoleSummary: [],
+      truncated: false,
+      redacted: true,
+    };
+  };
+
+  // List page before opening modal: table rows (cells + paragraph) and row buttons.
+  const backgroundTextNodes = (prefix, enabled = true) => [
+    { ...rowText(`${prefix}_c1`, 'cell', '行一甲：订单 ORD-1001'), enabled },
+    { ...rowText(`${prefix}_c2`, 'cell', '行一乙：待审核'), enabled },
+    { ...rowText(`${prefix}_c3`, 'cell', '行二甲：订单 ORD-1002'), enabled },
+    { ...rowText(`${prefix}_c4`, 'cell', '行二乙：已完成'), enabled },
+    { ...rowText(`${prefix}_p1`, 'paragraph', '共 2 条订单记录'), enabled },
+  ];
+
+  const listBefore = makeListSnapshot([
+    ...backgroundTextNodes('before', true),
+    buttonNode('before_edit_1', '编辑'),
+    buttonNode('before_del_1', '删除'),
+    buttonNode('before_edit_2', '编辑'),
+  ]);
+
+  // Blocking modal open under D1: background interactive buttons are suppressed,
+  // background text nodes are preserved with visible=true, enabled=false (even
+  // with renumbered nodeIds), and modal dialog text + controls are added.
+  const modalOpen = makeListSnapshot([
+    {
+      nodeId: 'modal_dialog',
+      frameId: 'main',
+      role: 'dialog',
+      name: '删除确认',
+      text: '删除确认',
+      visible: true,
+      enabled: true,
+      bounds: { left: 400, top: 200, width: 420, height: 240 },
+    },
+    rowText('modal_msg', 'paragraph', '确认删除订单 ORD-1001 吗？'),
+    buttonNode('modal_confirm', '确定'),
+    buttonNode('modal_cancel', '取消'),
+    ...backgroundTextNodes('modal', false),
+  ]);
+
+  const openDiff = textChanges(listBefore, modalOpen);
+  assert.deepEqual(openDiff, {
+    appeared: ['确认删除订单 ORD-1001 吗？'],
+    disappeared: [],
+  });
+  const openLine = textChangeLine('click', openDiff);
+  assert.equal(openLine, '点击后新出现：确认删除订单 ORD-1001 吗？');
+  assert.ok(!openLine.includes('消失'));
+  assert.ok(!openLine.includes('行一甲'));
+  assert.ok(!openLine.includes('行二甲'));
+
+  const openObservation = actionObservation(modalOpen, openDiff);
+  assert.deepEqual(openObservation.textChanges, openDiff);
+  assert.ok(
+    !openObservation.nodes.some((node) => node.name === '删除'),
+    'background interactive row buttons stay suppressed behind the modal',
+  );
+  assert.ok(
+    openObservation.nodes.some((node) => node.name === '确定'),
+    'modal interactive buttons remain visible',
+  );
+
+  // Closing the modal restores background buttons and removes only modal nodes.
+  const listAfterClose = makeListSnapshot([
+    ...backgroundTextNodes('after'),
+    buttonNode('after_edit_1', '编辑'),
+    buttonNode('after_del_1', '删除'),
+    buttonNode('after_edit_2', '编辑'),
+  ]);
+
+  const closeDiff = textChanges(modalOpen, listAfterClose);
+  assert.deepEqual(closeDiff, {
+    appeared: [],
+    disappeared: ['确认删除订单 ORD-1001 吗？'],
+  });
+  const closeLine = textChangeLine('click', closeDiff);
+  assert.equal(closeLine, '点击后消失：确认删除订单 ORD-1001 吗？');
+  assert.ok(!closeLine.includes('新出现'));
+  assert.ok(!closeLine.includes('行一甲'));
+  assert.ok(!closeLine.includes('行二甲'));
+
+  const closeCompact = compactObservation(listAfterClose);
+  assert.ok(
+    closeCompact.nodes.some((node) => node.name === '行一甲：订单 ORD-1001'),
+  );
+});

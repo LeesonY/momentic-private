@@ -511,6 +511,43 @@ export async function releaseTaskForRequeue(
 }
 
 /**
+ * Start a run's outage wait only while `profileId`'s breaker is not closed.
+ * The atomic SQL guard prevents a concurrent close from leaving an orphan
+ * waiting_since row.
+ */
+export async function startRunModelOutageWait(
+  client: PoolClient,
+  input: {
+    projectId: string;
+    runId: string;
+    profileId: string;
+    waitLimitSeconds?: number;
+  },
+): Promise<boolean> {
+  const limit = input.waitLimitSeconds ?? RUN_MODEL_OUTAGE_WAIT_LIMIT_SECONDS;
+  const written = await client.query(
+    `INSERT INTO run_model_outage_waits(project_id,run_id,profile_id,waiting_since,exhausted_at,updated_at)
+     SELECT $1::uuid,$2::uuid,b.profile_id,clock_timestamp(),
+       clock_timestamp()+$4::integer*interval '1 second',clock_timestamp()
+     FROM model_profile_circuit_breakers b
+     WHERE b.profile_id=$3::uuid AND b.state <> 'closed'
+     ON CONFLICT (run_id) DO UPDATE SET
+       profile_id=EXCLUDED.profile_id,
+       waiting_since=EXCLUDED.waiting_since,
+       exhausted_at=EXCLUDED.waiting_since
+         + GREATEST(0, $4::integer - run_model_outage_waits.waited_seconds) * interval '1 second',
+       updated_at=EXCLUDED.updated_at
+     WHERE run_model_outage_waits.waiting_since IS NULL
+       AND EXISTS (
+         SELECT 1 FROM model_profile_circuit_breakers cb
+         WHERE cb.profile_id=EXCLUDED.profile_id AND cb.state <> 'closed'
+       )`,
+    [input.projectId, input.runId, input.profileId, limit],
+  );
+  return (written.rowCount ?? 0) > 0;
+}
+
+/**
  * Pauses a leased task only after a provider outage is confirmed (its model's
  * breaker is open or half-open), requeuing it behind the cooldown and freeing
  * its lease and slot. Returns false, for the ordinary failure path, when the
@@ -618,25 +655,14 @@ export async function deferTaskForModelOutage(
       releaseRunInitializingLocks: job.role !== 'reproducer',
     });
 
-    // The run's outage wait starts now unless it is already running; the
-    // breaker closing ends it (markModelCircuitAlive).
-    await client.query(
-      `INSERT INTO run_model_outage_waits(project_id,run_id,profile_id,waiting_since,exhausted_at,updated_at)
-       VALUES($1,$2,$3::uuid,clock_timestamp(),clock_timestamp()+$4::integer*interval '1 second',clock_timestamp())
-       ON CONFLICT (run_id) DO UPDATE SET
-         profile_id=EXCLUDED.profile_id,
-         waiting_since=EXCLUDED.waiting_since,
-         exhausted_at=EXCLUDED.waiting_since
-           + GREATEST(0, $4::integer - run_model_outage_waits.waited_seconds) * interval '1 second',
-         updated_at=EXCLUDED.updated_at
-       WHERE run_model_outage_waits.waiting_since IS NULL`,
-      [
-        run.projectId,
-        run.id,
-        breaker.profile_id,
-        RUN_MODEL_OUTAGE_WAIT_LIMIT_SECONDS,
-      ],
-    );
+    // The run's outage wait starts now unless it is already running or the
+    // breaker closed concurrently; the breaker closing ends it
+    // (markModelCircuitAlive).
+    await startRunModelOutageWait(client, {
+      projectId: run.projectId,
+      runId: run.id,
+      profileId: breaker.profile_id,
+    });
 
     // Keep any in-progress case_attempt row in status='running' so re-claiming
     // this task_id reuses the attempt without burning attempt_number.

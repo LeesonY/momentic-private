@@ -6,6 +6,7 @@ import { chromium } from '../../packages/browser/node_modules/playwright/index.m
 import { BrowserManager } from '../../packages/browser/dist/index.js';
 import { Worker, CandidateVerifier } from '../../apps/worker/dist/index.js';
 import { pruneExpiredLiveFrames } from '../../apps/worker/dist/live-frame.js';
+import { pruneOrphanScratchDirs } from '../../apps/worker/dist/scratch-cleanup.js';
 import {
   Database,
   claimProbeCandidateSql,
@@ -211,6 +212,21 @@ try {
         } catch (cause) {
           console.warn(
             'Live frame cleanup skipped:',
+            cause?.code ?? 'io_error',
+          );
+        }
+        try {
+          const cleanedScratch = await pruneOrphanScratchDirs({
+            root: scratch,
+          });
+          if (cleanedScratch.removed)
+            console.info(
+              'Orphan scratch directories cleaned:',
+              cleanedScratch.removed,
+            );
+        } catch (cause) {
+          console.warn(
+            'Orphan scratch cleanup skipped:',
             cause?.code ?? 'io_error',
           );
         }

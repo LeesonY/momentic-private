@@ -205,12 +205,16 @@ const files = [
   'packages/browser/test/page-tabs.test.mjs',
   'packages/browser/test/browser-recovery-resolver.test.mjs',
   'apps/worker/test/browser-crash-recovery.test.mjs',
+  'packages/browser/test/select-cascader-modal.test.mjs',
   'packages/orchestrator/test/session-zero-case-p1.test.mjs',
   'packages/orchestrator/test/session-zero-case-finish-review.test.mjs',
   'packages/storage/test/run-waiting-migration.test.mjs',
   'apps/api/test/run-waiting.test.mjs',
   'apps/web/scripts/runWaiting.test.mjs',
   'packages/orchestrator/test/explore-stop-loss.test.mjs',
+  'packages/browser/test/snapshot-dead-browser.test.mjs',
+  'apps/worker/test/p26-spa-explore-and-scratch.test.mjs',
+  'packages/orchestrator/test/outage-waits-cleanup.test.mjs',
 ];
 
 const result = spawnSync(

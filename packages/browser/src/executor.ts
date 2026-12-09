@@ -1767,6 +1767,7 @@ export class ToolExecutor {
               target.pageId,
               await settle(),
             ));
+          let dispatched = false;
           let outcome: Awaited<ReturnType<typeof selectCustomOption>> = {
             status: 'succeeded',
           };
@@ -1790,6 +1791,7 @@ export class ToolExecutor {
             });
             if (native) {
               // Preserve the existing Playwright string (value or label) semantics.
+              dispatched = true;
               beginWriteDispatch(targetPage);
               await resolved.elementHandle.selectOption(value, {
                 timeout: 15000,
@@ -1804,9 +1806,10 @@ export class ToolExecutor {
                   signal: ctx.signal,
                   settleAfterClick: settle,
                   captureSelection: capture,
-                  ...(ctx.onWritePhase
-                    ? { onWriteDispatch: () => beginWriteDispatch(targetPage) }
-                    : {}),
+                  onWriteDispatch: () => {
+                    dispatched = true;
+                    beginWriteDispatch(targetPage);
+                  },
                   authorizeClick: async (elementHandle, live) => {
                     const urls = [targetPage.url(), frame.url()];
                     if (
@@ -1848,11 +1851,34 @@ export class ToolExecutor {
                     return null;
                   },
                 },
-              );
+              ).catch((selectErr: unknown) => {
+                const msg =
+                  selectErr instanceof Error
+                    ? selectErr.message
+                    : String(selectErr);
+                if (
+                  !ctx.signal?.aborted &&
+                  dispatched &&
+                  (msg.includes('Timeout') || msg.includes('timed out'))
+                ) {
+                  return {
+                    status: 'failed' as const,
+                    reasonCode: STABLE_REASON_CODES.ACTION_TIMEOUT,
+                    reason: '下拉选择操作超时。',
+                  };
+                }
+                throw selectErr;
+              });
             }
-            // Even a failed choice may have opened a popup. Return its fresh
-            // observation, including any drained dialogs or downloads.
-            snapshot = await capture();
+            // Only re-capture when the action succeeded or actually dispatched
+            // browser input (which may have opened/closed a popup or drained
+            // dialogs/downloads). Pre-dispatch rejections (e.g. el-cascader or
+            // multi-select SELECT_TARGET_UNSUPPORTED) leave the DOM untouched
+            // and reuse ctx.currentSnapshot without advancing stateVersion.
+            snapshot =
+              outcome.status === 'succeeded' || dispatched || captured
+                ? await capture()
+                : ctx.currentSnapshot!;
           } finally {
             await resolved.elementHandle.dispose().catch(() => undefined);
             if (!writeDom) await domSettle.stop();

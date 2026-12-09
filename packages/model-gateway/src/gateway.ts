@@ -496,6 +496,32 @@ export function selectStructuredOutput(
   return 'unsupported';
 }
 
+/**
+ * Extracts a safe step note from assistant text accompanying native tool_calls.
+ * Some models echo a JSON decision object in `message.content` alongside
+ * `tool_calls`; parse the full trimmed content before truncating so long valid
+ * JSON (>1000 chars) never falls back to leaking raw JSON into `steps.thought`.
+ */
+function extractNativeToolCallNote(content: unknown): string | null {
+  if (typeof content !== 'string') return null;
+  const trimmed = content.trim();
+  if (!trimmed) return null;
+  if (!trimmed.startsWith('{')) return trimmed.slice(0, 1000);
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const note = (parsed as { note?: unknown }).note;
+      if (typeof note === 'string') {
+        const cleaned = note.trim().slice(0, 1000);
+        return cleaned || null;
+      }
+    }
+    return null;
+  } catch {
+    return trimmed.slice(0, 1000);
+  }
+}
+
 /** Chat-completion envelopes are not the decision. Bare JSON is left as-is. */
 export function unwrapProviderOutput(raw: string): string {
   let body: unknown;
@@ -538,10 +564,7 @@ export function unwrapProviderOutput(raw: string): string {
     // Native tool calls carry no decision object. The assistant's own text is
     // the only place a note can come from, so keep it as the annotation (the
     // gateway would otherwise store `note: null` for every native-tools step).
-    const note =
-      typeof message.content === 'string' && message.content.trim()
-        ? message.content.trim().slice(0, 1000)
-        : null;
+    const note = extractNativeToolCallNote(message.content);
     return JSON.stringify({
       ...(note ? { note } : {}),
       toolCalls,

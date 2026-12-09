@@ -373,6 +373,7 @@ function finishFixture({
       if (sql.includes('SELECT id FROM auth_import_grants')) return rows([]);
       if (sql.includes('UPDATE auth_execution_sessions')) return rows();
       if (sql.includes('UPDATE auth_profile_run_locks')) return rows();
+      if (sql.includes('UPDATE run_model_outage_waits')) return rows();
       if (sql.includes("UPDATE jobs SET status='succeeded'"))
         return rows([{ started_at: new Date(), finished_at: new Date() }]);
       if (sql.includes('UPDATE task_leases SET released_at')) return rows();
