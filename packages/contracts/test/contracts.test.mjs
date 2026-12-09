@@ -584,10 +584,10 @@ test('error registry exactly covers documented §7 codes; does not tighten Error
     'utf8',
   )
     .split('## 7.')[1]
-    .split('## 8.')[0];
+    .split('### 7.1')[0];
   const documented = [
-    ...text.matchAll(/^\| ([A-Z_]+(?: \/ [A-Z_]+)*) \|/gm),
-  ].flatMap((match) => match[1].split(' / '));
+    ...text.matchAll(/^\|\s*([A-Z_]+(?:\s*\/\s*[A-Z_]+)*)\s*\|/gm),
+  ].flatMap((match) => match[1].split(/\s*\/\s*/));
   assert.deepEqual([...ERROR_CODES].sort(), documented.sort());
   assert.equal(ERROR_HTTP_STATUS.LEASE_EXPIRED, 409);
   assert.equal(ERROR_HTTP_STATUS.ACTION_WRITE_PENDING, 409);

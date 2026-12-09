@@ -481,7 +481,7 @@ services:
     user: '1001:1001'
     cap_add:
       - SYS_ADMIN
-    shm_size: '256m'
+    shm_size: '2g'
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=512m
       - /var/localqa/scratch:rw,nosuid,size=512m,mode=1777

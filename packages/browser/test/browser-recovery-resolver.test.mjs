@@ -814,3 +814,61 @@ test('review: a session-local error that only reads like a disconnect never clos
   );
   await manager.close();
 });
+
+test('SessionRecorder downgrades oversized full-page captures to the viewport and annotates the artifact', async () => {
+  const recorder = new SessionRecorder({
+    projectId: randomUUID(),
+    runId: randomUUID(),
+    taskId: randomUUID(),
+  });
+  const screenshotCalls = [];
+  const page = {
+    async evaluate() {
+      return { width: 1440, height: 24000, viewportHeight: 900 };
+    },
+    async screenshot(options) {
+      screenshotCalls.push(options);
+      return Buffer.from('viewport-image');
+    },
+  };
+  const artifact = await recorder.captureScreenshot(page);
+  assert.equal(screenshotCalls.length, 1);
+  assert.equal(screenshotCalls[0].fullPage, false);
+  assert.equal(artifact.status, 'degraded');
+  assert.match(artifact.error, /FULL_PAGE_SCREENSHOT_DOWNGRADED/);
+  assert.equal(artifact.bytes, Buffer.byteLength('viewport-image'));
+});
+
+test('a live browser screenshot failure is CAPTURE_FAILED, not BROWSER_UNAVAILABLE', async () => {
+  const browser = createFakeBrowser({ connectedInitially: true });
+  const page = createFakePage({ browser });
+  const recorder = new SessionRecorder({
+    projectId: randomUUID(),
+    runId: randomUUID(),
+    taskId: randomUUID(),
+  });
+  const pageId = randomUUID();
+  const { result } = await new ToolExecutor().execute(
+    { name: 'capture', args: { pageId, reason: 'evidence' } },
+    {
+      page,
+      pageId,
+      getPage: () => page,
+      stateVersion: 1,
+      currentSnapshot: makeSnapshot(pageId),
+      policy: new PolicyInterceptor({
+        mode: 'non_submitting',
+        allowedOrigins: ['http://app.example.test'],
+      }),
+      recorder,
+      captureScreenshot: async () => {
+        throw new Error('native screenshot failure');
+      },
+      waiter: new WaitAndRecoveryManager(),
+    },
+  );
+  assert.equal(browser.isConnected(), true);
+  assert.equal(page.isClosed(), false);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.reasonCode, STABLE_REASON_CODES.CAPTURE_FAILED);
+});

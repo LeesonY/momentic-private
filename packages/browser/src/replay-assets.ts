@@ -160,6 +160,9 @@ export class ReplayAssetCollector {
   readonly #byUrl = new Map<string, string>();
   readonly #files = new Map<string, ReplayAssetFile>();
   readonly #pending = new Set<Promise<void>>();
+  #context: BrowserContext | null = null;
+  readonly #onResponse = (response: Response): void =>
+    this.#collectResponse(response);
   readonly #isSensitiveUrl: (url: string) => boolean;
   readonly #maxAssetBytes: number;
   readonly #maxTotalBytes: number;
@@ -178,7 +181,10 @@ export class ReplayAssetCollector {
   }
 
   attach(context: BrowserContext): void {
-    context.on('response', (response) => this.#onResponse(response));
+    if (this.#context === context) return;
+    if (this.#context) this.#context.off('response', this.#onResponse);
+    this.#context = context;
+    context.on('response', this.#onResponse);
   }
 
   /** No new responses are kept; reads already started still finish. */
@@ -196,6 +202,18 @@ export class ReplayAssetCollector {
     this.#skipped = 0;
   }
 
+  /** Release all task-owned asset state and detach from its browser context. */
+  dispose(): void {
+    this.clear();
+    try {
+      if (this.#context) this.#context.off('response', this.#onResponse);
+    } catch {
+      // A closing context must not prevent its in-memory assets being released.
+    }
+    this.#context = null;
+    this.#pending.clear();
+  }
+
   /** Wait for the bodies being read (callers bound this with a timeout). */
   async settle(): Promise<void> {
     while (this.#pending.size > 0) await Promise.allSettled([...this.#pending]);
@@ -209,7 +227,7 @@ export class ReplayAssetCollector {
     };
   }
 
-  #onResponse(response: Response): void {
+  #collectResponse(response: Response): void {
     if (this.#stopped) return;
     try {
       const request = response.request();

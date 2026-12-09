@@ -111,6 +111,25 @@ function isBrowserDisconnected(
   return false;
 }
 
+async function captureScreenshotSafely(
+  ctx: ExecutorContext,
+  page: Page,
+): Promise<Artifact> {
+  try {
+    return await ctx.captureScreenshot(page);
+  } catch (error) {
+    if (
+      ctx.signal?.aborted ||
+      isBrowserDisconnected(ctx, page) ||
+      isPageClosed(page)
+    )
+      throw error;
+    // Page/driver errors may contain page data; expose only the fixed code.
+    // eslint-disable-next-line preserve-caught-error
+    throw new Error(STABLE_REASON_CODES.CAPTURE_FAILED);
+  }
+}
+
 function hasAnyLivePage(ctx: ExecutorContext): boolean {
   if (typeof ctx.reconcileActivePage === 'function') {
     const active = ctx.reconcileActivePage();
@@ -2500,7 +2519,7 @@ export class ToolExecutor {
           // invalidate every target it still holds (the action ledger already
           // excludes capture from its "latest snapshot" rule for the same
           // reason). Keep the current snapshot and its DOM witness/registry.
-          const artifact = await ctx.captureScreenshot(targetPage);
+          const artifact = await captureScreenshotSafely(ctx, targetPage);
 
           return this.finalizeResult(
             {
@@ -2581,7 +2600,7 @@ export class ToolExecutor {
 
         case 'assert_criterion': {
           const { criterionId } = toolCall.args;
-          const evidenceArtifact = await ctx.captureScreenshot(ctx.page);
+          const evidenceArtifact = await captureScreenshotSafely(ctx, ctx.page);
           const evidenceRefs = [evidenceArtifact.id];
 
           const status = ctx.currentSnapshot?.responseStatus;
@@ -2803,6 +2822,8 @@ export class ToolExecutor {
           requestedPageId && requestedPageId !== ctx.pageId
             ? STABLE_REASON_CODES.TARGET_NOT_FOUND
             : STABLE_REASON_CODES.BROWSER_UNAVAILABLE;
+      } else if (errStr.includes(STABLE_REASON_CODES.CAPTURE_FAILED)) {
+        reasonCode = STABLE_REASON_CODES.CAPTURE_FAILED;
       } else if (errStr.includes('Timeout') || errStr.includes('timed out')) {
         reasonCode = STABLE_REASON_CODES.ACTION_TIMEOUT;
       }

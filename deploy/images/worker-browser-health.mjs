@@ -1,8 +1,8 @@
 import { rm } from 'node:fs/promises';
 
 /**
- * Inspect the persistent BrowserManager singleton during worker capacity probes.
- * Launching a disposable Chromium in capacityProbe() alone cannot detect a dead
+ * Inspect the persistent BrowserManager singleton during recurring worker
+ * capacity probes. The one-shot sandbox probe at startup cannot detect a dead
  * Browser instance cached inside BrowserManager: if a disconnected handle is
  * still held, log `worker.browser.unhealthy`, clear the dead reference so the
  * next task can relaunch, and report unhealthy.

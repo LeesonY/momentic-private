@@ -222,7 +222,7 @@ enum 不能让前端通过解析自然语言猜状态。新 provider 的原始�
 
 ### 7.1 执行层原因码与本节的关系
 
-浏览器执行层在 `ToolResult.reasonCode` 中使用下列 6 个码。契约把该字段定义为开放字符串，它们**不是** API 错误信封的 `Error.code`；对用户与 API 呈现时按下表归类，前端、报告与编排层不得绕过该映射自行解释。
+浏览器执行层在 `ToolResult.reasonCode` 中使用下列执行层码。契约把该字段定义为开放字符串，它们**不是** API 错误信封的 `Error.code`；对用户与 API 呈现时按下表归类，前端、报告与编排层不得绕过该映射自行解释。
 
 | 执行层码 | 归入分类 | 处置语义 |
 | --- | --- | --- |
@@ -231,6 +231,7 @@ enum 不能让前端通过解析自然语言猜状态。新 provider 的原始�
 | TARGET_HIDDEN | 同上 | 不可见/不可操作：短暂等待后标受阻，不计产品缺陷 |
 | TARGET_DISABLED | 同上 | 目标被禁用：属产品观察，可由断言判定，不当作执行失败 |
 | ACTION_TIMEOUT | BROWSER_UNAVAILABLE（基础设施类） | 动作超时：有限次非破坏性恢复后转 blocked |
+| CAPTURE_FAILED | worker_failure（可重试） | 截图失败但浏览器仍连接且页面存活；不误报为浏览器不可用，可按 worker failure 重试 |
 | REPEATED_ACTION_LIMIT | POLICY_DENIED | 同动作与页面指纹重复达上限：停止该用例，防循环 |
 | VERSION_CONFLICT | VERSION_CONFLICT（授权阶段） | 目标快照不是本任务最近一次动作的结果：用最新观察重试，不当作策略禁止 |
 | TARGET_NOT_FOUND / TARGET_HIDDEN / TARGET_DISABLED | 同上 | 授权阶段目标不存在/不可见/被禁用：换目标或等待，不当作策略禁止 |

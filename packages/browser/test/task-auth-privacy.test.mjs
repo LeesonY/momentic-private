@@ -426,7 +426,7 @@ test('a hung screenshot without known secrets is bounded and releases the sessio
     const started = Date.now();
     await assert.rejects(
       session.captureScreenshot(),
-      (error) => error.message === 'BROWSER_UNAVAILABLE',
+      (error) => error.message === 'CAPTURE_FAILED',
     );
     assert.ok(Date.now() - started < 7000);
     hang = false;
@@ -747,7 +747,7 @@ test('a hung screenshot frame rejects only that capture and does not retain the 
     const started = Date.now();
     await assert.rejects(
       session.captureScreenshot(),
-      (error) => error.message === 'SCREENSHOT_CAPTURE_FAILED',
+      (error) => error.message === 'CAPTURE_FAILED',
     );
     assert.ok(Date.now() - started < 5000);
     hangScreenshotScripts = false;

@@ -159,7 +159,7 @@ services:
     user: '${LOCALQA_UID:-1001}:${LOCALQA_GID:-1001}'
     cap_add:
       - SYS_ADMIN # Required for unprivileged user namespace sandbox on Ubuntu 24.04
-    shm_size: '256m' # Shared memory for Chromium rendering
+    shm_size: '2g' # Shared memory for Chromium rendering
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=512m
       - /var/localqa/scratch:rw,nosuid,size=512m,mode=1777

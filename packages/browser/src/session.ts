@@ -20,7 +20,11 @@ import type {
   BrowserPort,
   BrowserSession,
 } from './port.js';
-import type { BrowserSessionOptions, SessionRecording } from './types.js';
+import {
+  STABLE_REASON_CODES,
+  type BrowserSessionOptions,
+  type SessionRecording,
+} from './types.js';
 import { getRrwebScript } from './rrweb-script.js';
 import { PolicyInterceptor } from './policy.js';
 import { SessionRecorder, isValidUuid } from './recorder.js';
@@ -35,7 +39,7 @@ import {
   trackContextMainDocumentResponses,
   trackPageMainDocumentResponses,
 } from './snapshot.js';
-import { PageTabManager } from './page-tabs.js';
+import { PageTabManager, isPageClosed } from './page-tabs.js';
 import { sanitizeText, sanitizeUrl } from './redaction.js';
 import { AuthStateError, validateApprovedAuthState } from './auth-state.js';
 import {
@@ -351,7 +355,9 @@ export class BrowserSessionImpl implements BrowserSession {
   private readonly executor: ToolExecutor;
   private currentSnapshot: BrowserSnapshot | null = null;
   private stateVersion = 1;
+  private taskDataReleased = false;
   private readonly abortController = new AbortController();
+  private onClosed: ((session: BrowserSessionImpl) => void) | undefined;
   // Serialize all state-changing tool dispatch and snapshot refreshes in a
   // browser session. Otherwise two concurrent uses of the *same* approved
   // snapshot can both click even after the first action was consumed.
@@ -379,7 +385,7 @@ export class BrowserSessionImpl implements BrowserSession {
     if (typeof page.on !== 'function') return;
     page.on('websocket', (socket) => {
       socket.on('framesent', () => {
-        this.socketFramesSent++;
+        if (!this.taskDataReleased) this.socketFramesSent++;
       });
     });
   }
@@ -391,11 +397,13 @@ export class BrowserSessionImpl implements BrowserSession {
     page: Page,
     pageId: string,
     recorder = createSessionRecorder(options),
+    onClosed?: (session: BrowserSessionImpl) => void,
   ) {
     this.id = id;
     this.taskId = options.taskId;
     this.context = context;
     this.recorder = recorder;
+    this.onClosed = onClosed;
     this.recorder.attachDialogListener(context);
     for (const origin of options.allowedOrigins ?? []) {
       try {
@@ -646,6 +654,7 @@ export class BrowserSessionImpl implements BrowserSession {
   /** Context binding target: bounded batches of rrweb events from any page. */
   public addRrwebEvents(batch: unknown): void {
     if (
+      this.taskDataReleased ||
       !this.recordingEnabled ||
       this.recordingStopped ||
       this.recordingPublicationSynchronized ||
@@ -698,6 +707,7 @@ export class BrowserSessionImpl implements BrowserSession {
   }
 
   public markRecordingDegraded(message: string): void {
+    if (this.taskDataReleased) return;
     this.recordingStatus = 'degraded';
     this.recordingError = message;
     this.stopRrwebRecording();
@@ -1077,6 +1087,7 @@ export class BrowserSessionImpl implements BrowserSession {
 
   /** Trusted Worker lifecycle only; not a model/browser tool. */
   public beginPrivateAuthentication(): void {
+    if (this.taskDataReleased) return;
     this.privateAuthentication = true;
     this.recorder.beginPrivateAuthentication();
     this.replayAssets?.clear();
@@ -1095,7 +1106,11 @@ export class BrowserSessionImpl implements BrowserSession {
   }
 
   public rememberAuthenticationValue(value: string): void {
-    if (value && !this.nonSessionAuthenticationValues.has(value)) {
+    if (
+      !this.taskDataReleased &&
+      value &&
+      !this.nonSessionAuthenticationValues.has(value)
+    ) {
       this.nonSessionAuthenticationValues.add(value);
       this.refreshAuthenticationValues();
     }
@@ -1105,6 +1120,7 @@ export class BrowserSessionImpl implements BrowserSession {
     origin: string,
     values: readonly { name: string; value: string }[],
   ): void {
+    if (this.taskDataReleased) return;
     for (const item of values)
       this.registerSessionStorageValue(origin, item.name, item.value);
   }
@@ -1118,6 +1134,7 @@ export class BrowserSessionImpl implements BrowserSession {
     name: string,
     value: string,
   ): boolean {
+    if (this.taskDataReleased) return false;
     const alreadyTracked = this.sessionStorageKeysByOrigin
       .get(origin)
       ?.has(name);
@@ -1225,11 +1242,19 @@ export class BrowserSessionImpl implements BrowserSession {
     });
     try {
       return await withBoundedTimeout(capture, SCREENSHOT_CAPTURE_TIMEOUT_MS);
-    } catch (error) {
+    } catch {
       void capture
         .then((artifact) => this.recorder.discardScreenshotArtifact(artifact))
         .catch(() => {});
-      throw error;
+      const browser =
+        typeof this.context.browser === 'function'
+          ? this.context.browser()
+          : null;
+      const browserGone = Boolean(browser && !isBrowserLive(browser));
+      if (browserGone || isPageClosed(page))
+        throw new Error(STABLE_REASON_CODES.BROWSER_UNAVAILABLE);
+      // Driver diagnostics may contain page content; callers receive only this code.
+      throw new Error(STABLE_REASON_CODES.CAPTURE_FAILED);
     }
   }
 
@@ -1338,7 +1363,16 @@ export class BrowserSessionImpl implements BrowserSession {
       );
       artifact = await this.captureScreenshotBounded(page, options);
     } catch {
-      throw new Error('SCREENSHOT_CAPTURE_FAILED');
+      const browser =
+        typeof this.context.browser === 'function'
+          ? this.context.browser()
+          : null;
+      const browserGone = Boolean(browser && !isBrowserLive(browser));
+      const code =
+        browserGone || isPageClosed(page)
+          ? STABLE_REASON_CODES.BROWSER_UNAVAILABLE
+          : STABLE_REASON_CODES.CAPTURE_FAILED;
+      throw new Error(code);
     } finally {
       await Promise.all(
         screenshotFrames.map((frame, index) =>
@@ -1368,27 +1402,65 @@ export class BrowserSessionImpl implements BrowserSession {
     this.abortController.abort(reason);
   }
 
+  private releaseTaskData(): void {
+    this.taskDataReleased = true;
+    this.rrwebEvents = [];
+    this.rrwebRawBytes = 0;
+    this.recordingStartedAt = null;
+    this.recordingEndedAt = null;
+    this.recordingError = null;
+    this.currentSnapshot = null;
+    this.sessionStorageKeysByOrigin.clear();
+    this.sessionStorageValuesByOrigin.clear();
+    this.sessionStorageHistoryByOrigin.clear();
+    this.nonSessionAuthenticationValues.clear();
+    this.sensitiveAuthenticationValues.length = 0;
+    this.screenshotMaskOrigins.clear();
+    this.sessionStorageValueVersion = 0;
+    this.privateAuthentication = false;
+    this.dropRrwebThroughTimestamp = 0;
+    this.recordingPublicationSynchronized = false;
+    this.recordingBarrierFailed = false;
+    this.pauseRecordingAfterPrivateAuthentication = false;
+    this.toolExecutionInProgress = false;
+    this.socketFramesSent = 0;
+    this.operationTail = Promise.resolve();
+    this.replayAssets?.dispose();
+    this.recorder.clearTaskData();
+  }
+
   public async close(): Promise<void> {
     if (this.isClosed) return;
     this.isClosed = true;
     // Revoke any in-flight dialog grant without removing the context's
     // default responder while recording and trace are still flushing.
     this.abortController.abort('Browser session is closing');
-    await this.flushRecording();
-    this.stopRrwebRecording();
-
     try {
-      await this.recorder.stopTrace(this.context);
-    } catch {
-      // Ignore
-    }
-
-    try {
-      await this.context.close();
-    } catch {
-      // Ignore
+      await this.flushRecording();
     } finally {
-      this.recorder.clearAuthenticationValues();
+      try {
+        this.stopRrwebRecording();
+      } catch {
+        // Cleanup must continue if a page has already been torn down.
+      }
+      try {
+        await this.recorder.stopTrace(this.context);
+      } catch {
+        // Ignore
+      }
+      try {
+        await this.context.close();
+      } catch {
+        // Ignore
+      } finally {
+        try {
+          this.releaseTaskData();
+        } finally {
+          const onClosed = this.onClosed;
+          this.onClosed = undefined;
+          onClosed?.(this);
+        }
+      }
     }
   }
 
@@ -1468,6 +1540,7 @@ export class BrowserManager implements BrowserPort {
         chromium.launch({
           headless: true,
           chromiumSandbox: true,
+          ignoreDefaultArgs: ['--disable-dev-shm-usage'],
           args: [], // DO NOT pass --no-sandbox
         }));
   }
@@ -1748,6 +1821,10 @@ export class BrowserManager implements BrowserPort {
         page,
         randomUUID(),
         recorder,
+        (closedSession) => {
+          if (this.sessions.get(sessionId) === closedSession)
+            this.sessions.delete(sessionId);
+        },
       );
       for (const [origin, values] of importedSessionStorageValues)
         session.rememberSessionStorageValues(

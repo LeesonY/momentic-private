@@ -1,5 +1,15 @@
 #!/usr/bin/env node
-import { readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from '../../packages/browser/node_modules/playwright/index.mjs';
@@ -26,6 +36,7 @@ import {
 } from './project-scheduling.mjs';
 import { workerPoolMax } from './worker-pool.mjs';
 import { probePersistentBrowserHealth } from './worker-browser-health.mjs';
+import { createCapacityProbeScheduler } from './worker-capacity-probe.mjs';
 import { loadDatabaseUrl } from './database-url.mjs';
 
 if (process.getuid() === 0) throw new Error('Refusing to run browser as root');
@@ -112,14 +123,21 @@ for (const signal of ['SIGTERM', 'SIGINT'])
     if (!shutdownController.signal.aborted) shutdownController.abort(signal);
     stopCandidateVerifier?.();
   });
-async function capacityProbe() {
-  await probePersistentBrowserHealth(browser, {
-    scratch,
-    state: browserHealthState,
-  });
-  const browserInstance = await chromium.launch({ chromiumSandbox: true });
+async function startupBrowserProbe() {
+  const probeDirectory = await mkdtemp(
+    join(tmpdir(), `localqa-worker-probe-${process.pid}-`),
+  );
+  const userDataDirectory = join(probeDirectory, 'user-data');
+  const artifactsDirectory = join(probeDirectory, 'artifacts');
+  let browserContext;
   try {
-    const page = await browserInstance.newPage();
+    await mkdir(artifactsDirectory);
+    browserContext = await chromium.launchPersistentContext(userDataDirectory, {
+      chromiumSandbox: true,
+      artifactsDir: artifactsDirectory,
+      ignoreDefaultArgs: ['--disable-dev-shm-usage'],
+    });
+    const page = await browserContext.newPage();
     const target =
       process.env.WORKER_FIXTURE_URL ||
       'data:text/html,<button id="action">Ready</button>';
@@ -164,7 +182,7 @@ async function capacityProbe() {
           ? 'details-tab.click'
           : 'button.click',
         processes,
-        browserVersion: browserInstance.version(),
+        browserVersion: browserContext.browser()?.version(),
         playwright: (
           await import(
             '../../packages/browser/node_modules/playwright/package.json',
@@ -173,11 +191,67 @@ async function capacityProbe() {
         ).default.version,
       }),
     );
-    await writeFile(`${scratch}/browser-ready`, String(Date.now()));
   } finally {
-    await browserInstance.close();
+    try {
+      await browserContext?.close();
+    } finally {
+      // Use a probe-owned directory instead of sweeping /tmp/playwright-*:
+      // task contexts may be live while this one-shot probe is running.
+      await rm(probeDirectory, { recursive: true, force: true });
+    }
+  }
+  startupBrowserProbeSucceeded = true;
+  const persistentHealth = browser.getBrowserHealth?.();
+  if (
+    !persistentHealth ||
+    (persistentHealth.status !== 'disconnected' &&
+      !persistentHealth.lastDisconnectedAt)
+  )
+    await writeFile(`${scratch}/browser-ready`, String(Date.now()));
+}
+async function capacityHealthProbe() {
+  const result = await probePersistentBrowserHealth(browser, {
+    scratch,
+    state: browserHealthState,
+  });
+  if (!startupBrowserProbeSucceeded) {
+    try {
+      await startupBrowserProbe();
+    } catch (error) {
+      await rm(`${scratch}/browser-ready`, { force: true }).catch(() => {});
+      throw error;
+    }
+    return;
+  }
+
+  const health = result.health;
+  if (health?.status === 'connected') {
+    await writeFile(`${scratch}/browser-ready`, String(Date.now()));
+  } else if (health?.status === 'idle' && !health.lastDisconnectedAt) {
+    try {
+      await access(`${scratch}/browser-ready`);
+      await writeFile(`${scratch}/browser-ready`, String(Date.now()));
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
   }
 }
+let startupBrowserProbeSucceeded = false;
+let startupBrowserProbeSettled = false;
+void startupBrowserProbe()
+  .catch(async (error) => {
+    startupBrowserProbeSucceeded = false;
+    await rm(`${scratch}/browser-ready`, { force: true }).catch(() => {});
+    console.warn(
+      JSON.stringify({
+        event: 'worker.startup_browser_probe.failed',
+        code: error?.code ?? 'probe_error',
+      }),
+    );
+  })
+  .finally(() => {
+    startupBrowserProbeSettled = true;
+  });
 const active = new Set();
 const candidateVerifier = new CandidateVerifier(
   db,
@@ -190,14 +264,22 @@ stopCandidateVerifier = () => candidateVerifier.cancelActive();
 let candidateFlight = false;
 const evidenceMaintenanceAt = new Map();
 let lastFrameMaintenanceAt = 0;
+const capacityProbes = createCapacityProbeScheduler(capacityHealthProbe, {
+  onError(error, { failureCount, retryInMs }) {
+    console.warn(
+      JSON.stringify({
+        event: 'worker.capacity_probe.failed',
+        code: error?.code ?? 'probe_error',
+        failureCount,
+        retryInMs,
+      }),
+    );
+  },
+});
 try {
-  let capacityAt = 0;
   while (running) {
+    if (startupBrowserProbeSettled) capacityProbes.startIfDue();
     try {
-      if (Date.now() - capacityAt > 15000) {
-        await capacityProbe();
-        capacityAt = Date.now();
-      }
       if (!(await readiness()))
         throw new Error('Database/schema/data not ready');
       // Safe after a prior Worker crash: periodically remove expired live-only
@@ -345,12 +427,8 @@ try {
       await writeFile(`${scratch}/task-ready`, String(Date.now()));
     } catch (error) {
       console.error('Worker task loop failed:', error.message);
-      // Do not clear readiness markers on a transient task-loop error: the
-      // process is still polling and will re-stamp on the next successful
-      // iteration. Clearing them makes the health probe flap while the worker
-      // is in fact alive and working.
-      if (Date.now() - capacityAt > 60000)
-        await rm(`${scratch}/browser-ready`, { force: true });
+      // Do not clear readiness markers on task-loop errors: task-ready expires
+      // itself and browser-ready is owned by the recurring health probe.
     }
     if (running)
       await delay(Number(process.env.JOB_POLL_INTERVAL_MS || 1000), undefined, {

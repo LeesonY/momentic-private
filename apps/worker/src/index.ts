@@ -434,12 +434,7 @@ export function taskStopReason(
   code: string;
   reason: 'budget_limit' | 'model_failure' | 'worker_failure' | 'setup_failure';
 } {
-  const code =
-    rawCode === 'USER_CANCELLED'
-      ? 'CANCELLED'
-      : role === 'reproducer' && rawCode === 'BROWSER_UNAVAILABLE'
-        ? 'WORKER_FAILURE'
-        : rawCode;
+  const code = rawCode === 'USER_CANCELLED' ? 'CANCELLED' : rawCode;
   const reason =
     code === 'BUDGET_EXCEEDED'
       ? 'budget_limit'
@@ -449,6 +444,7 @@ export function taskStopReason(
             code === 'CANCELLED' ||
             code === 'BROWSER_UNAVAILABLE' ||
             code === 'WORKER_FAILURE' ||
+            code === 'CAPTURE_FAILED' ||
             (role === 'reproducer' && TRANSIENT_REPRODUCTION_FAILURES.has(code))
           ? 'worker_failure'
           : 'setup_failure';

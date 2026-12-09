@@ -222,17 +222,21 @@ test('taskStopReason maps BROWSER_UNAVAILABLE and WORKER_FAILURE to worker_failu
   }
   const repro = taskStopReason('BROWSER_UNAVAILABLE', 'reproducer');
   assert.deepEqual(repro, {
-    code: 'WORKER_FAILURE',
+    code: 'BROWSER_UNAVAILABLE',
     reason: 'worker_failure',
   });
   assert.equal(
     TRANSIENT_REPRODUCTION_FAILURES.has(repro.code),
     true,
-    'reproducer browser crash maps to a code admitted by reproduction retry',
+    'reproducer browser crash preserves its code and remains retryable',
   );
   assert.deepEqual(taskStopReason('POLICY_DENIED', 'executor'), {
     code: 'POLICY_DENIED',
     reason: 'setup_failure',
+  });
+  assert.deepEqual(taskStopReason('CAPTURE_FAILED', 'executor'), {
+    code: 'CAPTURE_FAILED',
+    reason: 'worker_failure',
   });
 });
 
@@ -290,10 +294,7 @@ test('P22 #1: work.signIn createSession crash stops as worker_failure/BROWSER_UN
       );
       assert.equal(stops.length, 1);
       assert.equal(stops[0].reason, 'worker_failure');
-      assert.equal(
-        stops[0].failure.code,
-        role === 'reproducer' ? 'WORKER_FAILURE' : 'BROWSER_UNAVAILABLE',
-      );
+      assert.equal(stops[0].failure.code, 'BROWSER_UNAVAILABLE');
 
       // Attempt 2: after browser self-heals, the next task signs in and succeeds cleanly.
       assert.equal(await worker.once(), true);

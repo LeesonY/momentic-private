@@ -69,18 +69,22 @@ interface TrackedDownload {
 const MAX_DIALOG_RECORDS = 10;
 const MAX_DOWNLOAD_RECORDS = 10;
 const DOWNLOAD_SETTLE_WAIT_MS = 150;
+const MAX_FULL_PAGE_SCREENSHOT_HEIGHT_PX = 12_000;
+const MAX_FULL_PAGE_SCREENSHOT_PIXELS = 32_000_000;
 
 export class SessionRecorder {
-  private readonly dialogAnswers = new WeakMap<Page, DialogWindow>();
-  private readonly dialogRecords = new WeakMap<Page, DialogRecord[]>();
-  private readonly writeDialogReplies = new WeakMap<Page, WriteDialogReplies>();
-  private readonly downloadQueues = new WeakMap<Page, TrackedDownload[]>();
-  private readonly pendingDownloads = new WeakMap<Page, Set<Promise<void>>>();
-  private readonly closedDialogs = new WeakSet<Dialog>();
+  private dialogAnswers = new WeakMap<Page, DialogWindow>();
+  private dialogRecords = new WeakMap<Page, DialogRecord[]>();
+  private writeDialogReplies = new WeakMap<Page, WriteDialogReplies>();
+  private downloadQueues = new WeakMap<Page, TrackedDownload[]>();
+  private pendingDownloads = new WeakMap<Page, Set<Promise<void>>>();
+  private closedDialogs = new WeakSet<Dialog>();
   private readonly onDialogClosed = (dialog: Dialog): void => {
     this.closedDialogs.add(dialog);
   };
   private dialogContext: BrowserContext | null = null;
+  private dialogListener: ((dialog: Dialog) => void) | null = null;
+  private dialogContextCloseListener: (() => void) | null = null;
   private readonly maxConsoleSummary: number;
   private readonly maxNetworkSummary: number;
   private readonly maxConsoleBuffer: number;
@@ -97,15 +101,13 @@ export class SessionRecorder {
   private readonly maxRecordingEntries = 2000;
   private consoleRecordingTruncated = false;
   private networkRecordingTruncated = false;
-  private readonly requestStartedAt = new WeakMap<Request, number>();
+  private requestStartedAt = new WeakMap<Request, number>();
   /** One recording entry per request, updated in place when it completes. */
-  private readonly recordingNetworkByRequest = new WeakMap<
-    Request,
-    NetworkEntry
-  >();
+  private recordingNetworkByRequest = new WeakMap<Request, NetworkEntry>();
   private privateAuthentication = false;
   private readonly sensitiveValues: string[] = [];
   private recordingFrozen = false;
+  private taskDataCleared = false;
 
   /** Login diagnostics must never survive into a task's later observations. */
   public beginPrivateAuthentication(): void {
@@ -183,6 +185,32 @@ export class SessionRecorder {
 
   public clearAuthenticationValues(): void {
     this.sensitiveValues.length = 0;
+  }
+
+  public clearTaskData(): void {
+    this.taskDataCleared = true;
+    this.detachDialogListener();
+    this.dialogAnswers = new WeakMap();
+    this.dialogRecords = new WeakMap();
+    this.writeDialogReplies = new WeakMap();
+    this.downloadQueues = new WeakMap();
+    this.pendingDownloads = new WeakMap();
+    this.closedDialogs = new WeakSet();
+    this.requestStartedAt = new WeakMap();
+    this.recordingNetworkByRequest = new WeakMap();
+    this.consoleLogs = [];
+    this.networkEntries = [];
+    this.consoleEntries = [];
+    this.recordingNetworkEntries = [];
+    this.sensitiveValues.length = 0;
+    this.privateAuthentication = false;
+    this.recordingFrozen = true;
+    this.consoleRecordingTruncated = false;
+    this.networkRecordingTruncated = false;
+    this.isTracing = false;
+    this.traceDiscardPromise = null;
+    this.traceDegraded = false;
+    this.degradationReasons = [];
   }
 
   public redactAuthenticationText(text: string): string {
@@ -413,7 +441,8 @@ export class SessionRecorder {
   }
 
   private enqueueDownload(page: Page, record: TrackedDownload): void {
-    if (record.queued) return;
+    // Download completion may arrive after close replaced the page caches.
+    if (this.taskDataCleared || record.queued) return;
     const queue = this.downloadQueues.get(page) ?? [];
     queue.push(record);
     while (queue.length > MAX_DOWNLOAD_RECORDS) {
@@ -500,13 +529,36 @@ export class SessionRecorder {
     const onDialog = (dialog: Dialog) => {
       void this.answerDialog(dialog.page(), dialog, context);
     };
+    const onContextClose = () => this.detachDialogListener();
+    this.dialogListener = onDialog;
+    this.dialogContextCloseListener = onContextClose;
     context.on('dialogclosed', this.onDialogClosed);
     context.on('dialog', onDialog);
-    context.once('close', () => {
-      context.off('dialog', onDialog);
+    context.once('close', onContextClose);
+  }
+
+  private detachDialogListener(): void {
+    const context = this.dialogContext;
+    if (!context) return;
+    try {
+      if (this.dialogListener) context.off('dialog', this.dialogListener);
+    } catch {
+      // A closing context must not prevent the recorder from being cleared.
+    }
+    try {
       context.off('dialogclosed', this.onDialogClosed);
-      this.dialogContext = null;
-    });
+    } catch {
+      // Ignore listener cleanup errors after context shutdown.
+    }
+    try {
+      if (this.dialogContextCloseListener)
+        context.off('close', this.dialogContextCloseListener);
+    } catch {
+      // Ignore listener cleanup errors after context shutdown.
+    }
+    this.dialogContext = null;
+    this.dialogListener = null;
+    this.dialogContextCloseListener = null;
   }
 
   private async answerDialog(
@@ -986,8 +1038,48 @@ export class SessionRecorder {
     // active input's inline style and restores it, which trips the DOM
     // witness and makes the observation the model is acting on look stale.
     // Evidence screenshots keep the caret instead.
+    let fullPage = options.fullPage ?? true;
+    let downgradeReason: string | null = null;
+    if (fullPage) {
+      try {
+        if (typeof page.evaluate !== 'function')
+          throw new Error('Screenshot dimension probe unavailable');
+        const dimensions = await page.evaluate(() => {
+          const root = document.documentElement;
+          const body = document.body;
+          return {
+            width: Math.max(
+              root?.scrollWidth ?? 0,
+              body?.scrollWidth ?? 0,
+              window.innerWidth,
+            ),
+            height: Math.max(
+              root?.scrollHeight ?? 0,
+              body?.scrollHeight ?? 0,
+              window.innerHeight,
+            ),
+          };
+        });
+        if (
+          !dimensions ||
+          !Number.isFinite(dimensions.width) ||
+          !Number.isFinite(dimensions.height) ||
+          dimensions.height > MAX_FULL_PAGE_SCREENSHOT_HEIGHT_PX ||
+          dimensions.width * dimensions.height > MAX_FULL_PAGE_SCREENSHOT_PIXELS
+        ) {
+          fullPage = false;
+          downgradeReason =
+            'FULL_PAGE_SCREENSHOT_DOWNGRADED: page exceeds safe full-page dimensions; captured viewport only.';
+        }
+      } catch {
+        fullPage = false;
+        downgradeReason =
+          'FULL_PAGE_SCREENSHOT_DOWNGRADED: page dimensions were unavailable; captured viewport only.';
+      }
+    }
+    // Evidence screenshots keep the caret instead.
     const buffer = await page.screenshot({
-      fullPage: options.fullPage ?? true,
+      fullPage,
       caret: 'initial',
       ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
     });
@@ -1011,12 +1103,12 @@ export class SessionRecorder {
       projectId: this.projectId,
       runId: this.runId,
       kind: 'screenshot',
-      status: 'available',
+      status: downgradeReason ? 'degraded' : 'available',
       bytes: buffer.length,
       sha256,
       contentUrl: storageUri,
       redaction: 'not_needed',
-      error: null,
+      error: downgradeReason,
       createdAt: new Date().toISOString(),
       taskId: this.taskId,
       stepId: null,

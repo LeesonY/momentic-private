@@ -105,7 +105,7 @@ kernel.apparmor_restrict_unprivileged_userns = 1
   user: '1001:1001' # 非 root (pwuser)
   cap_add:
     - SYS_ADMIN # 允许 clone(CLONE_NEWUSER)
-  shm_size: '256m' # 满足 Chromium 渲染共享内存
+  shm_size: '2g' # 满足 Chromium 渲染共享内存
   ```
 - **优点**：容器自包含，不需要对宿主机做全局内核参数变更，宿主机 AppArmor 维持默认安全状态。
 - **风险缓解**：尽管使用非 root（UID 1001，须在目标镜像中确保该 UID 可写并可执行浏览器）及 Seccomp filter 2，`SYS_ADMIN` 仍是高风险权限；`localqa_data` 是读写挂载，不应描述为只读。正式部署需单独做宿主隔离审查。
