@@ -141,47 +141,68 @@ const budgetClosedSql = (project: string, run: string) =>
   `EXISTS (SELECT 1 FROM run_budgets cutoff WHERE cutoff.project_id=${project} AND cutoff.run_id=${run}
     AND (cutoff.used->>'activeSeconds')::integer >= (cutoff.limits->>'maxActiveSeconds')::integer)`;
 
+export type ActiveTimeSample = {
+  sampleAt: number;
+  active: boolean;
+  carry: number;
+};
+
 /** Settle and sample active time while holding the run lock. */
 export async function pulseActiveTime(
   client: PoolClient,
   projectId: string,
   runId: string,
 ): Promise<void> {
-  const previous = (
-    await client.query(
-      "SELECT redacted_summary FROM audit_log WHERE project_id=$1 AND object_id=$2 AND action='active.sample' ORDER BY created_at DESC,id DESC LIMIT 1",
+  const state = (
+    await client.query<{
+      active_sample: ActiveTimeSample | null;
+      milliseconds: string | number;
+      active: boolean;
+    }>(
+      `SELECT rb.active_sample,
+              extract(epoch FROM clock_timestamp())*1000 AS milliseconds,
+              EXISTS(SELECT 1 FROM jobs WHERE project_id=$1 AND run_id=$2 AND status='running') AS active
+       FROM run_budgets rb
+       WHERE rb.project_id=$1 AND rb.run_id=$2`,
       [projectId, runId],
     )
-  ).rows[0]?.redacted_summary;
-  const now = Number(
-    (
-      await client.query(
-        'SELECT extract(epoch FROM clock_timestamp())*1000 milliseconds',
-      )
-    ).rows[0].milliseconds,
-  );
-  const active = Boolean(
-    (
-      await client.query(
-        "SELECT 1 FROM jobs WHERE project_id=$1 AND run_id=$2 AND status='running' LIMIT 1",
+  ).rows[0];
+  if (!state) return;
+  // Backward-compatible one-time fallback for in-flight runs started before
+  // migration 059 populated run_budgets.active_sample. Never appends to
+  // audit_log again once written to run_budgets.
+  let previous = state.active_sample ?? undefined;
+  if (!previous) {
+    previous = (
+      await client.query<{ redacted_summary: ActiveTimeSample }>(
+        "SELECT redacted_summary FROM audit_log WHERE project_id=$1 AND object_id=$2 AND action='active.sample' ORDER BY created_at DESC,id DESC LIMIT 1",
         [projectId, runId],
       )
-    ).rowCount,
-  );
+    ).rows[0]?.redacted_summary;
+  }
+  const now = Number(state.milliseconds);
+  const active = Boolean(state.active);
   const elapsed = previous?.active
     ? Math.max(0, (now - previous.sampleAt) / 1000)
     : 0;
   const seconds = elapsed + (previous?.carry ?? 0);
   const whole = Math.floor(seconds);
-  if (whole)
+  const nextSample: ActiveTimeSample = {
+    sampleAt: now,
+    active,
+    carry: seconds - whole,
+  };
+  if (whole) {
     await client.query(
-      "UPDATE run_budgets SET used=jsonb_set(used,'{activeSeconds}',to_jsonb((used->>'activeSeconds')::integer+$3::integer)) WHERE project_id=$1 AND run_id=$2",
-      [projectId, runId, whole],
+      "UPDATE run_budgets SET used=jsonb_set(used,'{activeSeconds}',to_jsonb((used->>'activeSeconds')::integer+$3::integer)),active_sample=$4 WHERE project_id=$1 AND run_id=$2",
+      [projectId, runId, whole, nextSample],
     );
-  await client.query(
-    "INSERT INTO audit_log(project_id,actor_id,action,object_id,result,redacted_summary,created_at) VALUES($1,actor_id(),'active.sample',$2,'ok',$3,clock_timestamp())",
-    [projectId, runId, { sampleAt: now, active, carry: seconds - whole }],
-  );
+  } else {
+    await client.query(
+      'UPDATE run_budgets SET active_sample=$3 WHERE project_id=$1 AND run_id=$2',
+      [projectId, runId, nextSample],
+    );
+  }
 }
 
 const dto = (row: JobRow): Task => {
@@ -638,13 +659,19 @@ async function currentLease(
     )
   ).rows[0];
   if (!row) throw new StorageError('LEASE_EXPIRED');
+  // Phase 1 heartbeat locks only this task's jobs/task_leases rows (FOR UPDATE
+  // OF j,l above) and reads the committed run state without blocking on runs
+  // FOR UPDATE held by other tasks or tick(). Non-heartbeat callers (complete,
+  // submitVerdict, resolveAuth) still serialize on runs FOR UPDATE.
   const run = (
     await client.query<{
       context_version: number;
       status: string;
       termination_reason: string | null;
     }>(
-      'SELECT context_version,status,termination_reason FROM runs WHERE project_id=$1 AND id=$2 FOR UPDATE',
+      heartbeat
+        ? 'SELECT context_version,status,termination_reason FROM runs WHERE project_id=$1 AND id=$2'
+        : 'SELECT context_version,status,termination_reason FROM runs WHERE project_id=$1 AND id=$2 FOR UPDATE',
       [scope.projectId, row.run_id],
     )
   ).rows[0];

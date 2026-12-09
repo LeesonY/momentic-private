@@ -165,9 +165,11 @@ function createSessionRecorder(
   });
 }
 
-const SCREENSHOT_FRAME_TIMEOUT_MS = 2000;
-const SCREENSHOT_CAPTURE_TIMEOUT_MS = 5000;
-const SCREENSHOT_MASK_TTL_MS = 10000;
+export const SCREENSHOT_FRAME_TIMEOUT_MS = 2000;
+export const SCREENSHOT_CAPTURE_TIMEOUT_MS = 10_000;
+export const SCREENSHOT_MASK_TTL_MS = 15_000;
+export const SCREENSHOT_MASK_MAX_NODES = 50_000;
+export const SCREENSHOT_MASK_MAX_MUTATION_NODES = 20_000;
 // A rotated-away login value can still be valid server-side, so it stays a
 // redaction value. Bounded so a rapidly rotating key cannot grow without end.
 const SESSION_STORAGE_VALUE_HISTORY = 16;
@@ -192,13 +194,55 @@ async function withBoundedTimeout<T>(
   }
 }
 
-function maskScreenshotFrame(input: {
+export function maskScreenshotFrame(input: {
   values: string[];
   key: string;
   ttlMs: number;
+  maxNodes?: number;
+  maxMutationNodes?: number;
 }): void {
   const targetWindow = window as unknown as Record<string, unknown>;
   const pageWindow = window;
+  const pageDocument = document;
+  const winGlobals = pageWindow as unknown as Record<string, unknown>;
+  const MutationObserverCtor = (winGlobals.MutationObserver ??
+    globalThis.MutationObserver) as typeof MutationObserver | undefined;
+  const customElementsRegistry = (winGlobals.customElements ??
+    globalThis.customElements) as CustomElementRegistry | undefined;
+
+  const maxNodes =
+    typeof input.maxNodes === 'number' && input.maxNodes >= 0
+      ? input.maxNodes
+      : 50_000;
+  const maxMutationNodes =
+    typeof input.maxMutationNodes === 'number' && input.maxMutationNodes >= 0
+      ? input.maxMutationNodes
+      : 20_000;
+
+  // Pre-compile deduplicated secret patterns (longest first so a shorter
+  // overlapping token cannot leave part of a longer token unmasked).
+  const patternMap = new Map<string, string>();
+  for (const secret of input.values) {
+    if (!secret) continue;
+    if (!patternMap.has(secret)) {
+      patternMap.set(secret, '•'.repeat(secret.length));
+    }
+    const encoded = encodeURIComponent(secret);
+    if (encoded !== secret && !patternMap.has(encoded)) {
+      patternMap.set(encoded, '•'.repeat(encoded.length));
+    }
+  }
+  const patterns = [...patternMap.entries()]
+    .sort((a, b) => b[0].length - a[0].length)
+    .map(([pattern, replacement]) => ({ pattern, replacement }));
+
+  if (patterns.length === 0) {
+    targetWindow[input.key] = () => {
+      delete targetWindow[input.key];
+    };
+    return;
+  }
+
   const saved = new Map<
     object,
     Map<
@@ -206,143 +250,634 @@ function maskScreenshotFrame(input: {
       { original: string; masked: string; write(value: string): void }
     >
   >();
-  const savedMedia = new Map<HTMLElement, string>();
+  const savedMedia = new Map<
+    HTMLElement,
+    { visibility: string; hasOpacity: boolean; opacity: string | undefined }
+  >();
+  const patchedDescriptors: Array<{
+    proto: object;
+    descriptor: PropertyDescriptor;
+  }> = [];
   let active = true;
+  let internalWrite = false;
   const observers: MutationObserver[] = [];
   const observedRoots = new WeakSet<object>();
-  let animationFrame: number | undefined;
+  const maskedAttributes = ['placeholder', 'title', 'alt'] as const;
+
   const redact = (value: string): string => {
+    if (!value) return value;
     let output = value;
-    for (const secret of input.values) {
-      output = output.split(secret).join('•'.repeat(secret.length));
-      const encoded = encodeURIComponent(secret);
-      if (encoded !== secret)
-        output = output.split(encoded).join('•'.repeat(encoded.length));
+    for (let i = 0; i < patterns.length; i += 1) {
+      const entry = patterns[i]!;
+      if (output.indexOf(entry.pattern) !== -1) {
+        output = output.split(entry.pattern).join(entry.replacement);
+      }
     }
     return output;
   };
+
   const protect = (
     owner: object,
     slot: string,
     read: () => string | null,
     write: (value: string) => void,
-  ) => {
+  ): void => {
     const current = read();
-    if (current === null) return;
     let fields = saved.get(owner);
+    let state = fields?.get(slot);
+    if (current === null || current === '') {
+      if (state && fields) {
+        fields.delete(slot);
+        if (fields.size === 0) saved.delete(owner);
+      }
+      return;
+    }
+    if (state) {
+      if (current === state.masked) return;
+      state.original = current;
+      const nextMasked = redact(current);
+      if (nextMasked === current) {
+        fields?.delete(slot);
+        if (fields && fields.size === 0) saved.delete(owner);
+        return;
+      }
+      state.masked = nextMasked;
+      internalWrite = true;
+      try {
+        write(nextMasked);
+      } finally {
+        internalWrite = false;
+      }
+      return;
+    }
+    const masked = redact(current);
+    if (masked === current) return;
     if (!fields) {
       fields = new Map();
       saved.set(owner, fields);
     }
-    let state = fields.get(slot);
-    if (!state) {
-      state = { original: current, masked: '', write };
-      fields.set(slot, state);
-    } else if (current !== state.masked) state.original = current;
-    state.masked = redact(state.original);
-    if (current !== state.masked) write(state.masked);
+    state = { original: current, masked, write };
+    fields.set(slot, state);
+    internalWrite = true;
+    try {
+      write(masked);
+    } finally {
+      internalWrite = false;
+    }
   };
-  const scrub = () => {
-    if (!active) return;
-    const roots = new Set<Document | ShadowRoot | Element>();
-    const visit = (root: Document | ShadowRoot | Element) => {
-      if (roots.has(root)) return;
-      roots.add(root);
-      if (!observedRoots.has(root) && typeof MutationObserver === 'function') {
-        const observer = new MutationObserver(scrub);
-        observer.observe(root, {
-          subtree: true,
-          childList: true,
-          characterData: true,
-          attributes: true,
-        });
-        observedRoots.add(root);
-        observers.push(observer);
+
+  const hideElement = (
+    element: HTMLElement | null | undefined,
+    failClosedOpacity = false,
+  ): boolean => {
+    if (!element || typeof element !== 'object' || !element.style) return false;
+    const currentVisibility = element.style.visibility;
+    const existing = savedMedia.get(element);
+    if (!existing) {
+      savedMedia.set(element, {
+        visibility: currentVisibility,
+        hasOpacity: failClosedOpacity,
+        opacity: failClosedOpacity ? element.style.opacity : undefined,
+      });
+    } else {
+      if (currentVisibility !== 'hidden') {
+        existing.visibility = currentVisibility;
       }
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-      while (walker.nextNode()) {
-        const node = walker.currentNode as Text;
-        if (node.parentElement?.closest('script,style,noscript')) continue;
+      if (failClosedOpacity && !existing.hasOpacity) {
+        existing.hasOpacity = true;
+        existing.opacity = element.style.opacity;
+      }
+    }
+    if (currentVisibility !== 'hidden') {
+      element.style.visibility = 'hidden';
+    }
+    if (failClosedOpacity && element.style.opacity !== '0') {
+      element.style.opacity = '0';
+    }
+    return true;
+  };
+
+  const resolveContainerElement = (node: unknown): HTMLElement | null => {
+    let cursor = node as {
+      nodeType?: number;
+      style?: CSSStyleDeclaration;
+      parentElement?: HTMLElement | null;
+      parentNode?: unknown;
+      host?: HTMLElement | null;
+      documentElement?: HTMLElement | null;
+      body?: HTMLElement | null;
+    } | null;
+    let hops = 0;
+    while (cursor && hops < 16) {
+      hops += 1;
+      if (cursor.nodeType === 1 && cursor.style) {
+        return cursor as unknown as HTMLElement;
+      }
+      if (cursor.host && cursor.host.style) {
+        return cursor.host;
+      }
+      if (cursor.parentElement) {
+        cursor = cursor.parentElement as unknown as typeof cursor;
+        continue;
+      }
+      if (cursor.parentNode) {
+        cursor = cursor.parentNode as typeof cursor;
+        continue;
+      }
+      if (cursor.documentElement && cursor.documentElement.style) {
+        return cursor.documentElement;
+      }
+      if (cursor.body && cursor.body.style) {
+        return cursor.body;
+      }
+      break;
+    }
+    const fallback = (pageDocument?.documentElement ??
+      pageDocument?.body ??
+      null) as HTMLElement | null;
+    return fallback && fallback.style ? fallback : null;
+  };
+
+  const hideNodeOrContainer = (node: unknown, hideParent = false): void => {
+    const candidate = hideParent
+      ? ((node as { parentElement?: unknown; parentNode?: unknown } | null)
+          ?.parentElement ??
+        (node as { parentNode?: unknown } | null)?.parentNode ??
+        node)
+      : node;
+    const container = resolveContainerElement(candidate);
+    if (container) hideElement(container, true);
+  };
+
+  const isIgnoredTag = (tag: string): boolean =>
+    tag === 'script' || tag === 'style' || tag === 'noscript';
+
+  const getTagName = (element: {
+    localName?: unknown;
+    tagName?: unknown;
+  }): string => {
+    if (typeof element.localName === 'string') {
+      return element.localName.toLowerCase();
+    }
+    if (typeof element.tagName === 'string') {
+      return element.tagName.toLowerCase();
+    }
+    return '';
+  };
+
+  const isInIgnoredContainer = (node: unknown): boolean => {
+    const asNode = node as {
+      nodeType?: number;
+      localName?: string;
+      tagName?: string;
+      parentElement?: {
+        closest?: (selector: string) => Element | null;
+        nodeType?: number;
+        localName?: string;
+        tagName?: string;
+        parentNode?: unknown;
+      } | null;
+      parentNode?: unknown;
+    } | null;
+    if (!asNode || typeof asNode !== 'object') return false;
+    if (asNode.nodeType === 1 && isIgnoredTag(getTagName(asNode))) return true;
+    const parent = asNode.parentElement;
+    if (parent && typeof parent.closest === 'function') {
+      return Boolean(parent.closest('script,style,noscript'));
+    }
+    let cursor = (parent ?? asNode.parentNode ?? null) as {
+      nodeType?: number;
+      localName?: string;
+      tagName?: string;
+      parentNode?: unknown;
+    } | null;
+    let hops = 0;
+    while (cursor && hops < 32) {
+      hops += 1;
+      if (cursor.nodeType === 1 && isIgnoredTag(getTagName(cursor))) {
+        return true;
+      }
+      cursor = (cursor.parentNode ?? null) as typeof cursor;
+    }
+    return false;
+  };
+
+  const protectTextNode = (node: Text): void => {
+    protect(
+      node,
+      'text',
+      () => node.data,
+      (value) => {
+        node.data = value;
+      },
+    );
+  };
+
+  const protectField = (
+    field: HTMLInputElement | HTMLTextAreaElement,
+  ): void => {
+    protect(
+      field,
+      'value',
+      () => (typeof field.value === 'string' ? field.value : null),
+      (value) => {
+        field.value = value;
+      },
+    );
+  };
+
+  const protectAttributes = (element: HTMLElement): void => {
+    if (typeof element.getAttribute !== 'function') return;
+    if (
+      typeof element.hasAttributes === 'function' &&
+      !element.hasAttributes()
+    ) {
+      return;
+    }
+    for (let i = 0; i < maskedAttributes.length; i += 1) {
+      const attribute = maskedAttributes[i]!;
+      if (element.getAttribute(attribute) !== null) {
         protect(
-          node,
-          'text',
-          () => node.data,
-          (value) => (node.data = value),
+          element,
+          attribute,
+          () => element.getAttribute(attribute),
+          (value) => element.setAttribute(attribute, value),
         );
       }
-      for (const field of root.querySelectorAll<
-        HTMLInputElement | HTMLTextAreaElement
-      >('input,textarea'))
-        protect(
-          field,
-          'value',
-          () => field.value,
-          (value) => (field.value = value),
+    }
+  };
+
+  const mutationBudget = { scanned: 0, limit: maxMutationNodes };
+  let mutationBudgetExhausted = false;
+
+  const observeRoot = (root: object | null | undefined): void => {
+    if (
+      !root ||
+      observedRoots.has(root) ||
+      typeof MutationObserverCtor !== 'function'
+    ) {
+      return;
+    }
+    try {
+      const observer = new MutationObserverCtor(handleMutations);
+      observer.observe(root as Node, {
+        subtree: true,
+        childList: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ['placeholder', 'title', 'alt', 'value'],
+      });
+      observedRoots.add(root);
+      observers.push(observer);
+    } catch {
+      // Ignore non-Node mock objects or detached roots.
+    }
+  };
+
+  const scanSubtree = (
+    startNode: unknown,
+    budget: { scanned: number; limit: number },
+    includeStartSiblings = false,
+  ): boolean => {
+    if (!startNode || typeof startNode !== 'object') return false;
+    const stack: Array<{ node: unknown; includeSiblings: boolean }> = [
+      { node: startNode, includeSiblings: includeStartSiblings },
+    ];
+    const discoveredShadowRoots: object[] = [];
+    let overflowed = false;
+
+    while (stack.length > 0) {
+      const frame = stack.pop()!;
+      const current = frame.node as {
+        nodeType?: number;
+        data?: string;
+        localName?: string;
+        tagName?: string;
+        firstChild?: unknown;
+        nextSibling?: unknown;
+        shadowRoot?: unknown;
+        style?: CSSStyleDeclaration;
+        value?: string;
+        hasAttributes?: () => boolean;
+        getAttribute?: (name: string) => string | null;
+        setAttribute?: (name: string, value: string) => void;
+      };
+      if (!current || typeof current !== 'object') continue;
+
+      if (budget.scanned >= budget.limit) {
+        overflowed = true;
+        hideNodeOrContainer(
+          current,
+          Boolean(frame.includeSiblings && current.nextSibling),
         );
-      for (const element of root.querySelectorAll<HTMLElement>(
-        '[placeholder],[title],[alt]',
-      ))
-        for (const attribute of ['placeholder', 'title', 'alt'] as const)
-          protect(
-            element,
-            attribute,
-            () => element.getAttribute(attribute),
-            (value) => element.setAttribute(attribute, value),
+        continue;
+      }
+
+      if (frame.includeSiblings && current.nextSibling) {
+        stack.push({ node: current.nextSibling, includeSiblings: true });
+      }
+
+      const nodeType = current.nodeType;
+      if (nodeType === 3) {
+        budget.scanned += 1;
+        protectTextNode(current as unknown as Text);
+        continue;
+      }
+
+      if (nodeType === 1) {
+        budget.scanned += 1;
+        const tag = getTagName(current);
+        if (isIgnoredTag(tag)) continue;
+
+        if (tag === 'input' || tag === 'textarea') {
+          protectField(
+            current as unknown as HTMLInputElement | HTMLTextAreaElement,
           );
-      for (const media of root.querySelectorAll<HTMLElement>('canvas,video')) {
-        const current = media.style.visibility;
-        if (!savedMedia.has(media)) savedMedia.set(media, current);
-        else if (current !== 'hidden') savedMedia.set(media, current);
-        if (current !== 'hidden') media.style.visibility = 'hidden';
-      }
-      for (const element of root.querySelectorAll<HTMLElement>('*')) {
-        if (element.shadowRoot) visit(element.shadowRoot);
-        else if (
-          element.localName.includes('-') &&
-          globalThis.customElements?.get(element.localName)
-        ) {
+        }
+
+        protectAttributes(current as unknown as HTMLElement);
+
+        if (tag === 'canvas' || tag === 'video') {
+          hideElement(current as unknown as HTMLElement, false);
+        }
+
+        if (current.shadowRoot && typeof current.shadowRoot === 'object') {
+          const shadowRoot = current.shadowRoot as { firstChild?: unknown };
+          discoveredShadowRoots.push(current.shadowRoot);
+          if (shadowRoot.firstChild) {
+            stack.push({ node: shadowRoot.firstChild, includeSiblings: true });
+          }
+        } else if (tag.includes('-') && customElementsRegistry?.get?.(tag)) {
           // Closed-root Web Components cannot be inspected. Hide their host
           // while masking, since its pixels may contain a tracked value.
-          const current = element.style.visibility;
-          if (!savedMedia.has(element)) savedMedia.set(element, current);
-          else if (current !== 'hidden') savedMedia.set(element, current);
-          if (current !== 'hidden') element.style.visibility = 'hidden';
+          hideElement(current as unknown as HTMLElement, false);
+        }
+
+        if (current.firstChild) {
+          stack.push({ node: current.firstChild, includeSiblings: true });
+        }
+        continue;
+      }
+
+      if (nodeType === 9 || nodeType === 11) {
+        if (current.firstChild) {
+          stack.push({ node: current.firstChild, includeSiblings: true });
         }
       }
-    };
-    visit(document);
+    }
+
+    for (let i = 0; i < discoveredShadowRoots.length; i += 1) {
+      observeRoot(discoveredShadowRoots[i]);
+    }
+    return overflowed;
   };
-  const restore = () => {
+
+  function handleMutations(records: MutationRecord[]): void {
+    if (!active) return;
+    for (let i = 0; i < records.length; i += 1) {
+      const record = records[i]!;
+      if (record.type === 'characterData') {
+        const target = record.target as Text;
+        const existing = saved.get(target)?.get('text');
+        if (existing && target.data === existing.masked) continue;
+        if (isInIgnoredContainer(target)) continue;
+        if (
+          mutationBudgetExhausted ||
+          mutationBudget.scanned >= mutationBudget.limit
+        ) {
+          mutationBudgetExhausted = true;
+          hideNodeOrContainer(target, false);
+          continue;
+        }
+        mutationBudget.scanned += 1;
+        protectTextNode(target);
+        continue;
+      }
+
+      if (record.type === 'attributes') {
+        const target = record.target as HTMLElement;
+        const attr = record.attributeName;
+        if (attr === 'placeholder' || attr === 'title' || attr === 'alt') {
+          const existing = saved.get(target)?.get(attr);
+          if (existing && target.getAttribute?.(attr) === existing.masked) {
+            continue;
+          }
+          if (
+            mutationBudgetExhausted ||
+            mutationBudget.scanned >= mutationBudget.limit
+          ) {
+            mutationBudgetExhausted = true;
+            hideNodeOrContainer(target, false);
+            continue;
+          }
+          mutationBudget.scanned += 1;
+          protect(
+            target,
+            attr,
+            () => target.getAttribute(attr),
+            (value) => target.setAttribute(attr, value),
+          );
+          continue;
+        }
+        if (attr === 'value') {
+          const tag = getTagName(target);
+          if (tag === 'input' || tag === 'textarea') {
+            const field = target as unknown as
+              HTMLInputElement | HTMLTextAreaElement;
+            const existing = saved.get(field)?.get('value');
+            if (existing && field.value === existing.masked) continue;
+            if (
+              mutationBudgetExhausted ||
+              mutationBudget.scanned >= mutationBudget.limit
+            ) {
+              mutationBudgetExhausted = true;
+              hideNodeOrContainer(target, false);
+              continue;
+            }
+            mutationBudget.scanned += 1;
+            protectField(field);
+          }
+        }
+        continue;
+      }
+
+      if (record.type === 'childList') {
+        if (isInIgnoredContainer(record.target)) continue;
+        const addedNodes = record.addedNodes;
+        for (let j = 0; j < addedNodes.length; j += 1) {
+          const added = addedNodes[j];
+          if (!added) continue;
+          if (
+            mutationBudgetExhausted ||
+            mutationBudget.scanned >= mutationBudget.limit
+          ) {
+            mutationBudgetExhausted = true;
+            hideNodeOrContainer(added, false);
+            continue;
+          }
+          if (scanSubtree(added, mutationBudget, false)) {
+            mutationBudgetExhausted = true;
+          }
+        }
+      }
+    }
+  }
+
+  const handleFieldEvent = (event: Event): void => {
+    if (!active) return;
+    const rawTarget =
+      typeof event.composedPath === 'function'
+        ? (event.composedPath()[0] ?? event.target)
+        : event.target;
+    if (!rawTarget || typeof rawTarget !== 'object') return;
+    const field = rawTarget as {
+      localName?: string;
+      tagName?: string;
+      value?: unknown;
+    };
+    const tag = getTagName(field);
+    if (
+      (tag === 'input' || tag === 'textarea') &&
+      typeof field.value === 'string'
+    ) {
+      protectField(field as unknown as HTMLInputElement | HTMLTextAreaElement);
+    }
+  };
+
+  const patchValueSetter = (ctor: unknown): void => {
+    if (typeof ctor !== 'function') return;
+    const proto = (ctor as { prototype?: object }).prototype;
+    if (!proto) return;
+    const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (
+      !descriptor ||
+      !descriptor.configurable ||
+      typeof descriptor.set !== 'function' ||
+      typeof descriptor.get !== 'function'
+    ) {
+      return;
+    }
+    const origGet = descriptor.get;
+    const origSet = descriptor.set;
+    try {
+      Object.defineProperty(proto, 'value', {
+        configurable: true,
+        ...(descriptor.enumerable !== undefined
+          ? { enumerable: descriptor.enumerable }
+          : {}),
+        get() {
+          return origGet.call(this);
+        },
+        set(nextValue: string) {
+          if (!active || internalWrite) {
+            origSet.call(this, nextValue);
+            return;
+          }
+          const strValue =
+            nextValue === null || nextValue === undefined
+              ? ''
+              : String(nextValue);
+          const owner = this as object;
+          let fields = saved.get(owner);
+          let state = fields?.get('value');
+          const masked = redact(strValue);
+          if (masked === strValue) {
+            if (state && fields) {
+              fields.delete('value');
+              if (fields.size === 0) saved.delete(owner);
+            }
+            origSet.call(this, nextValue);
+            return;
+          }
+          if (!fields) {
+            fields = new Map();
+            saved.set(owner, fields);
+          }
+          if (!state) {
+            state = {
+              original: strValue,
+              masked,
+              write: (value) => {
+                origSet.call(owner, value);
+              },
+            };
+            fields.set('value', state);
+          } else {
+            state.original = strValue;
+            state.masked = masked;
+          }
+          origSet.call(this, masked);
+        },
+      });
+      patchedDescriptors.push({ proto, descriptor });
+    } catch {
+      // Ignore frozen or non-configurable prototypes.
+    }
+  };
+
+  const restore = (): void => {
     if (!active) return;
     active = false;
-    for (const observer of observers) observer.disconnect();
-    if (animationFrame !== undefined)
-      pageWindow.cancelAnimationFrame?.(animationFrame);
-    pageWindow.removeEventListener?.('input', scrub, true);
-    pageWindow.removeEventListener?.('change', scrub, true);
+    for (const observer of observers) {
+      try {
+        observer.disconnect();
+      } catch {
+        // Ignore already disconnected observers.
+      }
+    }
+    pageWindow.removeEventListener?.('input', handleFieldEvent, true);
+    pageWindow.removeEventListener?.('change', handleFieldEvent, true);
     if (expiry !== undefined) pageWindow.clearTimeout?.(expiry);
-    for (const fields of saved.values())
-      for (const state of fields.values()) state.write(state.original);
-    for (const [media, visibility] of savedMedia)
-      media.style.visibility = visibility;
+    for (let i = patchedDescriptors.length - 1; i >= 0; i -= 1) {
+      const entry = patchedDescriptors[i]!;
+      try {
+        Object.defineProperty(entry.proto, 'value', entry.descriptor);
+      } catch {
+        // Ignore restore errors on torn-down prototypes.
+      }
+    }
+    patchedDescriptors.length = 0;
+    for (const fields of saved.values()) {
+      for (const state of fields.values()) {
+        try {
+          state.write(state.original);
+        } catch {
+          // Continue restoring remaining nodes.
+        }
+      }
+    }
+    saved.clear();
+    for (const [media, state] of savedMedia) {
+      try {
+        media.style.visibility = state.visibility;
+        if (state.hasOpacity) {
+          if (state.opacity === undefined) {
+            delete (media.style as unknown as Record<string, unknown>).opacity;
+          } else {
+            media.style.opacity = state.opacity;
+          }
+        }
+      } catch {
+        // Continue restoring remaining elements.
+      }
+    }
+    savedMedia.clear();
     delete targetWindow[input.key];
   };
+
   targetWindow[input.key] = restore;
-  scrub();
-  pageWindow.addEventListener?.('input', scrub, true);
-  pageWindow.addEventListener?.('change', scrub, true);
-  if (typeof pageWindow.requestAnimationFrame === 'function') {
-    const poll = () => {
-      if (!active) return;
-      scrub();
-      animationFrame = pageWindow.requestAnimationFrame(poll);
-    };
-    animationFrame = pageWindow.requestAnimationFrame(poll);
-  }
+  const initialRoot =
+    pageDocument?.documentElement ?? pageDocument?.body ?? pageDocument;
+  scanSubtree(initialRoot, { scanned: 0, limit: maxNodes }, false);
+  observeRoot(pageDocument);
+  patchValueSetter(winGlobals.HTMLInputElement);
+  patchValueSetter(winGlobals.HTMLTextAreaElement);
+  pageWindow.addEventListener?.('input', handleFieldEvent, true);
+  pageWindow.addEventListener?.('change', handleFieldEvent, true);
   const expiry = pageWindow.setTimeout?.(restore, input.ttlMs);
 }
 
-function restoreScreenshotFrame(key: string): void {
+export function restoreScreenshotFrame(key: string): void {
   const target = window as unknown as Record<string, unknown>;
   const restore = target[key];
   if (typeof restore === 'function') (restore as () => void)();
@@ -1457,6 +1992,8 @@ export class BrowserSessionImpl implements BrowserSession {
               values: [...this.sensitiveAuthenticationValues],
               key: restoreKeys[index]!,
               ttlMs: SCREENSHOT_MASK_TTL_MS,
+              maxNodes: SCREENSHOT_MASK_MAX_NODES,
+              maxMutationNodes: SCREENSHOT_MASK_MAX_MUTATION_NODES,
             }),
             SCREENSHOT_FRAME_TIMEOUT_MS,
           ),

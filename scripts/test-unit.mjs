@@ -219,6 +219,10 @@ const files = [
   'packages/orchestrator/test/outage-waits-cleanup.test.mjs',
   'packages/browser/test/cross-origin-drift.test.mjs',
   'packages/browser/test/cross-origin-popup-isolation.test.mjs',
+  'packages/storage/test/active-sample-migration.test.mjs',
+  'packages/orchestrator/test/heartbeat-phase2-resilience.test.mjs',
+  'packages/browser/test/screenshot-masking-fallback.test.mjs',
+  'apps/worker/test/capture-fallback.test.mjs',
 ];
 
 const result = spawnSync(

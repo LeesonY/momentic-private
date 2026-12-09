@@ -428,7 +428,7 @@ test('a hung screenshot without known secrets is bounded and releases the sessio
       session.captureScreenshot(),
       (error) => error.message === 'CAPTURE_FAILED',
     );
-    assert.ok(Date.now() - started < 7000);
+    assert.ok(Date.now() - started < 12000);
     hang = false;
     assert.equal((await session.captureScreenshot()).id, artifact.id);
   } finally {
@@ -445,64 +445,116 @@ test('screenshot masking covers the main frame and child frames and restores the
     getItem: () => token,
   });
   const makeFrame = (name) => {
+    const observers = [];
+    const listeners = new Map();
+    let rafCalls = 0;
+    let querySelectorAllCalls = 0;
+
     const shadowText = {
+      nodeType: 3,
       data: `${name} shadow ${token}`,
-      parentElement: { closest: () => null },
+      parentElement: null,
+      parentNode: null,
+      nextSibling: null,
     };
     const shadowRoot = {
-      querySelectorAll: (selector) => (selector === 'input,textarea' ? [] : []),
+      nodeType: 11,
+      host: null,
+      firstChild: shadowText,
     };
-    shadowRoot.createTreeWalker = () => {
-      let consumed = false;
-      return {
-        currentNode: shadowText,
-        nextNode() {
-          if (consumed) return false;
-          consumed = true;
-          return true;
-        },
-      };
-    };
-    const host = {
-      shadowRoot,
-      localName: 'test-component',
+    shadowText.parentNode = shadowRoot;
+
+    const input = {
+      nodeType: 1,
+      localName: 'input',
+      value: token,
       style: { visibility: '' },
+      firstChild: null,
+      nextSibling: null,
+      parentElement: null,
+      parentNode: null,
     };
     const textNode = {
+      nodeType: 3,
       data: `${name} ${token}`,
       parentElement: { closest: () => null },
+      parentNode: null,
+      nextSibling: input,
     };
-    const input = { value: token };
+    const host = {
+      nodeType: 1,
+      localName: 'test-component',
+      shadowRoot,
+      style: { visibility: '' },
+      firstChild: null,
+      nextSibling: textNode,
+      parentElement: null,
+      parentNode: null,
+    };
+    shadowRoot.host = host;
+    const body = {
+      nodeType: 1,
+      localName: 'body',
+      style: { visibility: '' },
+      firstChild: host,
+      nextSibling: null,
+      parentElement: null,
+      parentNode: null,
+    };
+    host.parentElement = body;
+    host.parentNode = body;
+    textNode.parentNode = body;
+    input.parentElement = body;
+    input.parentNode = body;
+    const documentElement = {
+      nodeType: 1,
+      localName: 'html',
+      style: { visibility: '' },
+      firstChild: body,
+      nextSibling: null,
+      parentElement: null,
+      parentNode: null,
+    };
+    body.parentElement = documentElement;
+    body.parentNode = documentElement;
+
+    class FakeMutationObserver {
+      constructor(callback) {
+        this.callback = callback;
+        this.observed = [];
+        this.disconnected = false;
+        observers.push(this);
+      }
+      observe(target, options) {
+        this.observed.push({ target, options });
+      }
+      disconnect() {
+        this.disconnected = true;
+      }
+    }
+
     const frameWindow = {
       sessionStorage: makeStorage(),
-      addEventListener() {},
-      removeEventListener() {},
-      requestAnimationFrame(callback) {
-        frameWindow.pendingFrame = callback;
-        return 1;
+      MutationObserver: FakeMutationObserver,
+      addEventListener(type, listener) {
+        listeners.set(type, listener);
       },
-      cancelAnimationFrame() {
-        frameWindow.pendingFrame = undefined;
+      removeEventListener(type, listener) {
+        if (listeners.get(type) === listener) listeners.delete(type);
       },
-      pendingFrame: undefined,
+      requestAnimationFrame() {
+        rafCalls += 1;
+        return rafCalls;
+      },
+      cancelAnimationFrame() {},
     };
     const document = {
-      body: {},
-      createTreeWalker: (root) => {
-        let consumed = false;
-        const currentNode = root === shadowRoot ? shadowText : textNode;
-        return {
-          currentNode,
-          nextNode() {
-            if (consumed) return false;
-            consumed = true;
-            return true;
-          },
-        };
-      },
-      querySelectorAll: (selector) => {
-        if (selector === 'input,textarea') return [input];
-        if (selector === '*') return [host];
+      nodeType: 9,
+      documentElement,
+      body,
+      firstChild: documentElement,
+      querySelectorAll() {
+        querySelectorAllCalls += 1;
         return [];
       },
     };
@@ -514,25 +566,28 @@ test('screenshot masking covers the main frame and child frames and restores the
     frame.shadowText = shadowText;
     frame.label = name;
     frame.input = input;
-    frame.refreshMask = () => {
-      const callback = frameWindow.pendingFrame;
-      frameWindow.pendingFrame = undefined;
+    frame.observers = observers;
+    frame.listeners = listeners;
+    frame.getStats = () => ({ rafCalls, querySelectorAllCalls });
+    frame.deliverMutation = (record) => {
       const oldWindow = globalThis.window;
       const oldDocument = globalThis.document;
-      const oldNodeFilter = globalThis.NodeFilter;
       globalThis.window = frameWindow;
       globalThis.document = document;
-      globalThis.NodeFilter = { SHOW_TEXT: 4 };
       try {
-        callback?.();
+        for (const obs of observers) {
+          if (!obs.disconnected) obs.callback([record]);
+        }
       } finally {
         if (oldWindow === undefined) delete globalThis.window;
         else globalThis.window = oldWindow;
         if (oldDocument === undefined) delete globalThis.document;
         else globalThis.document = oldDocument;
-        if (oldNodeFilter === undefined) delete globalThis.NodeFilter;
-        else globalThis.NodeFilter = oldNodeFilter;
       }
+    };
+    frame.dispatchFieldEvent = (type, target) => {
+      const listener = listeners.get(type);
+      listener?.({ target, composedPath: () => [target] });
     };
     frame.evaluate = async (callback, inputValue) => {
       const oldWindow = globalThis.window;
@@ -616,10 +671,28 @@ test('screenshot masking covers the main frame and child frames and restores the
   };
   session.recorder.captureScreenshot = async () => {
     for (const frame of [main, child]) {
+      assert.equal(frame.getStats().rafCalls, 0);
+      assert.equal(frame.getStats().querySelectorAllCalls, 0);
+      assert.equal(
+        frame.textNode.data,
+        `${frame.label} ${'•'.repeat(token.length)}`,
+      );
+      assert.equal(frame.input.value, '•'.repeat(token.length));
+      assert.equal(
+        frame.shadowText.data,
+        `${frame.label} shadow ${'•'.repeat(token.length)}`,
+      );
+
       frame.textNode.data = `${frame.label} re-render ${token}`;
+      frame.deliverMutation({ type: 'characterData', target: frame.textNode });
       frame.shadowText.data = `${frame.label} shadow re-render ${token}`;
+      frame.deliverMutation({
+        type: 'characterData',
+        target: frame.shadowText,
+      });
       frame.input.value = token;
-      frame.refreshMask();
+      frame.dispatchFieldEvent('input', frame.input);
+
       assert.equal(
         frame.textNode.data,
         `${frame.label} re-render ${'•'.repeat(token.length)}`,
@@ -629,6 +702,7 @@ test('screenshot masking covers the main frame and child frames and restores the
         frame.shadowText.data,
         `${frame.label} shadow re-render ${'•'.repeat(token.length)}`,
       );
+      assert.equal(frame.getStats().rafCalls, 0);
     }
     return artifact;
   };
@@ -640,6 +714,11 @@ test('screenshot masking covers the main frame and child frames and restores the
     assert.equal(child.input.value, token);
     assert.equal(main.shadowText.data, `main shadow re-render ${token}`);
     assert.equal(child.shadowText.data, `child shadow re-render ${token}`);
+    for (const frame of [main, child]) {
+      assert.ok(frame.observers.length >= 2);
+      assert.ok(frame.observers.every((obs) => obs.disconnected));
+      assert.equal(frame.listeners.size, 0);
+    }
   } finally {
     await session.close();
   }

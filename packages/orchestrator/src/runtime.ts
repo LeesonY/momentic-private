@@ -13,6 +13,7 @@ import type {
 import {
   StorageError,
   isLocalRecovery,
+  isTransientDatabaseError,
   runDTO,
   type LeaseProof,
   type WorkerScope,
@@ -44,6 +45,10 @@ import {
   type AuthRecognitionSlot,
 } from './auth-ai.js';
 import { isErrorCode } from '@localqa/contracts';
+
+export type RuntimeHeartbeatResult = HeartbeatResult & {
+  validationDeferred?: boolean;
+};
 
 /** In-process internal service client. T06 must replace/bind it at verified service
  * identity boundary, never from an HTTP body/user cookie/model. Worker sees no DB/KEK. */
@@ -106,41 +111,68 @@ export class RuntimeClient {
       resolved,
     );
   }
-  async heartbeat(proof: LeaseProof, seconds = 45): Promise<HeartbeatResult> {
+  async heartbeat(
+    proof: LeaseProof,
+    seconds = 45,
+  ): Promise<RuntimeHeartbeatResult> {
     const heartbeat = await this.#coordinator.leases.heartbeat(
       this.#scope,
       proof,
       seconds,
     );
-    return this.#coordinator.tx(async (client) => {
-      // This second heartbeat phase locks the run and may renew private auth
-      // state. Keep its lock waits bounded so the caller can retry in-lease.
-      await client.query("SET LOCAL lock_timeout = '3s'");
-      const { run: previous, job } = await this.#coordinator.validateLease(
-        client,
-        this.#scope,
-        proof,
-        true,
-      );
-      await this.#coordinator.pulse(client, this.#scope.projectId, previous.id);
-      const current = await runDTO(client, this.#scope.projectId, previous.id);
-      const run = await this.#coordinator.checkTimeBudget(client, current);
-      const stopping = isRunStopping(run.terminationReason);
-      const cancelRequested =
-        heartbeat.cancelRequested ||
-        !['queued', 'running'].includes(run.status) ||
-        (stopping &&
-          !(await this.#coordinator.stoppedTaskMayFinish(client, run, job)));
-      // Never renew private browser authority for a local verdict recovery.
-      // An already-running reproduction still follows its own budget grace.
-      if (!cancelRequested && run.status === 'running' && !isLocalRecovery(job))
-        await this.#coordinator.authExecution.renewForHeartbeat(
+    try {
+      return await this.#coordinator.tx(async (client) => {
+        // This second heartbeat phase locks the run and may renew private auth
+        // state. Keep its lock waits bounded so the caller can retry in-lease.
+        await client.query("SET LOCAL lock_timeout = '3s'");
+        const { run: previous, job } = await this.#coordinator.validateLease(
           client,
           this.#scope,
           proof,
+          true,
         );
-      return { ...heartbeat, cancelRequested };
-    });
+        await this.#coordinator.pulse(
+          client,
+          this.#scope.projectId,
+          previous.id,
+        );
+        const current = await runDTO(
+          client,
+          this.#scope.projectId,
+          previous.id,
+        );
+        const run = await this.#coordinator.checkTimeBudget(client, current);
+        const stopping = isRunStopping(run.terminationReason);
+        const cancelRequested =
+          heartbeat.cancelRequested ||
+          !['queued', 'running'].includes(run.status) ||
+          (stopping &&
+            !(await this.#coordinator.stoppedTaskMayFinish(client, run, job)));
+        // Never renew private browser authority for a local verdict recovery.
+        // An already-running reproduction still follows its own budget grace.
+        if (
+          !cancelRequested &&
+          run.status === 'running' &&
+          !isLocalRecovery(job)
+        )
+          await this.#coordinator.authExecution.renewForHeartbeat(
+            client,
+            this.#scope,
+            proof,
+          );
+        return { ...heartbeat, cancelRequested };
+      });
+    } catch (error) {
+      // Phase 1 already validated fencing and renewed leaseUntil. Preserve that
+      // real renewal if Phase 2 encounters a transient DB error (e.g. 55P03
+      // lock_timeout while another transaction holds the run lock).
+      // Non-transient failures (LEASE_EXPIRED, SCOPE_CHANGED, BUDGET_EXCEEDED)
+      // must still propagate immediately.
+      if (isTransientDatabaseError(error)) {
+        return { ...heartbeat, validationDeferred: true };
+      }
+      throw error;
+    }
   }
   authProfile(proof: LeaseProof): Promise<AuthProfile | null> {
     return this.#coordinator.authProfile(this.#scope, proof);

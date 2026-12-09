@@ -305,25 +305,24 @@ function stopFixture() {
       run.version++;
       return rows();
     }
+    if (sql.includes('SELECT rb.active_sample'))
+      return rows([
+        {
+          active_sample: sample ?? null,
+          milliseconds: clock.now,
+          active: [...state.jobs.values()].some((j) => j.status === 'running'),
+        },
+      ]);
     if (sql.includes("action='active.sample'"))
       return rows(sample ? [{ redacted_summary: sample }] : []);
     if (sql === 'SELECT clock_timestamp() AS now')
       return rows([{ now: new Date(clock.now) }]);
-    if (sql.includes('SELECT extract(epoch'))
-      return rows([{ milliseconds: clock.now }]);
-    if (
-      sql.includes(
-        "FROM jobs WHERE project_id=$1 AND run_id=$2 AND status='running'",
-      )
-    )
-      return rows(
-        [...state.jobs.values()].filter((j) => j.status === 'running'),
-      );
     if (sql.includes("'{activeSeconds}'")) {
       run.budgetUsed.activeSeconds += params[2];
+      sample = params[3];
       return rows();
     }
-    if (sql.includes("'active.sample'")) {
+    if (sql.startsWith('UPDATE run_budgets SET active_sample=$3')) {
       sample = params[2];
       return rows();
     }

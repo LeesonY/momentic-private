@@ -49,6 +49,10 @@ test('only connectivity/overload failures are transient and retryable', () => {
     { code: '08001' },
     { code: '57P01' },
     { code: '55P03' }, // lock_timeout on a heartbeat row-lock wait
+    { code: '40P01' }, // deadlock_detected
+    { code: '40001' }, // serialization_failure
+    { code: '53300' }, // too_many_connections
+    { code: '57014' }, // query_canceled / statement_timeout
     { code: 'ECONNRESET' },
     { code: 'ETIMEDOUT' },
     { message: 'timeout exceeded when trying to connect' },

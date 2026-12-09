@@ -71,6 +71,29 @@ const MAX_DOWNLOAD_RECORDS = 10;
 const DOWNLOAD_SETTLE_WAIT_MS = 150;
 const MAX_FULL_PAGE_SCREENSHOT_HEIGHT_PX = 12_000;
 const MAX_FULL_PAGE_SCREENSHOT_PIXELS = 32_000_000;
+const FULL_PAGE_SCREENSHOT_BUDGET_RATIO = 0.65;
+
+function isPageOrBrowserGone(page: Page): boolean {
+  try {
+    if (typeof page.isClosed === 'function' && page.isClosed()) return true;
+  } catch {
+    return true;
+  }
+  try {
+    const browser =
+      typeof page.context === 'function' ? page.context()?.browser?.() : null;
+    if (
+      browser &&
+      typeof browser.isConnected === 'function' &&
+      !browser.isConnected()
+    ) {
+      return true;
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
 
 export interface SessionRecorderOptions extends RecorderOptions {
   isPageAllowed?: ((page: Page) => boolean) | undefined;
@@ -1156,6 +1179,8 @@ export class SessionRecorder {
     options: { fullPage?: boolean; timeout?: number } = {},
   ): Promise<Artifact> {
     const screenshotId = randomUUID();
+    const startedAt = Date.now();
+    const totalTimeout = options.timeout;
     // `caret: 'hide'` (Playwright's default) writes `caret-color` into the
     // active input's inline style and restores it, which trips the DOM
     // witness and makes the observation the model is acting on look stale.
@@ -1200,11 +1225,63 @@ export class SessionRecorder {
       }
     }
     // Evidence screenshots keep the caret instead.
-    const buffer = await page.screenshot({
-      fullPage,
-      caret: 'initial',
-      ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
-    });
+    let buffer: Buffer;
+    if (fullPage) {
+      const availableAfterProbe =
+        totalTimeout !== undefined
+          ? Math.max(1, totalTimeout - (Date.now() - startedAt))
+          : undefined;
+      const firstAttemptTimeout =
+        availableAfterProbe !== undefined
+          ? Math.max(
+              1,
+              Math.floor(
+                availableAfterProbe * FULL_PAGE_SCREENSHOT_BUDGET_RATIO,
+              ),
+            )
+          : undefined;
+      try {
+        buffer = await page.screenshot({
+          fullPage: true,
+          caret: 'initial',
+          ...(firstAttemptTimeout !== undefined
+            ? { timeout: firstAttemptTimeout }
+            : {}),
+        });
+      } catch (firstError) {
+        if (isPageOrBrowserGone(page)) {
+          throw firstError;
+        }
+        const remainingTimeout =
+          totalTimeout !== undefined
+            ? totalTimeout - (Date.now() - startedAt)
+            : undefined;
+        if (remainingTimeout !== undefined && remainingTimeout <= 0) {
+          throw firstError;
+        }
+        buffer = await page.screenshot({
+          fullPage: false,
+          caret: 'initial',
+          ...(remainingTimeout !== undefined
+            ? { timeout: Math.max(1, remainingTimeout) }
+            : {}),
+        });
+        downgradeReason =
+          'FULL_PAGE_SCREENSHOT_DOWNGRADED: full-page screenshot timed out or failed; captured viewport only.';
+      }
+    } else {
+      const remainingTimeout =
+        totalTimeout !== undefined
+          ? Math.max(1, totalTimeout - (Date.now() - startedAt))
+          : undefined;
+      buffer = await page.screenshot({
+        fullPage: false,
+        caret: 'initial',
+        ...(remainingTimeout !== undefined
+          ? { timeout: remainingTimeout }
+          : {}),
+      });
+    }
     const sha256 = createHash('sha256').update(buffer).digest('hex');
 
     let storageUri = `memory://${screenshotId}.png`;

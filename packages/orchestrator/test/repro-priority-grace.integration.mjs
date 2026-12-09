@@ -437,7 +437,7 @@ test(
           [f.run.id],
         );
         await sql(
-          "INSERT INTO audit_log(project_id,actor_id,action,object_id,result,redacted_summary) VALUES($1,actor_id(),'active.sample',$2,'ok',jsonb_build_object('active',true,'sampleAt',extract(epoch FROM clock_timestamp())*1000-2000,'carry',0))",
+          "UPDATE run_budgets SET active_sample=jsonb_build_object('active',true,'sampleAt',extract(epoch FROM clock_timestamp())*1000-2000,'carry',0) WHERE project_id=$1 AND run_id=$2",
           [f.project.id, f.run.id],
         );
         assert.equal(
@@ -553,7 +553,7 @@ test(
           // Account for five real sampled seconds without sleeping through the
           // product window; this edits the test clock sample, not usage outcomes.
           await sql(
-            "INSERT INTO audit_log(project_id,actor_id,action,object_id,result,redacted_summary) VALUES($1,actor_id(),'active.sample',$2,'ok',jsonb_build_object('active',true,'sampleAt',extract(epoch FROM clock_timestamp())*1000-5000,'carry',0))",
+            "UPDATE run_budgets SET active_sample=jsonb_build_object('active',true,'sampleAt',extract(epoch FROM clock_timestamp())*1000-5000,'carry',0) WHERE project_id=$1 AND run_id=$2",
             [f.project.id, f.run.id],
           );
           await f.runtime.finish(

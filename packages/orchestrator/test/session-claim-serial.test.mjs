@@ -122,27 +122,30 @@ function claimFixture({
         ],
       };
     }
+    if (sql.includes('SELECT rb.active_sample')) {
+      assert.equal(lockAcquired, true, 'sample active time under the run lock');
+      return {
+        rows: [
+          {
+            active_sample: activeSample ?? null,
+            milliseconds: clock.now,
+            active: [...fixture.state.jobs.values()].some(
+              (j) => j.status === 'running',
+            ),
+          },
+        ],
+      };
+    }
     if (sql.includes("action='active.sample'")) {
       assert.equal(lockAcquired, true, 'sample active time under the run lock');
       return { rows: activeSample ? [{ redacted_summary: activeSample }] : [] };
     }
-    if (sql.includes('SELECT extract(epoch'))
-      return { rows: [{ milliseconds: clock.now }] };
-    if (
-      sql.includes(
-        "WHERE project_id=$1 AND run_id=$2 AND status='running' LIMIT 1",
-      )
-    )
-      return {
-        rowCount: [...fixture.state.jobs.values()].filter(
-          (j) => j.status === 'running',
-        ).length,
-      };
     if (sql.includes("'{activeSeconds}'")) {
       fixture.run.budgetUsed.activeSeconds += params[2];
+      activeSample = params[3];
       return { rows: [] };
     }
-    if (sql.includes("'active.sample'")) {
+    if (sql.startsWith('UPDATE run_budgets SET active_sample=$3')) {
       activeSample = params[2];
       return { rows: [] };
     }

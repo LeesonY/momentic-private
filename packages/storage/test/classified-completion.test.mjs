@@ -317,28 +317,34 @@ function fixture({ service = true } = {}) {
           Object.assign(budget, { used: p[2], reserved: p[3] });
           return rows();
         }
+        if (sql.includes('SELECT rb.active_sample')) {
+          assert.ok(service);
+          return rows([
+            {
+              active_sample: samples.at(-1) ?? null,
+              milliseconds: now,
+              active: job.status === 'running',
+            },
+          ]);
+        }
         if (sql.startsWith('SELECT redacted_summary FROM audit_log')) {
           assert.ok(service);
-          return rows([{ redacted_summary: samples.at(-1) }]);
+          return rows(
+            samples.length ? [{ redacted_summary: samples.at(-1) }] : [],
+          );
         }
-        if (sql.startsWith('SELECT extract(epoch'))
-          return rows([{ milliseconds: now }]);
-        if (
-          sql ===
-          "SELECT 1 FROM jobs WHERE project_id=$1 AND run_id=$2 AND status='running' LIMIT 1"
-        )
-          return rows(job.status === 'running' ? [job] : []);
         if (
           sql.startsWith(
             "UPDATE run_budgets SET used=jsonb_set(used,'{activeSeconds}'",
           )
         ) {
           budget.used.activeSeconds += p[2];
+          samples.push(p[3]);
           return rows();
         }
         if (
-          sql.startsWith('INSERT INTO audit_log') &&
-          sql.includes("'active.sample'")
+          sql ===
+          'UPDATE run_budgets SET active_sample=$3 WHERE project_id=$1 AND run_id=$2'
         ) {
           samples.push(p[2]);
           return rows();

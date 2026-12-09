@@ -1252,7 +1252,7 @@ function reproductionRetryFixture(
     CREATE TABLE runs(id PRIMARY KEY,project_id,status,phase,termination_reason,completion,version,updated_at,
       context_version INTEGER,execution_mode,effective_config,auth_profile_id,auth_profile_version,environment_id,event_seq DEFAULT 0);
     CREATE TABLE task_leases(id,project_id,task_id,worker_id,fencing_token INTEGER,lease_until,token_hash,released_at,PRIMARY KEY(task_id,fencing_token));
-    CREATE TABLE run_budgets(run_id PRIMARY KEY,project_id,limits,used,reserved);
+    CREATE TABLE run_budgets(run_id PRIMARY KEY,project_id,limits,used,reserved,active_sample);
     CREATE TABLE budget_reservations(id PRIMARY KEY,project_id,run_id,task_id,request_id,fencing_token,kind,reserved,status,charged);
     CREATE TABLE input_requests(id,project_id,run_id,document,version);
     CREATE TABLE auth_otp_challenges(input_id,project_id,run_id,task_id,status,ciphertext,nonce,auth_tag,key_version);
@@ -1305,7 +1305,9 @@ function reproductionRetryFixture(
       .prepare('INSERT OR REPLACE INTO run_sessions VALUES(?,?,?)')
       .run(run.projectId, run.id, JSON.stringify(document));
   if (session) writeSession(state.session);
-  db.prepare('INSERT INTO run_budgets VALUES(?,?,?,?,?)').run(
+  db.prepare(
+    'INSERT INTO run_budgets(run_id,project_id,limits,used,reserved) VALUES(?,?,?,?,?)',
+  ).run(
     run.id,
     run.projectId,
     JSON.stringify(state.budget.limits),
@@ -1373,6 +1375,8 @@ function reproductionRetryFixture(
                 'limits',
                 'used',
                 'reserved',
+                'active_sample',
+                'sample',
                 'redacted_summary',
                 'effective_config',
               ].includes(key)

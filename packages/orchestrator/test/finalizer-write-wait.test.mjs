@@ -162,22 +162,26 @@ function fixture() {
       reserved = false;
       return rows();
     }
+    if (sql.includes('SELECT rb.active_sample'))
+      return rows([
+        {
+          active_sample: { ...sample },
+          milliseconds: now,
+          active: [...state.jobs.values()].some((j) => j.status === 'running'),
+        },
+      ]);
     if (sql.includes("action='active.sample'"))
       return rows([{ redacted_summary: { ...sample } }]);
-    if (sql.startsWith('SELECT extract(epoch FROM clock_timestamp'))
-      return rows([{ milliseconds: now }]);
     if (
       sql.startsWith(
         "UPDATE run_budgets SET used=jsonb_set(used,'{activeSeconds}'",
       )
     ) {
       run.budgetUsed.activeSeconds += params[2];
+      Object.assign(sample, params[3]);
       return rows();
     }
-    if (
-      sql.startsWith('INSERT INTO audit_log') &&
-      sql.includes("'active.sample'")
-    ) {
+    if (sql.startsWith('UPDATE run_budgets SET active_sample=$3')) {
       Object.assign(sample, params[2]);
       return rows();
     }

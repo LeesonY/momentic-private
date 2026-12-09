@@ -359,13 +359,21 @@ function finishFixture({
       if (sql.includes('SELECT is_admin() AS allowed'))
         return rows([{ allowed: true }]);
       if (sql.includes("outcome='pending'")) return { rows: [], rowCount: 0 };
+      if (sql.includes('SELECT rb.active_sample'))
+        return rows([
+          {
+            active_sample: null,
+            milliseconds: String(Date.now()),
+            active: true,
+          },
+        ]);
       if (sql.includes('SELECT redacted_summary FROM audit_log'))
         return rows([]);
       if (sql.includes('SELECT extract(epoch FROM clock_timestamp())'))
         return rows([{ milliseconds: String(Date.now()) }]);
       if (sql.includes('SELECT 1 FROM jobs WHERE'))
         return { rows: [{ '?column?': 1 }], rowCount: 1 };
-      if (sql.includes('UPDATE run_budgets SET used')) return rows();
+      if (sql.includes('UPDATE run_budgets SET')) return rows();
       if (sql.includes('INSERT INTO audit_log')) return rows();
       if (sql.includes('UPDATE budget_reservations')) return rows();
       if (sql.includes('SELECT id FROM auth_execution_sessions'))

@@ -4372,9 +4372,14 @@ export class Coordinator {
           now: Date;
           sample: { sampleAt: number; carry: number } | null;
         }>(
-          `SELECT clock_timestamp() AS now,(SELECT redacted_summary FROM audit_log
-         WHERE project_id=$1 AND object_id=$2 AND action='active.sample'
-         ORDER BY created_at DESC,id DESC LIMIT 1) AS sample`,
+          `SELECT clock_timestamp() AS now,
+         COALESCE(
+           (SELECT active_sample FROM run_budgets
+            WHERE project_id=$1 AND run_id=$2),
+           (SELECT redacted_summary FROM audit_log
+            WHERE project_id=$1 AND object_id=$2 AND action='active.sample'
+            ORDER BY created_at DESC,id DESC LIMIT 1)
+         ) AS sample`,
           [run.projectId, run.id],
         )
       ).rows[0]!;

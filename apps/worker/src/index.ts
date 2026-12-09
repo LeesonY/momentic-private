@@ -69,7 +69,6 @@ import { estimateTokens, redactMessages } from '@localqa/model-gateway';
 import {
   StorageError,
   isTransientDatabaseError,
-  withTransientRetry,
   hashPayload,
   type LeaseProof,
 } from '@localqa/storage';
@@ -939,19 +938,39 @@ export function heartbeatSlowDiagnostic(
   };
 }
 
+export const HEARTBEAT_MIN_LEASE_REMAINING_RATIO = 0.25;
+
+function parseLeaseUntilMs(leaseUntil: unknown, fallbackMs: number): number {
+  if (typeof leaseUntil === 'string') {
+    const parsed = Date.parse(leaseUntil);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallbackMs;
+}
+
 /**
  * Whether a failed heartbeat stops the task. A lost lease, a changed scope or
  * any other definitive answer stops it at once. A transient database failure
- * (the pool briefly exhausted, a connection reset) is retried on the next
- * tick while the lease still has half its life left: one slow second must not
- * throw away a case that has run for minutes.
+ * (the pool briefly exhausted, a connection reset, a PG lock timeout) is
+ * retried on the next tick while the real lease still has enough safety margin
+ * left before expiry (or half its life left for legacy 3-argument callers),
+ * preserving fencing safety before the lease can expire.
  */
 export function heartbeatFailureStops(
   error: unknown,
   silentMs: number,
   leaseSeconds: number,
+  leaseRemainingMs?: number,
 ): boolean {
   if (!isTransientDatabaseError(error)) return true;
+  if (!Number.isFinite(leaseSeconds) || leaseSeconds <= 0) return true;
+  if (leaseRemainingMs !== undefined) {
+    return (
+      !Number.isFinite(leaseRemainingMs) ||
+      leaseRemainingMs <=
+        leaseSeconds * 1000 * HEARTBEAT_MIN_LEASE_REMAINING_RATIO
+    );
+  }
   return silentMs >= (leaseSeconds * 1000) / 2;
 }
 
@@ -1353,6 +1372,15 @@ type ReportAction = Omit<AgentTrailEntry, 'dialogs' | 'downloads'> & {
   downloads?: string[];
 };
 
+export function evidenceScreenshotMissingNote(code: string): string {
+  return `证据截图缺失：结案里程碑截图失败（${code}），已按降级证据完成结案。`;
+}
+
+type ReportEvidenceScreenshotMissing = {
+  code: string;
+  note: string;
+};
+
 type ReportPayload = {
   inputTruncated?: true;
   assignedCase: {
@@ -1375,6 +1403,7 @@ type ReportPayload = {
   sinceLastAction?: TextChangeSummary;
   sinceLastActionSelection?: SelectionChangeSummary;
   caseBudget?: ReportCaseBudget;
+  evidenceScreenshotMissing?: ReportEvidenceScreenshotMissing;
   dialogTrailOmitted?: number;
 };
 
@@ -1387,6 +1416,7 @@ function agentReportMessages(
   caseBudget: ReportCaseBudget | null,
   milestones: readonly MilestoneObservation[] = [],
   selectionSinceLastAction: SelectionChangeSummary | null = null,
+  evidenceScreenshotMissing: ReportEvidenceScreenshotMissing | null = null,
 ): { messages: ModelMessage[]; clippedCriteria: ReadonlySet<string> } {
   const definition = work.definition!;
   const criteria: ReportCriterion[] = definition.criteria.map(
@@ -1485,6 +1515,7 @@ function agentReportMessages(
       ? { sinceLastActionSelection: selectionSinceLastAction }
       : {}),
     ...(caseBudget ? { caseBudget } : {}),
+    ...(evidenceScreenshotMissing ? { evidenceScreenshotMissing } : {}),
     ...(dialogTrailOmitted ? { dialogTrailOmitted } : {}),
   };
   const systemText = reportPrompt(role === 'reproducer');
@@ -1540,6 +1571,7 @@ function agentReportMessages(
           ? { sinceLastActionSelection: selectionSinceLastAction }
           : {}),
         ...(caseBudget ? { caseBudget } : {}),
+        ...(evidenceScreenshotMissing ? { evidenceScreenshotMissing } : {}),
         ...(dialogTrailOmitted ? { dialogTrailOmitted } : {}),
       };
       const fitted = encode(candidateInput);
@@ -1645,6 +1677,7 @@ function agentReportMessages(
         console: [],
       },
       ...(caseBudget ? { caseBudget } : {}),
+      ...(evidenceScreenshotMissing ? { evidenceScreenshotMissing } : {}),
       ...(dialogTrailOmitted ? { dialogTrailOmitted } : {}),
     };
   };
@@ -1843,9 +1876,14 @@ export class Worker {
     // lease is expected, not a failure. Stop only once the RPC resolved.
     let settling = false;
     let heartbeatStopped = false;
+    const heartbeatStopController = new AbortController();
     let heartbeatFlight: Promise<void> | null = null;
     let lastBeatAt = Date.now();
     let lastSuccessfulHeartbeatAt: number | null = null;
+    let leaseUntilMs = parseLeaseUntilMs(
+      lease.leaseUntil,
+      claimedAt + this.leaseSeconds * 1000,
+    );
     let lastHeartbeatTickAt = lastBeatAt;
     let timer: ReturnType<typeof setInterval> | null = setInterval(() => {
       if (heartbeatStopped) return;
@@ -1875,37 +1913,88 @@ export class Worker {
       }, HEARTBEAT_SLOW_THRESHOLD_MS);
       // A transient database blip (pool acquisition timeout while claim flights
       // contend for connections) must not fail a running task on the first try:
-      // renewing an existing lease is idempotent, so it is safe to retry.
-      heartbeatFlight = withTransientRetry(
-        async () => {
+      // renewing an existing lease is idempotent, so it is safe to retry while
+      // the real lease still retains its fencing safety margin.
+      const retryDelaysMs = [250, 500];
+      heartbeatFlight = (async () => {
+        for (let attempt = 0; ; attempt += 1) {
           if (heartbeatStopped) return null;
-          return this.runtime.heartbeat(proof, this.leaseSeconds);
-        },
-        { attempts: 3, delaysMs: [250, 500] },
-      )
+          try {
+            return await this.runtime.heartbeat(proof, this.leaseSeconds);
+          } catch (error) {
+            const remainingMs = leaseUntilMs - Date.now();
+            const safetyMarginMs =
+              this.leaseSeconds * 1000 * HEARTBEAT_MIN_LEASE_REMAINING_RATIO;
+            const retryDelayMs = retryDelaysMs[attempt];
+            const canRetry =
+              retryDelayMs !== undefined &&
+              isTransientDatabaseError(error) &&
+              !heartbeatStopped &&
+              (settling || remainingMs - retryDelayMs > safetyMarginMs);
+            if (!canRetry) throw error;
+            try {
+              await delay(retryDelayMs, undefined, {
+                signal: heartbeatStopController.signal,
+              });
+            } catch {
+              return null;
+            }
+          }
+        }
+      })()
         .then((result) => {
           if (!result || heartbeatStopped) return;
           heartbeatResultReceived = true;
-          lastBeatAt = Date.now();
-          lastSuccessfulHeartbeatAt = lastBeatAt;
+          const now = Date.now();
+          lastBeatAt = now;
+          lastSuccessfulHeartbeatAt = now;
+          if (!result.cancelRequested) {
+            const parsedLeaseUntil = parseLeaseUntilMs(
+              result.leaseUntil,
+              now + this.leaseSeconds * 1000,
+            );
+            leaseUntilMs = Math.max(leaseUntilMs, parsedLeaseUntil);
+          }
           // The settling RPC itself may have moved the job out of running.
           if (settling) return;
           if (
             result.cancelRequested ||
             result.contextVersion !== proof.contextVersion
-          )
+          ) {
             controller.abort('CANCEL_OR_CONTEXT_CHANGED');
+            return;
+          }
+          if (result.validationDeferred === true) {
+            const leaseRemainingMs = Math.round(leaseUntilMs - now);
+            const stops =
+              !Number.isFinite(leaseRemainingMs) ||
+              leaseRemainingMs <=
+                this.leaseSeconds * 1000 * HEARTBEAT_MIN_LEASE_REMAINING_RATIO;
+            console.warn(
+              JSON.stringify({
+                event: 'worker.heartbeat.validation_deferred',
+                taskId: proof.taskId,
+                leaseUntil: new Date(leaseUntilMs).toISOString(),
+                leaseRemainingMs,
+                stops,
+              }),
+            );
+            if (stops) controller.abort('LEASE_OR_BUDGET_STOP');
+          }
         })
         .catch((error: unknown) => {
           // A heartbeat that meets the lease the settling RPC just released
           // (LEASE_EXPIRED: the job is no longer running) is not a failure.
           if (heartbeatStopped) return;
           if (settling && errorCodeOf(error) === 'LEASE_EXPIRED') return;
-          const silentMs = Date.now() - lastBeatAt;
+          const now = Date.now();
+          const silentMs = now - lastBeatAt;
+          const leaseRemainingMs = Math.round(leaseUntilMs - now);
           const stops = heartbeatFailureStops(
             error,
             silentMs,
             this.leaseSeconds,
+            leaseRemainingMs,
           );
           // Constant codes only, so a lost lease can be explained afterwards.
           console.warn(
@@ -1915,6 +2004,7 @@ export class Worker {
               code: errorCodeOf(error),
               transient: isTransientDatabaseError(error),
               silentMs,
+              leaseRemainingMs,
               stops,
             }),
           );
@@ -1935,6 +2025,7 @@ export class Worker {
     }, this.heartbeatMs);
     const clearHeartbeat = () => {
       heartbeatStopped = true;
+      heartbeatStopController.abort();
       if (timer !== null) {
         clearInterval(timer);
         timer = null;
@@ -2636,6 +2727,7 @@ export class Worker {
           return visited;
         };
         const knownEvidenceIds = new Set<string>();
+        const capturedArtifactIds: string[] = [];
         const maxCaseActions =
           work.run.effectiveConfig.budget.maxActionsPerCase;
         // One action is reserved for the report phase's final observation, so
@@ -2939,6 +3031,7 @@ export class Worker {
                 artifact.id,
               ]);
               knownEvidenceIds.add(artifact.id);
+              capturedArtifactIds.push(artifact.id);
               return artifact;
             }
             const previousObservation = snapshot;
@@ -4006,10 +4099,34 @@ export class Worker {
           return true;
         }
         if (!work.definition) throw new DomainError('MISSING_CASE');
-        const captured = (await execute({
-          name: 'capture',
-          args: { pageId: session!.activePageId, reason: 'Case evidence' },
-        })) as Artifact;
+        let captured: Artifact | null = null;
+        let evidenceCaptureFailureCode: string | null = null;
+        try {
+          captured = (await execute({
+            name: 'capture',
+            args: { pageId: session!.activePageId, reason: 'Case evidence' },
+          })) as Artifact;
+        } catch (error) {
+          if (
+            !signal.aborted &&
+            !taskBrowserGone(session) &&
+            error instanceof ScopedBrowserActionFailure &&
+            error.reasonCode === 'CAPTURE_FAILED'
+          ) {
+            evidenceCaptureFailureCode = error.reasonCode;
+            console.warn(
+              JSON.stringify({
+                event: 'worker.case.capture_degraded',
+                taskId: proof.taskId,
+                caseId: work.definition.id,
+                code: error.reasonCode,
+                hasPriorScreenshot: capturedArtifactIds.length > 0,
+              }),
+            );
+          } else {
+            throw error;
+          }
+        }
         // The report must describe the page as it is now, not the page as it
         // was one action ago: a validation message can finish its leave
         // transition and a toast can expire in between. No model action
@@ -4046,6 +4163,13 @@ export class Worker {
           )
             throw error;
         }
+        const evidenceScreenshotMissing: ReportEvidenceScreenshotMissing | null =
+          evidenceCaptureFailureCode
+            ? {
+                code: evidenceCaptureFailureCode,
+                note: `${evidenceScreenshotMissingNote(evidenceCaptureFailureCode)} 请仍依据动作记录与最终页面观察如实判定验收标准，不要仅因证据截图缺失将已完成验证的标准判为 blocked 或 unknown。`,
+              }
+            : null;
         // Mo-style: the agent that did the work submits the verdict.
         const missing: { reason: string | null } = { reason: null };
         const report = await this.agentReport(
@@ -4065,6 +4189,7 @@ export class Worker {
           selectionSinceLastAction,
           missing,
           transientModelRetry,
+          evidenceScreenshotMissing,
         );
         const missingReason = report ? null : missing.reason;
         // The case allowance note is deterministic: the model's own gaps may
@@ -4074,6 +4199,38 @@ export class Worker {
           if (!report.gaps.includes(note))
             report.gaps = [...report.gaps, note].slice(0, 30);
         }
+        if (evidenceCaptureFailureCode && report) {
+          const note = evidenceScreenshotMissingNote(
+            evidenceCaptureFailureCode,
+          );
+          if (!report.gaps.includes(note)) {
+            report.gaps = [
+              ...(report.gaps.length >= 30
+                ? report.gaps.slice(0, 29)
+                : report.gaps),
+              note,
+            ];
+          }
+        }
+        const taskRecording = await recordingForFinish();
+        const fallbackEvidenceRef =
+          captured?.id ??
+          capturedArtifactIds.at(-1) ??
+          taskRecording?.rrwebArtifactId ??
+          taskRecording?.consoleArtifactId ??
+          taskRecording?.networkArtifactId ??
+          null;
+        const fallbackEvidenceKind = captured
+          ? 'final_screenshot'
+          : capturedArtifactIds.length > 0
+            ? 'prior_screenshot'
+            : taskRecording?.rrwebArtifactId
+              ? 'rrweb'
+              : taskRecording?.consoleArtifactId
+                ? 'console'
+                : taskRecording?.networkArtifactId
+                  ? 'network'
+                  : 'none';
         const results = work.definition.criteria.map((criterion) => {
           const judged = report?.criteria.find(
             (item) => item.criterionId === criterion.id,
@@ -4088,10 +4245,9 @@ export class Worker {
                 : missingReason
                   ? `执行代理没有提交报告（${missingReason}）`
                   : '执行代理没有提交报告'),
-            evidenceRefs: [captured.id],
+            evidenceRefs: fallbackEvidenceRef ? [fallbackEvidenceRef] : [],
           };
         });
-        const taskRecording = await recordingForFinish();
         await finishTask(
           proof,
           {
@@ -4104,6 +4260,18 @@ export class Worker {
                 }
               : {}),
             ...(taskRecording ? { taskRecording } : {}),
+            ...(evidenceCaptureFailureCode
+              ? {
+                  evidenceScreenshotMissing: {
+                    code: evidenceCaptureFailureCode,
+                    note: evidenceScreenshotMissingNote(
+                      evidenceCaptureFailureCode,
+                    ),
+                    fallbackEvidenceKind,
+                    fallbackEvidenceRef,
+                  },
+                }
+              : {}),
             ...(modelActionDenialCount
               ? {
                   modelActionDenials: modelActionDenialCount,
@@ -4924,6 +5092,7 @@ export class Worker {
     selectionSinceLastAction: SelectionChangeSummary | null = null,
     missing?: { reason: string | null },
     transientRetry?: TransientModelRetryContext,
+    evidenceScreenshotMissing: ReportEvidenceScreenshotMissing | null = null,
   ): Promise<AgentReport | null> {
     const outcome = await this.agentReportOutcome(
       proof,
@@ -4937,6 +5106,7 @@ export class Worker {
       milestones,
       selectionSinceLastAction,
       transientRetry,
+      evidenceScreenshotMissing,
     );
     if (missing) missing.reason = outcome.missingReason;
     return outcome.report;
@@ -4961,6 +5131,7 @@ export class Worker {
     milestones: readonly MilestoneObservation[] = [],
     selectionSinceLastAction: SelectionChangeSummary | null = null,
     transientRetry?: TransientModelRetryContext,
+    evidenceScreenshotMissing: ReportEvidenceScreenshotMissing | null = null,
   ): Promise<{ report: AgentReport | null; missingReason: string | null }> {
     let record;
     let input;
@@ -4974,6 +5145,7 @@ export class Worker {
         caseBudget,
         milestones,
         selectionSinceLastAction,
+        evidenceScreenshotMissing,
       );
       const invokeReport = (
         _attempt = 0,
