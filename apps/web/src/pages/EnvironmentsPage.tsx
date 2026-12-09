@@ -42,6 +42,12 @@ export const EnvironmentsPage: React.FC = () => {
   const [editingAuthProfile, setEditingAuthProfile] =
     useState<AuthProfile | null>(null);
   const [authSecretNotice, setAuthSecretNotice] = useState('');
+  const [authBreakerNotice, setAuthBreakerNotice] = useState('');
+  const [breakerTarget, setBreakerTarget] = useState<AuthProfile | null>(null);
+  const [breakerError, setBreakerError] = useState('');
+  const [clearingBreakerId, setClearingBreakerId] = useState<string | null>(
+    null,
+  );
   const [notice, setNotice] = useState('');
   const [switchingAuthId, setSwitchingAuthId] = useState<string | null>(null);
   const [authUpdateError, setAuthUpdateError] = useState('');
@@ -58,6 +64,7 @@ export const EnvironmentsPage: React.FC = () => {
   const [deleteName, setDeleteName] = useState('');
   const [deleteError, setDeleteError] = useState('');
   const [deleting, setDeleting] = useState(false);
+  const isGlobalAdmin = currentUser?.globalRole === 'admin';
   const projectRef = useRef(currentProject?.id);
   projectRef.current = currentProject?.id;
   const openDelete = (
@@ -142,6 +149,39 @@ export const EnvironmentsPage: React.FC = () => {
         );
     } finally {
       setAuthOriginsSaving(false);
+    }
+  };
+  const closeBreakerClear = () => {
+    if (!clearingBreakerId) setBreakerTarget(null);
+  };
+  const clearLoginBreaker = async () => {
+    const profile = breakerTarget;
+    const projectId = currentProject?.id;
+    if (
+      !profile ||
+      !projectId ||
+      !isGlobalAdmin ||
+      profile.projectId !== projectId ||
+      profile.status !== 'active' ||
+      clearingBreakerId
+    )
+      return;
+    setClearingBreakerId(profile.id);
+    setBreakerError('');
+    setAuthBreakerNotice('');
+    try {
+      await defaultApiClient.clearAuthProfileLoginBreaker(profile.id);
+      if (projectRef.current === projectId) {
+        setBreakerTarget(null);
+        setAuthBreakerNotice(`已清除「${profile.name}」当前版本的登录锁定。`);
+      }
+    } catch (error) {
+      if (projectRef.current === projectId)
+        setBreakerError(
+          error instanceof Error ? error.message : '清除失败，请刷新后重试',
+        );
+    } finally {
+      setClearingBreakerId(null);
     }
   };
   const closeDelete = () => {
@@ -240,6 +280,9 @@ export const EnvironmentsPage: React.FC = () => {
     setAuthDialogEnvId(null);
     setEditingAuthProfile(null);
     setAuthSecretNotice('');
+    setAuthBreakerNotice('');
+    setBreakerTarget(null);
+    setBreakerError('');
     setDeleteTarget(null);
     setDeleteError('');
     setNotice('');
@@ -388,6 +431,21 @@ export const EnvironmentsPage: React.FC = () => {
                 编辑访问范围
               </button>
             )}
+            {isGlobalAdmin && profile.status === 'active' && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={Boolean(clearingBreakerId) || deleting}
+                data-testid={`btn-clear-auth-breaker-${profile.id}`}
+                onClick={() => {
+                  setAuthBreakerNotice('');
+                  setBreakerError('');
+                  setBreakerTarget(profile);
+                }}
+              >
+                {clearingBreakerId === profile.id ? '清除中…' : '清除登录锁定'}
+              </button>
+            )}
             {canEdit && (
               <button
                 type="button"
@@ -437,6 +495,15 @@ export const EnvironmentsPage: React.FC = () => {
       {authSecretNotice && (
         <Alert tone="success" role="status" testId="auth-secret-saved-notice">
           {authSecretNotice}
+        </Alert>
+      )}
+      {authBreakerNotice && (
+        <Alert
+          tone="success"
+          role="status"
+          testId="auth-breaker-cleared-notice"
+        >
+          {authBreakerNotice}
         </Alert>
       )}
       {authUpdateError && (
@@ -747,6 +814,48 @@ export const EnvironmentsPage: React.FC = () => {
           {authOriginsError && (
             <Alert tone="danger" role="alert" testId="auth-origins-edit-error">
               {authOriginsError}
+            </Alert>
+          )}
+        </Modal>
+      )}
+      {breakerTarget && (
+        <Modal
+          title="清除登录锁定"
+          onClose={closeBreakerClear}
+          closeOnOverlay={!clearingBreakerId}
+          testId="clear-auth-breaker-dialog"
+          footer={
+            <>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={Boolean(clearingBreakerId)}
+                onClick={closeBreakerClear}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                data-testid="clear-auth-breaker-confirm"
+                disabled={Boolean(clearingBreakerId)}
+                onClick={() => void clearLoginBreaker()}
+              >
+                {clearingBreakerId ? '清除中…' : '确认清除锁定'}
+              </button>
+            </>
+          }
+        >
+          <p>
+            将清除「{breakerTarget.name}
+            」当前活动版本的登录锁定，不会修改账号或密码。
+          </p>
+          <p className="text-danger">
+            如果账号密码仍然错误，重试登录可能再次触发锁定；请先确认凭据正确。
+          </p>
+          {breakerError && (
+            <Alert tone="danger" role="alert" testId="clear-auth-breaker-error">
+              {breakerError}
             </Alert>
           )}
         </Modal>

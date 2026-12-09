@@ -597,6 +597,7 @@ operation(P+"/environments/{environmentId}", "patch", "updateEnvironment", "Envi
 operation(P+"/environments/{environmentId}", "delete", "deleteEnvironment", body="ConfigDeleteConfirm", status=204)
 operation(P+"/auth-profiles/{authProfileId}", "patch", "updateAuthProfile", "AuthProfile", "AuthProfilePatch")
 operation(P+"/auth-profiles/{authProfileId}", "delete", "deleteAuthProfile", body="ConfigDeleteConfirm", status=204)
+operation(P+"/auth-profiles/{authProfileId}/login-breaker/clear", "post", "clearAuthProfileLoginBreaker", status=204)
 operation(P+"/knowledge/{knowledgeId}", "patch", "updateKnowledge", "Knowledge", "KnowledgePatch")
 operation(P+"/model-profiles", "get", "listModels", "ModelProfilePage")
 operation(P+"/model-profiles", "post", "createModel", "ModelProfile", "ModelProfileCreate", 201)

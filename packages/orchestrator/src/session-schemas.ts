@@ -649,12 +649,17 @@ export function sessionModelContext(
     writeScope: context.writeScope,
     assertionCapabilities: context.assertionCapabilities,
     signIn: context.signIn,
-    ...((context.signIn?.blockedNonCredential ?? 0) > 0
+    ...(context.signIn?.breakerOpen
       ? {
           signInGuidance:
-            'signIn.blockedNonCredential 是本会话因账号以外的原因（例如执行浏览器不可用、认证配置已被平台暂停使用、登录页不可达）没能完成登录的任务数，lastNonCredentialFailure 是最近一次的原因码和说明。这不是账号被拒：signIn.failed 的含义不变，不能据此用 action=ask 询问账号；也不要为此反复派发同一探索或重跑同一用例，把原因写进 coverageGaps，继续其他可测项或 action=finish。',
+            'signIn.breakerOpen=true 表示该认证配置已熔断：任何主题均不得 action=ask 或派发依赖该登录的任务；平台会将熔断原因写入 coverageGaps，继续无须登录的工作或收尾。',
         }
-      : {}),
+      : (context.signIn?.blockedNonCredential ?? 0) > 0
+        ? {
+            signInGuidance:
+              'signIn.blockedNonCredential 是本会话因账号以外的原因（例如执行浏览器不可用、认证配置已被平台暂停使用、登录页不可达）没能完成登录的任务数，lastNonCredentialFailure 是最近一次的原因码和说明。这不是账号被拒：signIn.failed 的含义不变，不能据此用 action=ask 询问账号；也不要为此反复派发同一探索或重跑同一用例，把原因写进 coverageGaps，继续其他可测项或 action=finish。',
+          }
+        : {}),
     ...(purpose === 'plan' && context.exploreStopLoss?.length
       ? {
           exploreStopLoss: context.exploreStopLoss,

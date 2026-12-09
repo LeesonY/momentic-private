@@ -283,6 +283,7 @@ export type PublicOperationName =
   | 'deleteEnvironment'
   | 'updateAuthProfile'
   | 'deleteAuthProfile'
+  | 'clearAuthProfileLoginBreaker'
   | 'updateKnowledge'
   | 'listModels'
   | 'createModel'
@@ -447,6 +448,7 @@ export interface ApiClient {
   createAuthProfile(projectId: string, input: AuthProfileCreate): Promise<AuthProfile>;
   updateAuthProfile(authProfileId: string, input: AuthProfilePatch): Promise<AuthProfile>;
   deleteAuthProfile(authProfileId: string, input: ConfigDeleteConfirm): Promise<void>;
+  clearAuthProfileLoginBreaker(authProfileId: string): Promise<void>;
 
   // Knowledge & Models
   listKnowledge(projectId: string, query?: PaginationQuery): Promise<KnowledgePage>;

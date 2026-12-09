@@ -157,6 +157,7 @@ export async function initializeBrowserAuthentication(
           ...blocked,
           reasonCode: 'AUTH_FAILED',
           detail: AUTH_PROFILE_BREAKER_MESSAGE,
+          breakerBlocked: true,
         };
       if (own && codeOf(error) === 'RATE_LIMITED')
         return {
@@ -383,6 +384,7 @@ export async function initializeBrowserAuthentication(
               ...blocked,
               reasonCode: 'AUTH_FAILED',
               detail: AUTH_PROFILE_BREAKER_MESSAGE,
+              breakerBlocked: true,
             }
           : { ...blocked, reasonCode: code };
   } finally {

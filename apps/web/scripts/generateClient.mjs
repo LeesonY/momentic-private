@@ -52,8 +52,8 @@ for (const [path, methods] of Object.entries(openApi.paths)) {
   }
 }
 
-if (operations.length !== 112) {
-  throw new Error(`Expected 112 public operations, found ${operations.length}`);
+if (operations.length !== 113) {
+  throw new Error(`Expected 113 public operations, found ${operations.length}`);
 }
 
 const opNames = operations.map((op) => op.operationId);
@@ -397,6 +397,7 @@ export interface ApiClient {
   createAuthProfile(projectId: string, input: AuthProfileCreate): Promise<AuthProfile>;
   updateAuthProfile(authProfileId: string, input: AuthProfilePatch): Promise<AuthProfile>;
   deleteAuthProfile(authProfileId: string, input: ConfigDeleteConfirm): Promise<void>;
+  clearAuthProfileLoginBreaker(authProfileId: string): Promise<void>;
 
   // Knowledge & Models
   listKnowledge(projectId: string, query?: PaginationQuery): Promise<KnowledgePage>;
@@ -1004,6 +1005,10 @@ export class HttpApiClient implements ApiClient {
 
   public async deleteAuthProfile(authProfileId: string, input: ConfigDeleteConfirm): Promise<void> {
     await this.request<void>(\`/auth-profiles/\${encodeURIComponent(authProfileId)}\`, { method: 'DELETE', body: JSON.stringify(input) });
+  }
+
+  public async clearAuthProfileLoginBreaker(authProfileId: string): Promise<void> {
+    await this.request<void>(\`/auth-profiles/\${encodeURIComponent(authProfileId)}/login-breaker/clear\`, { method: 'POST' });
   }
 
   // 20. listKnowledge

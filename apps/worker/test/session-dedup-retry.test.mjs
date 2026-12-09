@@ -9,8 +9,8 @@ import {
   sessionFixture,
 } from '../../../packages/orchestrator/test/fixtures/session.mjs';
 
-async function workerFixture(decision, stage = 'plan') {
-  const fixture = sessionFixture();
+async function workerFixture(decision, stage = 'plan', options = {}) {
+  const fixture = sessionFixture({}, options);
   const record = fixture.addCase('blocked');
   const root = fixture.addFinding(record);
   const duplicate = fixture.addFinding(record, {
@@ -66,9 +66,9 @@ async function workerFixture(decision, stage = 'plan') {
     inputs,
     stops,
     worker,
+    sessionContext: context,
   };
 }
-
 test('RuntimeClient forwards a session decision alongside the clarification prompt and options', async () => {
   const fixture = sessionFixture();
   let forwarded;
@@ -186,6 +186,37 @@ test('permission-locked ask-to-finish downgrade retains finding reviews and does
   assert.equal(decision.duplicateFindings[0].sameAs, fixture.root.id);
   assert.ok(getValidator('SessionDecision')(decision));
   assert.equal(fixture.state.enqueued.length, 0);
+});
+
+test('breaker-open session never creates a clarification request even when the planner asks about credentials', async () => {
+  const fixed =
+    '该认证配置登录失败（疑似密码错误），已暂停使用以免锁定账号，请在环境与认证中更新。';
+  const fixture = await workerFixture(
+    () =>
+      proposal({
+        action: 'ask',
+        question: '请确认登录账号或密码是否已经更新？',
+        options: ['已更新', '暂不更新'],
+      }),
+    'plan',
+    {
+      authProfile: {
+        name: '本地认证账号',
+        sharingPolicy: 'shared_state',
+        mode: 'agent',
+        status: 'active',
+        version: 1,
+      },
+      authBreakerOpen: true,
+    },
+  );
+  assert.equal(fixture.sessionContext.signIn.breakerOpen, true);
+  assert.equal(await fixture.worker.once(), true);
+  assert.equal(fixture.inputs.length, 0);
+  assert.equal(fixture.finished.length, 1);
+  assert.equal(fixture.finished[0].authProfileBreakerBlocked, true);
+  assert.equal(fixture.finished[0].decision.action, 'finish');
+  assert.ok(fixture.finished[0].decision.coverageGaps.includes(fixed));
 });
 
 test('worker summary context excludes duplicate findings and asks for latest execution results', async () => {

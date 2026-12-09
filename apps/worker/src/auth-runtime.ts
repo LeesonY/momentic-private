@@ -107,6 +107,7 @@ class BridgeError extends Error {
   constructor(
     readonly code: string,
     readonly credentialRisk = false,
+    readonly breakerBlocked = false,
   ) {
     super(code);
     this.name = 'AuthBridgeError';
@@ -147,7 +148,13 @@ function mapped(
   fallback: string,
 ): BridgeError | PrivateAuthError {
   if (error instanceof Error && error.message === AUTH_PROFILE_BREAKER_MESSAGE)
-    return new BridgeError('RATE_LIMITED', true);
+    return new BridgeError('RATE_LIMITED', false, true);
+  if (
+    error &&
+    typeof error === 'object' &&
+    (error as { breakerBlocked?: unknown }).breakerBlocked === true
+  )
+    return new BridgeError(serviceCode(error) ?? fallback, false, true);
   if (
     error &&
     typeof error === 'object' &&

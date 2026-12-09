@@ -601,6 +601,12 @@ export function authProfileFixture({
       return rows([{ document: state.cases.get(params[0]) }]);
     if (sql.startsWith('SELECT version FROM auth_profiles'))
       return rows(auth.deleted ? [] : [{ version: auth.head }]);
+    if (sql.includes('auth_profile_login_breaker_open('))
+      return rows([
+        {
+          open: auth.breakers.has(`${params[0]}:${params[1]}:${params[2]}`),
+        },
+      ]);
     if (sql.includes('FROM auth_profile_login_breakers'))
       return rows(
         auth.breakers.has(`${params[0]}:${params[1]}:${params[2]}`) ? [{}] : [],

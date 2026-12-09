@@ -13,6 +13,7 @@ import { sanitizeText } from '@localqa/browser';
 import { DomainError, displayUrl, smokeCase } from '@localqa/domain';
 import { appendEvent, hashPayload, StorageError } from '@localqa/storage';
 import type { Coordinator, JobRow } from './core.js';
+import { AUTH_PROFILE_BREAKER_MESSAGE } from './auth-execution.js';
 import {
   exploreStopLossFinishGap,
   parseSessionDecision,
@@ -1017,7 +1018,11 @@ export function exploreStopLosses(
 
 type SignInFailureSummary = Pick<
   SessionContext['signIn'],
-  'failed' | 'lastFailure' | 'blockedNonCredential' | 'lastNonCredentialFailure'
+  | 'failed'
+  | 'lastFailure'
+  | 'blockedNonCredential'
+  | 'lastNonCredentialFailure'
+  | 'breakerOpen'
 >;
 
 /**
@@ -1031,9 +1036,34 @@ type SignInFailureSummary = Pick<
  * breaker, an unreachable login page) is counted apart as
  * blockedNonCredential, so the planner sees it without being allowed to ask.
  */
+async function authProfileLoginBreakerOpen(
+  client: PoolClient,
+  run: Pick<Run, 'projectId' | 'id' | 'effectiveConfig'>,
+): Promise<boolean> {
+  if (
+    run.effectiveConfig.authProfileVersion === null ||
+    run.effectiveConfig.authProfileVersion === undefined
+  )
+    return false;
+  return (
+    (
+      await client.query<{ open: boolean }>(
+        `SELECT public.auth_profile_login_breaker_open(
+           r.project_id,p.id,p.version
+         ) AS open
+         FROM runs r
+         JOIN auth_profiles p ON p.project_id=r.project_id
+           AND p.id=r.auth_profile_id AND p.deleted_at IS NULL AND NOT p.revoked
+         WHERE r.project_id=$1 AND r.id=$2`,
+        [run.projectId, run.id],
+      )
+    ).rows[0]?.open === true
+  );
+}
+
 async function readSignInFailures(
   client: PoolClient,
-  run: Pick<Run, 'projectId' | 'id'>,
+  run: Pick<Run, 'projectId' | 'id' | 'effectiveConfig'>,
 ): Promise<SignInFailureSummary> {
   const row = (
     await client.query<{
@@ -1078,10 +1108,12 @@ async function readSignInFailures(
   ).rows[0];
   const code = reasonCodeOf(row?.last_non_credential_code);
   const text = row?.last_non_credential_text;
+  const breakerOpen = await authProfileLoginBreakerOpen(client, run);
   return {
     failed: row?.failed ?? 0,
     lastFailure: row?.last_failure ?? null,
     blockedNonCredential: row?.blocked_non_credential ?? 0,
+    breakerOpen,
     lastNonCredentialFailure: code
       ? {
           reasonCode: code,
@@ -1322,6 +1354,7 @@ export interface SessionContext {
      * page was unreachable), provider failures and contention excluded.
      * Never a reason to ask for the account; failed alone is. */
     blockedNonCredential: number;
+    breakerOpen: boolean;
     lastNonCredentialFailure: {
       reasonCode: string;
       text: string | null;
@@ -3147,6 +3180,20 @@ export class SessionAgent {
   ): Promise<boolean> {
     let session = await this.read(client, run);
     if (!session) return false;
+    const breakerOpen = await authProfileLoginBreakerOpen(client, run);
+    if (
+      breakerOpen &&
+      !session.coverageGaps.includes(AUTH_PROFILE_BREAKER_MESSAGE)
+    ) {
+      session = {
+        ...session,
+        coverageGaps: [
+          ...session.coverageGaps,
+          AUTH_PROFILE_BREAKER_MESSAGE,
+        ].slice(-100),
+      };
+      await this.write(client, run, session);
+    }
     const priorSignInSuccess =
       ((
         await client.query<{ succeeded: number }>(
@@ -3209,6 +3256,10 @@ export class SessionAgent {
         if (!failure || typeof failure !== 'object' || Array.isArray(failure))
           return [];
         const code = (failure as { reasonCode?: unknown }).reasonCode;
+        const text = (failure as { text?: unknown }).text;
+        const breakerBlocked =
+          breakerOpen && text === AUTH_PROFILE_BREAKER_MESSAGE;
+        if (breakerBlocked) return [AUTH_PROFILE_BREAKER_MESSAGE];
         const transient = TRANSIENT_FAILURE_CODES.has(String(code));
         if (!transient && !priorSignInSuccess) return [];
         return [
@@ -3272,6 +3323,7 @@ export class SessionAgent {
       const once = (note: string) =>
         note === EXPLORE_WRITE_STOP_NOTE ||
         note === EXPLORE_WRITE_SKIPPED_NOTE ||
+        note === AUTH_PROFILE_BREAKER_MESSAGE ||
         note.startsWith('本会话已有成功登录记录');
       const notes = [...exploreNotes, ...transientSignInGaps];
       const totals = new Map<string, number>();
@@ -3350,12 +3402,11 @@ export class SessionAgent {
       !children.some(pending)
     ) {
       const stopped = exploreStopLosses(jobs, observed.byTask);
-      if (
-        stopped.length &&
-        (priorSignInSuccess ||
-          (await readSignInFailures(client, run)).failed === 0)
-      )
-        stopLossFinish = stopped;
+      if (stopped.length) {
+        const signInFailures = await readSignInFailures(client, run);
+        if (priorSignInSuccess || signInFailures.failed === 0)
+          stopLossFinish = stopped;
+      }
     }
     if (stopLossFinish.length) {
       session = {

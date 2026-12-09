@@ -1213,6 +1213,34 @@ export class ConfigurationRepository {
       return dto;
     });
   }
+  async clearAuthProfileLoginBreaker(actor: Actor, id: string): Promise<void> {
+    await this.db.actor(actor, async (client) => {
+      await requireAdmin(client);
+      const profile = (
+        await client.query<{ project_id: string; version: number }>(
+          `SELECT project_id,version FROM auth_profiles
+           WHERE id=$1 AND deleted_at IS NULL AND NOT revoked
+           FOR UPDATE`,
+          [id],
+        )
+      ).rows[0];
+      if (!profile) throw new StorageError('NOT_FOUND');
+      await client.query(
+        `UPDATE auth_profile_login_breakers
+         SET cleared_at=clock_timestamp()
+         WHERE project_id=$1 AND auth_profile_id=$2
+           AND auth_profile_version=$3 AND cleared_at IS NULL`,
+        [profile.project_id, id, profile.version],
+      );
+      await audit(
+        client,
+        'auth_profile.login_breaker_cleared',
+        id,
+        profile.project_id,
+        profile.version,
+      );
+    });
+  }
   async createKnowledge(
     actor: Actor,
     projectId: string,

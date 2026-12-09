@@ -4,7 +4,10 @@ import { randomUUID } from 'node:crypto';
 import { Worker } from '../dist/index.js';
 import { initializeBrowserAuthentication } from '../dist/auth-initialize-task.js';
 import { DomainError } from '@localqa/domain';
-import { MAX_SELF_SIGN_IN_ACTIONS } from '@localqa/orchestrator';
+import {
+  AUTH_PROFILE_BREAKER_MESSAGE,
+  MAX_SELF_SIGN_IN_ACTIONS,
+} from '@localqa/orchestrator';
 import {
   signInFixture,
   account,
@@ -324,6 +327,24 @@ test('blocked login scrubs even forged credential echoes and ends the auth sessi
   }
 });
 
+test('form-mode post-submit credential evidence ends the initializer as credentials_invalid', async () => {
+  const fixture = signInFixture({
+    mode: 'form',
+    credentialFailureAfterSubmit: '用户名或密码错误',
+  });
+  try {
+    const outcome = await initialize(fixture, await fixture.newSession());
+    assert.equal(outcome.status, 'blocked');
+    assert.equal(outcome.reasonCode, 'AGENT_LOGIN_BLOCKED');
+    assert.equal(outcome.credentialRisk, true);
+    assert.equal(outcome.detail, AUTH_PROFILE_BREAKER_MESSAGE);
+    assert.deepEqual(fixture.ends, ['credentials_invalid']);
+    assertPrivate(outcome);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test('post-submit transient model failure keeps its code and ends as model_transient', async () => {
   const fixture = signInFixture({
     modelErrorsAfterSubmit: [
@@ -344,6 +365,21 @@ test('post-submit transient model failure keeps its code and ends as model_trans
       1,
     );
     assert.equal(fixture.history.filter((entry) => entry === 'fill').length, 2);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test('a breaker refusal after material allocation is failed, not credentials_invalid', async () => {
+  const fixture = signInFixture({ breakerDuringMaterial: true });
+  try {
+    const outcome = await initialize(fixture, await fixture.newSession());
+    assert.equal(outcome.status, 'blocked');
+    assert.equal(outcome.reasonCode, 'AUTH_FAILED');
+    assert.equal(outcome.breakerBlocked, true);
+    assert.equal(outcome.credentialRisk, undefined);
+    assert.deepEqual(fixture.ends, ['failed']);
+    assertPrivate(outcome);
   } finally {
     await fixture.cleanup();
   }

@@ -980,6 +980,14 @@ export class MockApiClient implements ApiClient {
     );
   }
 
+  public async clearAuthProfileLoginBreaker(
+    authProfileId: string,
+  ): Promise<void> {
+    const profile = this.authProfiles.find((item) => item.id === authProfileId);
+    if (!profile || profile.status !== 'active')
+      throw new Error('活动认证配置未找到');
+  }
+
   public async updateEnvironment(
     environmentId: string,
     input: EnvironmentPatch,

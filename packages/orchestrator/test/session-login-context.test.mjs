@@ -74,6 +74,7 @@ test('signIn context exposes the bound profile and self sign-in summary without 
     failed: 0,
     lastFailure: null,
     blockedNonCredential: 0,
+    breakerOpen: false,
     lastNonCredentialFailure: null,
   });
   const serialized = JSON.stringify(context);
@@ -118,6 +119,7 @@ test('signIn context stays unconfigured without a usable profile', async () => {
       failed: 0,
       lastFailure: null,
       blockedNonCredential: 0,
+      breakerOpen: false,
       lastNonCredentialFailure: null,
     });
   }
@@ -144,7 +146,61 @@ test('only refused sign-ins (credentials_invalid or an explicit agent block) cou
   assert.equal(context.signIn.failed, 1);
   assert.equal(context.signIn.lastFailure, failure);
   assert.match(SESSION_AGENT_PROMPT, /signIn\.failed>0/);
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /signIn\.breakerOpen=true 时任何主题都不得发起 action=ask/,
+  );
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /已暂停使用以免锁定账号，请在环境与认证中更新/,
+  );
   assert.match(SESSION_AGENT_PROMPT, /signIn\.succeeded=0/);
+});
+
+test('open credential breaker records one session coverage gap across blocked tasks', async () => {
+  const failure =
+    '该认证配置登录失败（疑似密码错误），已暂停使用以免锁定账号，请在环境与认证中更新。';
+  const fixture = sessionFixture(
+    {},
+    {
+      authProfile: {
+        name: '本地认证账号',
+        sharingPolicy: 'shared_state',
+        mode: 'agent',
+        status: 'active',
+        version: 1,
+      },
+      authSessions: [{ endReason: 'credentials_invalid' }],
+      credentialSignInFailures: [failure],
+      authBreakerOpen: true,
+    },
+  );
+  const context = await fixture.agent.context(fixture.client, fixture.run);
+  assert.equal(context.signIn.failed, 1, 'keep historical credential refusal');
+  assert.equal(context.signIn.breakerOpen, true);
+
+  const blocked = [1, 2].map(() =>
+    fixture.addJob(null, {
+      role: 'explorer',
+      stage: 'explore',
+      status: 'succeeded',
+      result: {
+        stage: 'explore',
+        pages: [],
+        warnings: [failure],
+        signInFailure: { reasonCode: 'AUTH_FAILED', text: failure },
+      },
+    }),
+  );
+  fixture.manager.status = 'succeeded';
+  await fixture.agent.advance(fixture.client, fixture.run, [
+    ...blocked,
+    fixture.manager,
+  ]);
+  assert.equal(
+    fixture.state.session.coverageGaps.filter((gap) => gap === failure).length,
+    1,
+  );
 });
 
 test('transient login provider failures are retained as coverage gaps without account questions', async () => {
@@ -220,7 +276,8 @@ test('Worker login blocking is persisted as a case report visible to the session
   fixture.coordinator.sessions.advance = async () => true;
   const query = fixture.client.query.bind(fixture.client);
   fixture.client.query = async (sql, params = []) => {
-    if (sql.includes('FROM auth_profile_login_breakers')) return { rows: [] };
+    if (sql.includes('auth_profile_login_breaker_open('))
+      return { rows: [{ open: false }] };
     if (sql.includes('SELECT j.* FROM jobs j JOIN task_leases'))
       return { rows: [job] };
     if (sql.includes('SELECT document FROM run_cases WHERE id='))

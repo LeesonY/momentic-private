@@ -2839,13 +2839,21 @@ export class Coordinator {
         session.status === 'ended' &&
         session.end_reason === 'credentials_invalid'
       ) {
-        await openAuthProfileLoginBreaker(client, {
+        const opened = await openAuthProfileLoginBreaker(client, {
           projectId: scope.projectId,
           profileId: session.auth_profile_id,
           version: session.auth_profile_version,
           sessionId: session.id,
         });
-        return true;
+        return (
+          opened ||
+          (await authProfileLoginBreakerOpen(
+            client,
+            scope.projectId,
+            session.auth_profile_id,
+            session.auth_profile_version,
+          ))
+        );
       }
       const explicitRisk =
         typeof failure === 'object' &&
@@ -3609,6 +3617,21 @@ export class Coordinator {
             Array.isArray(failureHint) ? failureHint : undefined,
             typeof providerStatus === 'number' ? providerStatus : undefined,
           );
+          if (result['authProfileBreakerBlocked'] === true) {
+            const session = await this.sessions.read(client, run);
+            if (
+              session &&
+              !session.coverageGaps.includes(AUTH_PROFILE_BREAKER_MESSAGE)
+            )
+              await this.sessions.write(client, run, {
+                ...session,
+                coverageGaps: [
+                  ...session.coverageGaps,
+                  AUTH_PROFILE_BREAKER_MESSAGE,
+                ].slice(-100),
+              });
+            delete result['authProfileBreakerBlocked'];
+          }
         }
         if (result['stage'] === 'finalize') {
           const conclusion = redactedConclusion(result['conclusion']);
@@ -4467,6 +4490,30 @@ export class Coordinator {
   ): Promise<InputRequest> {
     return this.tx(async (client) => {
       const { job, run } = await this.validateLease(client, scope, proof);
+      if (kind === 'clarification' && sessionDecision !== undefined) {
+        const profile = (
+          await client.query<{
+            auth_profile_id: string;
+            auth_profile_version: number;
+          }>(
+            `SELECT p.id AS auth_profile_id,p.version AS auth_profile_version
+             FROM runs r JOIN auth_profiles p ON p.project_id=r.project_id
+               AND p.id=r.auth_profile_id AND p.deleted_at IS NULL AND NOT p.revoked
+             WHERE r.project_id=$1 AND r.id=$2 FOR SHARE OF p`,
+            [scope.projectId, run.id],
+          )
+        ).rows[0];
+        if (
+          profile &&
+          (await authProfileLoginBreakerOpen(
+            client,
+            scope.projectId,
+            profile.auth_profile_id,
+            profile.auth_profile_version,
+          ))
+        )
+          throw new StorageError('RATE_LIMITED', AUTH_PROFILE_BREAKER_MESSAGE);
+      }
       if (
         !Number.isSafeInteger(expiresMs) ||
         expiresMs < 1 ||
@@ -6407,7 +6454,11 @@ export class Coordinator {
           job.id,
           JSON.stringify({
             stage: 'auth',
-            loginBlocked: { reasonCode, detail },
+            loginBlocked: {
+              reasonCode,
+              detail,
+              ...(breakerOpen ? { breakerBlocked: true } : {}),
+            },
           }),
         ],
       );

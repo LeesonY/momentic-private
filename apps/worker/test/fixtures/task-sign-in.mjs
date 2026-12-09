@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { AUTH_PROFILE_BREAKER_MESSAGE } from '@localqa/orchestrator';
 import { BrowserManager, BrowserSessionImpl } from '@localqa/browser';
 
 export const account = 'fixture-private-account@example.test';
@@ -138,6 +139,16 @@ export function signInFixture(config = {}) {
         name: '工作台',
         text: `Welcome ${account}`,
       },
+      ...(config.credentialFailureAfterSubmit && signedIn
+        ? [
+            {
+              nodeId: 'credential-error',
+              role: 'alert',
+              name: '登录错误',
+              text: config.credentialFailureAfterSubmit,
+            },
+          ]
+        : []),
     ].map((node) => ({
       ...node,
       frameId: 'main',
@@ -270,6 +281,11 @@ export function signInFixture(config = {}) {
     },
     async authMaterial() {
       history.push('material');
+      if (config.breakerDuringMaterial)
+        throw Object.assign(new Error(AUTH_PROFILE_BREAKER_MESSAGE), {
+          code: 'RATE_LIMITED',
+          breakerBlocked: true,
+        });
       return {
         mode: profile.mode,
         material:

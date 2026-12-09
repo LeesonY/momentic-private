@@ -66,7 +66,7 @@ function harness({
           (acted && values[3] === actedFence) || historicalUnknownSubmit;
         return { rows: found ? [{}] : [], rowCount: found ? 1 : 0 };
       }
-      if (sql.includes('auth_profile_login_breakers'))
+      if (sql.includes('auth_profile_login_breaker_open('))
         return { rows: breaker ? [{}] : [], rowCount: breaker ? 1 : 0 };
       if (
         sql.includes('FROM auth_execution_sessions') &&

@@ -23,6 +23,7 @@ import {
   type JsonValue,
   type Artifact,
   type TaskRecording,
+  type SessionDecision,
 } from '@localqa/contracts';
 import {
   displayUrl,
@@ -35,6 +36,7 @@ import {
 } from '@localqa/domain';
 import {
   RuntimeClient,
+  AUTH_PROFILE_BREAKER_MESSAGE,
   AGENT_REPORT_SCHEMA,
   parseAgentReport,
   loginReportText,
@@ -499,6 +501,24 @@ export function taskStopReason(
           ? 'worker_failure'
           : 'setup_failure';
   return { code, reason };
+}
+
+function breakerSuppressedDecision(decision: SessionDecision): SessionDecision {
+  return parseContract('SessionDecision', {
+    action: 'finish',
+    rationale: AUTH_PROFILE_BREAKER_MESSAGE,
+    cases: [],
+    exploreTargets: [],
+    signedOutExploreTargets: [],
+    coverageGaps: [
+      ...decision.coverageGaps,
+      AUTH_PROFILE_BREAKER_MESSAGE,
+    ].slice(-20),
+    ...(decision.duplicateFindings
+      ? { duplicateFindings: decision.duplicateFindings }
+      : {}),
+    ...(decision.assumptions ? { assumptions: decision.assumptions } : {}),
+  });
 }
 
 /** A provider 4xx is a refused request, not malformed model output. */
@@ -1934,6 +1954,12 @@ export class Worker {
     };
     const finishTask = (...args: Parameters<RuntimeClient['finish']>) =>
       settle(() => this.runtime.finish(...args));
+    const finishBreakerSuppressedAsk = (decision: SessionDecision) =>
+      finishTask(proof, {
+        stage: 'plan',
+        decision: breakerSuppressedDecision(decision),
+        authProfileBreakerBlocked: true,
+      });
     const reportBlockedSettled = (
       ...args: Parameters<Worker['reportBlocked']>
     ) => {
@@ -2243,18 +2269,32 @@ export class Worker {
               decision.exploreTargets.length
             )
               throw new DomainError('VALIDATION_ERROR');
+            if (work.session?.signIn?.breakerOpen) {
+              await finishBreakerSuppressedAsk(decision);
+              return true;
+            }
             // Like Mo, a question waits for the user's reply; waiting
             // does not count as active time.
-            await settle(() =>
-              this.runtime.input(
-                proof,
-                'clarification',
-                question,
-                86400000,
-                decision.options ?? [],
-                record.data,
-              ),
-            );
+            try {
+              await settle(() =>
+                this.runtime.input(
+                  proof,
+                  'clarification',
+                  question,
+                  86400000,
+                  decision.options ?? [],
+                  record.data,
+                ),
+              );
+            } catch (error) {
+              const breakerBlocked =
+                error instanceof StorageError || error instanceof DomainError
+                  ? error.code === 'RATE_LIMITED' &&
+                    error.message === AUTH_PROFILE_BREAKER_MESSAGE
+                  : false;
+              if (!breakerBlocked) throw error;
+              await finishBreakerSuppressedAsk(decision);
+            }
           } else {
             await finishTask(proof, {
               stage: 'plan',

@@ -454,6 +454,10 @@ export class HttpApiClient implements ApiClient {
     await this.request<void>(`/auth-profiles/${encodeURIComponent(authProfileId)}`, { method: 'DELETE', body: JSON.stringify(input) });
   }
 
+  public async clearAuthProfileLoginBreaker(authProfileId: string): Promise<void> {
+    await this.request<void>(`/auth-profiles/${encodeURIComponent(authProfileId)}/login-breaker/clear`, { method: 'POST' });
+  }
+
   // 20. listKnowledge
   public async listKnowledge(projectId: string, query?: PaginationQuery): Promise<KnowledgePage> {
     const qs = this.buildQuery(query as Record<string, string | number>);

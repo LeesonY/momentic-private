@@ -259,6 +259,8 @@ export interface AuthFlowOutcome {
   credentialRisk?: true;
   /** Trusted transient provider failure after submit; used to end as model_transient. */
   transientModelFailure?: true;
+  /** Server-classified refusal because this auth profile version is breaker-open. */
+  breakerBlocked?: true;
   /** The sign-in agent's own short account, shown to the user/session AI. */
   detail?: string | null;
 }
@@ -270,6 +272,7 @@ class Stop extends Error {
     readonly detail: string | null = null,
     readonly credentialRisk = false,
     readonly transientModelFailure = false,
+    readonly breakerBlocked = false,
   ) {
     super(code);
   }
@@ -314,6 +317,22 @@ function knownCode(error: unknown): string | null {
 
 function failure(error: unknown, fallback: string): Stop {
   if (error instanceof Stop) return error;
+  const breakerBlocked =
+    error &&
+    typeof error === 'object' &&
+    (error as { breakerBlocked?: unknown }).breakerBlocked === true;
+  if (
+    breakerBlocked ||
+    (error instanceof Error && error.message === AUTH_PROFILE_BREAKER_MESSAGE)
+  )
+    return new Stop(
+      'blocked',
+      'AUTH_FAILED',
+      AUTH_PROFILE_BREAKER_MESSAGE,
+      false,
+      false,
+      true,
+    );
   const credentialRisk =
     error &&
     typeof error === 'object' &&
@@ -322,13 +341,6 @@ function failure(error: unknown, fallback: string): Stop {
     return new Stop(
       'blocked',
       'AGENT_LOGIN_BLOCKED',
-      AUTH_PROFILE_BREAKER_MESSAGE,
-      true,
-    );
-  if (error instanceof Error && error.message === AUTH_PROFILE_BREAKER_MESSAGE)
-    return new Stop(
-      'blocked',
-      'AUTH_FAILED',
       AUTH_PROFILE_BREAKER_MESSAGE,
       true,
     );
@@ -488,6 +500,7 @@ export async function runAuthFlow(
     detail: string | null = null,
     credentialRisk = false,
     transientModelFailure = false,
+    breakerBlocked = false,
   ): AuthFlowOutcome => {
     let frozen: readonly AuthFlowStep[];
     try {
@@ -504,6 +517,7 @@ export async function runAuthFlow(
       ...(transientModelFailure
         ? { transientModelFailure: true as const }
         : {}),
+      ...(breakerBlocked ? { breakerBlocked: true as const } : {}),
       ...(detail ? { detail } : {}),
     });
   };
@@ -969,6 +983,17 @@ export async function runAuthFlow(
         passwordTarget,
       ),
     );
+    const breakerEvidence = (
+      snapshot: BrowserSnapshot,
+      baseline: BrowserSnapshot,
+    ) => {
+      const notice = noticeText(snapshot, noticeKeys(baseline));
+      return hasObservedCredentialFailure(
+        snapshot,
+        notice ? [notice] : [],
+        new Set(baseline.nodes.filter((node) => node.visible).map(noticeKey)),
+      );
+    };
     let current = requireSnapshot(
       await perform(
         'submit_auth',
@@ -977,6 +1002,23 @@ export async function runAuthFlow(
         (await field(filledPassword, 'submit', form.submitTarget))!,
       ),
     );
+    if (breakerEvidence(current, filledPassword))
+      throw new Stop(
+        'blocked',
+        'AGENT_LOGIN_BLOCKED',
+        AUTH_PROFILE_BREAKER_MESSAGE,
+        true,
+      );
+    if (adapters.observe) {
+      current = await observeFresh();
+      if (breakerEvidence(current, filledPassword))
+        throw new Stop(
+          'blocked',
+          'AGENT_LOGIN_BLOCKED',
+          AUTH_PROFILE_BREAKER_MESSAGE,
+          true,
+        );
+    }
     // At most one OTP wait, and only when the profile configures an otpTarget
     // that resolves in the current snapshot. A later criterion failure never
     // returns here.
@@ -1010,6 +1052,23 @@ export async function runAuthFlow(
             (await field(filledOtp, 'submit', form.submitTarget))!,
           ),
         );
+        if (breakerEvidence(current, filledOtp))
+          throw new Stop(
+            'blocked',
+            'AGENT_LOGIN_BLOCKED',
+            AUTH_PROFILE_BREAKER_MESSAGE,
+            true,
+          );
+        if (adapters.observe) {
+          current = await observeFresh();
+          if (breakerEvidence(current, filledOtp))
+            throw new Stop(
+              'blocked',
+              'AGENT_LOGIN_BLOCKED',
+              AUTH_PROFILE_BREAKER_MESSAGE,
+              true,
+            );
+        }
       }
     }
     if (ai) {
@@ -1408,6 +1467,7 @@ export async function runAuthFlow(
       stop.detail,
       stop.credentialRisk,
       stop.transientModelFailure,
+      stop.breakerBlocked,
     );
   } finally {
     // The private authority ends on every path; task-local browser state stays

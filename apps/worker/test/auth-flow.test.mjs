@@ -157,16 +157,22 @@ function fakeBrowser(hooks = {}) {
       async navigate(url) {
         calls.push({ kind: 'navigate', url });
         if (hooks.navigateError) throw hooks.navigateError;
-        return snapshot('login');
+        const observed = snapshot('login');
+        hooks.afterNavigate?.(observed);
+        return observed;
       },
       async fill(target, value) {
         calls.push({ kind: 'fill', nodeId: target.nodeId, value });
-        hooks.afterFill?.();
-        return snapshot('filled');
+        const observed = snapshot('filled');
+        hooks.afterFill?.(observed, target);
+        return observed;
       },
       async submit(target) {
         calls.push({ kind: 'submit', nodeId: target.nodeId });
-        return snapshot('submitted');
+        if (hooks.submitError) throw hooks.submitError;
+        const observed = snapshot('submitted');
+        hooks.afterSubmit?.(observed, target);
+        return observed;
       },
       async prepareState(state) {
         calls.push({
@@ -568,6 +574,105 @@ test('task-local sign-in cannot skip a missing or rejected success ending', asyn
     assert.equal(outcome.stateRef, null);
     assert.equal(runtime.log.captureGrants, 0);
   }
+});
+
+test('form login opens credential breaker only for new trusted post-submit credential evidence', async () => {
+  const breakerMessage =
+    '该认证配置登录失败（疑似密码错误），已暂停使用以免锁定账号，请在环境与认证中更新。';
+  const makeAlert = () => ({
+    nodeId: 'login-error',
+    frameId: 'main',
+    role: 'alert',
+    name: '错误提示',
+    text: '用户名或密码错误',
+    visible: true,
+    enabled: true,
+    bounds: { left: 0, top: 0, width: 100, height: 20 },
+  });
+  const badLogin = options();
+  const badBrowser = newPort({
+    hooks: {
+      afterSubmit(observed) {
+        observed.nodes.push(makeAlert());
+      },
+    },
+  });
+  badLogin.value.port = badBrowser.port;
+  const refused = await runAuthFlow(
+    badLogin.value,
+    new AbortController().signal,
+  );
+  assert.equal(refused.status, 'blocked');
+  assert.equal(refused.reasonCode, 'AGENT_LOGIN_BLOCKED');
+  assert.equal(refused.credentialRisk, true);
+  assert.equal(refused.detail, breakerMessage);
+  assert.equal(refused.stateRef, null);
+  assert.equal(badLogin.runtime.log.captureGrants, 0);
+  assert.equal(JSON.stringify(refused).includes('用户名或密码错误'), false);
+
+  const lockedLogin = options();
+  lockedLogin.value.port = newPort({
+    hooks: {
+      afterSubmit(observed) {
+        observed.nodes.push({ ...makeAlert(), text: '账号已锁定' });
+      },
+    },
+  }).port;
+  const locked = await runAuthFlow(
+    lockedLogin.value,
+    new AbortController().signal,
+  );
+  assert.equal(locked.credentialRisk, true);
+  assert.equal(locked.reasonCode, 'AGENT_LOGIN_BLOCKED');
+
+  const preexisting = options();
+  const preexistingBrowser = newPort({
+    hooks: {
+      afterNavigate(observed) {
+        observed.nodes.push(makeAlert());
+      },
+      afterFill(observed) {
+        observed.nodes.push(makeAlert());
+      },
+      afterSubmit(observed) {
+        observed.nodes.push(makeAlert());
+      },
+    },
+  });
+  preexisting.value.port = preexistingBrowser.port;
+  const hintOnly = await runAuthFlow(
+    preexisting.value,
+    new AbortController().signal,
+  );
+  assert.equal(hintOnly.status, 'succeeded');
+  assert.equal(hintOnly.credentialRisk, undefined);
+
+  const ordinaryFailure = options({
+    adapterConfig: { result: 'unknown' },
+  });
+  ordinaryFailure.value.port = newPort().port;
+  const failedCriterion = await runAuthFlow(
+    ordinaryFailure.value,
+    new AbortController().signal,
+  );
+  assert.equal(failedCriterion.reasonCode, 'CRITERION_UNKNOWN');
+  assert.equal(failedCriterion.credentialRisk, undefined);
+
+  const networkFailure = options();
+  networkFailure.value.port = newPort({
+    hooks: {
+      navigateError: new AuthRequestBlockedError(
+        'BROWSER_UNAVAILABLE',
+        `GET ${origin}/profile-login`,
+      ),
+    },
+  }).port;
+  const unreachable = await runAuthFlow(
+    networkFailure.value,
+    new AbortController().signal,
+  );
+  assert.equal(unreachable.reasonCode, 'BROWSER_UNAVAILABLE');
+  assert.equal(unreachable.credentialRisk, undefined);
 });
 
 test('form flow runs the fixed order once through the fake runtime', async () => {

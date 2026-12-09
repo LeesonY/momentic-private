@@ -210,14 +210,13 @@ export async function authProfileLoginBreakerOpen(
   profileId: string,
   version: number,
 ): Promise<boolean> {
-  const row = (
-    await client.query(
-      `SELECT 1 FROM auth_profile_login_breakers
-       WHERE project_id=$1 AND auth_profile_id=$2 AND auth_profile_version=$3`,
+  const found = (
+    await client.query<{ open: boolean }>(
+      'SELECT public.auth_profile_login_breaker_open($1,$2,$3) AS open',
       [projectId, profileId, version],
     )
   ).rows[0];
-  return Boolean(row);
+  return found?.open === true;
 }
 
 export async function openAuthProfileLoginBreaker(
@@ -228,13 +227,16 @@ export async function openAuthProfileLoginBreaker(
     version: number;
     sessionId: string;
   },
-): Promise<void> {
-  await client.query(
+): Promise<boolean> {
+  const inserted = await client.query(
     `INSERT INTO auth_profile_login_breakers(
        project_id,auth_profile_id,auth_profile_version,reason_code,source_session_id
-     ) VALUES($1,$2,$3,'invalid_credentials',$4) ON CONFLICT DO NOTHING`,
+     ) VALUES($1,$2,$3,'invalid_credentials',$4)
+     ON CONFLICT DO NOTHING
+     RETURNING source_session_id`,
     [input.projectId, input.profileId, input.version, input.sessionId],
   );
+  return (inserted.rowCount ?? 0) > 0;
 }
 
 async function verifyLeaseNotExpired(

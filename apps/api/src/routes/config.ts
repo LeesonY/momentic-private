@@ -1,8 +1,14 @@
-import { parseContract } from '@localqa/contracts';
+import { getApiValidator, parseContract } from '@localqa/contracts';
 import { StorageError } from '@localqa/storage';
-import { requireAuth } from '../auth.js';
+import { ApiError } from '../errors.js';
+import { requireAuth, requireAdmin } from '../auth.js';
 import { parsePagination, paginate, type Router } from '../router.js';
 import type { RequestContext } from '../types.js';
+
+const validateClearAuthProfileLoginBreakerPath = getApiValidator(
+  'clearAuthProfileLoginBreaker',
+  { kind: 'parameters', location: 'path' },
+);
 
 export function registerConfigRoutes(router: Router): void {
   for (const [path, table, kind, parameter] of [
@@ -197,6 +203,23 @@ export function registerConfigRoutes(router: Router): void {
 
       ctx.res.statusCode = 201;
       return parseContract('AuthProfile', created);
+    },
+  );
+
+  // POST /api/v1/auth-profiles/{authProfileId}/login-breaker/clear
+  router.post(
+    '/api/v1/auth-profiles/{authProfileId}/login-breaker/clear',
+    async (ctx: RequestContext) => {
+      await requireAdmin(ctx);
+      const authProfileId = ctx.params.authProfileId!;
+      if (!validateClearAuthProfileLoginBreakerPath({ authProfileId }))
+        throw new ApiError('VALIDATION_ERROR', 'Invalid authProfileId', 422);
+      await ctx.api.configRepo.clearAuthProfileLoginBreaker(
+        ctx.actor!,
+        authProfileId,
+      );
+      ctx.res.statusCode = 204;
+      ctx.res.end();
     },
   );
 

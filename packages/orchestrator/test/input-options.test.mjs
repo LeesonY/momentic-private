@@ -102,6 +102,73 @@ test('waitForInput preserves options in input_requests document and event', asyn
   assert.deepEqual(emittedEvent?.payload?.options, options);
 });
 
+test('an open auth breaker prevents clarification input creation even when supplied with a planner decision', async () => {
+  const projectId = randomUUID();
+  const runId = randomUUID();
+  const taskId = randomUUID();
+  const workerId = randomUUID();
+  const inserted = [];
+  const client = {
+    async query(sql) {
+      if (sql.includes('SELECT j.* FROM jobs j'))
+        return { rows: [{ id: taskId }] };
+      if (sql.includes('FROM runs r JOIN auth_profiles p'))
+        return {
+          rows: [{ auth_profile_id: randomUUID(), auth_profile_version: 2 }],
+        };
+      if (sql.includes('auth_profile_login_breaker_open('))
+        return { rows: [{ open: true }] };
+      if (sql.startsWith('INSERT INTO input_requests')) {
+        inserted.push(sql);
+        return { rows: [] };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+  const coordinator = new Coordinator({
+    db: {},
+    vault: {},
+    serviceActor: { userId: randomUUID() },
+  });
+  coordinator.tx = async (fn) => fn(client);
+  coordinator.validateLease = async () => ({
+    job: {
+      id: taskId,
+      run_id: runId,
+      role: 'coordinator',
+      result: { stage: 'plan' },
+    },
+    run: {
+      id: runId,
+      projectId,
+      status: 'running',
+      phase: 'plan',
+      effectiveConfig: {},
+    },
+  });
+  const decision = {
+    action: 'ask',
+    rationale: '账号登录被拒',
+    question: '请确认账号',
+    cases: [],
+    exploreTargets: [],
+    coverageGaps: [],
+  };
+  await assert.rejects(
+    coordinator.waitForInput(
+      { projectId, workerId },
+      { taskId, fencingToken: 1, leaseToken: 'lease', contextVersion: 1 },
+      'clarification',
+      decision.question,
+      60_000,
+      undefined,
+      decision,
+    ),
+    { code: 'RATE_LIMITED' },
+  );
+  assert.deepEqual(inserted, [], 'no input_request reaches the user');
+});
+
 test('TaskRuntime input method forwards options to coordinator', async () => {
   let forwardedOptions = null;
   const mockCoordinator = {

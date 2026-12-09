@@ -97,6 +97,7 @@ export function sessionFixture(extra = {}, options = {}) {
     run.effectiveConfig.authProfileVersion = authProfile.version ?? 1;
   const authSessions = options.authSessions ?? [];
   const credentialSignInFailures = options.credentialSignInFailures ?? [];
+  const authBreakerOpen = options.authBreakerOpen ?? false;
   const state = {
     session: parseContract('SessionReport', {
       objective: brief,
@@ -499,6 +500,26 @@ export function sessionFixture(extra = {}, options = {}) {
             },
           },
         ]);
+      if (
+        sql.includes('FROM runs r JOIN auth_profiles p') &&
+        sql.includes('FOR SHARE OF p')
+      )
+        return rows(
+          authBreakerOpen
+            ? [
+                {
+                  auth_profile_id: run.effectiveConfig.authProfileId,
+                  auth_profile_version: run.effectiveConfig.authProfileVersion,
+                },
+              ]
+            : [],
+        );
+      if (sql.includes('auth_profile_login_breaker_open('))
+        return rows([{ open: authBreakerOpen }]);
+      if (sql.includes('JOIN auth_profile_login_breakers b'))
+        return rows([{ open: authBreakerOpen }]);
+      if (sql.includes('FROM auth_profile_login_breakers'))
+        return rows([{ open: authBreakerOpen }]);
       if (sql.includes("v.document->>'sharingPolicy' AS sharing_policy")) {
         const usable =
           authProfile &&

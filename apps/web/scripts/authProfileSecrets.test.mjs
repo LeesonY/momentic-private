@@ -825,13 +825,18 @@ test('a failed default assignment still reports creation success without retaini
   assert.equal(harness.find(valueField('QA_PASSWORD')).props.value, '');
 });
 
-const pageHarness = (profiles, canConfigure = true) => {
+const pageHarness = (
+  profiles,
+  canConfigure = true,
+  apiClient = {},
+  globalRole = 'admin',
+) => {
   const context = {
     currentProject: { id: MOCK_PROJECT_ID },
-    currentUser: { id: 'owner', globalRole: 'admin' },
+    currentUser: { id: 'owner', globalRole },
   };
   const imports = {
-    '../api/index.ts': { defaultApiClient: {} },
+    '../api/index.ts': { defaultApiClient: apiClient },
     '../state/AppContext.tsx': { useAppContext: () => context },
     '../components/environments/authProfileSecrets.ts': secrets,
     '../components/layout/Page.tsx': { Page: 'Page' },
@@ -899,6 +904,74 @@ test('page does not expose editing to users without configuration permission', (
   const profile = formProfile();
   assert.ok(
     !pageHarness([profile], false).nodes().some(editButton(profile.id)),
+  );
+});
+
+test('only global admins can see the clear-breaker action on active profiles', () => {
+  const active = formProfile({ id: 'active-breaker' });
+  const revoked = formProfile({ id: 'revoked-breaker', status: 'revoked' });
+  const adminNodes = pageHarness([active, revoked]).nodes();
+  assert.ok(
+    adminNodes.some(
+      (node) =>
+        node.props['data-testid'] === `btn-clear-auth-breaker-${active.id}`,
+    ),
+  );
+  assert.ok(
+    !adminNodes.some(
+      (node) =>
+        node.props['data-testid'] === `btn-clear-auth-breaker-${revoked.id}`,
+    ),
+  );
+  const ownerNodes = pageHarness([active], true, {}, 'member').nodes();
+  assert.ok(
+    !ownerNodes.some((node) =>
+      node.props['data-testid']?.startsWith('btn-clear-auth-breaker-'),
+    ),
+  );
+  const operatorNodes = pageHarness([active], false, {}, 'member').nodes();
+  assert.ok(
+    !operatorNodes.some((node) =>
+      node.props['data-testid']?.startsWith('btn-clear-auth-breaker-'),
+    ),
+  );
+});
+
+test('admin confirmation warns about relocking and submits the bodyless clear action', async () => {
+  const profile = formProfile({ id: 'clear-action-profile' });
+  const calls = [];
+  const harness = pageHarness([profile], true, {
+    clearAuthProfileLoginBreaker: async (id) => calls.push(id),
+  });
+  harness
+    .find(
+      (node) =>
+        node.props['data-testid'] === `btn-clear-auth-breaker-${profile.id}`,
+    )
+    .props.onClick();
+  harness.render();
+  const modal = harness.find(
+    (node) => node.props.testId === 'clear-auth-breaker-dialog',
+  );
+  assert.equal(modal.props.title, '清除登录锁定');
+  const warning = harness.find(
+    (node) => node.type === 'p' && node.props.className === 'text-danger',
+  );
+  assert.ok(
+    warning.props.children.join('').includes('重试登录可能再次触发锁定'),
+  );
+  modal.props.footer.props.children[1].props.onClick();
+  await harness.settle();
+  assert.deepEqual(calls, [profile.id]);
+  assert.ok(
+    harness
+      .nodes()
+      .some((node) => node.props.testId === 'auth-breaker-cleared-notice'),
+  );
+  assert.ok(
+    !harness
+      .nodes()
+      .some((node) => node.props.testId === 'clear-auth-breaker-dialog'),
   );
 });
 
@@ -1014,6 +1087,30 @@ test('HTTP client sends PATCH with the version and full secret, and parses publi
       for (const field of ['secretInput', 'password', 'username'])
         assert.equal(field in response, false);
     }
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test('HTTP client sends a bodyless POST for clearing an auth profile breaker', async () => {
+  const previousFetch = globalThis.fetch;
+  try {
+    const profileId = 'auth profile/with spaces';
+    let requests = 0;
+    globalThis.fetch = async (url, options) => {
+      requests++;
+      assert.equal(
+        url,
+        `/offline/auth-profiles/${encodeURIComponent(profileId)}/login-breaker/clear`,
+      );
+      assert.equal(options.method, 'POST');
+      assert.equal(options.credentials, 'include');
+      assert.equal(options.body, undefined);
+      assert.equal(options.headers.has('Content-Type'), false);
+      return new Response(null, { status: 204 });
+    };
+    await new HttpApiClient('/offline').clearAuthProfileLoginBreaker(profileId);
+    assert.equal(requests, 1);
   } finally {
     globalThis.fetch = previousFetch;
   }

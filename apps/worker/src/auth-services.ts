@@ -86,6 +86,7 @@ class AuthServiceError extends Error {
   constructor(
     readonly code: string,
     readonly credentialRisk = false,
+    readonly breakerBlocked = false,
   ) {
     super(code);
     this.name = 'AuthServiceError';
@@ -111,9 +112,18 @@ async function call<T>(action: () => Promise<T>, fallback: string): Promise<T> {
   try {
     return await action();
   } catch (error) {
-    const credentialRisk =
+    const breakerBlocked =
       error instanceof Error && error.message === AUTH_PROFILE_BREAKER_MESSAGE;
-    throw new AuthServiceError(serviceCode(error) ?? fallback, credentialRisk);
+    throw new AuthServiceError(
+      serviceCode(error) ?? fallback,
+      !breakerBlocked &&
+        error &&
+        typeof error === 'object' &&
+        (error as { credentialRisk?: unknown }).credentialRisk === true
+        ? true
+        : false,
+      breakerBlocked,
+    );
   }
 }
 

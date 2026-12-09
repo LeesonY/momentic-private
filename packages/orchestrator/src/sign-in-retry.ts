@@ -247,9 +247,8 @@ export async function deferTaskForSignInRetry(
     const breaker = await client.query(
       `SELECT 1 FROM runs r
        JOIN auth_profiles p ON p.project_id=r.project_id AND p.id=r.auth_profile_id
-       JOIN auth_profile_login_breakers b ON b.project_id=p.project_id
-         AND b.auth_profile_id=p.id AND b.auth_profile_version=p.version
        WHERE r.project_id=$1 AND r.id=$2
+         AND public.auth_profile_login_breaker_open(r.project_id,p.id,p.version)
        LIMIT 1`,
       [scope.projectId, run.id],
     );
