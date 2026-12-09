@@ -205,6 +205,7 @@ const files = [
   'packages/storage/test/run-waiting-migration.test.mjs',
   'apps/api/test/run-waiting.test.mjs',
   'apps/web/scripts/runWaiting.test.mjs',
+  'packages/orchestrator/test/explore-stop-loss.test.mjs',
 ];
 
 const result = spawnSync(

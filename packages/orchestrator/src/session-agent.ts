@@ -14,9 +14,11 @@ import { DomainError, displayUrl, smokeCase } from '@localqa/domain';
 import { appendEvent, hashPayload, StorageError } from '@localqa/storage';
 import type { Coordinator, JobRow } from './core.js';
 import {
+  exploreStopLossFinishGap,
   parseSessionDecision,
   reviewSessionProposal,
   sessionEntryUrl,
+  type ExploreStopLoss,
   type SessionSource,
 } from './session-planning.js';
 import {
@@ -77,10 +79,32 @@ export const SESSION_HISTORY_LIMIT = 64;
  * forever. Any accepted round clears the streak.
  */
 export const INVALID_PLAN_STREAK_LIMIT = 3;
+/**
+ * An explore target (address plus signed-in/out) that failed this many times
+ * in a row with the same non-transient reason and no page is not dispatched
+ * again in the session (P21: a crashed shared browser or an open credential
+ * breaker answered every explore with AUTH_FAILED and pages=[], and one
+ * planner re-sent the same explore 16 times).
+ */
+export const EXPLORE_FAILURE_STOP_LIMIT = 2;
+/** Provider failures and account contention: the platform retries these
+ * itself (sign-in-retry.ts), and they say nothing about the target or the
+ * account. They neither count toward nor reset an explore stop-loss. */
+const TRANSIENT_FAILURE_CODES: ReadonlySet<string> = new Set([
+  'MODEL_TIMEOUT',
+  'SERVICE_UNAVAILABLE',
+  'RATE_LIMITED',
+]);
 /** Earlier runs' findings offered to the planner for cross-run linking. */
 export const KNOWN_FINDING_LIMIT = 30;
 /** Assumptions kept on the session report, newest last. */
 const SESSION_ASSUMPTION_LIMIT = 30;
+/** A session that ends without one executable case. */
+const NO_EXECUTABLE_CASE_GAP =
+  '本次没有可执行用例，不能据此认为目标系统通过测试。';
+/** An explorer's refused business write, said once per session. */
+const EXPLORE_WRITE_SKIPPED_NOTE =
+  '探索的业务写操作未执行；如需验证，请先规划具体用例。';
 /** Persisted marker while waiting for a one-time zero-case finish review. */
 export const ZERO_CASE_FINISH_REVIEW_PENDING_NOTE =
   '主 AI 在已探索页面且尚无用例时首次请求收尾，平台已附已探索页面的可测控件摘要要求复核一次。';
@@ -323,6 +347,25 @@ export function distinctGaps(
     if (key && !seen.has(key)) seen.set(key, text);
   }
   return [...seen.values()];
+}
+
+const REPEAT_MARK = /（×(\d+)）$/u;
+/**
+ * Put each gap that reports the same event again (another explore or sign-in
+ * that failed the same way) once, with its total count as "…（×3）" when it
+ * happened more than once, instead of collapsing the repeats. The gap moves to
+ * the end so the latest stays in view; an earlier count is replaced.
+ */
+export function withRepeatCounts(
+  gaps: readonly string[],
+  counts: readonly (readonly [gap: string, count: number])[],
+): string[] {
+  let out = [...gaps];
+  for (const [gap, count] of counts) {
+    out = out.filter((existing) => existing.replace(REPEAT_MARK, '') !== gap);
+    out.push(count > 1 ? `${gap}（×${count}）` : gap);
+  }
+  return out;
 }
 
 function sourceWriteNote(
@@ -775,6 +818,8 @@ interface ObservedExplorations {
   exploredUrls: string[];
   signedOutExploredUrls: string[];
   byTask: Map<string, string[]>;
+  /** Snapshots the finished explorers saved, sign-in pages included. */
+  snapshots: number;
 }
 
 async function observedExplorationUrls(
@@ -792,6 +837,7 @@ async function observedExplorationUrls(
       exploredUrls: [],
       signedOutExploredUrls: [],
       byTask: new Map(),
+      snapshots: 0,
     };
   const byId = new Map(explorers.map((job) => [job.id, job]));
   const rows =
@@ -861,6 +907,187 @@ async function observedExplorationUrls(
     exploredUrls: [...signedIn],
     signedOutExploredUrls: [...signedOut],
     byTask,
+    snapshots: rows.length,
+  };
+}
+
+const reasonCodeOf = (value: unknown): string | null =>
+  typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/u.test(value)
+    ? value
+    : null;
+const recordOf = (value: unknown): Record<string, unknown> | null =>
+  value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+
+/** Why a finished explore produced no page (its sign-in failure, failure or
+ * browser code), or null when it produced one. */
+function exploreFailure(
+  job: JobRow,
+  observedTasks: ReadonlyMap<string, readonly string[]>,
+): { code: string; detail: string | null } | null {
+  const result = job.result ?? {};
+  if ((observedTasks.get(job.id)?.length ?? 0) > 0) return null;
+  if (Array.isArray(result['pages']) && result['pages'].length > 0) return null;
+  const signIn = recordOf(result['signInFailure']);
+  const failure = recordOf(result['failure']);
+  const warning = Array.isArray(result['warnings'])
+    ? result['warnings'].find(
+        (item): item is string =>
+          typeof item === 'string' && item.trim().length > 0,
+      )
+    : undefined;
+  const code =
+    (signIn ? (reasonCodeOf(signIn['reasonCode']) ?? 'AUTH_FAILED') : null) ??
+    reasonCodeOf(failure?.['code']) ??
+    reasonCodeOf(result['browserFailureCode']) ??
+    'NO_OBSERVATION';
+  const text =
+    (typeof signIn?.['text'] === 'string' ? signIn['text'] : null) ??
+    (typeof failure?.['detail'] === 'string' ? failure['detail'] : null) ??
+    warning ??
+    null;
+  return { code, detail: text ? safeWriteText(text, 200) || null : null };
+}
+
+/**
+ * Explore targets (address plus signed-in/out) whose latest
+ * EXPLORE_FAILURE_STOP_LIMIT or more finished explores all failed with the
+ * same non-transient reason and produced no page, oldest finish first. A page
+ * resets the count; a different reason starts a new one; transient provider
+ * or contention failures neither count nor reset it. Interrupted or cancelled
+ * explores say nothing about the target and are skipped.
+ */
+export function exploreStopLosses(
+  jobs: readonly JobRow[],
+  observedTasks: ReadonlyMap<string, readonly string[]>,
+): ExploreStopLoss[] {
+  const finishedAt = (job: JobRow) => {
+    const value = (job as JobRow & { finished_at?: unknown }).finished_at;
+    const time =
+      value instanceof Date
+        ? value.getTime()
+        : typeof value === 'string'
+          ? Date.parse(value)
+          : Number.NaN;
+    return Number.isFinite(time) ? time : Number.POSITIVE_INFINITY;
+  };
+  const finished = jobs
+    .filter(
+      (job) =>
+        job.role === 'explorer' &&
+        !job.case_id &&
+        (job.status === 'succeeded' || job.status === 'failed') &&
+        String(job.result?.['stage'] ?? job.document.summary) === 'explore',
+    )
+    .map((job, index) => ({ job, index, at: finishedAt(job) }))
+    .sort((a, b) => a.at - b.at || a.index - b.index);
+  const streaks = new Map<string, ExploreStopLoss>();
+  for (const { job } of finished) {
+    const entry = job.result?.['entryUrl'];
+    if (typeof entry !== 'string') continue;
+    let url: string;
+    try {
+      url = displayUrl(entry);
+    } catch {
+      continue;
+    }
+    const signedOut = job.result?.['signedOut'] === true;
+    const key = `${signedOut ? 'out' : 'in'}:${url}`;
+    const failure = exploreFailure(job, observedTasks);
+    if (!failure) {
+      streaks.delete(key);
+      continue;
+    }
+    if (TRANSIENT_FAILURE_CODES.has(failure.code)) continue;
+    const current = streaks.get(key);
+    const same = current?.reasonCode === failure.code;
+    streaks.set(key, {
+      url,
+      signedOut,
+      reasonCode: failure.code,
+      failures: same ? current!.failures + 1 : 1,
+      detail: failure.detail ?? (same ? current!.detail : null),
+    });
+  }
+  return [...streaks.values()]
+    .filter((target) => target.failures >= EXPLORE_FAILURE_STOP_LIMIT)
+    .slice(0, 10);
+}
+
+type SignInFailureSummary = Pick<
+  SessionContext['signIn'],
+  'failed' | 'lastFailure' | 'blockedNonCredential' | 'lastNonCredentialFailure'
+>;
+
+/**
+ * This session's sign-ins that ended their task. failed counts only those
+ * actually refused: the server ended the login session as credentials_invalid,
+ * or the sign-in agent itself concluded it cannot sign in (AGENT_LOGIN_BLOCKED,
+ * e.g. a rejected password whose page text the breaker vocabulary does not
+ * know). Provider failures and account contention keep their own codes, are
+ * retried, and otherwise become coverage gaps; they never become account asks.
+ * Any other ended sign-in (a browser that could not start, the open credential
+ * breaker, an unreachable login page) is counted apart as
+ * blockedNonCredential, so the planner sees it without being allowed to ask.
+ */
+async function readSignInFailures(
+  client: PoolClient,
+  run: Pick<Run, 'projectId' | 'id'>,
+): Promise<SignInFailureSummary> {
+  const row = (
+    await client.query<{
+      failed: number;
+      last_failure: string | null;
+      blocked_non_credential?: number | null;
+      last_non_credential_code?: string | null;
+      last_non_credential_text?: string | null;
+    }>(
+      `SELECT (count(*) FILTER (WHERE f.credential))::integer AS failed,
+              (array_agg(f.text ORDER BY f.finished_at DESC NULLS LAST,f.id DESC)
+                FILTER (WHERE f.credential))[1] AS last_failure,
+              (count(*) FILTER (WHERE NOT f.credential AND NOT f.transient))::integer
+                AS blocked_non_credential,
+              (array_agg(f.code ORDER BY f.finished_at DESC NULLS LAST,f.id DESC)
+                FILTER (WHERE NOT f.credential AND NOT f.transient))[1]
+                AS last_non_credential_code,
+              (array_agg(f.text ORDER BY f.finished_at DESC NULLS LAST,f.id DESC)
+                FILTER (WHERE NOT f.credential AND NOT f.transient))[1]
+                AS last_non_credential_text
+       FROM (
+         SELECT j.id,j.finished_at,
+                j.result->'signInFailure'->>'text' AS text,
+                COALESCE(j.result->'signInFailure'->>'reasonCode','AUTH_FAILED') AS code,
+                COALESCE(j.result->'signInFailure'->>'reasonCode','AUTH_FAILED')
+                  = ANY($3::text[]) AS transient,
+                (j.result->'signInFailure'->>'reasonCode'
+                   IS NOT DISTINCT FROM 'AGENT_LOGIN_BLOCKED'
+                 OR EXISTS (
+                   SELECT 1 FROM auth_execution_sessions s
+                   WHERE s.project_id=j.project_id AND s.run_id=j.run_id
+                     AND s.task_id=j.id AND s.purpose='initializer'
+                     AND s.end_reason='credentials_invalid'
+                 )) AS credential
+         FROM jobs j
+         WHERE j.project_id=$1 AND j.run_id=$2
+           AND j.role IN ('explorer','executor','reproducer')
+           AND j.result ? 'signInFailure'
+       ) f`,
+      [run.projectId, run.id, [...TRANSIENT_FAILURE_CODES]],
+    )
+  ).rows[0];
+  const code = reasonCodeOf(row?.last_non_credential_code);
+  const text = row?.last_non_credential_text;
+  return {
+    failed: row?.failed ?? 0,
+    lastFailure: row?.last_failure ?? null,
+    blockedNonCredential: row?.blocked_non_credential ?? 0,
+    lastNonCredentialFailure: code
+      ? {
+          reasonCode: code,
+          text: text ? safeWriteText(text, 300) || null : null,
+        }
+      : null,
   };
 }
 
@@ -1066,6 +1293,8 @@ export interface SessionContext {
   }>;
   /** In-flight explorers reserve budget but do not count as explored. */
   pendingExploreTargets: Array<{ url: string; signedOut: boolean }>;
+  /** Explore targets this session no longer dispatches (exploreStopLosses). */
+  exploreStopLoss?: ExploreStopLoss[];
   concurrency: number;
   remainingCases: number;
   remainingPages: number;
@@ -1088,6 +1317,15 @@ export interface SessionContext {
     succeeded: number;
     failed: number;
     lastFailure: string | null;
+    /** Sign-ins that stopped for something other than the account (the
+     * browser could not start, the credential breaker is open, the login
+     * page was unreachable), provider failures and contention excluded.
+     * Never a reason to ask for the account; failed alone is. */
+    blockedNonCredential: number;
+    lastNonCredentialFailure: {
+      reasonCode: string;
+      text: string | null;
+    } | null;
   };
 }
 
@@ -2039,12 +2277,6 @@ export class SessionAgent {
         [run.projectId, run.id],
       )
     ).rows[0];
-    // Count only sign-ins that were actually refused: the server ended the
-    // login session as credentials_invalid, or the sign-in agent itself
-    // concluded it cannot sign in (AGENT_LOGIN_BLOCKED, e.g. a rejected password
-    // whose page text the breaker vocabulary does not know). Provider failures
-    // and account contention keep their own codes, are retried, and otherwise
-    // become coverage gaps; they never become account asks.
     const signInSucceeded =
       (
         await client.query<{ succeeded: number }>(
@@ -2052,33 +2284,8 @@ export class SessionAgent {
           [run.projectId, run.id],
         )
       ).rows[0]?.succeeded ?? 0;
-    const signInFailures = (
-      await client.query<{ failed: number; last_failure: string | null }>(
-        `SELECT (count(*) FILTER (WHERE
-                 j.result->'signInFailure'->>'reasonCode'='AGENT_LOGIN_BLOCKED'
-                 OR EXISTS (
-                 SELECT 1 FROM auth_execution_sessions s
-                 WHERE s.project_id=j.project_id AND s.run_id=j.run_id
-                   AND s.task_id=j.id AND s.purpose='initializer'
-                   AND s.end_reason='credentials_invalid'
-               )))::integer AS failed,
-                (array_agg(j.result->'signInFailure'->>'text'
-                  ORDER BY j.finished_at DESC NULLS LAST,j.id DESC)
-                 FILTER (WHERE
-                   j.result->'signInFailure'->>'reasonCode'='AGENT_LOGIN_BLOCKED'
-                   OR EXISTS (
-                   SELECT 1 FROM auth_execution_sessions s
-                   WHERE s.project_id=j.project_id AND s.run_id=j.run_id
-                     AND s.task_id=j.id AND s.purpose='initializer'
-                     AND s.end_reason='credentials_invalid'
-                 )))[1] AS last_failure
-         FROM jobs j
-         WHERE j.project_id=$1 AND j.run_id=$2
-           AND j.role IN ('explorer','executor','reproducer')
-           AND j.result ? 'signInFailure'`,
-        [run.projectId, run.id],
-      )
-    ).rows[0];
+    const signInFailures = await readSignInFailures(client, run);
+    const exploreStopLoss = exploreStopLosses(explorerJobs, observed.byTask);
     const sharingPolicy =
       signInProfile?.sharing_policy === 'exclusive_run' ||
       signInProfile?.sharing_policy === 'shared_state'
@@ -2166,9 +2373,9 @@ export class SessionAgent {
           : null,
         sharingPolicy,
         succeeded: signInSucceeded,
-        failed: signInFailures?.failed ?? 0,
-        lastFailure: signInFailures?.last_failure ?? null,
+        ...signInFailures,
       },
+      ...(exploreStopLoss.length ? { exploreStopLoss } : {}),
     };
   }
   async applyPlan(
@@ -2525,10 +2732,29 @@ export class SessionAgent {
     // cases next to an empty cases list ended a session without testing them.
     // Ask once more, saying why; a second empty dispatch in a row stops as
     // before. With tasks still running, their results bring a review anyway.
+    // A dispatch left empty only because its explore targets are stopped
+    // (exploreStopLosses) in a session with no case and no observation has
+    // nothing else to plan from: finish instead of asking again. A confirmed
+    // credential refusal keeps the planner's account question available.
+    const stopLossFinish =
+      !hasWork &&
+      !waiting &&
+      !invalidPlan &&
+      accepted.action === 'dispatch' &&
+      !planningOnly &&
+      !context.activeTasks?.length &&
+      (accepted.stopLossRefused?.length ?? 0) > 0 &&
+      context.cases.length === 0 &&
+      context.observations.length === 0 &&
+      !(
+        (context.signIn?.failed ?? 0) > 0 &&
+        (context.signIn?.succeeded ?? 0) === 0
+      );
     if (
       !hasWork &&
       !waiting &&
       !invalidPlan &&
+      !stopLossFinish &&
       accepted.action === 'dispatch' &&
       !planningOnly &&
       !context.activeTasks?.length &&
@@ -2681,7 +2907,9 @@ export class SessionAgent {
     ) {
       gaps.push(ZERO_CASE_FINISH_REVIEW_CONSUMED_NOTE);
     }
-    if (
+    if (stopLossFinish)
+      gaps.push(exploreStopLossFinishGap(context.exploreStopLoss ?? []));
+    else if (
       !hasWork &&
       !waiting &&
       !planningOnly &&
@@ -2696,7 +2924,7 @@ export class SessionAgent {
       !zeroCaseFinishReviewTriggered &&
       !zeroCaseExploredGap
     )
-      gaps.push('本次没有可执行用例，不能据此认为目标系统通过测试。');
+      gaps.push(NO_EXECUTABLE_CASE_GAP);
     const document: SessionReport = {
       ...persistedSession,
       // An invalid round keeps the session reviewable so the planner gets
@@ -2974,18 +3202,13 @@ export class SessionAgent {
       .filter((job) => !pending(job))
       .map((job) => job.id);
     const reviewed = new Set(session.reviewedTaskIds ?? []);
-    const transientSignInGaps = children
-      .filter((job) => !pending(job) && !reviewed.has(job.id))
-      .flatMap((job) => {
+    const signInGapsOf = (tasks: readonly JobRow[]) =>
+      tasks.flatMap((job) => {
         const failure = job.result?.['signInFailure'];
         if (!failure || typeof failure !== 'object' || Array.isArray(failure))
           return [];
         const code = (failure as { reasonCode?: unknown }).reasonCode;
-        const transient = [
-          'MODEL_TIMEOUT',
-          'SERVICE_UNAVAILABLE',
-          'RATE_LIMITED',
-        ].includes(String(code));
+        const transient = TRANSIENT_FAILURE_CODES.has(String(code));
         if (!transient && !priorSignInSuccess) return [];
         return [
           transient
@@ -2993,69 +3216,79 @@ export class SessionAgent {
             : `本会话已有成功登录记录；后续登录任务受阻（${String(code)}），不会再次询问账号；该任务未执行，已记入覆盖缺口。`,
         ];
       });
-    const exploreNotes = [
-      ...new Set(
-        children
-          .filter(
-            (job) =>
-              job.role === 'explorer' && !pending(job) && !reviewed.has(job.id),
-          )
-          .flatMap((job) => {
-            const hasObservation =
-              (observed.byTask.get(job.id)?.length ?? 0) > 0;
-            const url =
-              typeof job.result?.['entryUrl'] === 'string'
-                ? clean(job.result['entryUrl']).slice(0, 200)
-                : '目标页面';
-            const warnings = Array.isArray(job.result?.['warnings'])
-              ? (job.result['warnings'] as unknown[]).filter(
-                  (warning): warning is string =>
-                    typeof warning === 'string' && warning.trim().length > 0,
-                )
+    const exploreNotesOf = (tasks: readonly JobRow[]) =>
+      tasks
+        .filter((job) => job.role === 'explorer')
+        .flatMap((job) => {
+          const hasObservation = (observed.byTask.get(job.id)?.length ?? 0) > 0;
+          const url =
+            typeof job.result?.['entryUrl'] === 'string'
+              ? clean(job.result['entryUrl']).slice(0, 200)
+              : '目标页面';
+          const warnings = Array.isArray(job.result?.['warnings'])
+            ? (job.result['warnings'] as unknown[]).filter(
+                (warning): warning is string =>
+                  typeof warning === 'string' && warning.trim().length > 0,
+              )
+            : [];
+          const failure = job.result?.['failure'];
+          const failureDetail =
+            failure &&
+            typeof failure === 'object' &&
+            typeof (failure as { detail?: unknown }).detail === 'string'
+              ? [(failure as { detail: string }).detail]
               : [];
-            const failure = job.result?.['failure'];
-            const failureDetail =
-              failure &&
-              typeof failure === 'object' &&
-              typeof (failure as { detail?: unknown }).detail === 'string'
-                ? [(failure as { detail: string }).detail]
-                : [];
-            const reasons = (warnings.length ? warnings : failureDetail).filter(
-              (warning) => !isLegacyExploreWriteNote(warning),
-            );
-            if (reasons.length)
-              return reasons.map((warning) => {
-                const text = safeWriteText(warning, 300);
-                if (text === EXPLORE_WRITE_STOP_NOTE) return text;
-                if (
-                  text.startsWith(
-                    '探索任务没有关联具体用例，不能执行已分类的业务写操作。',
-                  )
+          const reasons = (warnings.length ? warnings : failureDetail).filter(
+            (warning) => !isLegacyExploreWriteNote(warning),
+          );
+          if (reasons.length)
+            return reasons.map((warning) => {
+              const text = safeWriteText(warning, 300);
+              if (text === EXPLORE_WRITE_STOP_NOTE) return text;
+              if (
+                text.startsWith(
+                  '探索任务没有关联具体用例，不能执行已分类的业务写操作。',
                 )
-                  return '探索的业务写操作未执行；如需验证，请先规划具体用例。';
-                const status = hasObservation
-                  ? '已取得有效观察，但后续探索受阻'
-                  : '受阻，未取得有效观察';
-                return `探索 ${url} ${status}：${text}`;
-              });
-            if (hasObservation) return [];
-            return [
-              `探索 ${url} 未取得有效观察（任务结果未包含有效页面快照）。`,
-            ];
-          }),
-      ),
-    ];
-    if (exploreNotes.length || transientSignInGaps.length)
+              )
+                return EXPLORE_WRITE_SKIPPED_NOTE;
+              const status = hasObservation
+                ? '已取得有效观察，但后续探索受阻'
+                : '受阻，未取得有效观察';
+              return `探索 ${url} ${status}：${text}`;
+            });
+          if (hasObservation) return [];
+          return [`探索 ${url} 未取得有效观察（任务结果未包含有效页面快照）。`];
+        });
+    const finished = children.filter((job) => !pending(job));
+    const fresh = finished.filter((job) => !reviewed.has(job.id));
+    const transientSignInGaps = signInGapsOf(fresh);
+    const exploreNotes = exploreNotesOf(fresh);
+    if (exploreNotes.length || transientSignInGaps.length) {
+      // An explore or transient sign-in that failed the same way again is
+      // counted ("…（×3）") over every finished task, so a tick that runs
+      // before the review cannot inflate it. Write refusals and the
+      // after-success sign-in note say the same thing every time: once.
+      const once = (note: string) =>
+        note === EXPLORE_WRITE_STOP_NOTE ||
+        note === EXPLORE_WRITE_SKIPPED_NOTE ||
+        note.startsWith('本会话已有成功登录记录');
+      const notes = [...exploreNotes, ...transientSignInGaps];
+      const totals = new Map<string, number>();
+      for (const note of [
+        ...exploreNotesOf(finished),
+        ...signInGapsOf(finished),
+      ])
+        totals.set(note, (totals.get(note) ?? 0) + 1);
       session = {
         ...session,
-        coverageGaps: [
-          ...new Set([
-            ...session.coverageGaps,
-            ...exploreNotes,
-            ...transientSignInGaps,
-          ]),
-        ].slice(-100),
+        coverageGaps: withRepeatCounts(
+          [...new Set([...session.coverageGaps, ...notes.filter(once)])],
+          [...new Set(notes.filter((note) => !once(note)))].map(
+            (note) => [note, totals.get(note) ?? 1] as const,
+          ),
+        ).slice(-100),
       };
+    }
     const hasNewResult = completed.some((id) => !reviewed.has(id));
     const hasNewMessage = latestMessage !== (session.messageCursor ?? null);
     const mayWait =
@@ -3097,10 +3330,52 @@ export class SessionAgent {
       session.history.at(-1)?.round === session.round &&
       !waitingForWrites(session.writeWait) &&
       !children.some(pending);
+    // A finished explore stopped its target (exploreStopLosses) and the
+    // session has no case and no observation: another planning round can only
+    // send the same explore again, so finish instead. A new user message is
+    // still answered by the planner, and a confirmed credential refusal
+    // without any successful sign-in keeps the planner's account question.
+    let stopLossFinish: ExploreStopLoss[] = [];
+    if (
+      mayWait &&
+      session.round > 0 &&
+      !session.planningStopped &&
+      session.round < SESSION_ROUND_LIMIT &&
+      hasNewResult &&
+      !hasNewMessage &&
+      session.caseIds.length === 0 &&
+      observed.snapshots === 0 &&
+      !waitingForWrites(session.writeWait) &&
+      !children.some(pending)
+    ) {
+      const stopped = exploreStopLosses(jobs, observed.byTask);
+      if (
+        stopped.length &&
+        (priorSignInSuccess ||
+          (await readSignInFailures(client, run)).failed === 0)
+      )
+        stopLossFinish = stopped;
+    }
+    if (stopLossFinish.length) {
+      session = {
+        ...session,
+        status: 'finalizing',
+        reviewedTaskIds: [...new Set([...reviewed, ...completed])],
+        coverageGaps: [
+          ...new Set([
+            ...session.coverageGaps,
+            exploreStopLossFinishGap(stopLossFinish),
+            NO_EXECUTABLE_CASE_GAP,
+          ]),
+        ].slice(-100),
+      };
+      await this.write(client, run, session);
+    }
     const reviewDue =
       run.phase !== 'finalize' &&
       session.status !== 'complete' &&
       !session.planningStopped &&
+      !stopLossFinish.length &&
       session.round < SESSION_ROUND_LIMIT &&
       (session.round === 0 ||
         hasNewResult ||

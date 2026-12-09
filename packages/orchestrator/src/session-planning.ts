@@ -46,6 +46,43 @@ export interface PlanningContext {
   retestWriteHolds?: Readonly<Record<string, CaseWriteHold>>;
   /** Only explicit reproduce sessions apply an omitted-link admission guard. */
   dedicatedRetestFindingIds?: readonly string[];
+  /** Explore targets this session no longer dispatches (see exploreStopLosses). */
+  exploreStopLoss?: readonly ExploreStopLoss[];
+}
+/**
+ * An explore target (address plus signed-in/out) whose last explores all
+ * failed with the same non-transient reason and produced no page. The session
+ * does not dispatch it again: a crashed shared browser or an open credential
+ * breaker answers every such explore at once, and re-planning only repeats it.
+ */
+export interface ExploreStopLoss {
+  /** displayUrl of the explore entry. */
+  url: string;
+  signedOut: boolean;
+  /** The reason code the consecutive failures share. */
+  reasonCode: string;
+  /** How many explores in a row failed with that reason and no page. */
+  failures: number;
+  /** The latest failure in words, scrubbed and bounded, when one was given. */
+  detail: string | null;
+}
+/** Every review note that refuses a stopped explore starts with this. */
+export const EXPLORE_STOP_LOSS_NOTE_PREFIX = '探索已止损：';
+const stopLossTarget = (target: ExploreStopLoss) =>
+  `${target.url.length > 300 ? `${target.url.slice(0, 300)}…` : target.url}${target.signedOut ? '（未登录）' : ''}`;
+export function exploreStopLossNote(target: ExploreStopLoss): string {
+  return `${EXPLORE_STOP_LOSS_NOTE_PREFIX}${stopLossTarget(target)} 已连续 ${target.failures} 次因 ${target.reasonCode} 失败且没有取得页面，本会话不再派发该探索。`;
+}
+/** The gap recorded when a session with no case and no observation stops
+ * planning because its explore targets keep failing. */
+export function exploreStopLossFinishGap(
+  targets: readonly ExploreStopLoss[],
+): string {
+  const items = targets.map(
+    (target) =>
+      `${stopLossTarget(target)} 连续 ${target.failures} 次 ${target.reasonCode}${target.detail ? `（${target.detail.slice(0, 120)}）` : ''}`,
+  );
+  return `探索止损收尾：本会话还没有用例和页面观察，以下探索目标连续以相同原因失败、没有取得任何页面：${items.join('；')}。平台不再重新规划，直接收尾；请排除上述原因（如执行浏览器不可用、认证配置已暂停）后重新发起运行。`;
 }
 const normalize = (text: string) =>
   text.trim().replace(/\s+/g, ' ').toLowerCase();
@@ -277,6 +314,8 @@ export interface AcceptedSessionDecision {
   retryCaseIds?: string[];
   /** Exact admission subjects deferred solely for an unsettled write. */
   pendingRetestIds?: string[];
+  /** Proposed explore targets refused because the session stopped them. */
+  stopLossRefused?: ExploreStopLoss[];
   title?: string;
   /** Sensible defaults the planner chose instead of asking. */
   assumptions?: string[];
@@ -581,6 +620,24 @@ export function reviewSessionProposal(
   );
   const noteUrl = (url: string) =>
     url.length > 300 ? `${url.slice(0, 300)}…` : url;
+  const stopLossKey = (url: string, signedOut: boolean) =>
+    `${signedOut ? 'out' : 'in'}:${url}`;
+  const stopLoss = new Map(
+    (context.exploreStopLoss ?? []).map((target) => [
+      stopLossKey(target.url, target.signedOut),
+      target,
+    ]),
+  );
+  const stopLossRefused = new Map<string, ExploreStopLoss>();
+  /** True (with a note) when the target is stopped for this session. */
+  const stopped = (url: string, signedOut: boolean) => {
+    const key = stopLossKey(url, signedOut);
+    const target = stopLoss.get(key);
+    if (!target) return false;
+    coverageGaps.push(exploreStopLossNote(target));
+    stopLossRefused.set(key, target);
+    return true;
+  };
   const exploreTargets: string[] = [];
   for (const target of proposal.exploreTargets) {
     const url = displayUrl(
@@ -608,6 +665,7 @@ export function reviewSessionProposal(
       );
       continue;
     }
+    if (stopped(url, false)) continue;
     if (exploreTargets.length >= context.remainingPages) {
       coverageGaps.push(`页面预算不足，未探索：${url}`);
       continue;
@@ -646,6 +704,7 @@ export function reviewSessionProposal(
       );
       continue;
     }
+    if (stopped(url, true)) continue;
     if (
       exploreTargets.length + signedOutExploreTargets.length >=
       context.remainingPages
@@ -670,6 +729,9 @@ export function reviewSessionProposal(
     assumptions: proposal.assumptions ?? [],
     ...(pendingRetestIds.size
       ? { pendingRetestIds: [...pendingRetestIds] }
+      : {}),
+    ...(stopLossRefused.size
+      ? { stopLossRefused: [...stopLossRefused.values()] }
       : {}),
     retryCaseIds:
       proposal.action === 'dispatch' ? (proposal.retryCaseIds ?? []) : [],

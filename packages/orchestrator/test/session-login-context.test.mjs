@@ -73,6 +73,8 @@ test('signIn context exposes the bound profile and self sign-in summary without 
     succeeded: 2,
     failed: 0,
     lastFailure: null,
+    blockedNonCredential: 0,
+    lastNonCredentialFailure: null,
   });
   const serialized = JSON.stringify(context);
   assert.equal(serialized.includes(secret), false);
@@ -115,6 +117,8 @@ test('signIn context stays unconfigured without a usable profile', async () => {
       succeeded: 0,
       failed: 0,
       lastFailure: null,
+      blockedNonCredential: 0,
+      lastNonCredentialFailure: null,
     });
   }
 });

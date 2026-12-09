@@ -16,7 +16,10 @@ import {
   type SessionContext,
 } from './session-agent.js';
 import { CASE_RETRY_LIMIT } from './session-retries.js';
-import { sessionEntryUrl } from './session-planning.js';
+import {
+  EXPLORE_STOP_LOSS_NOTE_PREFIX,
+  sessionEntryUrl,
+} from './session-planning.js';
 import { projectRetests, retestAssertions } from './session-retests.js';
 import { writeReconciliationNote, type CaseWriteHold } from './write-safety.js';
 
@@ -130,6 +133,7 @@ const DISPATCH_REFUSAL_PREFIXES = [
   '本轮重复提出未登录探索',
   '未登录探索任务仍在进行',
   '之前未登录探索过',
+  EXPLORE_STOP_LOSS_NOTE_PREFIX,
 ];
 
 // v5 stored free-text refusal labels in gaps. Do not forward those legacy
@@ -601,6 +605,13 @@ export function sessionModelContext(
   const coverageGaps = context.session.coverageGaps
     .filter((gap) => !isLegacyExploreWriteNote(gap))
     .slice(-10);
+  // A repeated gap ends with its count ("…（×3）"); clipping keeps the count.
+  const clipGap = (gap: string) => {
+    const mark = /（×\d+）$/u.exec(gap)?.[0] ?? '';
+    return mark && Array.from(gap).length > 200
+      ? `${safeWriteText(gap.slice(0, -mark.length), 200 - mark.length)}${mark}`
+      : safeWriteText(gap, 200);
+  };
   // A separate small lane, deliberately left intact by all compaction
   // branches. Never use caller/model free text as a substitute for this ref.
   const writeRefusals =
@@ -629,7 +640,7 @@ export function sessionModelContext(
         ...round,
         reason: round.reason.slice(0, 200),
       })),
-      coverageGaps: coverageGaps.map((gap) => safeWriteText(gap, 200)),
+      coverageGaps: coverageGaps.map(clipGap),
       plannerGaps: context.session.plannerGaps?.map((gap) => gap.slice(0, 200)),
       summary: overview.slice(0, 1000),
     },
@@ -638,6 +649,19 @@ export function sessionModelContext(
     writeScope: context.writeScope,
     assertionCapabilities: context.assertionCapabilities,
     signIn: context.signIn,
+    ...((context.signIn?.blockedNonCredential ?? 0) > 0
+      ? {
+          signInGuidance:
+            'signIn.blockedNonCredential 是本会话因账号以外的原因（例如执行浏览器不可用、认证配置已被平台暂停使用、登录页不可达）没能完成登录的任务数，lastNonCredentialFailure 是最近一次的原因码和说明。这不是账号被拒：signIn.failed 的含义不变，不能据此用 action=ask 询问账号；也不要为此反复派发同一探索或重跑同一用例，把原因写进 coverageGaps，继续其他可测项或 action=finish。',
+        }
+      : {}),
+    ...(purpose === 'plan' && context.exploreStopLoss?.length
+      ? {
+          exploreStopLoss: context.exploreStopLoss,
+          exploreStopLossGuidance:
+            '平台已停止派发这些探索目标：同一地址（登录与未登录分开计）连续多次以相同原因（reasonCode）失败且没有取得任何页面。不要再把它们放进 exploreTargets / signedOutExploreTargets（会被拒绝）；有其他可测入口就改派，否则 action=finish，并在 coverageGaps 写明目标、原因和次数。',
+        }
+      : {}),
     remainingCases: context.remainingCases,
     remainingPages: context.remainingPages,
     ...(context.maxActionsPerCase !== undefined
