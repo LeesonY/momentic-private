@@ -195,6 +195,7 @@ const files = [
   'packages/storage/test/model-circuit-breaker-migration.test.mjs',
   'packages/orchestrator/test/model-circuit.test.mjs',
   'apps/worker/test/model-outage-resilience.test.mjs',
+  'apps/worker/test/transient-model-retry.test.mjs',
   'packages/orchestrator/test/sign-in-retry.test.mjs',
   'apps/worker/test/sign-in-retry.test.mjs',
   'packages/agents/test/prompts-write-scope.test.mjs',

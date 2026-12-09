@@ -114,11 +114,24 @@ import {
   type SelectionChangeSummary,
   type TextChangeSummary,
 } from './observation-text-diff.js';
+import {
+  DEFAULT_TRANSIENT_MODEL_RETRY_DELAYS_MS,
+  isRetryableTransientModelRecord,
+  runActiveTimeRemainingMs,
+  runWithTransientModelRetry,
+  validateTransientModelRetryDelays,
+  type TransientModelRetryContext,
+} from './transient-model-retry.js';
 export {
   MAX_SELECTION_CHANGE_ITEMS,
   MAX_TEXT_CHANGE_ITEMS,
   TRAIL_TEXT_CHANGE_ITEMS,
   type SelectionChangeSummary,
+};
+export {
+  DEFAULT_TRANSIENT_MODEL_RETRY_DELAYS_MS,
+  isRetryableTransientModelRecord,
+  runWithTransientModelRetry,
 };
 export { CandidateVerifier } from './candidate-verifier.js';
 
@@ -427,6 +440,9 @@ class ModelTaskFailure extends DomainError {
     super(code);
   }
 }
+
+/** Internal sentinel when a transient retry check already deferred the task via P10. */
+class TaskOutageDeferred extends Error {}
 
 /** Why an agent's work stopped, in words for the user and the session agent. */
 function blockedDetail(code: string): string {
@@ -1634,6 +1650,7 @@ export interface WorkerOptions {
   pollMs?: number;
   heartbeatMs?: number;
   leaseSeconds?: number;
+  transientModelRetryDelaysMs?: readonly number[];
   onActionIntent?: (grant: ActionGrant) => Promise<void>;
   regressionAiAction?: ReplayPorts['aiAction'];
 }
@@ -1645,6 +1662,7 @@ export class Worker {
   readonly pollMs: number;
   readonly heartbeatMs: number;
   readonly leaseSeconds: number;
+  readonly transientModelRetryDelaysMs: readonly number[];
   constructor(private options: WorkerOptions) {
     this.runtime = options.runtime;
     this.browser = options.browser;
@@ -1652,6 +1670,9 @@ export class Worker {
     this.pollMs = options.pollMs ?? 500;
     this.heartbeatMs = options.heartbeatMs ?? 1000;
     this.leaseSeconds = options.leaseSeconds ?? 45;
+    this.transientModelRetryDelaysMs = validateTransientModelRetryDelays(
+      options.transientModelRetryDelaysMs,
+    );
     if (
       this.pollMs < 1 ||
       this.pollMs > 1000 ||
@@ -1676,6 +1697,7 @@ export class Worker {
     if (parent?.aborted) return false;
     const lease = await this.runtime.claim(this.leaseSeconds);
     if (!lease) return false;
+    const claimedAt = Date.now();
     const proof: LeaseProof = {
       taskId: lease.task.id,
       fencingToken: lease.fencingToken,
@@ -3360,8 +3382,44 @@ export class Worker {
         let exploreWriteNoProgress = false;
         /** Denied (never granted) model actions, grouped by reason code. */
         const modelActionDenialReasons: Record<string, number> = {};
+        const transientModelRetry: TransientModelRetryContext = {
+          delaysMs: this.transientModelRetryDelaysMs,
+          canRetryWait: (delayMs) => {
+            if (heartbeatStopped) return false;
+            const leaseMs = this.leaseSeconds * 1000;
+            const silentMs = Date.now() - lastBeatAt;
+            return (
+              silentMs < leaseMs / 2 &&
+              leaseMs - silentMs > Math.min(delayMs, this.heartbeatMs)
+            );
+          },
+          deferOutage,
+          runDeadlineRemainingMs: () =>
+            runActiveTimeRemainingMs(work.run, claimedAt),
+          onRetryScheduled: ({ stage, attempt, delayMs, code }) => {
+            console.warn(
+              JSON.stringify({
+                event: 'worker.model.transient_retry',
+                taskId: proof.taskId,
+                role,
+                stage,
+                attempt,
+                delayMs,
+                code,
+              }),
+            );
+          },
+        };
         for (let round = 0; round < maxCaseActions; round++) {
-          const decision = await this.decide(proof, role, messages, signal);
+          const decision = await this.decide(
+            proof,
+            role,
+            messages,
+            signal,
+            false,
+            undefined,
+            transientModelRetry,
+          );
           if (
             decision.requestResult !== 'ok' &&
             decision.requestResult !== 'repaired'
@@ -3698,6 +3756,7 @@ export class Worker {
           milestones,
           selectionSinceLastAction,
           missing,
+          transientModelRetry,
         );
         const missingReason = report ? null : missing.reason;
         // The case allowance note is deterministic: the model's own gaps may
@@ -3762,6 +3821,10 @@ export class Worker {
         try {
           return await executeBrowserWork();
         } catch (error) {
+          if (error instanceof TaskOutageDeferred) {
+            reported = true;
+            return true;
+          }
           if (!(error instanceof ScopedBrowserActionFailure)) {
             // Mo-style: one agent's failure blocks its own work only. Run
             // limits, cancellation and lease loss still stop the task.
@@ -4498,6 +4561,7 @@ export class Worker {
     milestones: readonly MilestoneObservation[] = [],
     selectionSinceLastAction: SelectionChangeSummary | null = null,
     missing?: { reason: string | null },
+    transientRetry?: TransientModelRetryContext,
   ): Promise<AgentReport | null> {
     const outcome = await this.agentReportOutcome(
       proof,
@@ -4510,6 +4574,7 @@ export class Worker {
       caseBudget,
       milestones,
       selectionSinceLastAction,
+      transientRetry,
     );
     if (missing) missing.reason = outcome.missingReason;
     return outcome.report;
@@ -4533,6 +4598,7 @@ export class Worker {
     caseBudget: ReportCaseBudget | null = null,
     milestones: readonly MilestoneObservation[] = [],
     selectionSinceLastAction: SelectionChangeSummary | null = null,
+    transientRetry?: TransientModelRetryContext,
   ): Promise<{ report: AgentReport | null; missingReason: string | null }> {
     let record;
     let input;
@@ -4547,18 +4613,48 @@ export class Worker {
         milestones,
         selectionSinceLastAction,
       );
-      record = await this.runtime.model(
-        proof,
-        role,
-        {
-          purpose: 'decide',
-          outputSchema: AGENT_REPORT_SCHEMA,
-          messages: input.messages,
-        },
-        undefined,
-        signal,
-      );
+      const invokeReport = (
+        _attempt = 0,
+        attemptSignal: AbortSignal = signal,
+      ) =>
+        this.runtime.model(
+          proof,
+          role,
+          {
+            purpose: 'decide',
+            outputSchema: AGENT_REPORT_SCHEMA,
+            messages: input!.messages,
+          },
+          undefined,
+          attemptSignal,
+        );
+      if (transientRetry) {
+        // An executor's report belongs to the case it already ran: a breaker
+        // that opens meanwhile leaves it inconclusive with the original code
+        // and its evidence, never a deferred re-run of the whole case. A
+        // reproducer keeps its P10 deferral.
+        const retryOutcome = await runWithTransientModelRetry({
+          invoke: invokeReport,
+          signal,
+          delaysMs: transientRetry.delaysMs,
+          canRetryWait: transientRetry.canRetryWait,
+          ...(role === 'reproducer'
+            ? { onModelOutage: transientRetry.deferOutage }
+            : { keepProviderFailure: true }),
+          ...(transientRetry.runDeadlineRemainingMs
+            ? { runDeadlineRemainingMs: transientRetry.runDeadlineRemainingMs }
+            : {}),
+          failureOutcome,
+          onRetryScheduled: (event) =>
+            transientRetry.onRetryScheduled?.({ ...event, stage: 'report' }),
+        });
+        if (retryOutcome.status === 'deferred') throw new TaskOutageDeferred();
+        record = retryOutcome.record;
+      } else {
+        record = await invokeReport();
+      }
     } catch (error) {
+      if (error instanceof TaskOutageDeferred) throw error;
       const code =
         error instanceof StorageError || error instanceof DomainError
           ? error.code
@@ -4629,6 +4725,7 @@ export class Worker {
     signal: AbortSignal,
     returnFailureRecord = false,
     toolProfile?: ToolProfile,
+    transientRetry?: TransientModelRetryContext,
   ) {
     if (signal.aborted) throw new DomainError('CANCELLED');
     if (returnFailureRecord && role !== 'executor' && role !== 'reproducer')
@@ -4642,25 +4739,53 @@ export class Worker {
     )
       ? '\n敏感框允许点击聚焦和 Tab、Shift+Tab、Escape、方向键；Enter 按等效按钮判断。只有平台明确交付的未登录用例/未登录探索可用 type_text 输入明显虚构的测试值，已保存凭据仍禁止。不要反复重试被拒目标。'
       : '';
-    const record = await this.runtime.model(
-      proof,
-      role,
-      {
-        purpose: role === 'planner' ? 'plan' : 'decide',
-        messages: [
-          {
-            role: 'system',
-            content: [{ type: 'text', text: prompt.text + interactionNote }],
-          },
-          ...messages,
-        ],
-        outputSchema: decisionSchemaForProfile(toolProfile),
-        ...(toolProfile ? { toolProfile } : {}),
-        // No caller cap: the bound model profile's output limit applies.
-      },
-      undefined,
-      signal,
-    );
+    const invokeDecision = (
+      _attempt = 0,
+      attemptSignal: AbortSignal = signal,
+    ) =>
+      this.runtime.model(
+        proof,
+        role,
+        {
+          purpose: role === 'planner' ? 'plan' : 'decide',
+          messages: [
+            {
+              role: 'system',
+              content: [{ type: 'text', text: prompt.text + interactionNote }],
+            },
+            ...messages,
+          ],
+          outputSchema: decisionSchemaForProfile(toolProfile),
+          ...(toolProfile ? { toolProfile } : {}),
+          // No caller cap: the bound model profile's output limit applies.
+        },
+        undefined,
+        attemptSignal,
+      );
+    let record;
+    if (
+      transientRetry &&
+      !returnFailureRecord &&
+      ['explorer', 'executor', 'reproducer'].includes(role)
+    ) {
+      const retryOutcome = await runWithTransientModelRetry({
+        invoke: invokeDecision,
+        signal,
+        delaysMs: transientRetry.delaysMs,
+        canRetryWait: transientRetry.canRetryWait,
+        onModelOutage: transientRetry.deferOutage,
+        ...(transientRetry.runDeadlineRemainingMs
+          ? { runDeadlineRemainingMs: transientRetry.runDeadlineRemainingMs }
+          : {}),
+        failureOutcome,
+        onRetryScheduled: (event) =>
+          transientRetry.onRetryScheduled?.({ ...event, stage: 'decide' }),
+      });
+      if (retryOutcome.status === 'deferred') throw new TaskOutageDeferred();
+      record = retryOutcome.record;
+    } else {
+      record = await invokeDecision();
+    }
     if (signal.aborted) throw new DomainError('CANCELLED');
     // Regression ai_action needs the structured, redacted requestResult and
     // errorCode for a truthful frozen replay reason. All other paths retain

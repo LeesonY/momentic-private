@@ -473,6 +473,8 @@ test('executor Worker.once() keeps a MODEL_TIMEOUT report inconclusive, names th
       },
       scratch,
       heartbeatMs: 10000,
+      // Keep the transient-retry path (P24) but without real back-off sleeps.
+      transientModelRetryDelaysMs: [0, 0],
     });
     assert.equal(await worker.once(), true);
     assert.equal(finishes.length, 1);
