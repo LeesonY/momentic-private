@@ -1163,6 +1163,11 @@ test('two sessions racing to sign in with the same profile version: exactly one 
   ).rows.map((row) => row.summary);
   assert.ok(!audit.some((summary) => summary.includes('qa_user')));
 
+  // The refused tasks end in their blocked reports and leave the queue.
+  await root.query("UPDATE jobs SET status='succeeded' WHERE id=$1", [
+    loserLease.lease.task.id,
+  ]);
+
   // Updating the profile creates a new version: the breaker no longer applies.
   profile = await configs.updateAuthProfile(
     asActor(owner),
@@ -1421,10 +1426,7 @@ test('contention retries preserve a stable FIFO order across several waiters wit
   const history = await seedRun({ jobs: 1 });
   const historyLease = (await claimAll(1)).get(history.taskIds[0]);
   const historySession = await allocate(historyLease);
-  await root.query(
-    "UPDATE auth_execution_sessions SET status='ended',ended_at=clock_timestamp(),end_reason='signed_in' WHERE id=$1",
-    [historySession.sessionId],
-  );
+  await finishSession(historySession.sessionId, 'signed_in');
   await root.query(
     "UPDATE jobs SET status='succeeded',lease_until=NULL,finished_at=clock_timestamp() WHERE id=$1",
     [history.taskIds[0]],
@@ -2277,6 +2279,10 @@ test('known-good version: five sessions racing admit exactly 3, no deadlock; the
     "UPDATE jobs SET status='cancelled',lease_until=NULL,worker_id=NULL WHERE id = ANY($1::uuid[]) AND status='queued'",
     [won.map(({ entry }) => entry.lease.task.id)],
   );
+  // The other refused task holds a live ticket; take it out of the queue.
+  await root.query("UPDATE jobs SET status='cancelled' WHERE id=$1", [
+    lost[0].lease.task.id,
+  ]);
   const next = await allocate(lost[1]);
   assert.equal(next.taskId, lost[1].lease.task.id);
   assert.deepEqual(
