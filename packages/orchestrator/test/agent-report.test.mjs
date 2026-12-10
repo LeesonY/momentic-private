@@ -419,6 +419,13 @@ test('versioned blocked reports must match frozen criteria and identify an unfin
     expectation,
   );
   assert.equal(valid.status, 'blocked');
+  // Naming the outline step instead of the criterion keeps the report as is.
+  const outlineStep = parseAgentReport(
+    { ...blocked, blockedStep: '点击商品名称进入详情' },
+    expectation,
+  );
+  assert.equal(outlineStep.status, 'blocked');
+  assert.equal(outlineStep.blockedStep, '点击商品名称进入详情');
 
   for (const malformed of [
     {
@@ -427,7 +434,14 @@ test('versioned blocked reports must match frozen criteria and identify an unfin
         { criterionId: 'unrelated', result: 'unknown', reason: '缺少证据' },
       ],
     },
-    { ...blocked, blockedStep: '一个无关步骤' },
+    {
+      ...blocked,
+      blockedStep: '登录成功并显示首页',
+      criteria: [
+        { criterionId: 'login_ok', result: 'passed', reason: '已登录' },
+        { criterionId: 'detail_ok', result: 'unknown', reason: '没走到' },
+      ],
+    },
     {
       ...blocked,
       blockedStep: '打开商品详情并显示价格',

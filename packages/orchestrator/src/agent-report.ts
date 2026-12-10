@@ -205,15 +205,17 @@ export function parseAgentReport(
     (reportedCriterionIds.length === expectedCriterionIds!.length &&
       new Set(reportedCriterionIds).size === expectedCriterionIds!.length &&
       expectedCriterionIds!.every((id) => reportedCriterionIds.includes(id)));
-  const blockedStepMatchesUnfinishedCriterion =
-    !expectation ||
+  // The per-criterion results already locate the unfinished check, and agents
+  // usually name the outline step they stopped at, so free wording is fine.
+  // Naming a criterion that the same report passed is a contradiction.
+  const blockedStepNamesPassedCriterion =
+    !!expectation &&
     expectation.criteria.some((criterion) => {
       const expectedStep = text(criterion.description, 500) || criterion.id;
       const judged = criteria.find((item) => item.criterionId === criterion.id);
       return (
         (blockedStep === criterion.id || blockedStep === expectedStep) &&
-        !!judged &&
-        judged.result !== 'passed'
+        judged?.result === 'passed'
       );
     });
   const incompleteBlock =
@@ -226,7 +228,7 @@ export function parseAgentReport(
       sourceGaps.length === 0 ||
       criteriaAllPassed ||
       !expectedCriteriaMatch ||
-      !blockedStepMatchesUnfinishedCriterion);
+      blockedStepNamesPassedCriterion);
   const status: AgentReport['status'] = incompleteBlock
     ? 'inconclusive'
     : rawStatus;

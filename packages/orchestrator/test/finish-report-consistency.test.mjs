@@ -1225,7 +1225,8 @@ test('a blocked report whose step does not identify a frozen unfinished criterio
       focusVisible: 'unknown',
       bug: null,
     }),
-    blockedStep: '点击一个不相关按钮',
+    // This report marks focus_order as passed.
+    blockedStep: 'focus_order',
   });
   const verdict = fixture.verdicts[0];
   assert.equal(verdict.status, 'inconclusive');
