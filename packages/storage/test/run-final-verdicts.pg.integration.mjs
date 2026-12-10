@@ -564,7 +564,7 @@ async function seedVolumeRun(runId, count) {
     `CREATE TEMP TABLE p33_seed_ids ON COMMIT PRESERVE ROWS AS
      SELECT gen_random_uuid() AS case_id,gen_random_uuid() AS task_id,
             gen_random_uuid() AS attempt_id,gen_random_uuid() AS verdict_id
-       FROM generate_series(1,$1)`,
+       FROM generate_series(1,$1::integer)`,
     [count],
   );
   await mainClient.query(
