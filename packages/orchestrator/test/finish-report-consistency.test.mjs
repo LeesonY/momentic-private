@@ -427,7 +427,11 @@ function finishFixture({
   coordinator.sessions.advance = async () => true;
 
   const report = ({ status, focusVisible, bug, long = false }) => ({
+    reportVersion: 2,
     status,
+    blockerType: status === 'blocked' ? 'platform' : null,
+    blockedStep: status === 'blocked' ? 'focus_visible' : null,
+    blockerEvidence: status === 'blocked' ? '截图证据无法辨识焦点边框' : null,
     summary: long ? '长摘要'.repeat(400) : '执行代理的摘要',
     verified: long ? ['已确认'.repeat(300)] : ['首页可见'],
     gaps: long ? ['缺口'.repeat(500)] : ['焦点样式未确认'],
@@ -1198,15 +1202,35 @@ test('a complete bug is kept as written', async () => {
   assert.equal(finding.actual, '看不到');
 });
 
-test('a blocked report keeps its status and gaps', async () => {
+test('a blocked report keeps its status, gaps, and classified reason', async () => {
   const fixture = finishFixture();
   await fixture.finish(
     fixture.report({ status: 'blocked', focusVisible: 'unknown', bug: null }),
   );
   const verdict = fixture.verdicts[0];
   assert.equal(verdict.status, 'blocked');
-  assert.equal(verdict.reasonCode, 'AGENT_BLOCKED');
-  assert.deepEqual(verdict.gaps, ['焦点样式未确认']);
+  assert.equal(verdict.reasonCode, 'PLATFORM_LIMITATION');
+  assert.ok(verdict.gaps.includes('焦点样式未确认'));
+  assert.ok(
+    verdict.gaps.some((gap) => gap.includes('截图证据无法辨识焦点边框')),
+  );
+  assert.equal(fixture.findings.length, 0);
+});
+
+test('a blocked report whose step does not identify a frozen unfinished criterion downgrades', async () => {
+  const fixture = finishFixture();
+  await fixture.finish({
+    ...fixture.report({
+      status: 'blocked',
+      focusVisible: 'unknown',
+      bug: null,
+    }),
+    blockedStep: '点击一个不相关按钮',
+  });
+  const verdict = fixture.verdicts[0];
+  assert.equal(verdict.status, 'inconclusive');
+  assert.equal(verdict.reasonCode, 'PLATFORM_LIMITATION');
+  assert.ok(verdict.gaps.some((gap) => /与冻结验收项对应/.test(gap)));
   assert.equal(fixture.findings.length, 0);
 });
 

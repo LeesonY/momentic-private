@@ -8,14 +8,23 @@ import {
 import { taskKey } from '@localqa/domain';
 import { minimumNavigationCaseActions } from './session-planning.js';
 
+const REPEATABLE_AGENT_BLOCKER_CODES = new Set([
+  'AGENT_BLOCKED',
+  'AGENT_INCONCLUSIVE',
+]);
+
 function unresolved(record: CaseRecord, verdict: Verdict) {
   if (
     verdict.caseId !== record.definition.id ||
     !['blocked', 'inconclusive'].includes(verdict.status) ||
-    !['AGENT_BLOCKED', 'AGENT_INCONCLUSIVE'].includes(verdict.reasonCode)
+    !REPEATABLE_AGENT_BLOCKER_CODES.has(verdict.reasonCode)
   )
     return null;
 
+  // Deliberately exclude ENVIRONMENT_BLOCKED, DATA_INSUFFICIENT, and
+  // PLATFORM_LIMITATION: unchanged target prerequisites are not an agent loop
+  // or a case-action-cap diagnosis. The planner may retry only after new
+  // evidence establishes a changed prerequisite.
   // Criterion IDs and state locate the unfinished check in the frozen case.
   // A reason supplied by the reporting model cannot prove an action or cause.
   const results = new Map(

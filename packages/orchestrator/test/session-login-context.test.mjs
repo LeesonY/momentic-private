@@ -344,6 +344,10 @@ test('Worker login blocking is persisted as a case report visible to the session
   assert.equal(attempt.verdict.summary, detail);
   assert.deepEqual(attempt.verdict.gaps, [detail]);
   assert.equal(
+    job.result.agentReport.blockedStep,
+    record.definition.criteria[0].description,
+  );
+  assert.equal(
     fixture.state.events.find((e) => e.type === 'case.result').payload.outcome,
     'blocked',
   );

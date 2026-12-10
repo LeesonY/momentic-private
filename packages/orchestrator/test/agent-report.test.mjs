@@ -83,16 +83,15 @@ test('out-of-range, missing, duplicate and backwards anchors are discarded indep
 test('bad optional anchors do not invalidate an otherwise useful agent report', () => {
   const report = parseAgentReport({
     ...blocked,
+    reportVersion: 2,
     reproStepActions: [null, { index: 1, seq: 2 }, { index: 2, seq: -1 }],
   });
-  assert.equal(report.status, 'blocked');
   assert.deepEqual(report.reproStepActions, [{ index: 1, seq: 2 }]);
   assert.equal(parseAgentReport(blocked).reproStepActions, undefined);
   const validate = new Ajv({ strict: false }).compile(AGENT_REPORT_SCHEMA);
   assert.equal(
     validate({
       ...blocked,
-      criteria: [],
       reproStepActions: [null, { seq: 'bad' }],
     }),
     true,
@@ -208,26 +207,76 @@ test('saved credentials discard the entire note, including a match beyond the tr
 });
 
 const blocked = {
+  reportVersion: 2,
   status: 'blocked',
+  blockerType: 'agent',
+  blockedStep: 'detail_ok',
+  blockerEvidence: '页面明确提示无权限，详情入口不可用。',
   summary: '页面提示：用户名或密码错误，没能进入商品详情。',
   verified: [],
   gaps: ['账号 B 被拒绝，商品名称和价格未验证。'],
   criteria: [
     { criterionId: 'login_ok', result: 'failed', reason: '登录被拒' },
-    { criterionId: 'detail_ok', result: 'maybe', reason: '没走到' },
+    { criterionId: 'detail_ok', result: 'unknown', reason: '没走到' },
   ],
   bug: null,
 };
 
-test('existing verdict fields stay required while replay anchors remain optional', () => {
+test('new agent report schema requires versioned output and explicit blocker evidence fields', () => {
   assert.deepEqual(AGENT_REPORT_SCHEMA.required, [
+    'reportVersion',
     'status',
+    'blockerType',
+    'blockedStep',
+    'blockerEvidence',
     'summary',
     'verified',
     'gaps',
     'criteria',
     'bug',
   ]);
+  assert.equal(AGENT_REPORT_SCHEMA.properties.criteria.minItems, 1);
+  assert.deepEqual(AGENT_REPORT_SCHEMA.properties.blockerType.enum, [
+    'agent',
+    'platform',
+    'environment',
+    'data',
+    null,
+  ]);
+  assert.match(
+    AGENT_REPORT_SCHEMA.properties.blockedStep.description,
+    /blocked 时必填：blockedStep 必须逐字引用某个结果为 unknown\/failed 的冻结 criterion id 或 description/,
+  );
+  assert.match(
+    AGENT_REPORT_SCHEMA.properties.blockerEvidence.description,
+    /blocked 时必填：给出具体已执行尝试或页面观察到的阻断证据/,
+  );
+  assert.match(
+    AGENT_REPORT_SCHEMA.properties.status.description,
+    /未尝试的验收项.*预算未耗尽且可继续时不得提前 blocked/,
+  );
+  assert.match(AGENT_REPORT_SCHEMA.description, /不得建议提 Bug/);
+  const validate = new Ajv({ strict: false }).compile(AGENT_REPORT_SCHEMA);
+  assert.equal(
+    validate({
+      ...blocked,
+      blockerType: null,
+      blockedStep: null,
+      blockerEvidence: null,
+      status: 'passed',
+      criteria: [
+        { criterionId: 'login_ok', result: 'passed', reason: '已验证' },
+        { criterionId: 'detail_ok', result: 'passed', reason: '已验证' },
+      ],
+    }),
+    true,
+    'non-blocked reports carry null blocker fields',
+  );
+  assert.equal(
+    validate(blocked),
+    true,
+    'blocked report carries exact blocker evidence',
+  );
 });
 
 test('an agent report becomes the verdict as submitted', () => {
@@ -242,12 +291,176 @@ test('an agent report becomes the verdict as submitted', () => {
   assert.equal(verdict.status, 'blocked');
   assert.equal(verdict.reasonCode, 'AGENT_BLOCKED');
   assert.equal(verdict.summary, blocked.summary);
-  assert.deepEqual(verdict.gaps, blocked.gaps);
+  assert.ok(verdict.gaps.includes(blocked.gaps[0]));
+  assert.ok(
+    verdict.gaps.some((gap) => gap.includes(blocked.blockerEvidence)),
+    'the final verdict retains explicit blocker evidence',
+  );
   // A server-side reason code (for example a blocked sign-in) is kept.
   assert.equal(
     verdictFromReport(report, 'LOGIN_BLOCKED').reasonCode,
     'LOGIN_BLOCKED',
   );
+});
+
+test('blocked reports map environment, data, and platform limits to distinct stable reason codes', () => {
+  const expected = new Map([
+    ['agent', 'AGENT_BLOCKED'],
+    ['environment', 'ENVIRONMENT_BLOCKED'],
+    ['data', 'DATA_INSUFFICIENT'],
+    ['platform', 'PLATFORM_LIMITATION'],
+  ]);
+  for (const [blockerType, reasonCode] of expected) {
+    const report = parseAgentReport({ ...blocked, blockerType });
+    assert.equal(report.blockerType, blockerType);
+    assert.equal(verdictFromReport(report).status, 'blocked');
+    assert.equal(verdictFromReport(report).reasonCode, reasonCode);
+  }
+  assert.equal(
+    verdictFromReport(parseAgentReport({ ...blocked, blockerType: 'other' }))
+      .reasonCode,
+    'AGENT_INCONCLUSIVE',
+    'an unknown model label plus missing evidence cannot be classified as agent inability',
+  );
+  assert.equal(
+    verdictFromReport(
+      parseAgentReport({ ...blocked, blockerType: 'environment' }),
+      'ACTION_TIMEOUT',
+    ).reasonCode,
+    'ACTION_TIMEOUT',
+    'trusted server-side reasons retain precedence over model classification',
+  );
+  assert.equal(
+    verdictFromReport(
+      parseAgentReport({ ...blocked, status: 'passed', blockerType: 'data' }),
+    ).reasonCode,
+    'AGENT_VERIFIED',
+    'blocker classification does not override non-blocked report status',
+  );
+});
+
+test('unversioned legacy reports remain readable, but unversioned blocker metadata is rejected', () => {
+  const legacy = parseAgentReport({
+    status: 'blocked',
+    summary: '旧报告',
+    verified: [],
+    gaps: ['旧阻断'],
+    criteria: [],
+    bug: null,
+  });
+  assert.equal(legacy.status, 'blocked');
+  assert.equal(legacy.reportVersion, undefined);
+  assert.equal(verdictFromReport(legacy).reasonCode, 'AGENT_BLOCKED');
+  const unversioned = parseAgentReport({
+    ...blocked,
+    reportVersion: undefined,
+  });
+  assert.equal(unversioned, null);
+  assert.equal(
+    parseAgentReport({ ...blocked, reportVersion: 1 }),
+    null,
+    'unknown report versions are not accepted',
+  );
+});
+
+test('versioned blocked reports with missing blocker metadata downgrade to inconclusive', () => {
+  for (const incomplete of [
+    { blockerType: null, blockedStep: '步骤', blockerEvidence: '证据' },
+    {
+      blockerType: 'agent',
+      blockedStep: '步骤',
+      blockerEvidence: '证据',
+      criteria: [],
+    },
+    { blockerType: 'environment', blockedStep: null, blockerEvidence: '证据' },
+    { blockerType: 'data', blockedStep: '步骤', blockerEvidence: '' },
+    {
+      blockerType: 'environment',
+      blockedStep: '步骤',
+      blockerEvidence: '证据',
+      gaps: [],
+    },
+    {
+      blockerType: 'platform',
+      blockedStep: '步骤',
+      blockerEvidence: '证据',
+      criteria: blocked.criteria.map((item) => ({ ...item, result: 'passed' })),
+    },
+  ]) {
+    const report = parseAgentReport({ ...blocked, ...incomplete });
+    assert.equal(report.status, 'inconclusive');
+    const reasonCode =
+      incomplete.blockerType === 'environment'
+        ? 'ENVIRONMENT_BLOCKED'
+        : incomplete.blockerType === 'data'
+          ? 'DATA_INSUFFICIENT'
+          : incomplete.blockerType === 'platform'
+            ? 'PLATFORM_LIMITATION'
+            : 'AGENT_INCONCLUSIVE';
+    assert.equal(verdictFromReport(report).reasonCode, reasonCode);
+    assert.ok(
+      report.gaps.some((gap) => /缺少阻断类别、与冻结验收项/.test(gap)),
+    );
+  }
+});
+
+test('versioned blocked reports must match frozen criteria and identify an unfinished criterion', () => {
+  const expectation = {
+    criteria: [
+      { id: 'login_ok', description: '登录成功并显示首页' },
+      { id: 'detail_ok', description: '打开商品详情并显示价格' },
+    ],
+  };
+  const valid = parseAgentReport(
+    {
+      ...blocked,
+      blockedStep: '打开商品详情并显示价格',
+    },
+    expectation,
+  );
+  assert.equal(valid.status, 'blocked');
+
+  for (const malformed of [
+    {
+      ...blocked,
+      criteria: [
+        { criterionId: 'unrelated', result: 'unknown', reason: '缺少证据' },
+      ],
+    },
+    { ...blocked, blockedStep: '一个无关步骤' },
+    {
+      ...blocked,
+      blockedStep: '打开商品详情并显示价格',
+      criteria: blocked.criteria.map((item) => ({ ...item, result: 'passed' })),
+    },
+  ]) {
+    const report = parseAgentReport(malformed, expectation);
+    assert.equal(report.status, 'inconclusive');
+    assert.equal(verdictFromReport(report).reasonCode, 'AGENT_INCONCLUSIVE');
+  }
+});
+
+test('incomplete environment, data, and platform reports retain non-agent classification', () => {
+  for (const [blockerType, reasonCode] of [
+    ['environment', 'ENVIRONMENT_BLOCKED'],
+    ['data', 'DATA_INSUFFICIENT'],
+    ['platform', 'PLATFORM_LIMITATION'],
+  ]) {
+    const report = parseAgentReport({
+      ...blocked,
+      blockerType,
+      blockerEvidence: '',
+    });
+    assert.equal(report.status, 'inconclusive');
+    assert.equal(report.blockerType, blockerType);
+    assert.equal(verdictFromReport(report).reasonCode, reasonCode);
+  }
+  const agentReport = parseAgentReport({
+    ...blocked,
+    blockerType: 'agent',
+    blockerEvidence: '',
+  });
+  assert.equal(verdictFromReport(agentReport).reasonCode, 'AGENT_INCONCLUSIVE');
 });
 
 test('an issue report carries the bug the agent saw', () => {

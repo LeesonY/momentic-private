@@ -276,7 +276,11 @@ test('a spent case allowance still produces a report and never stops the session
       { done: true, toolCalls: [] },
     ],
     report: {
+      reportVersion: 2,
       status: 'blocked',
+      blockerType: 'platform',
+      blockedStep: 'menus_checked',
+      blockerEvidence: 'caseActionLimit 已到上限，平台拒绝后续浏览器动作',
       summary: '首页已打开，菜单只检查了一部分就到达动作上限。',
       verified: ['首页正常显示'],
       gaps: ['菜单未全部检查'],
@@ -483,7 +487,11 @@ test('the recovery observe being refused still ends in a report, not a stop', as
     allowedActions: 99,
     decisions: [typeText(), { done: true, toolCalls: [] }],
     report: {
+      reportVersion: 2,
       status: 'blocked',
+      blockerType: 'platform',
+      blockedStep: 'menus_checked',
+      blockerEvidence: '平台拒绝恢复观察，返回 CASE_ACTION_LIMIT',
       summary: '动作被拒后平台刷新观察也到达上限，用已有证据出结论。',
       verified: [],
       gaps: ['密码框的失败提示没有看到'],

@@ -189,11 +189,21 @@ function findingWithSteps(reproSteps) {
 }
 
 const sampleReport = {
+  reportVersion: 2,
   status: 'blocked',
+  blockerType: 'platform',
+  blockedStep: 'only_missing_field_hint',
+  blockerEvidence: 'fixture 未提供可执行验证结果',
   summary: '仅做输入验证',
   verified: [],
-  gaps: [],
-  criteria: [],
+  gaps: ['测试 fixture 无法执行剩余验证'],
+  criteria: [
+    {
+      criterionId: 'only_missing_field_hint',
+      result: 'unknown',
+      reason: 'fixture 无法提供该标准的观测结果',
+    },
+  ],
   bug: null,
 };
 
@@ -298,6 +308,10 @@ async function runExecutor({
               },
             ],
             bug: null,
+            reportVersion: 2,
+            blockerType: null,
+            blockedStep: null,
+            blockerEvidence: null,
           },
         };
       }

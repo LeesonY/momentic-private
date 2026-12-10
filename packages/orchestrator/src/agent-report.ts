@@ -5,13 +5,28 @@ import {
   type ReproStepAction,
 } from './reproduction-recording.js';
 
+export type AgentBlockerType = 'agent' | 'platform' | 'environment' | 'data';
+
+const BLOCKER_REASON_CODE: Record<AgentBlockerType, string> = {
+  agent: 'AGENT_BLOCKED',
+  platform: 'PLATFORM_LIMITATION',
+  environment: 'ENVIRONMENT_BLOCKED',
+  data: 'DATA_INSUFFICIENT',
+};
+
 /**
  * Mo-style case report. The executing (or reproducing) agent submits it after
  * working through the case in its own browser; its status is the verdict.
  * The server keeps no oracle of its own; it only bounds and cleans the text.
  */
 export interface AgentReport {
-  status: 'passed' | 'issue_found' | 'blocked';
+  reportVersion?: 2;
+  status: 'passed' | 'issue_found' | 'blocked' | 'inconclusive';
+  /** Optional for legacy reports; only an allowlisted value is retained. */
+  blockerType?: AgentBlockerType;
+  /** Exact blocked step and observed evidence; missing in legacy reports. */
+  blockedStep?: string;
+  blockerEvidence?: string;
   summary: string;
   verified: string[];
   gaps: string[];
@@ -31,20 +46,63 @@ export interface AgentReport {
   reproStepActions?: ReproStepAction[];
 }
 
-/** Existing verdict fields remain required. Replay metadata is optional and
- * permissive: a malformed anchor must not invalidate the report itself. */
+export interface AgentReportExpectation {
+  criteria: readonly { id: string; description: string }[];
+}
+
+/** Report fields are strict and blocker evidence is required in every response
+ * (null for non-blocked outcomes); replay metadata remains optional/permissive. */
 export const AGENT_REPORT_SCHEMA: Record<string, unknown> = {
   type: 'object',
+  description:
+    '每份新报告必须 reportVersion=2。提交前逐条核对冻结步骤和验收标准；预算尚余且有获授权的未尝试步骤时继续操作，不得提前报告 blocked。目标系统服务器错误、缺第三方配置或数据不足是环境/数据限制，不是产品缺陷；报告中不得建议提 Bug。',
   additionalProperties: false,
-  required: ['status', 'summary', 'verified', 'gaps', 'criteria', 'bug'],
+  required: [
+    'reportVersion',
+    'status',
+    'blockerType',
+    'blockedStep',
+    'blockerEvidence',
+    'summary',
+    'verified',
+    'gaps',
+    'criteria',
+    'bug',
+  ],
   properties: {
+    reportVersion: { type: 'integer', enum: [2] },
     reproStepActions: { type: 'array', items: {} },
-    status: { type: 'string', enum: ['passed', 'issue_found', 'blocked'] },
+    status: {
+      type: 'string',
+      enum: ['passed', 'issue_found', 'blocked'],
+      description:
+        'blocked 仅当每个未完成标准都已走过所有合理且获授权、预算允许的步骤仍被明确阻断时使用。存在未尝试的验收项、预算未耗尽且可继续时不得提前 blocked；所有 criteria 均 passed 时也不得报告 blocked；空列表不能证明查询/排序/详情通过。',
+    },
+    blockerType: {
+      type: ['string', 'null'],
+      enum: ['agent', 'platform', 'environment', 'data', null],
+      description:
+        'blocked 时必填四选一：agent=已尝试合理且获授权的路径仍不能完成；platform=平台工具/权限/策略限制；environment=目标服务错误或缺 SSCRA 等外部前置条件；data=记录为空/不足且不允许或无法安全造数。不得将 environment/data/platform 归为 agent。passed/issue_found 时必须为 null。',
+    },
+    blockedStep: {
+      type: ['string', 'null'],
+      description:
+        'blocked 时必填：blockedStep 必须逐字引用某个结果为 unknown/failed 的冻结 criterion id 或 description；同时将该 criterion 标为 unknown 或 failed，不能只写“无法验证”；其他状态必须为 null。',
+    },
+    blockerEvidence: {
+      type: ['string', 'null'],
+      description:
+        'blocked 时必填：给出具体已执行尝试或页面观察到的阻断证据（如服务器错误、缺 SSCRA 提示、记录数/页数）；新报告必须有非空 gaps。不要建议提 Bug；其他状态必须为 null。',
+    },
     summary: { type: 'string' },
     verified: { type: 'array', items: { type: 'string' } },
     gaps: { type: 'array', items: { type: 'string' } },
     criteria: {
       type: 'array',
+      minItems: 1,
+      maxItems: 20,
+      description:
+        '必须恰好覆盖冻结用例中的每个 criterionId 一次，不增不漏；blocked 至少有一条结果为 unknown 或 failed，且与 blockedStep 指向的验收项一致。',
       items: {
         type: 'object',
         additionalProperties: false,
@@ -83,11 +141,27 @@ const list = (value: unknown, items: number, max: number): string[] =>
     : [];
 
 /** Bounded, cleaned report, or null when the agent submitted none usable. */
-export function parseAgentReport(value: unknown): AgentReport | null {
+export function parseAgentReport(
+  value: unknown,
+  expectation?: AgentReportExpectation,
+): AgentReport | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const row = value as Record<string, unknown>;
-  const status = row['status'];
-  if (status !== 'passed' && status !== 'issue_found' && status !== 'blocked')
+  const rawStatus = row['status'];
+  const reportVersion = row['reportVersion'];
+  const hasBlockerMetadata =
+    Object.prototype.hasOwnProperty.call(row, 'blockerType') ||
+    Object.prototype.hasOwnProperty.call(row, 'blockedStep') ||
+    Object.prototype.hasOwnProperty.call(row, 'blockerEvidence');
+  const isLegacy = reportVersion === undefined && !hasBlockerMetadata;
+  if (reportVersion !== 2 && !isLegacy) return null;
+  const rawBlockerType = row['blockerType'];
+  if (
+    rawStatus !== 'passed' &&
+    rawStatus !== 'issue_found' &&
+    rawStatus !== 'blocked' &&
+    !(reportVersion === 2 && rawStatus === 'inconclusive')
+  )
     return null;
   const criteria = Array.isArray(row['criteria'])
     ? row['criteria']
@@ -111,13 +185,77 @@ export function parseAgentReport(value: unknown): AgentReport | null {
     row['bug'] && typeof row['bug'] === 'object' && !Array.isArray(row['bug'])
       ? (row['bug'] as Record<string, unknown>)
       : null;
+  const blockerType =
+    (rawStatus === 'blocked' || rawStatus === 'inconclusive') &&
+    ['agent', 'platform', 'environment', 'data'].includes(
+      rawBlockerType as string,
+    )
+      ? (row['blockerType'] as AgentBlockerType)
+      : undefined;
+  const blockedStep = text(row['blockedStep'], 500);
+  const blockerEvidence = text(row['blockerEvidence'], 1000);
+  const sourceGaps = list(row['gaps'], 30, 2000);
+  const criteriaAllPassed =
+    criteria.length > 0 &&
+    criteria.every((criterion) => criterion.result === 'passed');
+  const expectedCriterionIds = expectation?.criteria.map(({ id }) => id);
+  const reportedCriterionIds = criteria.map(({ criterionId }) => criterionId);
+  const expectedCriteriaMatch =
+    !expectation ||
+    (reportedCriterionIds.length === expectedCriterionIds!.length &&
+      new Set(reportedCriterionIds).size === expectedCriterionIds!.length &&
+      expectedCriterionIds!.every((id) => reportedCriterionIds.includes(id)));
+  const blockedStepMatchesUnfinishedCriterion =
+    !expectation ||
+    expectation.criteria.some((criterion) => {
+      const expectedStep = text(criterion.description, 500) || criterion.id;
+      const judged = criteria.find((item) => item.criterionId === criterion.id);
+      return (
+        (blockedStep === criterion.id || blockedStep === expectedStep) &&
+        !!judged &&
+        judged.result !== 'passed'
+      );
+    });
+  const incompleteBlock =
+    !isLegacy &&
+    rawStatus === 'blocked' &&
+    (!blockerType ||
+      !blockedStep ||
+      !blockerEvidence ||
+      criteria.length === 0 ||
+      sourceGaps.length === 0 ||
+      criteriaAllPassed ||
+      !expectedCriteriaMatch ||
+      !blockedStepMatchesUnfinishedCriterion);
+  const status: AgentReport['status'] = incompleteBlock
+    ? 'inconclusive'
+    : rawStatus;
+  const incompleteBlockGap =
+    'blocked 报告缺少阻断类别、与冻结验收项对应的具体步骤、非空 gaps/可观察证据，或与全项 passed 的标准相矛盾；已降级为 inconclusive。';
+  const blockerGap =
+    status === 'blocked' && !isLegacy
+      ? `阻断步骤：${blockedStep}；已观察到的阻断证据：${blockerEvidence}`
+      : null;
+  const reportedGaps = incompleteBlock
+    ? [...sourceGaps.slice(0, 29), incompleteBlockGap]
+    : blockerGap && !sourceGaps.some((gap) => gap.includes(blockerEvidence))
+      ? [...sourceGaps.slice(0, 29), blockerGap]
+      : sourceGaps;
   const anchors = parseReproStepActions(row['reproStepActions']);
   return {
+    ...(reportVersion === 2 ? { reportVersion: 2 as const } : {}),
     status,
+    ...(blockerType ? { blockerType } : {}),
+    ...(status === 'blocked' ? { blockedStep, blockerEvidence } : {}),
     ...(anchors.length ? { reproStepActions: anchors } : {}),
-    summary: text(row['summary'], 2000),
+    summary: incompleteBlock
+      ? `${text(row['summary'], 1700) || '执行代理未能完成验证。'} 报告未说明具体阻断步骤和可观察依据。`.slice(
+          0,
+          2000,
+        )
+      : text(row['summary'], 2000),
     verified: list(row['verified'], 30, 2000),
-    gaps: list(row['gaps'], 30, 2000),
+    gaps: reportedGaps.slice(0, 30),
     criteria,
     bug:
       bug && text(bug['title'], 200)
@@ -154,14 +292,20 @@ export function verdictFromReport(
         ? 'AGENT_VERIFIED'
         : report.status === 'issue_found'
           ? 'AGENT_ISSUE_FOUND'
-          : 'AGENT_BLOCKED'),
+          : report.status === 'inconclusive'
+            ? report.blockerType && report.blockerType !== 'agent'
+              ? BLOCKER_REASON_CODE[report.blockerType]
+              : 'AGENT_INCONCLUSIVE'
+            : BLOCKER_REASON_CODE[report.blockerType ?? 'agent']),
     summary:
       report.summary ||
       (report.status === 'passed'
         ? '执行代理确认用例符合验收标准。'
         : report.status === 'issue_found'
           ? '执行代理发现与验收标准不符的表现。'
-          : '执行代理未能完成验证。'),
+          : report.status === 'inconclusive'
+            ? '执行代理未提供具体阻断步骤和证据，无法判定。'
+            : '执行代理未能完成验证。'),
     gaps: report.gaps,
     verified: report.verified,
   };

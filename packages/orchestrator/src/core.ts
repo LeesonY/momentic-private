@@ -3785,7 +3785,17 @@ export class Coordinator {
         result['exploreWriteRefusals'] = refusedWrites;
       if (
         reason &&
-        parseAgentReport(result['agentReport'])?.status === 'blocked'
+        parseAgentReport(
+          result['agentReport'],
+          definition
+            ? {
+                criteria: definition.criteria.map(({ id, description }) => ({
+                  id,
+                  description,
+                })),
+              }
+            : undefined,
+        )?.status === 'blocked'
       ) {
         const outcome =
           typeof supplied?.detail === 'string'
@@ -3798,7 +3808,16 @@ export class Coordinator {
           ...(supplied
             ? {
                 agentReport: {
-                  ...parseAgentReport(result['agentReport'])!,
+                  ...parseAgentReport(
+                    result['agentReport'],
+                    definition
+                      ? {
+                          criteria: definition.criteria.map(
+                            ({ id, description }) => ({ id, description }),
+                          ),
+                        }
+                      : undefined,
+                  )!,
                   summary: failure.detail,
                   gaps: [failure.detail],
                 },
@@ -3908,7 +3927,17 @@ export class Coordinator {
         // verdict. Frozen regression replays keep their fixed oracle.
         const byAgent =
           run.executionMode === 'smoke' && result['oracle'] === 'agent_report';
-        const report = byAgent ? parseAgentReport(result['agentReport']) : null;
+        const report =
+          byAgent && definition
+            ? parseAgentReport(result['agentReport'], {
+                criteria: definition.criteria.map(({ id, description }) => ({
+                  id,
+                  description,
+                })),
+              })
+            : byAgent
+              ? parseAgentReport(result['agentReport'])
+              : null;
         const reported = byAgent ? verdictFromReport(report, reason) : null;
         const ownedEvidence = new Set(evidence);
         // The verdict guard (storage migration 002) rejects two report/status

@@ -565,6 +565,27 @@ test('repeated exhaustion at the unchanged case cap stops the over-budget case b
   assert.equal(fx.state.enqueued.length, 1);
 });
 
+test('environment, data, and platform blockers are not misdiagnosed as repeated agent action-cap failures', async (t) => {
+  for (const code of [
+    'ENVIRONMENT_BLOCKED',
+    'DATA_INSUFFICIENT',
+    'PLATFORM_LIMITATION',
+  ]) {
+    await t.test(code, async (t) => {
+      const fx = retryFixture(t);
+      const blocked = caseAtCap(fx);
+      fx.add(blocked, {
+        actionLimit: { ...cap, actionsUsed: cap.maxActions - 1 },
+        code,
+      });
+      fx.add(blocked, { actionLimit: cap, code });
+      const result = await fx.retry(blocked);
+      assert.deepEqual(result.caseIds, [blocked.definition.id]);
+      assert.doesNotMatch(result.notes.join('\n'), /CASE_ACTION_LIMIT/);
+    });
+  }
+});
+
 test('changed code, frozen criterion, visible progress or allowance removes the repeat veto', async (t) => {
   for (const variant of [
     'new-code',

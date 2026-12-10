@@ -591,6 +591,22 @@ test('worker login failure blocks only its case and normally finishes the task',
       const { result, criteria, code } = fixture.finishes[0];
       assert.equal(result.stage, fixture.work.stage);
       assert.equal(result.agentReport.status, 'blocked');
+      assert.equal(result.agentReport.reportVersion, 2);
+      assert.equal(
+        result.agentReport.blockedStep,
+        fixture.work.definition.criteria[0].description,
+      );
+      assert.equal(
+        result.agentReport.blockerType,
+        new Set([
+          'MODEL_TIMEOUT',
+          'SERVICE_UNAVAILABLE',
+          'RATE_LIMITED',
+          'MODEL_FAILURE',
+        ]).has(result.signInFailure.reasonCode)
+          ? 'platform'
+          : 'environment',
+      );
       assert.equal(result.agentReport.bug, null);
       assert.equal(
         code,
