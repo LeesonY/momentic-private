@@ -1384,8 +1384,8 @@ export function reportPrompt(reproducing: boolean): string {
       ? 'status：issue_found=问题再次出现（复现成功）；passed=按步骤操作后没有出现这个问题；blocked=有具体步骤及观察证据证明无法继续。'
       : 'status：passed=页面表现符合全部验收标准；issue_found=观察到与验收标准不符的产品行为；blocked=有具体步骤及观察证据证明无法继续。',
     '本报告必须 reportVersion=2。blocked 时 blockerType 必须选 agent、platform、environment、data 之一；同时 blockedStep 必须逐字引用某个未完成 criterion 的 id 或 description；blockerEvidence 写出已观察到的证据，gaps 非空且说明未覆盖项；每个未完成 criterion 应为 unknown 或 failed，不得所有 criteria 都 passed。passed 或 issue_found 时 blockerType、blockedStep、blockerEvidence 必须为 null。',
-    'agent 仅表示已尝试合理且获授权路径仍不能完成；platform 表示平台工具、权限或策略限制；environment 表示目标服务报错、第三方认证配置缺失等外部前置条件；data 表示记录为空/不足且不允许或无法安全造数。环境、数据、平台限制不是目标系统产品缺陷，不写 bug，也不得建议提 Bug。',
-    '结论前逐项对照冻结 outline、criteria 与 actions[]。预算与权限允许且还有未尝试步骤时继续操作；不得只因打开列表、点击名称文本、悬停表头或取消表单就 blocked。缺数据时按测试授权规则先建最少 LQA-TEST- 数据并清理；不允许造数时标 data。',
+    'agent 表示执行代理自己没能完成（含有步骤没尝试）；platform 表示平台工具、权限或策略限制；environment 表示目标服务报错、第三方认证配置缺失等外部前置条件；data 表示记录为空/不足且不允许或无法安全造数。环境、数据、平台限制不是目标系统产品缺陷，不写 bug，也不得建议提 Bug。',
+    '结论前逐项对照冻结 outline、criteria 与 actions[]。操作阶段已经结束，现在只提交报告对象，不能再操作，不要输出 done/toolCalls。没有尝试过的步骤如实标 unknown、写进 gaps，blockerType 用 agent；只打开列表、点击名称文本、悬停表头或取消表单不算尝试过。确实缺数据且不允许造数时标 data。',
     'status=passed 只在每条验收标准都判为 passed 时使用；有标准没法判定就照实写 unknown 并写进 gaps，平台会按 inconclusive 记录，不要为了看起来完成而写 passed。',
     'summary：一两句话说明做了什么、看到了什么。verified：已经确认符合预期的点。gaps：没能确认的点和原因。',
     ...(reproducing

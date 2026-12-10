@@ -55,7 +55,7 @@ export interface AgentReportExpectation {
 export const AGENT_REPORT_SCHEMA: Record<string, unknown> = {
   type: 'object',
   description:
-    '每份新报告必须 reportVersion=2。提交前逐条核对冻结步骤和验收标准；预算尚余且有获授权的未尝试步骤时继续操作，不得提前报告 blocked。目标系统服务器错误、缺第三方配置或数据不足是环境/数据限制，不是产品缺陷；报告中不得建议提 Bug。',
+    '每份新报告必须 reportVersion=2。操作阶段已经结束，只输出报告对象本身，不要输出 done/toolCalls 等操作决定。提交前逐条核对冻结步骤和验收标准；没有尝试过的验收项如实标 unknown 并写进 gaps。目标系统服务器错误、缺第三方配置或数据不足是环境/数据限制，不是产品缺陷；报告中不得建议提 Bug。',
   additionalProperties: false,
   required: [
     'reportVersion',
@@ -76,13 +76,13 @@ export const AGENT_REPORT_SCHEMA: Record<string, unknown> = {
       type: 'string',
       enum: ['passed', 'issue_found', 'blocked'],
       description:
-        'blocked 仅当每个未完成标准都已走过所有合理且获授权、预算允许的步骤仍被明确阻断时使用。存在未尝试的验收项、预算未耗尽且可继续时不得提前 blocked；所有 criteria 均 passed 时也不得报告 blocked；空列表不能证明查询/排序/详情通过。',
+        'blocked 表示有验收项没能完成验证，并能给出具体步骤和已观察到的证据。有验收项没有尝试过时，blockerType 用 agent，不得写成 environment/data/platform；所有 criteria 均 passed 时也不得报告 blocked；空列表不能证明查询/排序/详情通过。',
     },
     blockerType: {
       type: ['string', 'null'],
       enum: ['agent', 'platform', 'environment', 'data', null],
       description:
-        'blocked 时必填四选一：agent=已尝试合理且获授权的路径仍不能完成；platform=平台工具/权限/策略限制；environment=目标服务错误或缺 SSCRA 等外部前置条件；data=记录为空/不足且不允许或无法安全造数。不得将 environment/data/platform 归为 agent。passed/issue_found 时必须为 null。',
+        'blocked 时必填四选一：agent=执行代理自己没能完成（含有步骤没尝试）；platform=平台工具/权限/策略限制；environment=目标服务错误或缺 SSCRA 等外部前置条件；data=记录为空/不足且不允许或无法安全造数。不得将 environment/data/platform 归为 agent。passed/issue_found 时必须为 null。',
     },
     blockedStep: {
       type: ['string', 'null'],

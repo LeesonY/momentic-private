@@ -264,7 +264,13 @@ test('report prompt requires versioned blocker classification and a completed se
     );
     assert.match(prompt, /blockerEvidence 写出已观察到的证据/);
     assert.match(prompt, /每个未完成 criterion 应为 unknown 或 failed/);
-    assert.match(prompt, /预算与权限允许且还有未尝试步骤时继续操作/);
+    // The report stage cannot act: asking it to continue made the model
+    // answer with a tool decision instead of a report.
+    assert.match(
+      prompt,
+      /操作阶段已经结束.*只提交报告对象.*不要输出 done\/toolCalls/,
+    );
+    assert.doesNotMatch(prompt, /继续操作/);
     assert.match(prompt, /不允许造数时标 data/);
     assert.match(prompt, /不得建议提 Bug/);
   }
