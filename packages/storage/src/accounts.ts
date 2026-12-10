@@ -125,31 +125,53 @@ export class AccountsRepository {
       lifetimeSeconds > 86400
     )
       throw new StorageError('VALIDATION_ERROR');
-    return this.db.auth(async (client) => {
-      const row = (
+    // Short read transaction: load candidate credentials and release the DB
+    // connection before running CPU-heavy scrypt.
+    const candidate = await this.db.auth(async (client) => {
+      return (
         await client.query<UserRow & { password_hash: string }>(
-          'SELECT * FROM users WHERE lower(email)=$1 FOR SHARE',
+          'SELECT * FROM users WHERE lower(email)=$1',
           [data.email.toLowerCase()],
         )
       ).rows[0];
-      if (!row) {
-        await hashPassword(data.password);
-        throw new StorageError('UNAUTHENTICATED');
-      }
+    });
+    // Run scrypt outside any DB transaction, keeping constant-work dummy KDF
+    // when the email does not exist or the account is disabled.
+    if (!candidate) {
+      await hashPassword(data.password);
+      throw new StorageError('UNAUTHENTICATED');
+    }
+    const verified = await verifyPassword(
+      data.password,
+      candidate.password_hash,
+    );
+    if (!verified || candidate.disabled)
+      throw new StorageError('UNAUTHENTICATED');
+    const token = newToken();
+    const tokenHash = hashToken(token);
+    // Short write transaction: lock user FOR SHARE, re-verify existence,
+    // enabled state, and password hash stability, then insert the session.
+    return this.db.auth(async (client) => {
+      const current = (
+        await client.query<UserRow & { password_hash: string }>(
+          'SELECT * FROM users WHERE id=$1 FOR SHARE',
+          [candidate.id],
+        )
+      ).rows[0];
       if (
-        !(await verifyPassword(data.password, row.password_hash)) ||
-        row.disabled
+        !current ||
+        current.disabled ||
+        current.password_hash !== candidate.password_hash
       )
         throw new StorageError('UNAUTHENTICATED');
-      const token = newToken();
       const result = await client.query<{ expires_at: Date }>(
         "INSERT INTO login_sessions(user_id,token_hash,expires_at) VALUES($1,$2,clock_timestamp()+$3::integer*interval '1 second') RETURNING expires_at",
-        [row.id, hashToken(token), lifetimeSeconds],
+        [current.id, tokenHash, lifetimeSeconds],
       );
       return {
         token,
         result: parseContract('LoginResult', {
-          user: userDTO(row),
+          user: userDTO(current),
           expiresAt: result.rows[0]!.expires_at.toISOString(),
         }),
       };

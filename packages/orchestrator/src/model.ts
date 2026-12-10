@@ -255,7 +255,10 @@ export class BoundModel {
       content: readonly { type: string; artifactId?: string }[];
     }[] = [],
   ): Promise<FrozenCall> {
-    return this.coordinator.tx(async (client) => {
+    // Short transaction 1: validate lease and read frozen binding, then release
+    // the connection and row lock before invoking options.profile(...) (which
+    // opens its own DB read + vault decryption in production).
+    const initial = await this.coordinator.tx(async (client) => {
       const { job, run } = await this.coordinator.validateLease(
         client,
         this.scope,
@@ -277,13 +280,54 @@ export class BoundModel {
         throw new StorageError('VALIDATION_ERROR');
       if (purpose === 'assert' && !criterionId)
         throw new StorageError('VALIDATION_ERROR');
-      const profile = await this.options.profile(
-        binding.profileId,
-        binding.version,
+      return {
+        binding: {
+          profileId: binding.profileId,
+          version: binding.version,
+        },
+        selected,
+        runId: job.run_id,
+        jobId: job.id,
+      };
+    });
+
+    // Outside any transaction: load profile version and decrypt credentials.
+    const profile = await this.options.profile(
+      initial.binding.profileId,
+      initial.binding.version,
+    );
+    if (
+      profile.id !== initial.binding.profileId ||
+      profile.version !== initial.binding.version
+    )
+      throw new StorageError('VERSION_CONFLICT');
+
+    // Short transaction 2: re-validate lease and binding against concurrent
+    // drift/revocation, verify frozen version + grant + artifacts, and admit
+    // through the circuit breaker.
+    return this.coordinator.tx(async (client) => {
+      const { job, run } = await this.coordinator.validateLease(
+        client,
+        this.scope,
+        proof,
       );
+      if (expectedRole && !ALLOWED[job.role]?.includes(expectedRole))
+        throw new StorageError('FORBIDDEN');
+      const selected = frozenModelSelection(job.role, purpose);
+      if (expectedRole && selected.role !== expectedRole)
+        throw new StorageError('FORBIDDEN');
+      if (!expectedRole && !ALLOWED[job.role]?.includes(selected.role))
+        throw new StorageError('FORBIDDEN');
+      const binding = run.effectiveConfig.models[selected.binding];
+      if (requestedProfileId && requestedProfileId !== binding.profileId)
+        throw new StorageError('MODEL_NOT_CONFIGURED');
       if (
-        profile.id !== binding.profileId ||
-        profile.version !== binding.version
+        selected.role !== initial.selected.role ||
+        selected.binding !== initial.selected.binding ||
+        binding.profileId !== initial.binding.profileId ||
+        binding.version !== initial.binding.version ||
+        job.run_id !== initial.runId ||
+        job.id !== initial.jobId
       )
         throw new StorageError('VERSION_CONFLICT');
       const row = (

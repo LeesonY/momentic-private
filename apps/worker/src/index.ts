@@ -4909,7 +4909,7 @@ export class Worker {
         return null;
       }
     };
-    const packed = packRrwebRecording(data.events);
+    const packed = await packRrwebRecording(data.events);
     if (packed.status === 'degraded') {
       status = 'degraded';
       if (packed.error) errors.push(packed.error);

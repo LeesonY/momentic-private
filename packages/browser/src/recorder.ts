@@ -8,6 +8,7 @@ import type {
 } from 'playwright';
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type {
@@ -17,8 +18,32 @@ import type {
   NetworkEntry,
 } from '@localqa/contracts';
 import { validateContract } from '@localqa/contracts';
+import {
+  compileAuthTextRedactor,
+  EMPTY_AUTH_TEXT_REDACTOR,
+  type AuthTextRedactor,
+} from './auth-redactor.js';
 import { sanitizeUrl, sanitizeText } from './redaction.js';
 import type { RecorderOptions } from './types.js';
+
+export interface ActionAuditEntry {
+  attemptId: string;
+  tool: string;
+  phase: 'intent' | 'settlement';
+  outcome?:
+    'succeeded' | 'failed' | 'denied' | 'cancelled' | 'blocked' | 'unknown';
+  reasonCode?: string | null;
+  actionId?: string | null;
+}
+
+async function hashFileSha256(filePath: string): Promise<string> {
+  const hash = createHash('sha256');
+  const stream = fs.createReadStream(filePath);
+  for await (const chunk of stream) {
+    hash.update(chunk);
+  }
+  return hash.digest('hex');
+}
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -137,8 +162,13 @@ export class SessionRecorder {
   private recordingNetworkByRequest = new WeakMap<Request, NetworkEntry>();
   private privateAuthentication = false;
   private readonly sensitiveValues: string[] = [];
+  private authRedactor: AuthTextRedactor = EMPTY_AUTH_TEXT_REDACTOR;
   private recordingFrozen = false;
   private taskDataCleared = false;
+
+  public getAuthTextRedactor(): AuthTextRedactor {
+    return this.authRedactor;
+  }
 
   /** Login diagnostics must never survive into a task's later observations. */
   public beginPrivateAuthentication(): void {
@@ -169,53 +199,66 @@ export class SessionRecorder {
   public rememberAuthenticationValue(value: string): void {
     if (value && !this.sensitiveValues.includes(value)) {
       this.sensitiveValues.push(value);
-      this.redactExistingDiagnostics();
+      this.authRedactor = compileAuthTextRedactor(this.sensitiveValues);
+      this.redactExistingDiagnostics(compileAuthTextRedactor([value]));
     }
   }
 
-  private redactExistingDiagnostics(): void {
-    const redact = (text: string) => this.redactAuthenticationText(text);
-    this.consoleLogs = this.consoleLogs.map(redact);
-    for (const entry of this.consoleEntries) entry.text = redact(entry.text);
-    for (const entry of [
-      ...this.networkEntries,
-      ...this.recordingNetworkEntries,
-    ]) {
-      entry.url = redact(entry.url);
-      if (entry.summary !== undefined) entry.summary = redact(entry.summary);
+  private redactExistingDiagnostics(redactor: AuthTextRedactor): void {
+    if (redactor.isEmpty) return;
+    for (let i = 0; i < this.consoleLogs.length; i += 1) {
+      const line = this.consoleLogs[i]!;
+      const safe = redactor.redact(line);
+      if (safe !== line) this.consoleLogs[i] = safe;
+    }
+    for (let i = 0; i < this.consoleEntries.length; i += 1) {
+      const entry = this.consoleEntries[i]!;
+      const safe = redactor.redact(entry.text);
+      if (safe !== entry.text) entry.text = safe;
+    }
+    for (let i = 0; i < this.networkEntries.length; i += 1) {
+      const entry = this.networkEntries[i]!;
+      const safeUrl = redactor.redact(entry.url);
+      if (safeUrl !== entry.url) entry.url = safeUrl;
+      if (entry.summary !== undefined) {
+        const safeSummary = redactor.redact(entry.summary);
+        if (safeSummary !== entry.summary) entry.summary = safeSummary;
+      }
+    }
+    for (let i = 0; i < this.recordingNetworkEntries.length; i += 1) {
+      const entry = this.recordingNetworkEntries[i]!;
+      const safeUrl = redactor.redact(entry.url);
+      if (safeUrl !== entry.url) entry.url = safeUrl;
+      if (entry.summary !== undefined) {
+        const safeSummary = redactor.redact(entry.summary);
+        if (safeSummary !== entry.summary) entry.summary = safeSummary;
+      }
     }
   }
 
   /** Replace the current private material set (used for rotating storage tokens). */
   public replaceAuthenticationValues(values: readonly string[]): void {
-    const previous = [...this.sensitiveValues];
-    this.sensitiveValues.splice(
-      0,
-      this.sensitiveValues.length,
-      ...new Set(values.filter(Boolean)),
-    );
-    const redact = (text: string) => this.redactAuthenticationText(text);
-    this.consoleLogs = this.consoleLogs.map((line) => {
-      let output = line;
-      for (const value of previous) {
-        output = output.split(value).join(value);
-        const encoded = encodeURIComponent(value);
-        if (encoded !== value) output = output.split(encoded).join(encoded);
-      }
-      return redact(output);
-    });
-    for (const entry of [
-      ...this.networkEntries,
-      ...this.recordingNetworkEntries,
-    ]) {
-      entry.url = redact(entry.url);
-      if (entry.summary !== undefined) entry.summary = redact(entry.summary);
+    const previousSet = new Set(this.sensitiveValues);
+    const nextSet = new Set<string>();
+    const added: string[] = [];
+    for (let i = 0; i < values.length; i += 1) {
+      const value = values[i];
+      if (!value || nextSet.has(value)) continue;
+      nextSet.add(value);
+      if (!previousSet.has(value)) added.push(value);
     }
-    for (const entry of this.consoleEntries) entry.text = redact(entry.text);
+    if (added.length === 0 && nextSet.size === previousSet.size) return;
+
+    this.sensitiveValues.splice(0, this.sensitiveValues.length, ...nextSet);
+    this.authRedactor = compileAuthTextRedactor(this.sensitiveValues);
+    if (added.length > 0) {
+      this.redactExistingDiagnostics(compileAuthTextRedactor(added));
+    }
   }
 
   public clearAuthenticationValues(): void {
     this.sensitiveValues.length = 0;
+    this.authRedactor = EMPTY_AUTH_TEXT_REDACTOR;
   }
 
   public clearTaskData(): void {
@@ -235,6 +278,7 @@ export class SessionRecorder {
     this.consoleEntries = [];
     this.recordingNetworkEntries = [];
     this.sensitiveValues.length = 0;
+    this.authRedactor = EMPTY_AUTH_TEXT_REDACTOR;
     this.privateAuthentication = false;
     this.recordingFrozen = true;
     this.consoleRecordingTruncated = false;
@@ -246,13 +290,7 @@ export class SessionRecorder {
   }
 
   public redactAuthenticationText(text: string): string {
-    let result = text;
-    for (const value of this.sensitiveValues) {
-      result = result.split(value).join('•');
-      const encoded = encodeURIComponent(value);
-      if (encoded !== value) result = result.split(encoded).join('%E2%80%A2');
-    }
-    return result;
+    return this.authRedactor.redact(text);
   }
 
   private isTracing = false;
@@ -313,20 +351,8 @@ export class SessionRecorder {
     return this.taskId;
   }
 
-  /** Synchronously durable intent and settlement records. Never include
-   * tool arguments, URLs, credentials, DOM, exception or provider bodies.
-   * An unmatched intent means the action outcome is UNKNOWN, not safe to retry.
-   */
-  public recordActionAudit(entry: {
-    attemptId: string;
-    tool: string;
-    phase: 'intent' | 'settlement';
-    outcome?:
-      'succeeded' | 'failed' | 'denied' | 'cancelled' | 'blocked' | 'unknown';
-    reasonCode?: string | null;
-    actionId?: string | null;
-  }): void {
-    if (!this.actionAuditPath) return;
+  private buildActionAuditLine(entry: ActionAuditEntry): string | null {
+    if (!this.actionAuditPath) return null;
     if (
       !isValidUuid(entry.attemptId) ||
       ![
@@ -370,12 +396,35 @@ export class SessionRecorder {
       actionId: isValidUuid(entry.actionId) ? entry.actionId : null,
       at: new Date().toISOString(),
     };
+    return JSON.stringify(row) + '\n';
+  }
+
+  /** Synchronously durable intent and settlement records. Never include
+   * tool arguments, URLs, credentials, DOM, exception or provider bodies.
+   * An unmatched intent means the action outcome is UNKNOWN, not safe to retry.
+   */
+  public recordActionAudit(entry: ActionAuditEntry): void {
+    const line = this.buildActionAuditLine(entry);
+    if (!line || !this.actionAuditPath) return;
     const fd = fs.openSync(this.actionAuditPath, 'a', 0o600);
     try {
-      fs.writeSync(fd, JSON.stringify(row) + '\n');
+      fs.writeSync(fd, line);
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
+    }
+  }
+
+  /** Asynchronously durable write-ahead intent/settlement record (fsynced off the main thread). */
+  public async recordActionAuditAsync(entry: ActionAuditEntry): Promise<void> {
+    const line = this.buildActionAuditLine(entry);
+    if (!line || !this.actionAuditPath) return;
+    const handle = await fsPromises.open(this.actionAuditPath, 'a', 0o600);
+    try {
+      await handle.writeFile(line, 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
     }
   }
 
@@ -1117,7 +1166,7 @@ export class SessionRecorder {
 
     try {
       await context.tracing.stop({ path: targetPath });
-      const stats = fs.statSync(targetPath);
+      const stats = await fsPromises.stat(targetPath);
 
       // Check max trace size limit (50MB)
       const isTooLarge = stats.size > 50 * 1024 * 1024;
@@ -1128,8 +1177,7 @@ export class SessionRecorder {
         );
       }
 
-      const fileBuffer = fs.readFileSync(targetPath);
-      const sha256 = createHash('sha256').update(fileBuffer).digest('hex');
+      const sha256 = await hashFileSha256(targetPath);
 
       const artifact: Artifact = {
         id: traceId,
@@ -1176,7 +1224,11 @@ export class SessionRecorder {
    */
   public async captureScreenshot(
     page: Page,
-    options: { fullPage?: boolean; timeout?: number } = {},
+    options: {
+      fullPage?: boolean;
+      timeout?: number;
+      redaction?: 'applied' | 'not_needed';
+    } = {},
   ): Promise<Artifact> {
     const screenshotId = randomUUID();
     const startedAt = Date.now();
@@ -1290,7 +1342,7 @@ export class SessionRecorder {
         this.artifactsDir,
         `screenshot-${screenshotId}.png`,
       );
-      fs.writeFileSync(filePath, buffer);
+      await fsPromises.writeFile(filePath, buffer);
       // Windows drive paths (E:\\...) are not valid URI references when
       // concatenated after file://. Use Node's canonical URL encoder so the
       // Artifact contract accepts it and fileURLToPath can read it back.
@@ -1306,7 +1358,7 @@ export class SessionRecorder {
       bytes: buffer.length,
       sha256,
       contentUrl: storageUri,
-      redaction: 'not_needed',
+      redaction: options.redaction ?? 'not_needed',
       error: downgradeReason,
       createdAt: new Date().toISOString(),
       taskId: this.taskId,

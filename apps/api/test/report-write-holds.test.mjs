@@ -82,7 +82,7 @@ function fixture({
       if (sql.includes('SELECT project_id FROM runs'))
         return { rows: [{ project_id: run.projectId }] };
       if (sql.includes('AS role FROM projects'))
-        return { rows: [{ role: 'viewer' }] };
+        return { rows: [{ role: 'operator' }] };
       if (sql.includes('AS dto FROM runs')) return { rows: [{ dto: run }] };
       if (sql.includes('SELECT a.subject_id,a.finding_id,m.member_id')) {
         return {

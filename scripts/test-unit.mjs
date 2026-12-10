@@ -225,6 +225,13 @@ const files = [
   'packages/orchestrator/test/heartbeat-phase2-resilience.test.mjs',
   'packages/browser/test/screenshot-masking-fallback.test.mjs',
   'apps/worker/test/capture-fallback.test.mjs',
+  'apps/worker/test/candidate-verifier.test.mjs',
+  'packages/browser/test/p32-redaction-async-io.test.mjs',
+  'packages/orchestrator/test/p32-png-async-inflate.test.mjs',
+  'packages/orchestrator/test/p32-bound-model-load-frozen.test.mjs',
+  'packages/storage/test/p32-login-out-of-tx.test.mjs',
+  'packages/report/test/p32-zip-async.test.mjs',
+  'apps/api/test/p32-export-out-of-tx.test.mjs',
 ];
 
 const result = spawnSync(

@@ -27,7 +27,18 @@ import {
 } from './types.js';
 import { getRrwebScript } from './rrweb-script.js';
 import { PolicyInterceptor } from './policy.js';
-import { SessionRecorder, isValidUuid } from './recorder.js';
+import {
+  SessionRecorder,
+  isValidUuid,
+  type ActionAuditEntry,
+} from './recorder.js';
+import {
+  compileAuthTextRedactor,
+  IterativeValueCursor,
+  numberJsonLength,
+  redactValueSync,
+  type AuthTextRedactor,
+} from './auth-redactor.js';
 import { ReplayAssetCollector } from './replay-assets.js';
 import { WaitAndRecoveryManager } from './waiter.js';
 import { watchWriteEvidence } from './write-evidence.js';
@@ -173,6 +184,31 @@ export const SCREENSHOT_MASK_MAX_MUTATION_NODES = 20_000;
 // A rotated-away login value can still be valid server-side, so it stays a
 // redaction value. Bounded so a rapidly rotating key cannot grow without end.
 const SESSION_STORAGE_VALUE_HISTORY = 16;
+const RRWEB_SLICE_BUDGET_MS = 4;
+const RRWEB_SYNC_INLINE_NODE_BUDGET = 64;
+const RRWEB_MIN_EVENT_BYTES = 16;
+const RRWEB_MAX_PENDING_BATCHES = 512;
+const RRWEB_MAX_PENDING_EVENTS = 50_000;
+
+interface PendingRrwebBatch {
+  items: unknown[];
+  index: number;
+  extraValues: Set<string> | null;
+  compiledRedactor: AuthTextRedactor | null;
+  compiledAuthRevision: number;
+}
+
+interface ActiveRrwebIntake {
+  cursor: IterativeValueCursor;
+  missedValues: Set<string>;
+}
+
+interface ActiveRrwebRescan {
+  redactor: AuthTextRedactor;
+  index: number;
+  targetCount: number;
+  cursor: IterativeValueCursor | null;
+}
 
 async function withBoundedTimeout<T>(
   operation: Promise<T>,
@@ -902,6 +938,8 @@ export class BrowserSessionImpl implements BrowserSession {
   private readonly recordingViewport: { width: number; height: number };
   private readonly nonSessionAuthenticationValues = new Set<string>();
   private readonly sensitiveAuthenticationValues: string[] = [];
+  private readonly activeAuthValueSet = new Set<string>();
+  private authValuesRevision = 0;
   private readonly sessionStorageKeysByOrigin = new Map<string, Set<string>>();
   private readonly sessionStorageValuesByOrigin = new Map<
     string,
@@ -920,7 +958,17 @@ export class BrowserSessionImpl implements BrowserSession {
   private pauseRecordingAfterPrivateAuthentication = false;
   private dropRrwebThroughTimestamp = 0;
   private rrwebEvents: unknown[] = [];
+  private rrwebEventBytes: number[] = [];
   private rrwebRawBytes = 0;
+  private rrwebGeneration = 0;
+  private rrwebSliceHandle: ReturnType<typeof setImmediate> | null = null;
+  private rrwebPendingBatches: PendingRrwebBatch[] = [];
+  private rrwebPendingEventCount = 0;
+  private rrwebCurrentIntake: ActiveRrwebIntake | null = null;
+  private rrwebQueuedRescanValues = new Set<string>();
+  private rrwebQueuedRescanTargetCount = 0;
+  private rrwebActiveRescan: ActiveRrwebRescan | null = null;
+  private rrwebDrainWaiters: Array<() => void> = [];
   private recordingStatus: 'recording' | 'available' | 'degraded' = 'recording';
   private recordingError: string | null = null;
   private recordingStartedAt: number | null = null;
@@ -1152,7 +1200,8 @@ export class BrowserSessionImpl implements BrowserSession {
     origin: string,
     name: string,
     value: string,
-  ): void {
+    deferRefresh = false,
+  ): boolean {
     let names = this.sessionStorageKeysByOrigin.get(origin);
     if (!names) {
       names = new Set<string>();
@@ -1181,60 +1230,370 @@ export class BrowserSessionImpl implements BrowserSession {
     }
     if (previous !== values.get(name)) {
       this.sessionStorageValueVersion += 1;
-      this.refreshAuthenticationValues();
+      if (!deferRefresh) this.refreshAuthenticationValues();
       if (values.has(name)) void this.recorder.discardTrace(this.context);
+      return true;
     }
+    return false;
   }
 
   private refreshAuthenticationValues(): void {
-    const values = new Set(this.nonSessionAuthenticationValues);
+    const nextValues = new Set(this.nonSessionAuthenticationValues);
     for (const originValues of this.sessionStorageValuesByOrigin.values())
-      for (const value of originValues.values()) values.add(value);
+      for (const value of originValues.values()) nextValues.add(value);
     for (const histories of this.sessionStorageHistoryByOrigin.values())
       for (const history of histories.values())
-        for (const value of history) values.add(value);
+        for (const value of history) nextValues.add(value);
+
+    const addedValues: string[] = [];
+    const removedValues: string[] = [];
+    for (const value of nextValues) {
+      if (!this.activeAuthValueSet.has(value)) addedValues.push(value);
+    }
+    for (const value of this.activeAuthValueSet) {
+      if (!nextValues.has(value)) removedValues.push(value);
+    }
+
+    if (addedValues.length === 0 && removedValues.length === 0) return;
+
+    // If any sensitive value slides out of the active window while earlier
+    // rrweb batches are still queued for intake, retain it on those already-
+    // queued batches so their redaction matches synchronous arrival semantics.
+    if (removedValues.length > 0 && this.rrwebPendingBatches.length > 0) {
+      for (let i = 0; i < this.rrwebPendingBatches.length; i += 1) {
+        const pendingBatch = this.rrwebPendingBatches[i]!;
+        if (!pendingBatch.extraValues) {
+          pendingBatch.extraValues = new Set<string>();
+        }
+        for (let j = 0; j < removedValues.length; j += 1) {
+          pendingBatch.extraValues.add(removedValues[j]!);
+        }
+        pendingBatch.compiledRedactor = null;
+      }
+    }
+
+    this.activeAuthValueSet.clear();
+    for (const value of nextValues) this.activeAuthValueSet.add(value);
+    this.authValuesRevision += 1;
+
     this.sensitiveAuthenticationValues.splice(
       0,
       this.sensitiveAuthenticationValues.length,
-      ...values,
+      ...nextValues,
     );
     this.recorder.replaceAuthenticationValues(
       this.sensitiveAuthenticationValues,
     );
-    this.rrwebEvents = this.rrwebEvents.map((event) =>
-      this.redactRrwebValue(event),
-    );
-    this.rrwebRawBytes = 0;
-    for (const event of this.rrwebEvents)
-      this.rrwebRawBytes += JSON.stringify(event)?.length ?? 0;
+
+    // No newly added secret values: active matcher is updated for future text
+    // and historical rrweb rescan can be skipped in O(1).
+    if (addedValues.length === 0) return;
+
+    if (this.rrwebCurrentIntake) {
+      for (let i = 0; i < addedValues.length; i += 1) {
+        this.rrwebCurrentIntake.missedValues.add(addedValues[i]!);
+      }
+    }
+    if (this.rrwebEvents.length > 0) {
+      for (let i = 0; i < addedValues.length; i += 1) {
+        this.rrwebQueuedRescanValues.add(addedValues[i]!);
+      }
+      this.rrwebQueuedRescanTargetCount = this.rrwebEvents.length;
+    }
+    if (this.hasPendingRrwebWork()) {
+      this.scheduleRrwebSlice();
+    }
   }
 
   private redactRrwebValue(value: unknown): unknown {
-    if (typeof value === 'string')
-      return this.recorder.redactAuthenticationText(value);
-    if (Array.isArray(value)) {
-      const redacted = value.map((item) => this.redactRrwebValue(item));
-      return redacted.some((item, index) => item !== value[index])
-        ? redacted
-        : value;
+    return redactValueSync(value, this.recorder.getAuthTextRedactor());
+  }
+
+  private hasPendingRrwebWork(): boolean {
+    return (
+      this.rrwebCurrentIntake !== null ||
+      this.rrwebPendingBatches.length > 0 ||
+      this.rrwebActiveRescan !== null ||
+      this.rrwebQueuedRescanValues.size > 0
+    );
+  }
+
+  private clearPendingIntake(): void {
+    this.rrwebPendingBatches = [];
+    this.rrwebPendingEventCount = 0;
+    this.rrwebCurrentIntake = null;
+  }
+
+  private resolveRrwebDrainWaiters(): void {
+    if (this.rrwebDrainWaiters.length === 0) return;
+    const waiters = this.rrwebDrainWaiters;
+    this.rrwebDrainWaiters = [];
+    for (let i = 0; i < waiters.length; i += 1) {
+      waiters[i]!();
     }
-    if (value && typeof value === 'object') {
-      let changed = false;
-      const entries = Object.entries(value).map(([key, item]) => {
-        const safeKey = this.recorder.redactAuthenticationText(key);
-        const safeValue = this.redactRrwebValue(item);
-        if (safeKey !== key || safeValue !== item) changed = true;
-        return [safeKey, safeValue];
+  }
+
+  private resetRrwebState(): void {
+    this.rrwebGeneration += 1;
+    if (this.rrwebSliceHandle !== null) {
+      clearImmediate(this.rrwebSliceHandle);
+      this.rrwebSliceHandle = null;
+    }
+    this.clearPendingIntake();
+    this.rrwebQueuedRescanValues.clear();
+    this.rrwebQueuedRescanTargetCount = 0;
+    this.rrwebActiveRescan = null;
+    this.rrwebEvents = [];
+    this.rrwebEventBytes = [];
+    this.rrwebRawBytes = 0;
+    this.resolveRrwebDrainWaiters();
+  }
+
+  private handleRrwebError(error: unknown): void {
+    this.recordingStatus = 'degraded';
+    this.recordingError = `rrweb recording failed: ${(error as Error).message || 'unknown error'}`;
+    this.stopRrwebRecording();
+    this.clearPendingIntake();
+    if (!this.hasPendingRrwebWork()) {
+      this.resolveRrwebDrainWaiters();
+    }
+  }
+
+  private getIntakeRedactorForBatch(
+    batch: PendingRrwebBatch,
+  ): AuthTextRedactor {
+    if (!batch.extraValues || batch.extraValues.size === 0) {
+      return this.recorder.getAuthTextRedactor();
+    }
+    if (
+      batch.compiledRedactor &&
+      batch.compiledAuthRevision === this.authValuesRevision
+    ) {
+      return batch.compiledRedactor;
+    }
+    const combined = new Set<string>(this.sensitiveAuthenticationValues);
+    for (const value of batch.extraValues) combined.add(value);
+    const compiled = compileAuthTextRedactor([...combined]);
+    batch.compiledRedactor = compiled;
+    batch.compiledAuthRevision = this.authValuesRevision;
+    return compiled;
+  }
+
+  private advanceRrwebIntake(maxSteps: number, deadline?: number): void {
+    let stepsRemaining = maxSteps;
+    while (stepsRemaining > 0) {
+      if (deadline !== undefined && performance.now() >= deadline) return;
+
+      if (!this.rrwebCurrentIntake) {
+        let nextItem: unknown = undefined;
+        let sourceBatch: PendingRrwebBatch | null = null;
+        while (this.rrwebPendingBatches.length > 0) {
+          const head = this.rrwebPendingBatches[0]!;
+          if (head.index >= head.items.length) {
+            this.rrwebPendingBatches.shift();
+            continue;
+          }
+          const candidate = head.items[head.index];
+          head.index += 1;
+          this.rrwebPendingEventCount = Math.max(
+            0,
+            this.rrwebPendingEventCount - 1,
+          );
+          if (head.index >= head.items.length) {
+            this.rrwebPendingBatches.shift();
+          }
+          if (
+            candidate &&
+            typeof candidate === 'object' &&
+            !Array.isArray(candidate)
+          ) {
+            nextItem = candidate;
+            sourceBatch = head;
+            break;
+          }
+        }
+        if (!sourceBatch) return;
+        const redactor = this.getIntakeRedactorForBatch(sourceBatch);
+        this.rrwebCurrentIntake = {
+          cursor: new IterativeValueCursor(nextItem, redactor, true),
+          missedValues: new Set<string>(),
+        };
+      }
+
+      const intake = this.rrwebCurrentIntake;
+      const finished = intake.cursor.step(stepsRemaining, deadline);
+      stepsRemaining -= Math.max(1, intake.cursor.lastStepCount);
+      if (!finished) return;
+
+      const result = intake.cursor.getResult();
+      if (intake.missedValues.size > 0) {
+        const missed = [...intake.missedValues];
+        intake.missedValues.clear();
+        const deltaRedactor = compileAuthTextRedactor(missed);
+        if (!deltaRedactor.isEmpty) {
+          intake.cursor = new IterativeValueCursor(
+            result.value,
+            deltaRedactor,
+            true,
+          );
+          continue;
+        }
+      }
+
+      const safeItem = result.value;
+      let eventBytes = result.bytes;
+      this.rrwebCurrentIntake = null;
+      if (
+        !safeItem ||
+        typeof safeItem !== 'object' ||
+        Array.isArray(safeItem)
+      ) {
+        continue;
+      }
+      const event = safeItem as { timestamp?: unknown };
+      const timestamp = event.timestamp;
+      if (
+        typeof timestamp !== 'number' ||
+        !Number.isFinite(timestamp) ||
+        timestamp <= this.dropRrwebThroughTimestamp
+      ) {
+        continue;
+      }
+      // Cross-document streams can restart their clock; keep one monotonic
+      // timeline so replay and anchors cannot move backwards.
+      const normalizedTimestamp = Math.max(
+        timestamp,
+        this.recordingEndedAt ?? timestamp,
+      );
+      if (normalizedTimestamp !== timestamp) {
+        (event as { timestamp: number }).timestamp = normalizedTimestamp;
+        eventBytes = Math.max(
+          0,
+          eventBytes +
+            numberJsonLength(normalizedTimestamp) -
+            numberJsonLength(timestamp),
+        );
+      }
+      this.recordingStartedAt ??= normalizedTimestamp;
+      this.recordingEndedAt = normalizedTimestamp;
+      this.rrwebEvents.push(safeItem);
+      this.rrwebEventBytes.push(eventBytes);
+      this.rrwebRawBytes += eventBytes;
+      if (this.rrwebRawBytes > this.maxRecordingBytes) {
+        this.recordingStatus = 'degraded';
+        this.recordingError = `rrweb recording exceeded ${this.maxRecordingBytes} bytes; recording stopped and the recorded part was kept.`;
+        this.stopRrwebRecording();
+        this.clearPendingIntake();
+        return;
+      }
+    }
+  }
+
+  private advanceRrwebRescan(deadline: number): void {
+    while (performance.now() < deadline) {
+      if (!this.rrwebActiveRescan) {
+        if (this.rrwebQueuedRescanValues.size === 0) return;
+        const values = [...this.rrwebQueuedRescanValues];
+        this.rrwebQueuedRescanValues.clear();
+        const targetCount = Math.min(
+          this.rrwebQueuedRescanTargetCount,
+          this.rrwebEvents.length,
+        );
+        this.rrwebQueuedRescanTargetCount = 0;
+        if (targetCount <= 0 || values.length === 0) continue;
+        const redactor = compileAuthTextRedactor(values);
+        if (redactor.isEmpty) continue;
+        this.rrwebActiveRescan = {
+          redactor,
+          index: 0,
+          targetCount,
+          cursor: null,
+        };
+      }
+
+      const job = this.rrwebActiveRescan;
+      if (
+        job.index >= job.targetCount ||
+        job.index >= this.rrwebEvents.length
+      ) {
+        this.rrwebActiveRescan = null;
+        continue;
+      }
+
+      if (!job.cursor) {
+        job.cursor = new IterativeValueCursor(
+          this.rrwebEvents[job.index],
+          job.redactor,
+          true,
+        );
+      }
+      const finished = job.cursor.step(Number.MAX_SAFE_INTEGER, deadline);
+      if (!finished) return;
+
+      const result = job.cursor.getResult();
+      if (result.changed) {
+        this.rrwebEvents[job.index] = result.value;
+        const prevBytes = this.rrwebEventBytes[job.index] ?? 0;
+        this.rrwebEventBytes[job.index] = result.bytes;
+        this.rrwebRawBytes = Math.max(
+          0,
+          this.rrwebRawBytes + (result.bytes - prevBytes),
+        );
+      }
+      job.cursor = null;
+      job.index += 1;
+    }
+  }
+
+  private scheduleRrwebSlice(): void {
+    if (this.rrwebSliceHandle !== null || this.taskDataReleased) return;
+    const generation = this.rrwebGeneration;
+    this.rrwebSliceHandle = setImmediate(() => {
+      this.rrwebSliceHandle = null;
+      this.pumpRrwebSlice(generation);
+    });
+  }
+
+  private pumpRrwebSlice(generation: number): void {
+    if (generation !== this.rrwebGeneration || this.taskDataReleased) return;
+    const deadline = performance.now() + RRWEB_SLICE_BUDGET_MS;
+    try {
+      if (this.rrwebCurrentIntake || this.rrwebPendingBatches.length > 0) {
+        this.advanceRrwebIntake(Number.MAX_SAFE_INTEGER, deadline);
+      }
+      if (
+        !this.rrwebCurrentIntake &&
+        this.rrwebPendingBatches.length === 0 &&
+        (this.rrwebActiveRescan || this.rrwebQueuedRescanValues.size > 0) &&
+        performance.now() < deadline
+      ) {
+        this.advanceRrwebRescan(deadline);
+      }
+    } catch (error) {
+      this.handleRrwebError(error);
+    }
+    if (generation !== this.rrwebGeneration || this.taskDataReleased) return;
+    if (this.hasPendingRrwebWork()) {
+      this.scheduleRrwebSlice();
+    } else {
+      this.resolveRrwebDrainWaiters();
+    }
+  }
+
+  private async drainRrwebPipeline(): Promise<void> {
+    while (this.hasPendingRrwebWork() && !this.taskDataReleased) {
+      this.scheduleRrwebSlice();
+      await new Promise<void>((resolve) => {
+        this.rrwebDrainWaiters.push(resolve);
       });
-      return changed ? Object.fromEntries(entries) : value;
     }
-    return value;
   }
 
   /** Context binding target: bounded batches of rrweb events from any page. */
   public addRrwebEvents(batch: unknown): void {
     if (
       this.taskDataReleased ||
+      this.isClosed ||
       !this.recordingEnabled ||
       this.recordingStopped ||
       this.recordingPublicationSynchronized ||
@@ -1242,47 +1601,52 @@ export class BrowserSessionImpl implements BrowserSession {
       this.pauseRecordingAfterPrivateAuthentication
     )
       return;
-    if (!Array.isArray(batch)) return;
-    try {
-      for (const item of batch) {
-        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-        const safeItem = this.redactRrwebValue(item);
-        if (
-          !safeItem ||
-          typeof safeItem !== 'object' ||
-          Array.isArray(safeItem)
-        )
-          continue;
-        const event = safeItem as { timestamp?: unknown };
-        const timestamp = event.timestamp;
-        if (
-          typeof timestamp !== 'number' ||
-          !Number.isFinite(timestamp) ||
-          timestamp <= this.dropRrwebThroughTimestamp
-        )
-          continue;
-        // Cross-document streams can restart their clock; keep one monotonic
-        // timeline so replay and anchors cannot move backwards.
-        const normalizedTimestamp = Math.max(
-          timestamp,
-          this.recordingEndedAt ?? timestamp,
-        );
-        (event as { timestamp: number }).timestamp = normalizedTimestamp;
-        this.recordingStartedAt ??= normalizedTimestamp;
-        this.recordingEndedAt = normalizedTimestamp;
-        this.rrwebEvents.push(safeItem);
-        this.rrwebRawBytes += JSON.stringify(safeItem).length;
-        if (this.rrwebRawBytes > this.maxRecordingBytes) {
-          this.recordingStatus = 'degraded';
-          this.recordingError = `rrweb recording exceeded ${this.maxRecordingBytes} bytes; recording stopped and the recorded part was kept.`;
-          this.stopRrwebRecording();
-          break;
-        }
-      }
-    } catch (error) {
+    if (!Array.isArray(batch) || batch.length === 0) return;
+
+    const items = batch.slice();
+    const nextPendingEvents = this.rrwebPendingEventCount + items.length;
+    const minProjectedBytes =
+      this.rrwebRawBytes + nextPendingEvents * RRWEB_MIN_EVENT_BYTES;
+    if (
+      this.rrwebPendingBatches.length >= RRWEB_MAX_PENDING_BATCHES ||
+      nextPendingEvents > RRWEB_MAX_PENDING_EVENTS ||
+      (this.rrwebPendingBatches.length > 0 &&
+        minProjectedBytes > this.maxRecordingBytes * 2)
+    ) {
       this.recordingStatus = 'degraded';
-      this.recordingError = `rrweb recording failed: ${(error as Error).message || 'unknown error'}`;
+      this.recordingError = `rrweb recording exceeded ${this.maxRecordingBytes} bytes; recording stopped and the recorded part was kept.`;
       this.stopRrwebRecording();
+      if (this.hasPendingRrwebWork()) this.scheduleRrwebSlice();
+      return;
+    }
+
+    const wasIdle =
+      this.rrwebCurrentIntake === null &&
+      this.rrwebPendingBatches.length === 0 &&
+      this.rrwebActiveRescan === null &&
+      this.rrwebQueuedRescanValues.size === 0 &&
+      this.rrwebSliceHandle === null;
+
+    this.rrwebPendingBatches.push({
+      items,
+      index: 0,
+      extraValues: null,
+      compiledRedactor: null,
+      compiledAuthRevision: -1,
+    });
+    this.rrwebPendingEventCount = nextPendingEvents;
+
+    if (wasIdle) {
+      try {
+        this.advanceRrwebIntake(RRWEB_SYNC_INLINE_NODE_BUDGET);
+      } catch (error) {
+        this.handleRrwebError(error);
+        return;
+      }
+    }
+
+    if (this.hasPendingRrwebWork()) {
+      this.scheduleRrwebSlice();
     }
   }
 
@@ -1353,6 +1717,9 @@ export class BrowserSessionImpl implements BrowserSession {
     this.stopRrwebRecording();
     this.replayAssets?.stop();
     this.recorder.freezeRecording();
+    if (!this.isClosed) {
+      await this.drainRrwebPipeline();
+    }
   }
 
   public async getRecording(): Promise<SessionRecording | null> {
@@ -1370,6 +1737,8 @@ export class BrowserSessionImpl implements BrowserSession {
           !this.recordingPublicationSynchronized)
       )
         return null;
+      await this.drainRrwebPipeline();
+      if (this.taskDataReleased || this.isClosed) return null;
       const assets = this.replayAssets?.snapshot() ?? {
         urls: [],
         files: [],
@@ -1409,6 +1778,17 @@ export class BrowserSessionImpl implements BrowserSession {
     return this.tabs.getPageId(page);
   }
 
+  private async writeActionAudit(entry: ActionAuditEntry): Promise<void> {
+    if (
+      this.recorder.recordActionAudit ===
+      SessionRecorder.prototype.recordActionAudit
+    ) {
+      await this.recorder.recordActionAuditAsync(entry);
+    } else {
+      await this.recorder.recordActionAudit(entry);
+    }
+  }
+
   public async executeTool(
     toolCall: ToolCall,
     options?: BrowserExecuteToolOptions,
@@ -1433,7 +1813,7 @@ export class BrowserSessionImpl implements BrowserSession {
       const mutating = mutatingToolNames.has(toolCall.name);
       const attemptId = randomUUID();
       if (mutating)
-        this.recorder.recordActionAudit({
+        await this.writeActionAudit({
           attemptId,
           tool: toolCall.name,
           phase: 'intent',
@@ -1533,7 +1913,7 @@ export class BrowserSessionImpl implements BrowserSession {
         result.data = this.redactRrwebValue(result.data) as ToolResult['data'];
         this.stateVersion = snapshot.stateVersion;
         if (mutating)
-          this.recorder.recordActionAudit({
+          await this.writeActionAudit({
             attemptId,
             tool: toolCall.name,
             phase: 'settlement',
@@ -1714,8 +2094,7 @@ export class BrowserSessionImpl implements BrowserSession {
     this.privateAuthentication = true;
     this.recorder.beginPrivateAuthentication();
     this.replayAssets?.clear();
-    this.rrwebEvents = [];
-    this.rrwebRawBytes = 0;
+    this.resetRrwebState();
     this.recordingStartedAt = null;
     this.recordingEndedAt = null;
   }
@@ -1744,8 +2123,12 @@ export class BrowserSessionImpl implements BrowserSession {
     values: readonly { name: string; value: string }[],
   ): void {
     if (this.taskDataReleased) return;
-    for (const item of values)
-      this.registerSessionStorageValue(origin, item.name, item.value);
+    let changed = false;
+    for (const item of values) {
+      if (this.registerSessionStorageValue(origin, item.name, item.value, true))
+        changed = true;
+    }
+    if (changed) this.refreshAuthenticationValues();
   }
 
   public trackedSessionStorageNames(origin: string): string[] {
@@ -1857,7 +2240,7 @@ export class BrowserSessionImpl implements BrowserSession {
 
   private async captureScreenshotBounded(
     page: Page,
-    options?: { fullPage?: boolean },
+    options?: { fullPage?: boolean; redaction?: 'applied' | 'not_needed' },
   ): Promise<Artifact> {
     const capture = this.recorder.captureScreenshot(page, {
       ...options,
@@ -1914,7 +2297,10 @@ export class BrowserSessionImpl implements BrowserSession {
       return artifact;
     };
     if (!this.sensitiveAuthenticationValues.length) {
-      const artifact = await this.captureScreenshotBounded(page, options);
+      const artifact = await this.captureScreenshotBounded(page, {
+        ...options,
+        redaction: 'not_needed',
+      });
       return verify(artifact);
     }
 
@@ -1985,9 +2371,10 @@ export class BrowserSessionImpl implements BrowserSession {
           hiddenFrames.push({ element, visibility });
         }),
       );
+      let maskedFrameCount = 0;
       await Promise.all(
-        screenshotFrames.map((frame, index) =>
-          withBoundedTimeout(
+        screenshotFrames.map(async (frame, index) => {
+          await withBoundedTimeout(
             frame.evaluate(maskScreenshotFrame, {
               values: [...this.sensitiveAuthenticationValues],
               key: restoreKeys[index]!,
@@ -1996,10 +2383,15 @@ export class BrowserSessionImpl implements BrowserSession {
               maxMutationNodes: SCREENSHOT_MASK_MAX_MUTATION_NODES,
             }),
             SCREENSHOT_FRAME_TIMEOUT_MS,
-          ),
-        ),
+          );
+          maskedFrameCount += 1;
+        }),
       );
-      artifact = await this.captureScreenshotBounded(page, options);
+      const redactionApplied = maskedFrameCount > 0 || hiddenFrames.length > 0;
+      artifact = await this.captureScreenshotBounded(page, {
+        ...options,
+        redaction: redactionApplied ? 'applied' : 'not_needed',
+      });
     } catch {
       const browser =
         typeof this.context.browser === 'function'
@@ -2042,8 +2434,7 @@ export class BrowserSessionImpl implements BrowserSession {
 
   private releaseTaskData(): void {
     this.taskDataReleased = true;
-    this.rrwebEvents = [];
-    this.rrwebRawBytes = 0;
+    this.resetRrwebState();
     this.recordingStartedAt = null;
     this.recordingEndedAt = null;
     this.recordingError = null;
@@ -2053,6 +2444,8 @@ export class BrowserSessionImpl implements BrowserSession {
     this.sessionStorageHistoryByOrigin.clear();
     this.nonSessionAuthenticationValues.clear();
     this.sensitiveAuthenticationValues.length = 0;
+    this.activeAuthValueSet.clear();
+    this.authValuesRevision = 0;
     this.screenshotMaskOrigins.clear();
     this.sessionStorageValueVersion = 0;
     this.privateAuthentication = false;

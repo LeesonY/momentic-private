@@ -1,13 +1,18 @@
 import { randomUUID, createHash } from 'node:crypto';
+import { access, readFile } from 'node:fs/promises';
+import { resolve, sep } from 'node:path';
 import {
   ReportBuilder,
   LocalVolumeArtifactStore,
   ExportService,
   validateEvidenceReferences,
+  assessReplayDegradation,
   resolveCleanupStatus,
   projectReportCases,
   readReportSession,
   REPORT_WARNING_LIMIT,
+  type ArtifactStorageBackend,
+  type PreparedZipExport,
 } from '@localqa/report';
 import { parseContract, getApiValidator } from '@localqa/contracts';
 import type {
@@ -45,6 +50,68 @@ import {
   projectFindingRows,
 } from '../projectFindings.js';
 import type { RequestContext } from '../types.js';
+
+const EXPORT_UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Wraps LocalVolumeArtifactStore so evidence existence checks and large file
+ * reads during export run through fs/promises rather than existsSync.
+ */
+function createAsyncExportArtifactStore(root: string): ArtifactStorageBackend {
+  const base = new LocalVolumeArtifactStore(root);
+  const resolvedRoot = base.root;
+  const rootPrefix = resolvedRoot.endsWith(sep)
+    ? resolvedRoot
+    : `${resolvedRoot}${sep}`;
+  const resolveArtifactPath = (
+    projectId: string,
+    runId: string,
+    artifactId: string,
+  ): string => {
+    for (const id of [projectId, runId, artifactId]) {
+      if (!id || !EXPORT_UUID_REGEX.test(id))
+        throw new StorageError('VALIDATION_ERROR');
+    }
+    const runDir = resolve(resolvedRoot, projectId, runId);
+    const filePath = resolve(runDir, artifactId);
+    if (
+      !runDir.startsWith(rootPrefix) ||
+      !filePath.startsWith(`${runDir}${sep}`)
+    ) {
+      throw new StorageError('VALIDATION_ERROR');
+    }
+    return filePath;
+  };
+  return {
+    checksum: (data) => base.checksum(data),
+    put: (metadata, data) => base.put(metadata, data),
+    delete: (projectId, runId, artifactId) =>
+      base.delete(projectId, runId, artifactId),
+    getRunTotalBytes: (projectId, runId) =>
+      base.getRunTotalBytes(projectId, runId),
+    async exists(projectId, runId, artifactId) {
+      const filePath = resolveArtifactPath(projectId, runId, artifactId);
+      try {
+        await access(filePath);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    async get(projectId, runId, artifactId) {
+      const filePath = resolveArtifactPath(projectId, runId, artifactId);
+      try {
+        return await readFile(filePath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          throw new StorageError('NOT_FOUND');
+        }
+        throw error;
+      }
+    },
+  };
+}
 
 /** One line per kind of model failure, for a reader of the report. */
 function modelFailureWarnings(
@@ -1114,56 +1181,81 @@ export function registerExecutionRoutes(router: Router): void {
     const runId = ctx.params.runId!;
     const input = parseContract('ExportInput', ctx.body);
 
-    const store = new LocalVolumeArtifactStore(ctx.api.artifacts.root);
+    const store = createAsyncExportArtifactStore(ctx.api.artifacts.root);
     const service = new ExportService({ artifactStore: store });
-    const exportRecord = await ctx.api.db.actor(ctx.actor!, async (client) => {
-      const runRow = (
-        await client.query<{ project_id: string }>(
-          'SELECT project_id FROM runs WHERE id = $1',
-          [runId],
-        )
-      ).rows[0];
-      if (!runRow) throw new StorageError('NOT_FOUND');
-      const projectId = runRow.project_id;
-      const built = await new ReportBuilder().build(client, projectId, runId, {
-        artifactStore: store,
-      });
-      // The builder already includes the projected session; add diagnostics
-      // and combine its coverage gaps with the planner's notes.
-      const { session } = built;
-      const diagnostics =
-        built.run.terminationReason === 'model_failure'
-          ? (
-              await client.query<{ diagnostic: Record<string, unknown> }>(
-                'SELECT redacted_diagnostic AS diagnostic FROM model_requests WHERE project_id=$1 AND run_id=$2 ORDER BY request_id',
-                [projectId, runId],
-              )
-            ).rows.map((row) => row.diagnostic)
-          : [];
-      const report = parseContract('Report', {
-        ...built,
-        coverageGaps: distinctGaps([
-          ...(session?.coverageGaps ?? []),
-          ...(session?.plannerGaps ?? []),
-          ...built.coverageGaps,
+
+    // Phase 1: Short read transaction — authorize and load the run/report model
+    // from PostgreSQL without any disk I/O, then commit and release the connection.
+    const { projectId, built, diagnostics } = await ctx.api.db.actor(
+      ctx.actor!,
+      async (client) => {
+        const runRow = (
+          await client.query<{ project_id: string }>(
+            'SELECT project_id FROM runs WHERE id = $1',
+            [runId],
+          )
+        ).rows[0];
+        if (!runRow) throw new StorageError('NOT_FOUND');
+        const projectId = runRow.project_id;
+        await authorize(client, projectId, 'run');
+        const built = await new ReportBuilder().build(client, projectId, runId);
+        const diagnostics =
+          built.run.terminationReason === 'model_failure'
+            ? (
+                await client.query<{ diagnostic: Record<string, unknown> }>(
+                  'SELECT redacted_diagnostic AS diagnostic FROM model_requests WHERE project_id=$1 AND run_id=$2 ORDER BY request_id',
+                  [projectId, runId],
+                )
+              ).rows.map((row) => row.diagnostic)
+            : [];
+        return { projectId, built, diagnostics };
+      },
+    );
+
+    // Phase 2: Outside any DB transaction — verify evidence files on disk,
+    // pack offline ZIP asynchronously (libuv deflateRaw), and persist blob.
+    const refs = await validateEvidenceReferences(
+      projectId,
+      runId,
+      built.artifacts,
+      built.cases.flatMap((c) => (c.verdict ? [c.verdict] : [])),
+      built.findings,
+      built.reproductions,
+      store,
+    );
+    const replayWarnings = assessReplayDegradation(
+      built.artifacts,
+      [],
+      refs.manifest,
+    ).warnings;
+    // The builder already includes the projected session; add diagnostics
+    // and combine its coverage gaps with the planner's notes.
+    const { session } = built;
+    const report = parseContract('Report', {
+      ...built,
+      coverageGaps: distinctGaps([
+        ...(session?.coverageGaps ?? []),
+        ...(session?.plannerGaps ?? []),
+        ...built.coverageGaps,
+      ]),
+      warnings: [
+        ...new Set([
+          ...built.warnings,
+          ...refs.warnings,
+          ...replayWarnings,
+          ...modelFailureWarnings(diagnostics),
         ]),
-        warnings: [
-          ...new Set([...built.warnings, ...modelFailureWarnings(diagnostics)]),
-        ].slice(0, REPORT_WARNING_LIMIT),
-      });
-      const refs = await validateEvidenceReferences(
-        projectId,
-        runId,
-        report.artifacts,
-        report.cases.flatMap((c) => (c.verdict ? [c.verdict] : [])),
-        report.findings,
-        report.reproductions,
-        store,
-      );
-      if (input.format === 'zip') {
-        return (await service.exportZip(client, report, refs.manifest))
-          .exportRecord;
-      }
+      ].slice(0, REPORT_WARNING_LIMIT),
+    });
+
+    let preparedZip: PreparedZipExport | null = null;
+    let nonZipPayload: { artifact: Artifact; doc: Export } | null = null;
+    let writtenArtifactId: string;
+
+    if (input.format === 'zip') {
+      preparedZip = await service.prepareZipExport(report, refs.manifest);
+      writtenArtifactId = preparedZip.zipArtifact.id;
+    } else {
       const content =
         input.format === 'json'
           ? service.exportJson(report).content
@@ -1182,11 +1274,6 @@ export function registerExecutionRoutes(router: Router): void {
         },
         bytes,
       );
-      await client.query(
-        `INSERT INTO artifacts(id, project_id, run_id, document, retain_until, held)
-         VALUES($1,$2,$3,$4,clock_timestamp()+interval '30 days',false)`,
-        [artifactId, projectId, runId, artifact],
-      );
       const doc: Export = parseContract('Export', {
         id: randomUUID(),
         runId,
@@ -1196,13 +1283,45 @@ export function registerExecutionRoutes(router: Router): void {
         snapshotAt: new Date().toISOString(),
         error: null,
       });
-      await client.query(
-        `INSERT INTO exports(id, project_id, run_id, status, document, report_snapshot, artifact_id, retain_until, held)
-         VALUES($1,$2,$3,'ready',$4,$5,$6,clock_timestamp()+interval '30 days',false)`,
-        [doc.id, projectId, runId, doc, report, artifactId],
-      );
-      return doc;
-    });
+      nonZipPayload = { artifact, doc };
+      writtenArtifactId = artifactId;
+    }
+
+    // Phase 3: Short write transaction — re-verify run visibility & permission
+    // before inserting artifacts and exports rows. Best-effort cleanup of the
+    // orphan blob if the write transaction fails.
+    let exportRecord: Export;
+    try {
+      exportRecord = await ctx.api.db.actor(ctx.actor!, async (client) => {
+        const runRow = (
+          await client.query<{ project_id: string }>(
+            'SELECT project_id FROM runs WHERE id = $1',
+            [runId],
+          )
+        ).rows[0];
+        if (!runRow || runRow.project_id !== projectId)
+          throw new StorageError('NOT_FOUND');
+        await authorize(client, projectId, 'run');
+        if (preparedZip) {
+          return service.persistZipExport(client, report, preparedZip);
+        }
+        const { artifact, doc } = nonZipPayload!;
+        await client.query(
+          `INSERT INTO artifacts(id, project_id, run_id, document, retain_until, held)
+           VALUES($1,$2,$3,$4,clock_timestamp()+interval '30 days',false)`,
+          [artifact.id, projectId, runId, artifact],
+        );
+        await client.query(
+          `INSERT INTO exports(id, project_id, run_id, status, document, report_snapshot, artifact_id, retain_until, held)
+           VALUES($1,$2,$3,'ready',$4,$5,$6,clock_timestamp()+interval '30 days',false)`,
+          [doc.id, projectId, runId, doc, report, artifact.id],
+        );
+        return doc;
+      });
+    } catch (error) {
+      await store.delete(projectId, runId, writtenArtifactId).catch(() => {});
+      throw error;
+    }
 
     ctx.res.statusCode = 202;
     return exportRecord;

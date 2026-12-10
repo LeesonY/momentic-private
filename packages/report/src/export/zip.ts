@@ -1,4 +1,5 @@
-import { deflateRawSync, inflateRawSync, crc32 } from 'node:zlib';
+import { promisify } from 'node:util';
+import { deflateRaw, deflateRawSync, inflateRawSync, crc32 } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import type { Report } from '@localqa/contracts';
 import type {
@@ -13,6 +14,120 @@ export interface ZipEntry {
   data: Buffer | Uint8Array | string;
 }
 
+const deflateRawAsync = promisify(deflateRaw);
+const ZIP_CHUNK_YIELD_BYTES = 2 * 1024 * 1024;
+
+async function yieldToEventLoop(): Promise<void> {
+  await new Promise<void>((resolveImmediate) => setImmediate(resolveImmediate));
+}
+
+function toEntryBuffer(data: Buffer | Uint8Array | string): Buffer {
+  return Buffer.isBuffer(data)
+    ? data
+    : typeof data === 'string'
+      ? Buffer.from(data, 'utf8')
+      : Buffer.from(data);
+}
+
+async function crc32Async(data: Buffer): Promise<number> {
+  if (data.length <= ZIP_CHUNK_YIELD_BYTES) return crc32(data) >>> 0;
+  let value = 0;
+  for (let offset = 0; offset < data.length; offset += ZIP_CHUNK_YIELD_BYTES) {
+    const end = Math.min(offset + ZIP_CHUNK_YIELD_BYTES, data.length);
+    value = crc32(data.subarray(offset, end), value);
+    if (end < data.length) await yieldToEventLoop();
+  }
+  return value >>> 0;
+}
+
+async function sha256Async(data: Buffer): Promise<string> {
+  if (data.length <= ZIP_CHUNK_YIELD_BYTES) {
+    return createHash('sha256').update(data).digest('hex');
+  }
+  const hash = createHash('sha256');
+  for (let offset = 0; offset < data.length; offset += ZIP_CHUNK_YIELD_BYTES) {
+    const end = Math.min(offset + ZIP_CHUNK_YIELD_BYTES, data.length);
+    hash.update(data.subarray(offset, end));
+    if (end < data.length) await yieldToEventLoop();
+  }
+  return hash.digest('hex');
+}
+
+function appendZipEntry(
+  nameBuf: Buffer,
+  dataBuf: Buffer,
+  compressed: Buffer,
+  entryCrc: number,
+  offset: number,
+  localHeaders: Buffer[],
+  centralHeaders: Buffer[],
+): number {
+  const useCompressed = compressed.length < dataBuf.length;
+  const finalData = useCompressed ? compressed : dataBuf;
+  const method = useCompressed ? 8 : 0;
+
+  // Local file header (30 bytes + name length)
+  const lfh = Buffer.alloc(30 + nameBuf.length);
+  lfh.writeUInt32LE(0x04034b50, 0); // local file header signature
+  lfh.writeUInt16LE(20, 4); // version needed to extract (2.0)
+  lfh.writeUInt16LE(0x0800, 6); // general purpose bit flag (UTF-8)
+  lfh.writeUInt16LE(method, 8); // compression method
+  lfh.writeUInt16LE(0, 10); // file last mod time
+  lfh.writeUInt16LE(0, 12); // file last mod date
+  lfh.writeUInt32LE(entryCrc >>> 0, 14); // crc-32
+  lfh.writeUInt32LE(finalData.length, 18); // compressed size
+  lfh.writeUInt32LE(dataBuf.length, 22); // uncompressed size
+  lfh.writeUInt16LE(nameBuf.length, 26); // file name length
+  lfh.writeUInt16LE(0, 28); // extra field length
+  nameBuf.copy(lfh, 30);
+
+  localHeaders.push(lfh, finalData);
+
+  // Central directory file header (46 bytes + name length)
+  const cdh = Buffer.alloc(46 + nameBuf.length);
+  cdh.writeUInt32LE(0x02014b50, 0); // central file header signature
+  cdh.writeUInt16LE(20, 4); // version made by
+  cdh.writeUInt16LE(20, 6); // version needed to extract
+  cdh.writeUInt16LE(0x0800, 8); // general purpose bit flag
+  cdh.writeUInt16LE(method, 10); // compression method
+  cdh.writeUInt16LE(0, 12); // file last mod time
+  cdh.writeUInt16LE(0, 14); // file last mod date
+  cdh.writeUInt32LE(entryCrc >>> 0, 16); // crc-32
+  cdh.writeUInt32LE(finalData.length, 20); // compressed size
+  cdh.writeUInt32LE(dataBuf.length, 24); // uncompressed size
+  cdh.writeUInt16LE(nameBuf.length, 28); // file name length
+  cdh.writeUInt16LE(0, 30); // extra field length
+  cdh.writeUInt16LE(0, 32); // file comment length
+  cdh.writeUInt16LE(0, 34); // disk number start
+  cdh.writeUInt16LE(0, 36); // internal file attributes
+  cdh.writeUInt32LE(0, 38); // external file attributes
+  cdh.writeUInt32LE(offset, 42); // relative offset of local header
+  nameBuf.copy(cdh, 46);
+
+  centralHeaders.push(cdh);
+  return offset + lfh.length + finalData.length;
+}
+
+function finalizeZip(
+  entryCount: number,
+  offset: number,
+  localHeaders: Buffer[],
+  centralHeaders: Buffer[],
+): Buffer {
+  const centralDirSize = centralHeaders.reduce((sum, h) => sum + h.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0); // end of central dir signature
+  eocd.writeUInt16LE(0, 4); // number of this disk
+  eocd.writeUInt16LE(0, 6); // number of the disk with start of central directory
+  eocd.writeUInt16LE(entryCount, 8); // total number of entries in central dir on this disk
+  eocd.writeUInt16LE(entryCount, 10); // total number of entries in central dir
+  eocd.writeUInt32LE(centralDirSize, 12); // size of the central directory
+  eocd.writeUInt32LE(offset, 16); // offset of start of central directory
+  eocd.writeUInt16LE(0, 20); // zip file comment length
+
+  return Buffer.concat([...localHeaders, ...centralHeaders, eocd]);
+}
+
 export function packZip(entries: readonly ZipEntry[]): Buffer {
   const localHeaders: Buffer[] = [];
   const centralHeaders: Buffer[] = [];
@@ -20,72 +135,51 @@ export function packZip(entries: readonly ZipEntry[]): Buffer {
 
   for (const entry of entries) {
     const nameBuf = Buffer.from(entry.name, 'utf8');
-    const dataBuf = Buffer.isBuffer(entry.data)
-      ? entry.data
-      : typeof entry.data === 'string'
-        ? Buffer.from(entry.data, 'utf8')
-        : Buffer.from(entry.data);
-
+    const dataBuf = toEntryBuffer(entry.data);
     const compressed = deflateRawSync(dataBuf);
-    const useCompressed = compressed.length < dataBuf.length;
-    const finalData = useCompressed ? compressed : dataBuf;
-    const method = useCompressed ? 8 : 0;
-    const entryCrc = crc32(dataBuf);
-
-    // Local file header (30 bytes + name length)
-    const lfh = Buffer.alloc(30 + nameBuf.length);
-    lfh.writeUInt32LE(0x04034b50, 0); // local file header signature
-    lfh.writeUInt16LE(20, 4); // version needed to extract (2.0)
-    lfh.writeUInt16LE(0x0800, 6); // general purpose bit flag (UTF-8)
-    lfh.writeUInt16LE(method, 8); // compression method
-    lfh.writeUInt16LE(0, 10); // file last mod time
-    lfh.writeUInt16LE(0, 12); // file last mod date
-    lfh.writeUInt32LE(entryCrc, 14); // crc-32
-    lfh.writeUInt32LE(finalData.length, 18); // compressed size
-    lfh.writeUInt32LE(dataBuf.length, 22); // uncompressed size
-    lfh.writeUInt16LE(nameBuf.length, 26); // file name length
-    lfh.writeUInt16LE(0, 28); // extra field length
-    nameBuf.copy(lfh, 30);
-
-    localHeaders.push(lfh, finalData);
-
-    // Central directory file header (46 bytes + name length)
-    const cdh = Buffer.alloc(46 + nameBuf.length);
-    cdh.writeUInt32LE(0x02014b50, 0); // central file header signature
-    cdh.writeUInt16LE(20, 4); // version made by
-    cdh.writeUInt16LE(20, 6); // version needed to extract
-    cdh.writeUInt16LE(0x0800, 8); // general purpose bit flag
-    cdh.writeUInt16LE(method, 10); // compression method
-    cdh.writeUInt16LE(0, 12); // file last mod time
-    cdh.writeUInt16LE(0, 14); // file last mod date
-    cdh.writeUInt32LE(entryCrc, 16); // crc-32
-    cdh.writeUInt32LE(finalData.length, 20); // compressed size
-    cdh.writeUInt32LE(dataBuf.length, 24); // uncompressed size
-    cdh.writeUInt16LE(nameBuf.length, 28); // file name length
-    cdh.writeUInt16LE(0, 30); // extra field length
-    cdh.writeUInt16LE(0, 32); // file comment length
-    cdh.writeUInt16LE(0, 34); // disk number start
-    cdh.writeUInt16LE(0, 36); // internal file attributes
-    cdh.writeUInt32LE(0, 38); // external file attributes
-    cdh.writeUInt32LE(offset, 42); // relative offset of local header
-    nameBuf.copy(cdh, 46);
-
-    centralHeaders.push(cdh);
-    offset += lfh.length + finalData.length;
+    const entryCrc = crc32(dataBuf) >>> 0;
+    offset = appendZipEntry(
+      nameBuf,
+      dataBuf,
+      compressed,
+      entryCrc,
+      offset,
+      localHeaders,
+      centralHeaders,
+    );
   }
 
-  const centralDirSize = centralHeaders.reduce((sum, h) => sum + h.length, 0);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0); // end of central dir signature
-  eocd.writeUInt16LE(0, 4); // number of this disk
-  eocd.writeUInt16LE(0, 6); // number of the disk with start of central directory
-  eocd.writeUInt16LE(entries.length, 8); // total number of entries in central dir on this disk
-  eocd.writeUInt16LE(entries.length, 10); // total number of entries in central dir
-  eocd.writeUInt32LE(centralDirSize, 12); // size of the central directory
-  eocd.writeUInt32LE(offset, 16); // offset of start of central directory
-  eocd.writeUInt16LE(0, 20); // zip file comment length
+  return finalizeZip(entries.length, offset, localHeaders, centralHeaders);
+}
 
-  return Buffer.concat([...localHeaders, ...centralHeaders, eocd]);
+/**
+ * Asynchronous ZIP packer that offloads deflateRaw to the libuv threadpool
+ * and yields between large CRC-32 slices so the event loop stays responsive.
+ */
+export async function packZipAsync(
+  entries: readonly ZipEntry[],
+): Promise<Buffer> {
+  const localHeaders: Buffer[] = [];
+  const centralHeaders: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const dataBuf = toEntryBuffer(entry.data);
+    const compressed = await deflateRawAsync(dataBuf);
+    const entryCrc = await crc32Async(dataBuf);
+    offset = appendZipEntry(
+      nameBuf,
+      dataBuf,
+      compressed,
+      entryCrc,
+      offset,
+      localHeaders,
+      centralHeaders,
+    );
+  }
+
+  return finalizeZip(entries.length, offset, localHeaders, centralHeaders);
 }
 
 export function unpackZip(
@@ -247,10 +341,7 @@ export async function createOfflineZipArchive(
           report.run.id,
           entry.id,
         );
-        if (
-          entry.sha256 &&
-          createHash('sha256').update(fileBuffer).digest('hex') !== entry.sha256
-        ) {
+        if (entry.sha256 && (await sha256Async(fileBuffer)) !== entry.sha256) {
           entry.status = 'degraded';
           entry.relativePath = null;
           entry.error = 'Evidence checksum mismatch; binary omitted';
@@ -282,7 +373,7 @@ export async function createOfflineZipArchive(
     name: 'manifest.json',
     data: Buffer.from(JSON.stringify(manifestDocument, null, 2), 'utf8'),
   };
-  const zipBuffer = packZip(entries);
+  const zipBuffer = await packZipAsync(entries);
   return { zipBuffer, manifestDocument };
 }
 

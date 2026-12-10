@@ -1,7 +1,8 @@
 import { lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { crc32, inflateSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { crc32, inflate, type ZlibOptions } from 'node:zlib';
 import type { Artifact, TaskRecording } from '@localqa/contracts';
 import { parseContract } from '@localqa/contracts';
 import {
@@ -40,6 +41,41 @@ export interface ReplayAssetUpload {
 }
 /** Uncompressed scanlines. Larger claims are rejected before inflate. */
 const PNG_DECODED_LIMIT = 32 * 1024 * 1024;
+const PNG_CRC_SLICE_BYTES = 2 * 1024 * 1024;
+const PNG_SCANLINE_YIELD_INTERVAL = 65_536;
+const inflateAsync = promisify(inflate) as (
+  buf: Buffer,
+  options?: ZlibOptions,
+) => Promise<Buffer>;
+
+async function yieldToEventLoop(): Promise<void> {
+  await new Promise<void>((resolveImmediate) => setImmediate(resolveImmediate));
+}
+
+async function crc32Chunked(
+  data: Buffer,
+  budget: { bytesSinceYield: number },
+): Promise<number> {
+  if (
+    data.length <= PNG_CRC_SLICE_BYTES &&
+    budget.bytesSinceYield + data.length < PNG_CRC_SLICE_BYTES
+  ) {
+    budget.bytesSinceYield += data.length;
+    return crc32(data) >>> 0;
+  }
+  let value = 0;
+  for (let offset = 0; offset < data.length; offset += PNG_CRC_SLICE_BYTES) {
+    const end = Math.min(offset + PNG_CRC_SLICE_BYTES, data.length);
+    const slice = data.subarray(offset, end);
+    value = crc32(slice, value);
+    budget.bytesSinceYield += slice.length;
+    if (budget.bytesSinceYield >= PNG_CRC_SLICE_BYTES) {
+      budget.bytesSinceYield = 0;
+      await yieldToEventLoop();
+    }
+  }
+  return value >>> 0;
+}
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const PNG_CRITICAL = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND']);
 const ADAM7: readonly (readonly [number, number, number, number])[] = [
@@ -117,10 +153,11 @@ function pngDecodedLength(header: PngHeader): number | null {
   return total > 0 ? total : null;
 }
 
-function pngScanlines(raw: Buffer, header: PngHeader): boolean {
+async function pngScanlines(raw: Buffer, header: PngHeader): Promise<boolean> {
   const bitsPerPixel = pngSamples(header.colorType) * header.bitDepth;
   const passes = header.interlace === 0 ? ([[0, 0, 1, 1]] as const) : ADAM7;
   let offset = 0;
+  let scannedLines = 0;
   for (const [x0, y0, dx, dy] of passes) {
     if (header.width <= x0 || header.height <= y0) continue;
     const passWidth = Math.ceil((header.width - x0) / dx);
@@ -132,6 +169,10 @@ function pngScanlines(raw: Buffer, header: PngHeader): boolean {
       if (filter === undefined || filter > 4) return false;
       offset += 1 + row;
       if (offset > raw.length) return false;
+      scannedLines += 1;
+      if (scannedLines % PNG_SCANLINE_YIELD_INTERVAL === 0) {
+        await yieldToEventLoop();
+      }
     }
   }
   return offset === raw.length;
@@ -141,7 +182,7 @@ function pngScanlines(raw: Buffer, header: PngHeader): boolean {
  * A PNG needs a legal IHDR, a real zlib IDAT, and filtered scanlines of the
  * declared size. CRC alone is not enough. Kind and filename are not a media type.
  */
-function pngImage(bytes: Buffer): boolean {
+async function pngImage(bytes: Buffer): Promise<boolean> {
   if (bytes.length < 8) return false;
   for (let index = 0; index < PNG_SIGNATURE.length; index += 1)
     if (bytes[index] !== PNG_SIGNATURE[index]) return false;
@@ -152,6 +193,7 @@ function pngImage(bytes: Buffer): boolean {
   let imageClosed = false;
   let ended = false;
   const compressed: Buffer[] = [];
+  const crcBudget = { bytesSinceYield: 0 };
   while (offset + 12 <= bytes.length) {
     const length = bytes.readUInt32BE(offset);
     const typeStart = offset + 4;
@@ -159,7 +201,10 @@ function pngImage(bytes: Buffer): boolean {
     if (dataEnd + 4 > bytes.length) return false;
     const type = bytes.toString('latin1', typeStart, typeStart + 4);
     if (!/^[A-Za-z]{4}$/.test(type)) return false;
-    const checksum = crc32(bytes.subarray(typeStart, dataEnd)) >>> 0;
+    const checksum = await crc32Chunked(
+      bytes.subarray(typeStart, dataEnd),
+      crcBudget,
+    );
     if (bytes.readUInt32BE(dataEnd) !== checksum) return false;
     const critical = (type.charCodeAt(0) & 0x20) === 0;
     if (critical && !PNG_CRITICAL.has(type)) return false;
@@ -186,13 +231,15 @@ function pngImage(bytes: Buffer): boolean {
   if (!ended || !header || offset !== bytes.length) return false;
   const expected = pngDecodedLength(header);
   if (expected === null) return false;
+  const idat =
+    compressed.length === 1 ? compressed[0]! : Buffer.concat(compressed);
   let raw: Buffer;
   try {
-    raw = inflateSync(Buffer.concat(compressed), { maxOutputLength: expected });
+    raw = await inflateAsync(idat, { maxOutputLength: expected });
   } catch {
     return false;
   }
-  return raw.length === expected && pngScanlines(raw, header);
+  return raw.length === expected && (await pngScanlines(raw, header));
 }
 
 /** Baseline, progressive, and lossless SOF markers. DHT and DAC are not frames. */
@@ -292,8 +339,10 @@ function jpegImage(bytes: Buffer): boolean {
 }
 
 /** Kind and filename are not a media type. */
-function imageMediaType(bytes: Buffer): 'image/png' | 'image/jpeg' | null {
-  if (pngImage(bytes)) return 'image/png';
+async function imageMediaType(
+  bytes: Buffer,
+): Promise<'image/png' | 'image/jpeg' | null> {
+  if (await pngImage(bytes)) return 'image/png';
   if (jpegImage(bytes)) return 'image/jpeg';
   return null;
 }
@@ -585,7 +634,7 @@ export class ArtifactStore {
       input.sha256.toLowerCase()
     )
       throw new StorageError('VALIDATION_ERROR');
-    const mediaType = imageMediaType(bytes);
+    const mediaType = await imageMediaType(bytes);
     if (!mediaType) throw new StorageError('VALIDATION_ERROR');
     return { mediaType, bytes };
   }

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import type { BrowserPort, BrowserSession } from '@localqa/browser';
 import { parseContract } from '@localqa/contracts';
 import { assertPublicOrApprovedTarget } from '@localqa/domain';
@@ -39,7 +40,28 @@ type CandidateStepEvidence = {
   criterionId: string | null;
   passed: boolean | null;
   snapshot: BrowserSnapshot;
+  snapshotDocumentJson: string;
+  snapshotSha256: string | null;
   screenshot: Buffer | null;
+};
+
+type EncryptedPayload = ReturnType<SecretVault['encrypt']>;
+
+type PreparedCandidateEvidence = {
+  id: string;
+  index: number;
+  kind: 'navigate' | 'click' | 'type_text' | 'assert';
+  criterionId: string | null;
+  passed: boolean | null;
+  snapshotId: string;
+  snapshotDocumentJson: string;
+  snapshotSha256: string;
+  screenshotSha256: string | null;
+  screenshotBytes: number | null;
+  screenshotCiphertext: EncryptedPayload['ciphertext'] | null;
+  screenshotNonce: EncryptedPayload['nonce'] | null;
+  screenshotAuthTag: EncryptedPayload['authTag'] | null;
+  screenshotKeyVersion: EncryptedPayload['keyVersion'] | null;
 };
 
 class VerificationBlocked extends Error {
@@ -219,19 +241,55 @@ export class CandidateVerifier {
     } catch (e) {
       result = { ...result, reasonCode: safeReason(e) };
     }
+    // Precompute all CPU-intensive hashing, base64 encoding, AES-256-GCM
+    // encryption, and JSON serialization before opening the DB transaction so
+    // the connection/locks are held only for the SQL writes themselves.
+    const preparedEvidence: PreparedCandidateEvidence[] = [];
+    let prepSliceStart = performance.now();
+    for (const entry of evidence) {
+      const screenshotDigest = entry.screenshot
+        ? createHash('sha256').update(entry.screenshot).digest('hex')
+        : null;
+      const encrypted = entry.screenshot
+        ? this.vault.encrypt(entry.screenshot.toString('base64'), {
+            projectId,
+            secretId: entry.id,
+            purpose: 'candidate_screenshot',
+          })
+        : null;
+      preparedEvidence.push({
+        id: entry.id,
+        index: entry.index,
+        kind: entry.kind,
+        criterionId: entry.criterionId,
+        passed: entry.passed,
+        snapshotId: entry.snapshot.snapshotId,
+        snapshotDocumentJson: entry.snapshotDocumentJson,
+        snapshotSha256: entry.snapshotSha256 ?? hashPayload(entry.snapshot),
+        screenshotSha256: screenshotDigest,
+        screenshotBytes: entry.screenshot?.length ?? null,
+        screenshotCiphertext: encrypted?.ciphertext ?? null,
+        screenshotNonce: encrypted?.nonce ?? null,
+        screenshotAuthTag: encrypted?.authTag ?? null,
+        screenshotKeyVersion: encrypted?.keyVersion ?? null,
+      });
+      if (performance.now() - prepSliceStart >= 4) {
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
+        prepSliceStart = performance.now();
+      }
+    }
+    const outcome = result.fullyVerified
+      ? 'passed'
+      : result.reasonCode === 'CRITERION_FAILED'
+        ? 'failed'
+        : 'inconclusive';
+    const resultJson = JSON.stringify(result);
+
     await this.db.worker(scope, async (client) => {
       // Insert the entire evidence bundle and publish its verdict atomically.
-      for (const entry of evidence) {
-        const screenshotDigest = entry.screenshot
-          ? createHash('sha256').update(entry.screenshot).digest('hex')
-          : null;
-        const encrypted = entry.screenshot
-          ? this.vault.encrypt(entry.screenshot.toString('base64'), {
-              projectId,
-              secretId: entry.id,
-              purpose: 'candidate_screenshot',
-            })
-          : null;
+      for (const entry of preparedEvidence) {
         await client.query(
           `INSERT INTO repair_candidate_evidence(
              id,project_id,verification_id,case_version_id,fencing_token,
@@ -250,15 +308,15 @@ export class CandidateVerifier {
             entry.kind,
             entry.criterionId,
             entry.passed,
-            entry.snapshot.snapshotId,
-            entry.snapshot,
-            hashPayload(entry.snapshot),
-            screenshotDigest,
-            entry.screenshot?.length ?? null,
-            encrypted?.ciphertext ?? null,
-            encrypted?.nonce ?? null,
-            encrypted?.authTag ?? null,
-            encrypted?.keyVersion ?? null,
+            entry.snapshotId,
+            entry.snapshotDocumentJson,
+            entry.snapshotSha256,
+            entry.screenshotSha256,
+            entry.screenshotBytes,
+            entry.screenshotCiphertext,
+            entry.screenshotNonce,
+            entry.screenshotAuthTag,
+            entry.screenshotKeyVersion,
           ],
         );
       }
@@ -271,12 +329,8 @@ export class CandidateVerifier {
            AND fencing_token=$7 AND lease_until>clock_timestamp()`,
         [
           item.id,
-          result.fullyVerified
-            ? 'passed'
-            : result.reasonCode === 'CRITERION_FAILED'
-              ? 'failed'
-              : 'inconclusive',
-          result,
+          outcome,
+          resultJson,
           item.candidate_sha256,
           projectId,
           this.workerId,
@@ -390,6 +444,7 @@ export class CandidateVerifier {
               : 'VERIFICATION_TIMEOUT',
           );
         let snapshot: BrowserSnapshot;
+        let snapshotDigest: string | null = null;
         let criterionId: string | null = null;
         let criterionPassed: boolean | null = null;
         if (step.kind === 'navigate') {
@@ -484,11 +539,12 @@ export class CandidateVerifier {
           }
           outcome.verifiedCriteria++;
           criterionPassed = passed;
+          snapshotDigest = hashPayload(snapshot);
           outcome.observations.push({
             kind: step.kind,
             stepIndex: outcome.observedSteps,
             snapshotId: snapshot.snapshotId,
-            snapshotDigest: hashPayload(snapshot),
+            snapshotDigest,
             criterionId: criterion.id,
             passed,
             observedStatus: httpStatus,
@@ -498,7 +554,8 @@ export class CandidateVerifier {
         }
         if (!snapshot.redacted || snapshot.truncated)
           throw new VerificationBlocked('OBSERVATION_INCOMPLETE');
-        if (Buffer.byteLength(JSON.stringify(snapshot)) > 240_000)
+        const snapshotDocumentJson = JSON.stringify(snapshot);
+        if (Buffer.byteLength(snapshotDocumentJson) > 240_000)
           throw new VerificationBlocked('EVIDENCE_TOO_LARGE');
         let screenshot: Buffer | null = null;
         if (step.kind === 'assert') {
@@ -532,6 +589,8 @@ export class CandidateVerifier {
           criterionId,
           passed: criterionPassed,
           snapshot,
+          snapshotDocumentJson,
+          snapshotSha256: snapshotDigest,
           screenshot,
         });
         outcome.observedSteps++;
