@@ -20,6 +20,8 @@ import {
   Database,
   ProjectRepository,
   StorageError,
+  isTransientDatabaseError,
+  mapDatabaseError,
   migrate,
   pulseActiveTime,
   runDTO,
@@ -223,6 +225,47 @@ async function seedRun({
     );
   }
   return { runId, taskIds };
+}
+
+async function seedActiveAuthSession({ runId, taskId, scope, proof }) {
+  const authProfileId = randomUUID();
+  const sessionId = randomUUID();
+  await root.query('BEGIN');
+  await root.query("SET LOCAL session_replication_role = 'replica'");
+  await root.query(
+    'INSERT INTO auth_profiles(id,project_id,version,revoked) VALUES($1,$2,1,false)',
+    [authProfileId, project.id],
+  );
+  await root.query(
+    'INSERT INTO auth_profile_versions(project_id,auth_profile_id,version,document) VALUES($1,$2,1,$3)',
+    [project.id, authProfileId, {}],
+  );
+  await root.query(
+    `INSERT INTO run_auth_scopes(project_id,run_id,auth_profile_id,auth_profile_version,context_version,auth_epoch,status)
+     VALUES($1,$2,$3,1,$4,1,'granted')`,
+    [project.id, runId, authProfileId, proof.contextVersion],
+  );
+  await root.query(
+    `INSERT INTO auth_execution_sessions(
+       id,project_id,run_id,task_id,worker_id,fencing_token,context_version,
+       context_id,auth_profile_id,auth_profile_version,auth_epoch,purpose,status,
+       activated_at,expires_at
+     ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,1,1,'initializer','active',
+              clock_timestamp()-interval '10 seconds',clock_timestamp()+interval '24 seconds')`,
+    [
+      sessionId,
+      project.id,
+      runId,
+      taskId,
+      scope.workerId,
+      proof.fencingToken,
+      proof.contextVersion,
+      randomUUID(),
+      authProfileId,
+    ],
+  );
+  await root.query('COMMIT');
+  return sessionId;
 }
 
 async function closeActiveRuns() {
@@ -539,6 +582,111 @@ test('2. Phase 1 renewal succeeds while Phase 2 hits real PG 55P03 lock_timeout:
   assert.equal(normalHb.validationDeferred, undefined);
   assert.equal(normalHb.cancelRequested, false);
   assert.equal(normalHb.contextVersion, proof.contextVersion);
+});
+
+test('2b. Private auth expiry renews independently while repeated Phase 2 run-lock validation is deferred', async () => {
+  await closeActiveRuns();
+  const seeded = await seedRun({
+    status: 'running',
+    phase: 'execute',
+    jobs: 1,
+  });
+  const scope = { projectId: project.id, workerId: 'p34-auth-renew-worker' };
+  const runtime = new RuntimeClient(coordinator, scope, {}, {});
+  const lease = await runtime.claim(20);
+  assert.ok(lease);
+  const proof = proofOf(lease);
+  const authSessionId = await seedActiveAuthSession({
+    runId: seeded.runId,
+    taskId: proof.taskId,
+    scope,
+    proof,
+  });
+
+  const blocker = new pg.Client({ connectionString: connection });
+  await blocker.connect();
+  try {
+    await blocker.query('BEGIN');
+    const locked = await blocker.query(
+      'SELECT id FROM runs WHERE project_id=$1 AND id=$2 FOR UPDATE',
+      [project.id, seeded.runId],
+    );
+    assert.equal(locked.rowCount, 1);
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const result = await runtime.heartbeat(proof, 45);
+      assert.equal(result.validationDeferred, true);
+      assert.equal(result.cancelRequested, false);
+    }
+    const renewed = (
+      await root.query(
+        'SELECT expires_at FROM auth_execution_sessions WHERE id=$1',
+        [authSessionId],
+      )
+    ).rows[0].expires_at;
+    assert.ok(
+      renewed.getTime() > Date.now() + 20_000,
+      `auth session expiry must be renewed past repeated run-lock deferrals (${renewed.toISOString()})`,
+    );
+  } finally {
+    await blocker.query('ROLLBACK').catch(() => {});
+    await blocker.end();
+  }
+
+  const recovered = await runtime.heartbeat(proof, 45);
+  assert.equal(recovered.validationDeferred, undefined);
+  assert.equal(recovered.cancelRequested, false);
+  await root.query(
+    "UPDATE auth_execution_sessions SET status='ended',ended_at=clock_timestamp(),end_reason='interrupted' WHERE id=$1",
+    [authSessionId],
+  );
+});
+
+test('2c. Phase 2 heartbeat can share the run row lock with another read validator', async () => {
+  await closeActiveRuns();
+  const seeded = await seedRun({
+    status: 'running',
+    phase: 'execute',
+    jobs: 1,
+  });
+  const scope = { projectId: project.id, workerId: 'p34-share-lock-worker' };
+  const runtime = new RuntimeClient(coordinator, scope, {}, {});
+  const lease = await runtime.claim(20);
+  assert.ok(lease);
+  const blocker = new pg.Client({ connectionString: connection });
+  await blocker.connect();
+  try {
+    await blocker.query('BEGIN');
+    await blocker.query(
+      'SELECT id FROM runs WHERE project_id=$1 AND id=$2 FOR SHARE',
+      [project.id, seeded.runId],
+    );
+    const result = await runtime.heartbeat(proofOf(lease), 45);
+    assert.equal(result.validationDeferred, undefined);
+    assert.equal(result.cancelRequested, false);
+  } finally {
+    await blocker.query('ROLLBACK').catch(() => {});
+    await blocker.end();
+  }
+});
+
+test('2a. pg-pool connection timeout message remains transient for heartbeat recovery', async () => {
+  for (const message of [
+    'Connection terminated due to connection timeout',
+    'Connection terminated unexpectedly',
+  ]) {
+    let failure;
+    try {
+      mapDatabaseError({ message });
+    } catch (error) {
+      failure = error;
+    }
+    assert.ok(
+      failure,
+      `expected ${message} to map to DatabaseUnavailableError`,
+    );
+    assert.equal(isTransientDatabaseError(failure), true);
+  }
 });
 
 test('3. Real lease loss (expired, wrong fencing token, non-running task, cancelled run, context_version change) still fails strictly', async () => {

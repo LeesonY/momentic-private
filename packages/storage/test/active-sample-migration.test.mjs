@@ -236,17 +236,61 @@ test('Phase 1 LeaseRepository.heartbeat locks only jobs/task_leases and reads ru
   );
 });
 
-test('mapDatabaseError classifies PG 40P01, 40001, 53300, 57014 and 55P03 as transient DatabaseUnavailableError', () => {
-  for (const code of ['55P03', '40P01', '40001', '53300', '57014']) {
+test('mapDatabaseError prioritizes PG/network error codes and recognizes pg-pool connection-timeout messages', () => {
+  for (const code of [
+    '55P03',
+    '40P01',
+    '40001',
+    '53300',
+    '57014',
+    '08001',
+    '08002',
+    '08005',
+    '08006',
+    '08009',
+    'ECONNRESET',
+    'ECONNABORTED',
+    'EAI_AGAIN',
+    'ENETRESET',
+    'EADDRNOTAVAIL',
+    'ERR_SOCKET_CLOSED',
+    'ERR_STREAM_PREMATURE_CLOSE',
+  ]) {
     assert.throws(
       () => mapDatabaseError({ code }),
       (error) => isTransientDatabaseError(error),
-      `expected SQLSTATE ${code} to be transient`,
+      `expected database/syscall code ${code} to be transient`,
     );
   }
+  for (const message of [
+    'timeout exceeded when trying to connect',
+    'Connection terminated due to connection timeout',
+    'Connection terminated unexpectedly',
+    'Client has encountered a connection error and is not queryable',
+  ]) {
+    assert.throws(
+      () => mapDatabaseError({ message }),
+      (error) => isTransientDatabaseError(error),
+      `expected connection message ${message} to be transient`,
+    );
+  }
+  assert.throws(
+    () =>
+      mapDatabaseError({
+        code: '23505',
+        message: 'Connection terminated unexpectedly',
+      }),
+    (error) =>
+      error.code === 'IDEMPOTENCY_CONFLICT' && !isTransientDatabaseError(error),
+    'specific SQL constraint codes take precedence over broad message text',
+  );
+  assert.throws(
+    () => mapDatabaseError({ code: 'ETIMEDOUT', message: 'LEASE_EXPIRED' }),
+    (error) => isTransientDatabaseError(error),
+    'a stable transient driver code must take precedence over message text',
+  );
   for (const nonTransient of [
     { message: 'LEASE_EXPIRED' },
-    { code: '23505' },
     { code: '23514' },
     { code: '42501' },
   ]) {

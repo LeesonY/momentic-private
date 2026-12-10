@@ -12,7 +12,6 @@ import type {
 } from '@localqa/contracts';
 import {
   StorageError,
-  isLocalRecovery,
   isTransientDatabaseError,
   runDTO,
   type LeaseProof,
@@ -20,7 +19,7 @@ import {
 } from '@localqa/storage';
 import type { CallRecord } from '@localqa/model-gateway';
 import { DomainError } from '@localqa/domain';
-import { isRunStopping } from './core.js';
+import { PREFETCH_RETRY, isRunStopping } from './core.js';
 import type {
   Coordinator,
   Work,
@@ -120,16 +119,38 @@ export class RuntimeClient {
       proof,
       seconds,
     );
+    if (
+      heartbeat.cancelRequested ||
+      heartbeat.contextVersion !== proof.contextVersion
+    )
+      return { ...heartbeat, cancelRequested: true };
+
+    // Renew private browser authority independently of run-row validation.
+    // Phase 1 has already renewed the fenced job/lease; AuthExecutionManager
+    // revalidates that exact token in its own short transaction. A run lock
+    // timeout in Phase 2 can no longer starve this expiry renewal.
+    try {
+      await this.#coordinator.authExecution.renewForHeartbeat(
+        this.#scope,
+        proof,
+      );
+    } catch (error) {
+      if (isTransientDatabaseError(error))
+        return { ...heartbeat, validationDeferred: true };
+      throw error;
+    }
     try {
       return await this.#coordinator.tx(async (client) => {
-        // This second heartbeat phase locks the run and may renew private auth
-        // state. Keep its lock waits bounded so the caller can retry in-lease.
+        // Phase 2 is read/validation work. A shared run-row lock allows
+        // concurrent heartbeats to validate without serializing on FOR UPDATE.
         await client.query("SET LOCAL lock_timeout = '3s'");
         const { run: previous, job } = await this.#coordinator.validateLease(
           client,
           this.#scope,
           proof,
           true,
+          false,
+          'share',
         );
         await this.#coordinator.pulse(
           client,
@@ -148,18 +169,6 @@ export class RuntimeClient {
           !['queued', 'running'].includes(run.status) ||
           (stopping &&
             !(await this.#coordinator.stoppedTaskMayFinish(client, run, job)));
-        // Never renew private browser authority for a local verdict recovery.
-        // An already-running reproduction still follows its own budget grace.
-        if (
-          !cancelRequested &&
-          run.status === 'running' &&
-          !isLocalRecovery(job)
-        )
-          await this.#coordinator.authExecution.renewForHeartbeat(
-            client,
-            this.#scope,
-            proof,
-          );
         return { ...heartbeat, cancelRequested };
       });
     } catch (error) {
@@ -168,6 +177,8 @@ export class RuntimeClient {
       // lock_timeout while another transaction holds the run lock).
       // Non-transient failures (LEASE_EXPIRED, SCOPE_CHANGED, BUDGET_EXCEEDED)
       // must still propagate immediately.
+      if (error === PREFETCH_RETRY)
+        return { ...heartbeat, validationDeferred: true };
       if (isTransientDatabaseError(error)) {
         return { ...heartbeat, validationDeferred: true };
       }

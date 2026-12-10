@@ -31,10 +31,13 @@ export class DatabaseUnavailableError extends StorageError {
 const TRANSIENT_SQL_STATES = [
   '08000',
   '08001',
+  '08002',
   '08003',
   '08004',
+  '08005',
   '08006',
   '08007',
+  '08009',
   '57P01',
   '57P02',
   '57P03',
@@ -56,16 +59,30 @@ const TRANSIENT_SYSCALL_CODES = [
   'EHOSTUNREACH',
   'ENETUNREACH',
   'ENOTFOUND',
+  'ECONNABORTED',
+  'EAI_AGAIN',
+  'ENETRESET',
+  'EADDRNOTAVAIL',
+  'ERR_SOCKET_CLOSED',
+  'ERR_STREAM_PREMATURE_CLOSE',
 ];
-function transientDatabaseFailure(db: { code?: string; message?: string }) {
-  if (typeof db.code === 'string' && TRANSIENT_SQL_STATES.includes(db.code))
-    return true;
-  if (typeof db.code === 'string' && TRANSIENT_SYSCALL_CODES.includes(db.code))
-    return true;
-  // pg-pool's bounded acquisition in #transaction reports this message.
+function transientDatabaseCode(db: { code?: string }): boolean {
+  if (typeof db.code !== 'string') return false;
   return (
-    typeof db.message === 'string' &&
-    db.message.includes('timeout exceeded when trying to connect')
+    TRANSIENT_SQL_STATES.includes(db.code) ||
+    TRANSIENT_SYSCALL_CODES.includes(db.code)
+  );
+}
+function transientDatabaseMessage(db: { message?: string }): boolean {
+  const message =
+    typeof db.message === 'string' ? db.message.toLowerCase() : '';
+  return (
+    message.includes('timeout exceeded when trying to connect') ||
+    message.includes('connection terminated due to connection timeout') ||
+    message.includes('connection terminated unexpectedly') ||
+    message.includes(
+      'client has encountered a connection error and is not queryable',
+    )
   );
 }
 /** True only for connectivity/overload failures that are safe to retry. */
@@ -118,6 +135,13 @@ export function resolvePoolMax(explicit?: number): number {
 }
 export function mapDatabaseError(error: unknown): never {
   const db = error as { code?: string; message?: string };
+  // Prefer stable SQLSTATE/syscall codes to message heuristics; messages may be
+  // wrapped or carry a conflicting provider/sentinel string.
+  if (db.code === '23505') throw new StorageError('IDEMPOTENCY_CONFLICT');
+  if (db.code === '23503' || db.code === '23514' || db.code === '22P02')
+    throw new StorageError('VALIDATION_ERROR');
+  if (db.code === '42501') throw new StorageError('NOT_FOUND');
+  if (transientDatabaseCode(db)) throw new DatabaseUnavailableError();
   if (db.message === 'VERSION_CONFLICT')
     throw new StorageError('VERSION_CONFLICT');
   if (db.message === 'LEASE_EXPIRED') throw new StorageError('LEASE_EXPIRED');
@@ -143,13 +167,7 @@ export function mapDatabaseError(error: unknown): never {
       'MODEL_NOT_CONFIGURED',
       '模型已删除或不可用，请重新选择模型',
     );
-  if (db.code === '23505') throw new StorageError('IDEMPOTENCY_CONFLICT');
-  if (db.code === '23503' || db.code === '23514' || db.code === '22P02')
-    throw new StorageError('VALIDATION_ERROR');
-  if (db.code === '42501') throw new StorageError('NOT_FOUND');
-  // Connectivity and pool-overload failures keep the public SERVICE_UNAVAILABLE
-  // code but are distinguishable for bounded retries.
-  if (transientDatabaseFailure(db)) throw new DatabaseUnavailableError();
+  if (transientDatabaseMessage(db)) throw new DatabaseUnavailableError();
   throw new StorageError('SERVICE_UNAVAILABLE'); // No SQL, stack or sensitive parameters in API errors.
 }
 export type Actor = { userId: string }; // Obtained from a verified server session, never the request body.

@@ -2,6 +2,7 @@ import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import {
   appendEvent,
+  isLocalRecovery,
   StorageError,
   reconcileExpiredOtpInputs,
   type WorkerScope,
@@ -287,20 +288,64 @@ export class AuthExecutionManager {
 
   /**
    * A renewed Worker lease is necessary but not sufficient for a private
-   * browser session. Extend only a *still-live* active session owned by that
-   * exact Worker/fence/context, and never past five minutes from activation.
-   * This runs in the Coordinator heartbeat's already-locked job/run
-   * transaction, after the actual task lease has been renewed.
+   * browser session. Extend only the exact active session in a separate short
+   * transaction after Phase 1 renews the task/lease fence. This deliberately
+   * does not depend on acquiring the shared run row lock in heartbeat Phase 2.
    */
   async renewForHeartbeat(
+    scope: WorkerScope,
+    proof: LeaseProof,
+  ): Promise<void> {
+    await this.coordinator.tx(async (client) => {
+      await client.query("SET LOCAL lock_timeout = '3s'");
+      await this.renewForHeartbeatInTransaction(client, scope, proof);
+    });
+  }
+
+  private async renewForHeartbeatInTransaction(
     client: PoolClient,
     scope: WorkerScope,
     proof: LeaseProof,
   ): Promise<void> {
+    const job = (
+      await client.query<JobRow>(
+        `SELECT j.* FROM jobs j
+         JOIN task_leases l ON l.project_id=j.project_id AND l.task_id=j.id
+           AND l.fencing_token=j.fencing_token
+         WHERE j.project_id=$1 AND j.id=$2 AND j.worker_id=$3
+           AND j.fencing_token=$4 AND j.status='running'
+           AND j.lease_until>clock_timestamp() AND l.lease_until>clock_timestamp()
+           AND l.released_at IS NULL AND l.token_hash=$5
+         FOR UPDATE OF j,l`,
+        [
+          scope.projectId,
+          proof.taskId,
+          scope.workerId,
+          proof.fencingToken,
+          createHash('sha256').update(proof.leaseToken).digest('hex'),
+        ],
+      )
+    ).rows[0];
+    // Phase 2 stays the authority for lease/run-state errors. Here a mismatch
+    // only means "do not renew": a queued/stopping run or a lost lease must not
+    // turn a heartbeat into LEASE_EXPIRED (the old in-Phase-2 code skipped).
+    if (!job || isLocalRecovery(job)) return;
+    const run = (
+      await client.query<{ context_version: number; status: string }>(
+        'SELECT context_version,status FROM runs WHERE project_id=$1 AND id=$2',
+        [scope.projectId, job.run_id],
+      )
+    ).rows[0];
+    if (
+      !run ||
+      run.context_version !== proof.contextVersion ||
+      run.status !== 'running'
+    )
+      return;
     const scopeRow = (
       await client.query<{ status: string; auth_epoch: number }>(
-        'SELECT status,auth_epoch FROM run_auth_scopes WHERE project_id=$1 AND run_id=(SELECT run_id FROM jobs WHERE id=$2) FOR SHARE',
-        [scope.projectId, proof.taskId],
+        'SELECT status,auth_epoch FROM run_auth_scopes WHERE project_id=$1 AND run_id=$2 FOR SHARE',
+        [scope.projectId, job.run_id],
       )
     ).rows[0];
     const session = (

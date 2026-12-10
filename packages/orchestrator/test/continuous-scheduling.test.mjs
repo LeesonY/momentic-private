@@ -122,12 +122,9 @@ function stopFixture() {
   let jobScanDone = false;
   let runLockDone = false;
   const authRenewals = [];
-  coordinator.authExecution.renewForHeartbeat = async (
-    _client,
-    _scope,
-    proof,
-  ) => {
-    authRenewals.push(proof.taskId);
+  coordinator.authExecution.renewForHeartbeat = async (_scope, proof) => {
+    const job = state.jobs.get(proof.taskId);
+    if (job?.document.summary !== 'recover') authRenewals.push(proof.taskId);
   };
   const addJob = (...args) => {
     const job = fixture.addJob(...args);

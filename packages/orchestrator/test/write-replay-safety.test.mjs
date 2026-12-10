@@ -1250,7 +1250,7 @@ function reproductionRetryFixture(
   db.exec(`
     CREATE TABLE projects(id PRIMARY KEY,deleted_at);
     CREATE TABLE runs(id PRIMARY KEY,project_id,status,phase,termination_reason,completion,version,updated_at,
-      context_version INTEGER,execution_mode,effective_config,auth_profile_id,auth_profile_version,environment_id,event_seq DEFAULT 0);
+      context_version INTEGER,execution_mode,effective_config,auth_profile_id,auth_profile_version,environment_id,event_seq DEFAULT 0,budget_used);
     CREATE TABLE task_leases(id,project_id,task_id,worker_id,fencing_token INTEGER,lease_until,token_hash,released_at,PRIMARY KEY(task_id,fencing_token));
     CREATE TABLE run_budgets(run_id PRIMARY KEY,project_id,limits,used,reserved,active_sample);
     CREATE TABLE budget_reservations(id PRIMARY KEY,project_id,run_id,task_id,request_id,fencing_token,kind,reserved,status,charged);
@@ -1424,6 +1424,51 @@ function reproductionRetryFixture(
     }
     if (sql.includes('auth_profile_login_breaker_open('))
       return { rows: [{ open: false }], rowCount: 1 };
+    if (sql.startsWith("SELECT c.id,v.document->>'status' status")) {
+      const cases = db
+        .prepare('SELECT id FROM run_cases WHERE project_id=? AND run_id=?')
+        .all(params[0], params[1]);
+      return rows(
+        cases.map(({ id }) => {
+          const attempts = state.attempts
+            .filter(
+              (attempt) =>
+                attempt.caseId === id &&
+                state.jobs.get(attempt.jobId)?.role !== 'reproducer',
+            )
+            .sort((a, b) => b.number - a.number);
+          const latest = attempts[0];
+          return {
+            id,
+            status: latest?.valid ? (latest.verdict?.status ?? null) : null,
+            started: attempts.length > 0,
+          };
+        }),
+      );
+    }
+    if (sql.startsWith('SELECT c.id AS case_id,v.verdict_id')) {
+      return rows(
+        params[2].map((caseId) => {
+          const latest = state.attempts
+            .filter(
+              (attempt) =>
+                attempt.caseId === caseId &&
+                state.jobs.get(attempt.jobId)?.role !== 'reproducer',
+            )
+            .sort((a, b) => b.number - a.number)[0];
+          const job = latest ? state.jobs.get(latest.jobId) : null;
+          return {
+            case_id: caseId,
+            verdict_id: latest?.valid ? (latest.verdict?.id ?? null) : null,
+            reason_code: latest?.valid
+              ? (latest.verdict?.reasonCode ?? null)
+              : null,
+            source_role: job?.role ?? null,
+            source_stage: job?.document.summary ?? null,
+          };
+        }),
+      );
+    }
     if (
       writeHoldQuery(sql) ||
       sql.startsWith('SELECT CASE WHEN is_admin()') ||

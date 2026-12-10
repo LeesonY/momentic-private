@@ -618,6 +618,60 @@ async function lateHeldReproductionFinish(mode) {
     )
       return rows([{ id: runId }]);
     if (
+      sql.startsWith(
+        'SELECT event_seq,version,status,phase,termination_reason FROM runs',
+      )
+    )
+      return rows([
+        {
+          event_seq: String(f.events.length),
+          version: runDto.version,
+          status: runDto.status,
+          phase: runDto.phase,
+          termination_reason: runDto.terminationReason,
+        },
+      ]);
+    if (sql.startsWith('SELECT event_seq,version FROM runs'))
+      return rows([
+        { event_seq: String(f.events.length), version: runDto.version },
+      ]);
+    if (sql.startsWith('SELECT r.event_seq,r.version,r.context_version'))
+      return rows([
+        {
+          event_seq: String(f.events.length),
+          version: runDto.version,
+          context_version: runDto.contextVersion,
+          status: runDto.status,
+          phase: runDto.phase,
+          termination_reason: runDto.terminationReason,
+          effective_config: runDto.effectiveConfig,
+          budget_used: runDto.budgetUsed,
+        },
+      ]);
+    if (
+      sql.startsWith(
+        'SELECT r.context_version,r.status,r.phase,r.completion,r.version',
+      )
+    )
+      return rows([
+        {
+          context_version: runDto.contextVersion,
+          status: runDto.status,
+          phase: runDto.phase,
+          completion: runDto.completion,
+          version: runDto.version,
+          termination_reason: runDto.terminationReason,
+          budget_used: runDto.budgetUsed,
+          event_seq: String(f.events.length),
+        },
+      ]);
+    if (
+      sql.startsWith(
+        'SELECT id FROM runs WHERE project_id=$1 AND id=$2 FOR UPDATE',
+      )
+    )
+      return rows([{ id: runId }]);
+    if (
       sql.includes('id <> ALL') ||
       sql.includes('FROM input_requests i') ||
       sql.startsWith('SELECT j.* FROM jobs j WHERE') ||

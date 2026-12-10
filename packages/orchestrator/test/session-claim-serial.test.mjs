@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { claimTask, LeaseRepository } from '../../storage/dist/leases.js';
+import { PREFETCH_RETRY } from '../dist/core.js';
 import { sessionFixture } from './fixtures/session.mjs';
 
 function claimFixture({
@@ -31,6 +32,20 @@ function claimFixture({
   });
   task.available_at = new Date(Date.now() - 1000);
   const scope = { projectId: fixture.run.projectId, workerId: 'worker-1' };
+  fixture.coordinator.prefetchLeaseRun = async () => {
+    fixture.state.queries.push({
+      sql: 'SELECT jsonb_build_object(...) FROM runs; run_stats(run_id)',
+      params: [],
+    });
+    return {
+      run: fixture.run,
+      runId: fixture.run.id,
+      eventSeq: String(fixture.state.seq),
+      role: task.role,
+      document: task.document,
+      result: task.result,
+    };
+  };
   let busyHolder = null;
   let expiredInput = false;
   let recoveryOpen = false;
@@ -42,11 +57,18 @@ function claimFixture({
 
   fixture.client.query = async (sql, params = []) => {
     if (sql.startsWith("SET LOCAL lock_timeout = '3s'")) return { rows: [] };
+    if (sql.startsWith('SELECT jsonb_build_object'))
+      return { rows: [{ dto: fixture.run }] };
+    if (sql.includes('SELECT j.* FROM jobs j JOIN task_leases')) {
+      fixture.state.queries.push({ sql, params });
+      return { rows: task.status === 'running' ? [{ ...task }] : [] };
+    }
     if (
       sql.includes(
         'SELECT j.*,r.context_version,r.status run_status FROM jobs j',
       )
     ) {
+      fixture.state.queries.push({ sql, params });
       assert.match(sql, /sharingPolicy/);
       assert.match(sql, /r.execution_mode = 'smoke'/);
       assert.match(sql, /requiresLogin/);
@@ -104,8 +126,12 @@ function claimFixture({
       };
     }
     if (
-      sql.includes('SELECT context_version,status,termination_reason FROM runs')
+      sql.includes('context_version') &&
+      sql.includes('termination_reason') &&
+      sql.includes('FROM runs')
     ) {
+      fixture.state.queries.push({ sql, params });
+      fixture.state.queries.push({ sql, params });
       if (sql.includes('FOR NO KEY UPDATE')) {
         lockAcquired = true;
         onRunLock(fixture.run, () => {
@@ -118,6 +144,11 @@ function claimFixture({
             context_version: fixture.run.contextVersion,
             status: 'running',
             termination_reason: fixture.run.terminationReason,
+            budget_used: fixture.run.budgetUsed,
+            event_seq: String(fixture.state.seq),
+            phase: fixture.run.phase,
+            completion: fixture.run.completion,
+            version: fixture.run.version,
           },
         ],
       };
@@ -374,6 +405,95 @@ test('claim rechecks the stop reason after locking the run', async () => {
   assert.equal(task.status, 'queued');
 });
 
+test('validateLease prefetched the Run DTO before taking job/run locks', async () => {
+  const { fixture, scope } = claimFixture({
+    role: 'coordinator',
+    stage: 'plan',
+  });
+  const { task, ...lease } = await claimTask(fixture.client, scope);
+  const proof = { ...lease, taskId: task.id };
+  const start = fixture.state.queries.length;
+  delete fixture.coordinator.validateLease;
+  const prefetched = await fixture.coordinator.prefetchLeaseRun(
+    fixture.client,
+    scope,
+    proof,
+  );
+
+  await fixture.coordinator.validateLease(
+    fixture.client,
+    scope,
+    proof,
+    false,
+    false,
+    'update',
+    prefetched,
+  );
+
+  const sql = fixture.state.queries.slice(start).map(({ sql }) => sql);
+  const dto = sql.findIndex(
+    (query) =>
+      query.includes('SELECT jsonb_build_object') &&
+      query.includes('run_stats('),
+  );
+  const jobLock = sql.findIndex((query) => query.includes('FOR UPDATE OF j,l'));
+  const runLock = sql.findIndex(
+    (query) =>
+      query.includes('SELECT id FROM runs') && query.includes('FOR UPDATE'),
+  );
+  assert.ok(
+    dto >= 0,
+    `runDTO stats projection is fetched: ${JSON.stringify(sql)}`,
+  );
+  assert.ok(jobLock > dto, 'job/lease locks follow DTO prefetch');
+  assert.ok(runLock > jobLock, 'run lock follows the fenced job/lease lock');
+  assert.ok(
+    sql
+      .slice(runLock + 1)
+      .some((query) => query.includes('COALESCE(b.used,r.budget_used)')),
+    'current budget is revalidated after acquiring the run lock',
+  );
+});
+
+test('work retries a run-context snapshot race after its transaction rolls back', async () => {
+  const fixture = sessionFixture();
+  fixture.coordinator.db = {
+    actor: async (_actor, work) => work(fixture.client),
+  };
+  const job = fixture.addJob(null, { role: 'executor', stage: 'execute' });
+  const scope = { projectId: fixture.run.projectId, workerId: 'worker-1' };
+  const proof = {
+    taskId: job.id,
+    fencingToken: Number(job.fencing_token),
+    leaseToken: 'prefetch-retry-test',
+    contextVersion: fixture.run.contextVersion,
+  };
+  let prefetched = 0;
+  let validated = 0;
+  fixture.coordinator.prefetchLeaseRun = async () => {
+    prefetched += 1;
+    return {
+      run: fixture.run,
+      runId: fixture.run.id,
+      eventSeq: String(fixture.state.seq),
+      role: 'executor',
+      document: job.document,
+      result: job.result,
+    };
+  };
+  fixture.coordinator.validateLease = async () => {
+    validated += 1;
+    throw PREFETCH_RETRY;
+  };
+
+  await assert.rejects(
+    fixture.coordinator.work(scope, proof),
+    (error) => error === PREFETCH_RETRY,
+  );
+  assert.equal(prefetched, 3, 'initial read plus two bounded retries');
+  assert.equal(validated, 3);
+});
+
 test('input timeout fences an already-issued ordinary lease', async () => {
   const { fixture, scope } = claimFixture({
     role: 'coordinator',
@@ -386,8 +506,21 @@ test('input timeout fences an already-issued ordinary lease', async () => {
   const leases = new LeaseRepository({
     worker: (_scope, work) => work(fixture.client),
   });
+  const prefetched = await fixture.coordinator.prefetchLeaseRun(
+    fixture.client,
+    scope,
+    proof,
+  );
   await assert.rejects(
-    fixture.coordinator.validateLease(fixture.client, scope, proof),
+    fixture.coordinator.validateLease(
+      fixture.client,
+      scope,
+      proof,
+      false,
+      false,
+      'update',
+      prefetched,
+    ),
     { code: 'LEASE_EXPIRED' },
   );
   await assert.rejects(leases.resolveAuth(scope, proof, randomUUID(), 1, {}), {
@@ -553,10 +686,19 @@ test('input timeout still permits local verdict recovery, but no model reservati
   const { task, ...lease } = await leases.claim(scope);
   const proof = { ...lease, taskId: task.id };
   delete fixture.coordinator.validateLease;
+  const prefetched = await fixture.coordinator.prefetchLeaseRun(
+    fixture.client,
+    scope,
+    proof,
+  );
   const { job } = await fixture.coordinator.validateLease(
     fixture.client,
     scope,
     proof,
+    false,
+    false,
+    'update',
+    prefetched,
   );
   assert.equal(job.id, task.id);
   const rawLeases = new LeaseRepository({

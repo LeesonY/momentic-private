@@ -89,6 +89,7 @@ import {
 } from '@localqa/contracts';
 import {
   Database,
+  DatabaseUnavailableError,
   StorageError,
   authorize,
   requireAdmin,
@@ -195,6 +196,9 @@ type ReproductionReceipt = {
   closed?: true;
 };
 const DEFER_REPRODUCTION_REPORT = new Error('Reproduction dispatch pending');
+export const PREFETCH_RETRY = new DatabaseUnavailableError(
+  'Prefetched coordinator data became stale',
+);
 
 function reproductionTarget(job: JobRow): string | undefined {
   // The low-level completion route can replace result JSON, but not the key.
@@ -218,6 +222,22 @@ function hasReproductionSuccessor(job: JobRow, jobs: readonly JobRow[]) {
   );
 }
 
+type FinalizeCaseRow = {
+  id: string;
+  status:
+    'passed' | 'issue_found' | 'blocked' | 'inconclusive' | 'not_run' | null;
+  started: boolean;
+};
+type FinalizationPrefetch = {
+  eventSeq: string;
+  version: number;
+  status: Run['status'];
+  phase: Run['phase'];
+  terminationReason: Run['terminationReason'];
+  valid: boolean;
+  summaryRows: FinalizeCaseRow[] | null;
+  workerFailureUnresolved: boolean | null;
+};
 type FinalizerWriteWait = {
   contextVersion: number;
   fencingToken: number;
@@ -325,6 +345,20 @@ export class Coordinator {
   readonly controlSlots: number;
   readonly protectedOrigins: readonly string[];
   private readonly reproductionReportGates = new WeakMap<PoolClient, string>();
+  private readonly finalizationPrefetches = new WeakMap<
+    PoolClient,
+    Map<string, FinalizationPrefetch>
+  >();
+  private readonly finalizationRetries = new Map<
+    string,
+    {
+      reason: NonNullable<Run['terminationReason']>;
+      status: 'completed' | 'cancelled';
+      expectedRunStatus: Run['status'];
+      expectedPhase: Run['phase'];
+      expectedTerminationReason: Run['terminationReason'];
+    }
+  >();
 
   constructor(options: CoordinatorOptions) {
     this.sessions = new SessionAgent(this);
@@ -351,34 +385,43 @@ export class Coordinator {
   }
   async tx<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
     return this.db.actor(this.serviceActor, async (client) => {
-      await requireAdmin(client);
       try {
-        return await work(client);
-      } catch (error) {
-        if (error instanceof DomainError) {
-          // Preserve the codes the rest of the system acts on. Action-ledger
-          // refusals (stale snapshot, hidden input, saved credential, ...)
-          // must reach the dispatcher unchanged: rewriting them to
-          // VALIDATION_ERROR turned a recoverable refusal into a case-ending
-          // infrastructure error.
-          const preserved =
-            isActionDenialCode(error.code) ||
-            error.code === 'BUDGET_EXCEEDED' ||
-            error.code === 'VALIDATION_ERROR';
-          if (!preserved)
-            // Constant codes only: never the message, which may carry content.
-            console.warn(
-              JSON.stringify({
-                event: 'coordinator.tx.rewritten',
-                from: error.code,
-                to: 'VALIDATION_ERROR',
-              }),
+        await requireAdmin(client);
+        try {
+          return await work(client);
+        } catch (error) {
+          if (error instanceof Error && error === PREFETCH_RETRY) throw error;
+          if (error instanceof DomainError) {
+            // Preserve the codes the rest of the system acts on. Action-ledger
+            // refusals (stale snapshot, hidden input, saved credential, ...)
+            // must reach the dispatcher unchanged: rewriting them to
+            // VALIDATION_ERROR turned a recoverable refusal into a case-ending
+            // infrastructure error.
+            const preserved =
+              isActionDenialCode(error.code) ||
+              error.code === 'BUDGET_EXCEEDED' ||
+              error.code === 'VALIDATION_ERROR';
+            if (!preserved)
+              // Constant codes only: never the message, which may carry content.
+              console.warn(
+                JSON.stringify({
+                  event: 'coordinator.tx.rewritten',
+                  from: error.code,
+                  to: 'VALIDATION_ERROR',
+                }),
+              );
+            throw new StorageError(
+              preserved
+                ? (error.code as 'VALIDATION_ERROR')
+                : 'VALIDATION_ERROR',
             );
-          throw new StorageError(
-            preserved ? (error.code as 'VALIDATION_ERROR') : 'VALIDATION_ERROR',
-          );
+          }
+          throw error;
         }
-        throw error;
+      } finally {
+        // A tick's prefetched finalization snapshot is transaction-local. A
+        // pooled client may be reused after COMMIT/ROLLBACK.
+        this.finalizationPrefetches.delete(client);
       }
     });
   }
@@ -790,6 +833,7 @@ export class Coordinator {
   async startRegressionAfterPreflight(
     client: PoolClient,
     run: Run,
+    finalizationPrefetch?: FinalizationPrefetch,
   ): Promise<Run> {
     const bound = (
       await client.query<{ document: unknown; revoked: boolean }>(
@@ -806,12 +850,24 @@ export class Coordinator {
       run.effectiveConfig.authProfileVersion !== null &&
       (!bound || bound.revoked || !bound.document)
     ) {
-      await this.finalize(client, run, 'setup_failure', 'completed');
+      await this.finalize(
+        client,
+        run,
+        'setup_failure',
+        'completed',
+        finalizationPrefetch,
+      );
       return run;
     }
     const profile = bound ? parseContract('AuthProfile', bound.document) : null;
     if (profile && profile.status !== 'active') {
-      await this.finalize(client, run, 'setup_failure', 'completed');
+      await this.finalize(
+        client,
+        run,
+        'setup_failure',
+        'completed',
+        finalizationPrefetch,
+      );
       return run;
     }
     if (profile && profile.mode !== 'none') {
@@ -828,7 +884,11 @@ export class Coordinator {
    * Mo-style session has no run-level sign-in: each executor and reproducer
    * signs in inside its own browser (Work.signIn), so it goes straight on.
    */
-  async startSmokeAfterPreflight(client: PoolClient, run: Run): Promise<Run> {
+  async startSmokeAfterPreflight(
+    client: PoolClient,
+    run: Run,
+    finalizationPrefetch?: FinalizationPrefetch,
+  ): Promise<Run> {
     // Session credentials are checked by each task's private sign-in; an edit
     // or revocation between preflight and dispatch must not fail the run.
     if (
@@ -853,12 +913,24 @@ export class Coordinator {
       run.effectiveConfig.authProfileVersion !== null &&
       (!bound || bound.revoked || !bound.document)
     ) {
-      await this.finalize(client, run, 'setup_failure', 'completed');
+      await this.finalize(
+        client,
+        run,
+        'setup_failure',
+        'completed',
+        finalizationPrefetch,
+      );
       return run;
     }
     const profile = bound ? parseContract('AuthProfile', bound.document) : null;
     if (profile && profile.status !== 'active') {
-      await this.finalize(client, run, 'setup_failure', 'completed');
+      await this.finalize(
+        client,
+        run,
+        'setup_failure',
+        'completed',
+        finalizationPrefetch,
+      );
       return run;
     }
     if (
@@ -899,13 +971,68 @@ export class Coordinator {
     await appendEvent(client, run.projectId, run.id, 'run.updated', updated);
     return updated;
   }
+  private async prefetchLeaseRun(
+    client: PoolClient,
+    scope: WorkerScope,
+    proof: LeaseProof,
+  ): Promise<{
+    run: Run;
+    runId: string;
+    eventSeq: string;
+    role: JobRow['role'];
+    document: JobRow['document'];
+    result: JobRow['result'];
+  }> {
+    const candidate = (
+      await client.query<{
+        run_id: string;
+        event_seq: string;
+        role: JobRow['role'];
+        document: JobRow['document'];
+        result: JobRow['result'];
+      }>(
+        `SELECT j.run_id,r.event_seq,j.role,j.document,j.result
+         FROM jobs j
+         JOIN task_leases l ON l.project_id=j.project_id AND l.task_id=j.id
+           AND l.fencing_token=j.fencing_token
+         JOIN runs r ON r.project_id=j.project_id AND r.id=j.run_id
+         WHERE j.project_id=$1 AND j.id=$2 AND j.worker_id=$3
+           AND j.fencing_token=$4 AND j.status='running'
+           AND j.lease_until>clock_timestamp() AND l.lease_until>clock_timestamp()
+           AND l.released_at IS NULL AND l.token_hash=$5`,
+        [
+          scope.projectId,
+          proof.taskId,
+          scope.workerId,
+          proof.fencingToken,
+          hashToken(proof.leaseToken),
+        ],
+      )
+    ).rows[0];
+    if (!candidate) throw new StorageError('LEASE_EXPIRED');
+    return {
+      run: await runDTO(client, scope.projectId, candidate.run_id),
+      runId: candidate.run_id,
+      eventSeq: String(candidate.event_seq),
+      role: candidate.role,
+      document: candidate.document,
+      result: candidate.result,
+    };
+  }
   async validateLease(
     client: PoolClient,
     scope: WorkerScope,
     proof: LeaseProof,
     allowStopping = false,
     finishing = false,
+    runLock: 'update' | 'share' = 'update',
+    prefetched?: Awaited<ReturnType<Coordinator['prefetchLeaseRun']>>,
   ): Promise<{ job: JobRow; run: Run }> {
+    // Build the broad Run DTO before acquiring job/lease/run locks. Every
+    // mutable authorization field is refreshed from narrow SQL after locking;
+    // work() additionally checks the event watermark for its large context.
+    const snapshot =
+      prefetched ?? (await this.prefetchLeaseRun(client, scope, proof));
     const job = (
       await client.query<JobRow>(
         "SELECT j.* FROM jobs j JOIN task_leases l ON l.project_id=j.project_id AND l.task_id=j.id AND l.fencing_token=j.fencing_token WHERE j.project_id=$1 AND j.id=$2 AND j.worker_id=$3 AND j.fencing_token=$4 AND j.status='running' AND j.lease_until>clock_timestamp() AND l.lease_until>clock_timestamp() AND l.released_at IS NULL AND l.token_hash=$5 FOR UPDATE OF j,l",
@@ -918,13 +1045,47 @@ export class Coordinator {
         ],
       )
     ).rows[0];
-    if (!job) throw new StorageError('LEASE_EXPIRED');
-    await client.query(
-      'SELECT id FROM runs WHERE project_id=$1 AND id=$2 FOR UPDATE',
+    if (!job || job.run_id !== snapshot.runId)
+      throw new StorageError('LEASE_EXPIRED');
+    const lockedRun = await client.query(
+      `SELECT id FROM runs WHERE project_id=$1 AND id=$2 FOR ${runLock === 'share' ? 'SHARE' : 'UPDATE'}`,
       [scope.projectId, job.run_id],
     );
+    if (!lockedRun.rowCount) throw new StorageError('LEASE_EXPIRED');
     if (finishing) await this.assertFinishLeaseLive(client, scope, proof);
-    let run = await runDTO(client, scope.projectId, job.run_id);
+    const current = (
+      await client.query<{
+        context_version: number;
+        status: Run['status'];
+        phase: Run['phase'];
+        completion: Run['completion'];
+        version: number;
+        termination_reason: Run['terminationReason'];
+        budget_used: BudgetUsed;
+        event_seq: string;
+      }>(
+        `SELECT r.context_version,r.status,r.phase,r.completion,r.version,
+                r.termination_reason,
+                COALESCE(b.used,r.budget_used) AS budget_used,r.event_seq
+         FROM runs r LEFT JOIN run_budgets b
+           ON b.project_id=r.project_id AND b.run_id=r.id
+         WHERE r.project_id=$1 AND r.id=$2`,
+        [scope.projectId, job.run_id],
+      )
+    ).rows[0];
+    if (!current) throw new StorageError('LEASE_EXPIRED');
+    if (prefetched && current.event_seq !== prefetched.eventSeq)
+      throw PREFETCH_RETRY;
+    let run: Run = {
+      ...snapshot.run,
+      contextVersion: current.context_version,
+      status: current.status,
+      phase: current.phase,
+      completion: current.completion,
+      version: current.version,
+      terminationReason: current.termination_reason,
+      budgetUsed: current.budget_used,
+    };
     if (run.contextVersion !== proof.contextVersion)
       throw new StorageError('LEASE_EXPIRED');
     if (allowStopping) return { job, run };
@@ -1542,8 +1703,42 @@ export class Coordinator {
     });
   }
   async work(scope: WorkerScope, proof: LeaseProof): Promise<Work> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.workIn(scope, proof);
+      } catch (error) {
+        if (error !== PREFETCH_RETRY || attempt >= 2) throw error;
+      }
+    }
+  }
+  private async workIn(scope: WorkerScope, proof: LeaseProof): Promise<Work> {
     return this.tx(async (client) => {
-      const { job, run } = await this.validateLease(client, scope, proof);
+      const prefetch = await this.prefetchLeaseRun(client, scope, proof);
+      if (prefetch.run.contextVersion !== proof.contextVersion)
+        throw new StorageError('LEASE_EXPIRED');
+      const prefetchedStage = String(
+        prefetch.result?.['stage'] ?? prefetch.document.summary,
+      );
+      const prefetchedSession = ['coordinator', 'finalizer'].includes(
+        prefetch.role,
+      )
+        ? await this.sessions.context(client, prefetch.run)
+        : null;
+      const prefetchedSessionObjective =
+        prefetch.run.executionMode === 'smoke' &&
+        prefetch.role === 'explorer' &&
+        prefetchedStage === 'explore'
+          ? await this.sessions.explorerObjective(client, prefetch.run)
+          : null;
+      const { job, run } = await this.validateLease(
+        client,
+        scope,
+        proof,
+        false,
+        false,
+        'update',
+        prefetch,
+      );
       const stage = (job.result?.['stage'] ?? job.document.summary) as Stage;
       const definition = job.case_id
         ? parseContract(
@@ -2109,13 +2304,16 @@ export class Coordinator {
         }
       }
       const session = ['coordinator', 'finalizer'].includes(job.role)
-        ? await this.sessions.context(client, run)
+        ? prefetchedSession
         : null;
+      const currentStage = String(
+        job.result?.['stage'] ?? job.document.summary,
+      );
       const sessionObjective =
         run.executionMode === 'smoke' &&
         job.role === 'explorer' &&
-        stage === 'explore'
-          ? await this.sessions.explorerObjective(client, run)
+        currentStage === 'explore'
+          ? prefetchedSessionObjective
           : null;
       return {
         run,
@@ -3453,7 +3651,11 @@ export class Coordinator {
         resultHash,
         deadline,
       );
-      if (waiting !== 'write_pending') return;
+      if (waiting !== 'write_pending') {
+        if (waiting === 'reconcile')
+          await this.reconcileWorkerFailureAfterFinish(scope, proof);
+        return;
+      }
       const remaining = deadline - performance.now();
       if (remaining > 0)
         await new Promise((resolve) =>
@@ -3469,8 +3671,10 @@ export class Coordinator {
     reason: string | undefined,
     resultHash: string,
     writeWaitDeadline: number,
-  ): Promise<'write_pending' | void> {
-    return this.tx(async (client) => {
+  ): Promise<'write_pending' | 'deferred' | 'reconcile' | void> {
+    let shouldReconcile = false;
+    let wasDeferred = false;
+    const outcome = await this.tx(async (client) => {
       const existing = (
         await client.query<JobRow>(
           'SELECT j.* FROM jobs j JOIN task_leases l ON l.project_id=j.project_id AND l.task_id=j.id AND l.fencing_token=j.fencing_token WHERE j.id=$1 AND j.project_id=$2 AND l.token_hash=$3 AND l.worker_id=$4 AND j.fencing_token=$5 FOR UPDATE OF j',
@@ -4191,6 +4395,7 @@ export class Coordinator {
           ...job.document,
           status: 'waiting',
         });
+        wasDeferred = true;
       } else {
         // A finalizer has no verdict trigger to catch expiry during the
         // conclusion reads. Recheck before committing that publication too.
@@ -4215,17 +4420,12 @@ export class Coordinator {
         ).rows[0]!.now;
         if (now >= importDeadline) throw new StorageError('LEASE_EXPIRED');
       }
-      // An accepted result is the only event that can complete a recovery
-      // (a local recovery's own result never does).
       if (
         !waitingConclusion &&
         !isLocalRecovery(job) &&
         run.terminationReason === 'worker_failure'
       )
-        await this.reconcileWorkerFailure(
-          client,
-          await runDTO(client, scope.projectId, run.id),
-        );
+        shouldReconcile = true;
       if (
         ['explore', 'execute', 'reproduce', 'recover'].includes(
           String(result['stage']),
@@ -4264,10 +4464,13 @@ export class Coordinator {
             current,
             jobs,
             dispatchPending,
+            true,
           );
         }
       }
+      return wasDeferred ? 'deferred' : undefined;
     });
+    return outcome ?? (shouldReconcile ? 'reconcile' : undefined);
   }
   private async recordTaskSuccess(
     client: PoolClient,
@@ -4719,6 +4922,139 @@ export class Coordinator {
       return parseContract('InputRequest', updated);
     });
   }
+  private async prefetchFinalization(
+    client: PoolClient,
+    projectId: string,
+    runId: string,
+  ): Promise<FinalizationPrefetch> {
+    const before = (
+      await client.query<{
+        event_seq: string;
+        version: number;
+        status: Run['status'];
+        phase: Run['phase'];
+        termination_reason: Run['terminationReason'];
+      }>(
+        'SELECT event_seq,version,status,phase,termination_reason FROM runs WHERE project_id=$1 AND id=$2',
+        [projectId, runId],
+      )
+    ).rows[0];
+    if (!before)
+      return {
+        eventSeq: '',
+        version: -1,
+        status: 'failed',
+        phase: 'finalize',
+        terminationReason: null,
+        valid: false,
+        summaryRows: null,
+        workerFailureUnresolved: null,
+      };
+    const needsJobs =
+      before.status === 'cancelling' ||
+      before.termination_reason !== null ||
+      ['finalize', 'preflight', 'auth', 'plan'].includes(before.phase);
+    if (!needsJobs) {
+      const after = (
+        await client.query<{ event_seq: string; version: number }>(
+          'SELECT event_seq,version FROM runs WHERE project_id=$1 AND id=$2',
+          [projectId, runId],
+        )
+      ).rows[0];
+      return {
+        eventSeq: before.event_seq,
+        version: before.version,
+        status: before.status,
+        phase: before.phase,
+        terminationReason: before.termination_reason,
+        valid:
+          !!after &&
+          after.event_seq === before.event_seq &&
+          after.version === before.version,
+        summaryRows: null,
+        workerFailureUnresolved: null,
+      };
+    }
+    const jobs = (
+      await client.query<JobRow & { finished_at?: Date | string | null }>(
+        'SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2',
+        [projectId, runId],
+      )
+    ).rows;
+    const stageOf = (job: JobRow) =>
+      String(job.result?.['stage'] ?? job.document.summary);
+    const likelyFinalize =
+      before.status === 'cancelling' ||
+      before.termination_reason !== null ||
+      before.phase === 'finalize' ||
+      (before.phase === 'preflight' &&
+        jobs.some(
+          (job) => stageOf(job) === 'preflight' && job.status === 'succeeded',
+        )) ||
+      (before.phase === 'auth' &&
+        jobs.some(
+          (job) =>
+            stageOf(job) === 'auth' &&
+            ['interrupted', 'failed', 'cancelled'].includes(job.status),
+        )) ||
+      (before.phase === 'plan' &&
+        jobs.some(
+          (job) =>
+            job.role === 'coordinator' &&
+            stageOf(job) === 'plan' &&
+            ['interrupted', 'failed', 'cancelled'].includes(job.status),
+        ));
+    if (!likelyFinalize) {
+      const after = (
+        await client.query<{ event_seq: string; version: number }>(
+          'SELECT event_seq,version FROM runs WHERE project_id=$1 AND id=$2',
+          [projectId, runId],
+        )
+      ).rows[0];
+      return {
+        eventSeq: before.event_seq,
+        version: before.version,
+        status: before.status,
+        phase: before.phase,
+        terminationReason: before.termination_reason,
+        valid:
+          !!after &&
+          after.event_seq === before.event_seq &&
+          after.version === before.version,
+        summaryRows: null,
+        workerFailureUnresolved: null,
+      };
+    }
+    const run = await runDTO(client, projectId, runId);
+    const workerFailureUnresolved =
+      before.termination_reason === 'worker_failure' &&
+      !TERMINAL.has(before.status) &&
+      before.status !== 'cancelling'
+        ? await this.hasUnresolvedWorkerFailure(client, run, jobs)
+        : null;
+    let summaryRows: FinalizeCaseRow[] | null = null;
+    if (likelyFinalize)
+      summaryRows = await this.finalCaseRows(client, projectId, runId);
+    const after = (
+      await client.query<{ event_seq: string; version: number }>(
+        'SELECT event_seq,version FROM runs WHERE project_id=$1 AND id=$2',
+        [projectId, runId],
+      )
+    ).rows[0];
+    return {
+      eventSeq: before.event_seq,
+      version: before.version,
+      status: before.status,
+      phase: before.phase,
+      terminationReason: before.termination_reason,
+      valid:
+        !!after &&
+        after.event_seq === before.event_seq &&
+        after.version === before.version,
+      summaryRows,
+      workerFailureUnresolved,
+    };
+  }
   async tick(projectId: string): Promise<void> {
     await this.leases.recoverExpired({
       projectId,
@@ -4764,8 +5100,17 @@ export class Coordinator {
         )
       ).rows;
     });
-    for (const { id } of ids)
+    for (const { id } of ids) {
       await this.tx(async (client) => {
+        const finalizationPrefetch = await this.prefetchFinalization(
+          client,
+          projectId,
+          id,
+        );
+        this.finalizationPrefetches.set(
+          client,
+          new Map([[id, finalizationPrefetch]]),
+        );
         let jobs = (
           await client.query<JobRow>(
             'SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2 ORDER BY id FOR UPDATE SKIP LOCKED',
@@ -4887,7 +5232,13 @@ export class Coordinator {
             false,
           );
           if (!cleanup.pending && !retry.pending)
-            await this.finalize(client, run, 'user_cancel', 'cancelled');
+            await this.finalize(
+              client,
+              run,
+              'user_cancel',
+              'cancelled',
+              finalizationPrefetch,
+            );
           return;
         }
         const stopping = isRunStopping(run.terminationReason);
@@ -5103,6 +5454,7 @@ export class Coordinator {
               run,
               run.terminationReason,
               'completed',
+              finalizationPrefetch,
             );
           return;
         }
@@ -5124,7 +5476,13 @@ export class Coordinator {
           // Ambiguous authentication must not hang or be replayed with old
           // tokens after a Worker crash. A new run gets a new lease and scope.
           // (Sessions have no run-level auth job; their agents sign in.)
-          await this.finalize(client, run, 'setup_failure', 'completed');
+          await this.finalize(
+            client,
+            run,
+            'setup_failure',
+            'completed',
+            finalizationPrefetch,
+          );
           return;
         }
         if (
@@ -5132,9 +5490,17 @@ export class Coordinator {
           succeeded('preflight') &&
           run.executionMode === 'regression'
         ) {
-          run = await this.startRegressionAfterPreflight(client, run);
+          run = await this.startRegressionAfterPreflight(
+            client,
+            run,
+            finalizationPrefetch,
+          );
         } else if (run.phase === 'preflight' && succeeded('preflight')) {
-          run = await this.startSmokeAfterPreflight(client, run);
+          run = await this.startSmokeAfterPreflight(
+            client,
+            run,
+            finalizationPrefetch,
+          );
         } else if (run.phase === 'auth' && succeeded('auth')) {
           // finishAuth alone can mark the auth job successful after a real,
           // server-verified criterion and state capture. Normal job finish
@@ -5235,8 +5601,41 @@ export class Coordinator {
             run,
             run.terminationReason ?? 'normal',
             'completed',
+            finalizationPrefetch,
           );
       });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const retry = this.finalizationRetries.get(id);
+        if (!retry) break;
+        this.finalizationRetries.delete(id);
+        await this.tx(async (client) => {
+          const prefetch = await this.prefetchFinalization(
+            client,
+            projectId,
+            id,
+          );
+          if (
+            !prefetch.valid ||
+            prefetch.status !== retry.expectedRunStatus ||
+            prefetch.phase !== retry.expectedPhase ||
+            prefetch.terminationReason !== retry.expectedTerminationReason ||
+            (retry.status === 'completed' &&
+              (prefetch.status === 'cancelling' ||
+                TERMINAL.has(prefetch.status))) ||
+            (retry.status === 'cancelled' && prefetch.status !== 'cancelling')
+          )
+            return;
+          const run = await runDTO(client, projectId, id);
+          await this.finalize(
+            client,
+            run,
+            retry.reason,
+            retry.status,
+            prefetch,
+          );
+        });
+      }
+    }
   }
   async enqueueReproductions(
     client: PoolClient,
@@ -5431,34 +5830,140 @@ export class Coordinator {
     if (await this.hasUnresolvedWorkerFailure(client, run)) return run;
     return this.change(client, run, run.status, run.phase, null);
   }
-
+  private async prefetchWorkerFailureDecision(
+    client: PoolClient,
+    projectId: string,
+    runId: string,
+  ): Promise<{
+    run: Run;
+    eventSeq: string;
+    version: number;
+    unresolved: boolean;
+  } | null> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const before = (
+        await client.query<{
+          event_seq: string;
+          version: number;
+          status: Run['status'];
+          termination_reason: Run['terminationReason'];
+        }>(
+          'SELECT event_seq,version,status,termination_reason FROM runs WHERE project_id=$1 AND id=$2',
+          [projectId, runId],
+        )
+      ).rows[0];
+      if (
+        !before ||
+        before.termination_reason !== 'worker_failure' ||
+        TERMINAL.has(before.status) ||
+        before.status === 'cancelling'
+      )
+        return null;
+      const run = await runDTO(client, projectId, runId);
+      const unresolved = await this.hasUnresolvedWorkerFailure(client, run);
+      const after = (
+        await client.query<{ event_seq: string; version: number }>(
+          'SELECT event_seq,version FROM runs WHERE project_id=$1 AND id=$2',
+          [projectId, runId],
+        )
+      ).rows[0];
+      if (
+        after &&
+        after.event_seq === before.event_seq &&
+        after.version === before.version
+      )
+        return {
+          run,
+          eventSeq: before.event_seq,
+          version: before.version,
+          unresolved,
+        };
+    }
+    return null;
+  }
+  private async reconcileWorkerFailureAfterFinish(
+    scope: WorkerScope,
+    proof: LeaseProof,
+  ): Promise<void> {
+    const snapshot = await this.tx(async (client) => {
+      const task = (
+        await client.query<{
+          run_id: string;
+          role: JobRow['role'];
+          document: JobRow['document'];
+        }>(
+          `SELECT run_id,role,document FROM jobs
+           WHERE project_id=$1 AND id=$2 AND worker_id=$3 AND fencing_token=$4`,
+          [scope.projectId, proof.taskId, scope.workerId, proof.fencingToken],
+        )
+      ).rows[0];
+      return task && !isLocalRecovery(task)
+        ? this.prefetchWorkerFailureDecision(
+            client,
+            scope.projectId,
+            task.run_id,
+          )
+        : null;
+    });
+    if (!snapshot || snapshot.unresolved) return;
+    await this.tx(async (client) => {
+      const locked = await client.query(
+        'SELECT id FROM runs WHERE project_id=$1 AND id=$2 FOR UPDATE',
+        [scope.projectId, snapshot.run.id],
+      );
+      if (!locked.rowCount) return;
+      const current = (
+        await client.query<{
+          event_seq: string;
+          version: number;
+          status: Run['status'];
+          termination_reason: Run['terminationReason'];
+          context_version: number;
+        }>(
+          `SELECT event_seq,version,status,termination_reason,context_version
+           FROM runs WHERE project_id=$1 AND id=$2`,
+          [scope.projectId, snapshot.run.id],
+        )
+      ).rows[0];
+      if (
+        !current ||
+        current.event_seq !== snapshot.eventSeq ||
+        current.version !== snapshot.version ||
+        current.status !== snapshot.run.status ||
+        current.termination_reason !== 'worker_failure' ||
+        current.context_version !== snapshot.run.contextVersion ||
+        TERMINAL.has(current.status) ||
+        current.status === 'cancelling'
+      )
+        return;
+      await this.change(
+        client,
+        snapshot.run,
+        snapshot.run.status,
+        snapshot.run.phase,
+        null,
+      );
+    });
+  }
   /**
    * Whether a run's worker_failure still describes lost work. It is made good
    * only when every interrupted non-reproducer task (other than one stopped
-   * for user input) was replaced:
-   * - nothing is pending: no local recovery, no executor of an interrupted
-   *   case, no explorer while an interrupted exploration is unresolved;
-   * - preflight/auth: the stage succeeded later; finalizer: the latest one
-   *   succeeded; planner: a plan of the same or a later round succeeded;
-   * - case: its final valid verdict exists, is not WORKER_INTERRUPTED and was
-   *   not written by a local recovery;
-   * - explorer: its entry was explored successfully later, or (sessions) a
-   *   later planning round reviewed it and succeeded and later-round work
-   *   succeeded; outside sessions a later exploration succeeded;
-   * - no interrupted task left an unknown or pending business write.
-   * In-memory checks run first. Of the queries, the business-write check runs
-   * first: once true it stays true (an interrupted task cannot settle).
+   * for user input) was replaced. Read-only snapshots may be supplied by the
+   * pre-lock reconciliation/finalization phase.
    */
   private async hasUnresolvedWorkerFailure(
     client: PoolClient,
     run: Run,
+    prefetchedJobs?: (JobRow & { finished_at?: Date | string | null })[],
   ): Promise<boolean> {
-    const allJobs = (
-      await client.query<JobRow & { finished_at?: Date | string | null }>(
-        'SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2',
-        [run.projectId, run.id],
-      )
-    ).rows;
+    const allJobs =
+      prefetchedJobs ??
+      (
+        await client.query<JobRow & { finished_at?: Date | string | null }>(
+          'SELECT * FROM jobs WHERE project_id=$1 AND run_id=$2',
+          [run.projectId, run.id],
+        )
+      ).rows;
     const pending = (j: JobRow) =>
       ['queued', 'running', 'waiting'].includes(j.status);
     const interrupted = allJobs.filter(
@@ -5702,10 +6207,14 @@ export class Coordinator {
     run: Run,
     jobs: JobRow[],
     deferReport: boolean,
+    deferFinalization = false,
   ): Promise<boolean> {
-    if (!deferReport) return this.sessions.advance(client, run, jobs);
-    // Do not present a terminal job as a live child: Planner retry and
-    // independent initial admission must still see the real job states.
+    if (!deferReport && !deferFinalization)
+      return this.sessions.advance(client, run, jobs);
+    // The finish transaction already holds jobs/run. Defer only the terminal
+    // finalizer decision to tick's pre-lock snapshot instead of running the
+    // large verdict/recovery reads while this transaction owns the run lock.
+    const previousGate = this.reproductionReportGates.get(client);
     this.reproductionReportGates.set(client, run.id);
     try {
       return await this.sessions.advance(client, run, jobs);
@@ -5713,7 +6222,8 @@ export class Coordinator {
       if (error !== DEFER_REPRODUCTION_REPORT) throw error;
       return true;
     } finally {
-      this.reproductionReportGates.delete(client);
+      if (previousGate) this.reproductionReportGates.set(client, previousGate);
+      else this.reproductionReportGates.delete(client);
     }
   }
 
@@ -6486,50 +6996,123 @@ export class Coordinator {
       await this.interrupt(client, run, job, 'interrupted');
     });
   }
+  private async finalCaseRows(
+    client: PoolClient,
+    projectId: string,
+    runId: string,
+  ): Promise<FinalizeCaseRow[]> {
+    return (
+      await client.query<FinalizeCaseRow>(
+        `SELECT c.id,v.document->>'status' status,
+                  EXISTS(SELECT 1 FROM case_attempts a
+                         WHERE a.project_id=c.project_id AND a.run_id=c.run_id
+                           AND a.case_id=c.id) started
+             FROM run_cases c
+             LEFT JOIN LATERAL (
+               SELECT verdict.document
+                 FROM (
+                   SELECT a.id AS attempt_id
+                     FROM case_attempts a
+                     JOIN jobs j ON j.project_id=a.project_id AND j.id=a.task_id
+                    WHERE a.project_id=c.project_id AND a.run_id=c.run_id
+                      AND a.case_id=c.id AND j.role<>'reproducer'
+                    ORDER BY a.attempt_number DESC LIMIT 1
+                 ) latest
+                 JOIN verdicts verdict ON verdict.project_id=c.project_id
+                   AND verdict.case_id=c.id
+                   AND verdict.attempt_id=latest.attempt_id AND verdict.valid
+                WHERE NOT EXISTS (
+                  SELECT 1 FROM verdict_invalidations i
+                   WHERE i.project_id=verdict.project_id
+                     AND i.verdict_id=verdict.id
+                )
+             ) v ON TRUE
+            WHERE c.project_id=$1 AND c.run_id=$2`,
+        [projectId, runId],
+      )
+    ).rows;
+  }
   async finalize(
     client: PoolClient,
     run: Run,
     reason: NonNullable<Run['terminationReason']>,
     status: 'completed' | 'cancelled',
+    prefetch?: FinalizationPrefetch,
   ): Promise<void> {
     this.checkReproductionReportGate(client, run);
-    if (
-      status === 'completed' &&
-      reason === 'worker_failure' &&
-      run.terminationReason === 'worker_failure' &&
-      !(await this.hasUnresolvedWorkerFailure(client, run))
-    )
-      reason = 'normal';
-    const rows = (
-      await client.query(
-        `SELECT c.id,v.document->>'status' status,
-                EXISTS(SELECT 1 FROM case_attempts a
-                       WHERE a.project_id=c.project_id AND a.run_id=c.run_id
-                         AND a.case_id=c.id) started
-           FROM run_cases c
-           LEFT JOIN LATERAL (
-             SELECT verdict.document
-               FROM (
-                 SELECT a.id AS attempt_id
-                   FROM case_attempts a
-                   JOIN jobs j ON j.project_id=a.project_id AND j.id=a.task_id
-                  WHERE a.project_id=c.project_id AND a.run_id=c.run_id
-                    AND a.case_id=c.id AND j.role<>'reproducer'
-                  ORDER BY a.attempt_number DESC LIMIT 1
-               ) latest
-               JOIN verdicts verdict ON verdict.project_id=c.project_id
-                 AND verdict.case_id=c.id
-                 AND verdict.attempt_id=latest.attempt_id AND verdict.valid
-              WHERE NOT EXISTS (
-                SELECT 1 FROM verdict_invalidations i
-                 WHERE i.project_id=verdict.project_id
-                   AND i.verdict_id=verdict.id
-              )
-           ) v ON TRUE
-          WHERE c.project_id=$1 AND c.run_id=$2`,
-        [run.projectId, run.id],
+    const snapshot =
+      prefetch ?? this.finalizationPrefetches.get(client)?.get(run.id);
+    this.finalizationPrefetches.get(client)?.delete(run.id);
+    let rows: FinalizeCaseRow[];
+    if (!snapshot) {
+      if (
+        status === 'completed' &&
+        reason === 'worker_failure' &&
+        run.terminationReason === 'worker_failure' &&
+        !(await this.hasUnresolvedWorkerFailure(client, run))
       )
-    ).rows;
+        reason = 'normal';
+      rows = await this.finalCaseRows(client, run.projectId, run.id);
+    } else {
+      const authority = (
+        await client.query<{
+          event_seq: string;
+          version: number;
+          context_version: number;
+          status: Run['status'];
+          phase: Run['phase'];
+          termination_reason: Run['terminationReason'];
+          effective_config: Run['effectiveConfig'];
+          budget_used: BudgetUsed;
+        }>(
+          `SELECT r.event_seq,r.version,r.context_version,r.status,r.phase,
+                  r.termination_reason,r.effective_config,
+                  COALESCE(b.used,r.budget_used) AS budget_used
+           FROM runs r LEFT JOIN run_budgets b
+             ON b.project_id=r.project_id AND b.run_id=r.id
+           WHERE r.project_id=$1 AND r.id=$2 FOR UPDATE OF r`,
+          [run.projectId, run.id],
+        )
+      ).rows[0];
+      if (!authority) throw new StorageError('NOT_FOUND');
+      if (
+        !snapshot.valid ||
+        authority.event_seq !== snapshot.eventSeq ||
+        authority.version !== snapshot.version
+      ) {
+        this.finalizationRetries.set(run.id, {
+          reason,
+          status,
+          expectedRunStatus: run.status,
+          expectedPhase: run.phase,
+          expectedTerminationReason: run.terminationReason,
+        });
+        return;
+      }
+      run = {
+        ...run,
+        status: authority.status,
+        phase: authority.phase,
+        contextVersion: authority.context_version,
+        terminationReason: authority.termination_reason,
+        effectiveConfig: authority.effective_config,
+        budgetUsed: authority.budget_used,
+      };
+      if (
+        status === 'completed' &&
+        reason === 'worker_failure' &&
+        run.terminationReason === 'worker_failure' &&
+        (snapshot.workerFailureUnresolved === null
+          ? !(await this.hasUnresolvedWorkerFailure(client, run))
+          : snapshot.workerFailureUnresolved === false)
+      )
+        reason = 'normal';
+      // The prefetch only guesses which tick paths finalize. A miss must not
+      // defer forever (each retry would guess the same): read under the lock.
+      rows =
+        snapshot.summaryRows ??
+        (await this.finalCaseRows(client, run.projectId, run.id));
+    }
     const summary = (await import('@localqa/domain')).summarize(
       rows.map((r) => r.status ?? (r.started ? 'inconclusive' : 'not_run')),
     );

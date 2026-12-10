@@ -423,8 +423,72 @@ export function sessionFixture(extra = {}, options = {}) {
             .filter((f) => f.document.runId !== params[1])
             .map((f) => ({ document: f.document })),
         );
-      if (sql.includes('SELECT event_seq FROM runs'))
+      if (
+        sql.startsWith('SELECT j.run_id,r.event_seq,j.role,j.document,j.result')
+      ) {
+        const job = state.jobs.get(params[1]);
+        return rows(
+          job
+            ? [
+                {
+                  run_id: job.run_id,
+                  event_seq: String(state.seq),
+                  role: job.role,
+                  document: job.document,
+                  result: job.result,
+                },
+              ]
+            : [],
+        );
+      }
+      if (
+        sql.startsWith(
+          'SELECT event_seq,version,status,phase,termination_reason FROM runs',
+        )
+      )
+        return rows([
+          {
+            event_seq: String(state.seq),
+            version: run.version,
+            status: run.status,
+            phase: run.phase,
+            termination_reason: run.terminationReason,
+          },
+        ]);
+      if (sql.startsWith('SELECT event_seq,version FROM runs'))
+        return rows([{ event_seq: String(state.seq), version: run.version }]);
+      if (sql.startsWith('SELECT event_seq FROM runs'))
         return rows([{ event_seq: String(state.seq) }]);
+      if (
+        sql.includes(
+          'SELECT r.context_version,r.status,r.phase,r.completion,r.version',
+        )
+      )
+        return rows([
+          {
+            context_version: run.contextVersion,
+            status: run.status,
+            phase: run.phase,
+            completion: run.completion,
+            version: run.version,
+            termination_reason: run.terminationReason,
+            budget_used: state.budget.used,
+            event_seq: String(state.seq),
+          },
+        ]);
+      if (sql.includes('SELECT r.event_seq,r.version,r.context_version'))
+        return rows([
+          {
+            event_seq: String(state.seq),
+            version: run.version,
+            context_version: run.contextVersion,
+            status: run.status,
+            phase: run.phase,
+            termination_reason: run.terminationReason,
+            effective_config: run.effectiveConfig,
+            budget_used: state.budget.used,
+          },
+        ]);
       if (sql.includes('SELECT id FROM runs')) return rows([{ id: run.id }]);
       if (sql.includes('INSERT INTO run_events')) {
         assert.equal(params[2], state.seq + 1);
