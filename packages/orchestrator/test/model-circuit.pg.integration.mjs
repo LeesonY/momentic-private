@@ -1012,8 +1012,9 @@ test('P16 #2: an HTTP-200 SSE frame with an embedded SERVICE_UNAVAILABLE counts 
       p16Payload,
     );
     assert.equal(record.errorCode, 'SERVICE_UNAVAILABLE');
-    // A started stream is never replayed.
-    assert.equal(script.sends(), 1);
+    // The error frame came before any generated content, so the call retries
+    // in place twice; the breaker below still counts it as one outage.
+    assert.equal(script.sends(), 3);
   } finally {
     if (previous === undefined) delete process.env.LOCALQA_OPENAI_STREAM;
     else process.env.LOCALQA_OPENAI_STREAM = previous;
