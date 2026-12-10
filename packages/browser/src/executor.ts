@@ -1,4 +1,4 @@
-import type { Frame, Page } from 'playwright';
+import type { ElementHandle, Frame, JSHandle, Page } from 'playwright';
 import { randomUUID } from 'node:crypto';
 import type {
   ToolCall,
@@ -78,6 +78,91 @@ export function isPreDispatchVersionConflict(
     result.reasonCode === STABLE_REASON_CODES.VERSION_CONFLICT &&
     preDispatchVersionConflictResults.has(result),
   );
+}
+
+/**
+ * Element Plus 2.x multi-select `<el-cascader>` leaf nodes (`li.el-cascader-node`)
+ * ignore clicks on the row text (`handleClick` runs `handleExpand()` when
+ * `multiple=true`); only clicking the embedded `.el-checkbox` calls `handleCheck()`.
+ * Non-leaf branches (`aria-haspopup="true"` or `.el-cascader-node__postfix`/`.arrow-right`)
+ * and single-select leaf nodes (without `.el-checkbox`) keep clicking the `<li>` directly.
+ */
+async function resolveCascaderLeafCheckboxHandle(
+  elementHandle: ElementHandle<SVGElement | HTMLElement>,
+): Promise<ElementHandle<SVGElement | HTMLElement> | null> {
+  if (typeof elementHandle.evaluateHandle !== 'function') return null;
+  let handle: JSHandle<Element | null> | null = null;
+  try {
+    handle = await elementHandle.evaluateHandle((el) => {
+      if (!el || typeof el.matches !== 'function') return null;
+      if (!el.matches('.el-cascader-node:not(.is-disabled)')) return null;
+      if (el.getAttribute('aria-disabled') === 'true') return null;
+      // Non-leaf branches must keep clicking the <li> to expand their submenu.
+      if (el.getAttribute('aria-haspopup') === 'true') return null;
+      if (
+        el.querySelector('.el-cascader-node__postfix,.arrow-right') !== null
+      ) {
+        return null;
+      }
+      const candidates = el.querySelectorAll(
+        '.el-checkbox:not(.is-disabled),.el-checkbox__input:not(.is-disabled)',
+      );
+      for (const candidate of candidates) {
+        if (candidate.closest('.el-cascader-node') !== el) continue;
+        if (candidate.getAttribute('aria-disabled') === 'true') continue;
+        if (
+          candidate.closest('.el-checkbox.is-disabled,[aria-disabled="true"]')
+        ) {
+          continue;
+        }
+        const input = candidate.querySelector<HTMLInputElement>(
+          'input[type="checkbox"]',
+        );
+        if (input?.disabled) continue;
+        if (candidate.closest('[aria-hidden="true"]')) continue;
+        const style = window.getComputedStyle(candidate);
+        const rect = candidate.getBoundingClientRect();
+        const checkVis = (
+          candidate as Element & {
+            checkVisibility?: (opts?: {
+              checkOpacity?: boolean;
+              checkVisibilityCSS?: boolean;
+            }) => boolean;
+          }
+        ).checkVisibility;
+        const renderedVisible =
+          typeof checkVis === 'function'
+            ? checkVis.call(candidate, {
+                checkOpacity: true,
+                checkVisibilityCSS: true,
+              })
+            : true;
+        if (
+          !renderedVisible ||
+          style.display === 'none' ||
+          style.visibility === 'hidden' ||
+          style.opacity === '0' ||
+          rect.width <= 0 ||
+          rect.height <= 0
+        ) {
+          continue;
+        }
+        return candidate;
+      }
+      return null;
+    });
+    const targetEl = handle.asElement() as ElementHandle<
+      SVGElement | HTMLElement
+    > | null;
+    if (!targetEl) {
+      await handle.dispose().catch(() => undefined);
+      return null;
+    }
+    return targetEl;
+  } catch {
+    if (handle) await handle.dispose().catch(() => undefined);
+    return null;
+  }
 }
 
 export interface ExecutorContext {
@@ -1543,6 +1628,9 @@ export class ToolExecutor {
           const domSettle = await beginActionDomSettle(targetPage);
           let settled: DomSettleResult;
           let closedWithFallback: { pageId: string; page: Page } | null = null;
+          let cascaderCheckboxHandle: ElementHandle<
+            SVGElement | HTMLElement
+          > | null = null;
           try {
             try {
               // Detect inert repeats before dispatch. Previously the third
@@ -1553,6 +1641,19 @@ export class ToolExecutor {
                   target.nodeId,
                   preClickFingerprint,
                 );
+              if (
+                resolved.node.role === 'menuitem' ||
+                resolved.node.role === 'option' ||
+                resolved.node.role === 'treeitem' ||
+                resolved.node.role === 'listitem'
+              ) {
+                cascaderCheckboxHandle =
+                  await resolveCascaderLeafCheckboxHandle(
+                    resolved.elementHandle,
+                  );
+              }
+              const clickHandle =
+                cascaderCheckboxHandle ?? resolved.elementHandle;
               await dispatchWithDialogAnswer(
                 ctx,
                 targetPage,
@@ -1564,7 +1665,7 @@ export class ToolExecutor {
                 ),
                 () => {
                   beginWriteDispatch(targetPage);
-                  return resolved.elementHandle.click({ timeout: 15000 });
+                  return clickHandle.click({ timeout: 15000 });
                 },
               );
             } catch (clickErr) {
@@ -1587,6 +1688,9 @@ export class ToolExecutor {
                 throw clickErr;
               }
             } finally {
+              if (cascaderCheckboxHandle) {
+                await cascaderCheckboxHandle.dispose().catch(() => undefined);
+              }
               await resolved.elementHandle.dispose().catch(() => undefined);
             }
             if (!closedWithFallback && isPageClosed(targetPage)) {

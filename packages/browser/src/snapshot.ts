@@ -2157,6 +2157,77 @@ async function extractNodesFromFrame(
       Array.from(el.classList ?? []).some((token) =>
         SELECTED_CLASS.test(token.toLowerCase()),
       );
+    const extractElTagText = (tag: Element): string => {
+      const collect = (node: Node): string => {
+        if (node.nodeType === 3) return node.nodeValue ?? '';
+        const childEl = node as Element;
+        if (typeof childEl.tagName !== 'string') return '';
+        if (
+          hasClass(childEl, 'el-tag__close') ||
+          childEl.tagName.toLowerCase() === 'svg'
+        ) {
+          return '';
+        }
+        let out = '';
+        for (const grand of childEl.childNodes ?? []) {
+          out += collect(grand);
+        }
+        return out;
+      };
+      const contentEl =
+        typeof tag.querySelector === 'function'
+          ? (tag.querySelector('.el-tag__content') ??
+            tag.querySelector('.el-select__tags-text'))
+          : null;
+      return collect(contentEl ?? tag)
+        .replace(/\s+/g, ' ')
+        .trim();
+    };
+    const CHECKABLE_WRAPPER_SELECTOR =
+      '.el-checkbox,.el-radio,.el-switch,.ant-checkbox-wrapper,.ant-radio-wrapper';
+    const CHECKABLE_INNER_SELECTOR =
+      '.el-checkbox__input,.el-radio__input,.ant-checkbox,.ant-radio';
+    const CHECKABLE_ANY_SELECTOR = `${CHECKABLE_WRAPPER_SELECTOR},${CHECKABLE_INNER_SELECTOR},.ant-switch`;
+    const isCheckableContainerChecked = (
+      container: Element | null,
+    ): boolean => {
+      if (!container) return false;
+      if (
+        hasClass(container, 'is-checked') ||
+        hasClass(container, 'ant-checkbox-checked') ||
+        hasClass(container, 'ant-radio-checked') ||
+        hasClass(container, 'ant-switch-checked') ||
+        hasClass(container, 'ant-checkbox-wrapper-checked') ||
+        hasClass(container, 'ant-radio-wrapper-checked') ||
+        container.getAttribute('aria-checked') === 'true'
+      ) {
+        return true;
+      }
+      if (typeof container.querySelector === 'function') {
+        const innerChecked = container.querySelector(
+          '.el-checkbox__input.is-checked,.el-radio__input.is-checked,.ant-checkbox-checked,.ant-radio-checked',
+        );
+        if (
+          innerChecked &&
+          (innerChecked === container ||
+            innerChecked.closest(CHECKABLE_WRAPPER_SELECTOR) === container)
+        ) {
+          return true;
+        }
+        const nativeInput = container.querySelector(
+          'input[type="checkbox"],input[type="radio"]',
+        );
+        if (
+          nativeInput instanceof HTMLInputElement &&
+          nativeInput.checked &&
+          (nativeInput.closest(CHECKABLE_WRAPPER_SELECTOR) === container ||
+            nativeInput.closest(CHECKABLE_INNER_SELECTOR) === container)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
     const CASCADER_CHECKED_CONTROL =
       'input[type="radio"]:checked,input[type="checkbox"]:checked,.el-radio.is-checked,.el-checkbox.is-checked,.el-radio__input.is-checked,.el-checkbox__input.is-checked,[role="radio"][aria-checked="true"],[role="checkbox"][aria-checked="true"]';
     const isCascaderNodeSelected = (node: Element | null): boolean => {
@@ -2173,6 +2244,64 @@ async function extractNodesFromFrame(
       );
     };
     const isSelected = (el: Element): boolean => {
+      // Native checkbox/radio: real `checked` property or owning Element Plus
+      // wrapper `.is-checked` wins over hardcoded `aria-checked="false"` in
+      // Element Plus 2.1.10.
+      if (
+        el instanceof HTMLInputElement &&
+        (el.type === 'checkbox' || el.type === 'radio')
+      ) {
+        if (el.checked || el.getAttribute('aria-checked') === 'true') {
+          return true;
+        }
+        if (
+          hasClass(el, 'el-checkbox__original') ||
+          hasClass(el, 'el-radio__original') ||
+          hasClass(el, 'el-switch__input')
+        ) {
+          return (
+            hasClass(
+              el.closest('.el-checkbox,.el-radio,.el-switch'),
+              'is-checked',
+            ) ||
+            hasClass(
+              el.closest('.el-checkbox__input,.el-radio__input'),
+              'is-checked',
+            )
+          );
+        }
+        return false;
+      }
+      // Element Plus 2.1.10 hardcodes aria-checked="false" on .el-checkbox__input
+      // even when checked; prefer real input.checked and .is-checked classes.
+      if (
+        typeof el.matches === 'function' &&
+        el.matches(CHECKABLE_ANY_SELECTOR)
+      ) {
+        if (isCheckableContainerChecked(el)) return true;
+        if (el.matches(CHECKABLE_INNER_SELECTOR)) {
+          const owner = el.closest(CHECKABLE_WRAPPER_SELECTOR);
+          if (isCheckableContainerChecked(owner)) return true;
+        }
+        return el.getAttribute('aria-checked') === 'true';
+      }
+      // Visible label spans inside Element Plus / AntD checkbox or radio
+      // (often the only visible snapshot node when input is opacity:0 0x0).
+      if (
+        hasClass(el, 'el-checkbox__label') ||
+        hasClass(el, 'el-radio__label')
+      ) {
+        const owner = el.closest('.el-checkbox,.el-radio');
+        if (owner) return isCheckableContainerChecked(owner);
+      }
+      if (
+        el.tagName.toLowerCase() === 'span' &&
+        el.parentElement &&
+        (hasClass(el.parentElement, 'ant-checkbox-wrapper') ||
+          hasClass(el.parentElement, 'ant-radio-wrapper'))
+      ) {
+        return isCheckableContainerChecked(el.parentElement);
+      }
       if (
         el.getAttribute('aria-selected') === 'true' ||
         el.getAttribute('aria-pressed') === 'true' ||
@@ -2181,11 +2310,6 @@ async function extractNodesFromFrame(
         return true;
       const current = el.getAttribute('aria-current');
       if (current && current !== 'false') return true;
-      if (
-        el instanceof HTMLInputElement &&
-        (el.type === 'checkbox' || el.type === 'radio')
-      )
-        return el.checked;
       if (hasClass(el, 'el-cascader-node')) return isCascaderNodeSelected(el);
       const cascaderAncestor =
         el.getAttribute('aria-checked') !== 'false' &&
@@ -2995,6 +3119,47 @@ async function extractNodesFromFrame(
               : ''
             : raw.replace(/\s+/g, ' ').trim().slice(0, VALUE_LIMIT);
         }
+      } else if (elPlusControl) {
+        const tagContainers =
+          typeof elPlusControl.querySelectorAll === 'function'
+            ? Array.from(
+                elPlusControl.querySelectorAll(
+                  '.el-cascader__tags,.el-select__tags,.el-select-v2__tags',
+                ),
+              )
+            : [];
+        if (tagContainers.length > 0) {
+          const tagLabels: string[] = [];
+          const seenTagLabels = new Set<string>();
+          let hasPrivateTag = false;
+          for (const container of tagContainers) {
+            if (!checkVisibility(container)) continue;
+            for (const tagEl of container.querySelectorAll('.el-tag')) {
+              if (!checkVisibility(tagEl)) continue;
+              if (
+                tagEl.matches(PRIVATE_CONTROL) ||
+                tagEl.closest(PRIVATE_CONTROL) ||
+                (typeof tagEl.querySelector === 'function' &&
+                  tagEl.querySelector(PRIVATE_CONTROL))
+              ) {
+                hasPrivateTag = true;
+                continue;
+              }
+              const tagText = extractElTagText(tagEl);
+              if (tagText && !seenTagLabels.has(tagText)) {
+                seenTagLabels.add(tagText);
+                tagLabels.push(tagText);
+              }
+            }
+          }
+          if (isSensitiveAttr || hasPrivateTag) {
+            if (tagLabels.length > 0 || hasPrivateTag) {
+              value = '[redacted]';
+            }
+          } else if (tagLabels.length > 0) {
+            value = tagLabels.join(', ').slice(0, VALUE_LIMIT);
+          }
+        }
       } else if (
         isVisible &&
         !isSensitive &&
@@ -3482,16 +3647,22 @@ async function extractNodesFromFrame(
         const sortTokens = new Set([
           'ascending',
           'descending',
+          'is-ascending',
+          'is-descending',
+          'sort--active',
           'active',
           'ant-table-column-sorter-up',
           'ant-table-column-sorter-down',
           'ant-table-column-sort',
+          'vxe-sort--asc-btn',
+          'vxe-sort--desc-btn',
         ]);
         let sortCount = 0;
         for (const el of document.querySelectorAll(
-          '[aria-sort],.ascending,.descending,.ant-table-column-sorter-up.active,.ant-table-column-sorter-down.active,.ant-table-column-sort',
+          '[aria-sort],th.ascending,th.descending,[role="columnheader"].ascending,[role="columnheader"].descending,.is-sortable.ascending,.is-sortable.descending,.el-table__cell.ascending,.el-table__cell.descending,.ant-table-column-sorter-up.active,.ant-table-column-sorter-down.active,.ant-table-column-sort,.sort--active,.is-ascending,.is-descending',
         )) {
           if (sortCount >= 60) break;
+          if (hasClass(el, 'sort-caret')) continue;
           if (!checkVisibility(el)) continue;
           const ariaSort = el.getAttribute('aria-sort') || '';
           const classes = Array.from(el.classList ?? [])
@@ -3590,7 +3761,7 @@ async function extractNodesFromFrame(
         }
         let floatingCount = 0;
         for (const el of document.querySelectorAll(
-          '[role="tooltip"],.ant-tooltip,.el-tooltip__popper,[role="listbox"],[role="menu"],.ant-dropdown,.el-dropdown-menu,.ant-select-dropdown,.el-select-dropdown,.el-select-v2__popper',
+          '[role="tooltip"],.ant-tooltip,.el-tooltip__popper,[role="listbox"],[role="menu"],.ant-dropdown,.el-dropdown-menu,.ant-select-dropdown,.el-select-dropdown,.el-select-v2__popper,.el-cascader__dropdown,.el-cascader-panel,.ant-cascader-dropdown,.el-popover',
         )) {
           if (floatingCount >= 40) break;
           if (el.closest('.ant-select-dropdown-hidden')) continue;
@@ -3602,6 +3773,121 @@ async function extractNodesFromFrame(
             `floating:${elRole}:${safeDigestText(el, 160)}`,
           );
           floatingCount++;
+        }
+        let tagCriteriaCount = 0;
+        for (const el of document.querySelectorAll(
+          '.el-cascader__tags .el-tag,.el-select__tags .el-tag,.el-select-v2__tags .el-tag,.fc-search-criteria .fc-search-criteria-item',
+        )) {
+          if (tagCriteriaCount >= 60) break;
+          if (!checkVisibility(el)) continue;
+          if (
+            el.matches(PRIVATE_CONTROL) ||
+            el.closest(PRIVATE_CONTROL) ||
+            (typeof el.querySelector === 'function' &&
+              el.querySelector(PRIVATE_CONTROL))
+          ) {
+            continue;
+          }
+          const isCriteria = hasClass(el, 'fc-search-criteria-item');
+          const textVal = isCriteria
+            ? safeDigestText(el, 80)
+            : extractElTagText(el).slice(0, 60);
+          if (!textVal) continue;
+          stateDigestParts.push(
+            `${isCriteria ? 'criteria' : 'tag'}:${textVal}`,
+          );
+          tagCriteriaCount++;
+        }
+        const checkedStateTokens = new Set([
+          'el-checkbox',
+          'el-checkbox__input',
+          'el-radio',
+          'el-radio__input',
+          'el-switch',
+          'is-checked',
+          'ant-checkbox-checked',
+          'ant-radio-checked',
+          'ant-switch-checked',
+          'el-table-filter__list-item',
+          'el-tabs__item',
+          'is-active',
+          'ant-tabs-tab-active',
+        ]);
+        let checkedCount = 0;
+        for (const el of document.querySelectorAll(
+          '.el-checkbox.is-checked,.el-checkbox__input.is-checked,.el-radio.is-checked,.el-radio__input.is-checked,.el-switch.is-checked,.ant-checkbox-checked,.ant-radio-checked,.ant-switch-checked,input[type="checkbox"]:checked,input[type="radio"]:checked,.el-table-filter__list-item.is-active,.el-tabs__item.is-active,.ant-tabs-tab-active',
+        )) {
+          if (checkedCount >= 80) break;
+          if (
+            el.matches(PRIVATE_CONTROL) ||
+            el.closest(PRIVATE_CONTROL) ||
+            (typeof el.querySelector === 'function' &&
+              el.querySelector(PRIVATE_CONTROL))
+          ) {
+            continue;
+          }
+          if (
+            hasClass(el, 'el-checkbox__input') &&
+            el.closest('.el-checkbox.is-checked')
+          ) {
+            continue;
+          }
+          if (
+            hasClass(el, 'el-radio__input') &&
+            el.closest('.el-radio.is-checked')
+          ) {
+            continue;
+          }
+          if (!checkVisibility(el)) continue;
+          const elRole =
+            el.getAttribute('role') ||
+            (el instanceof HTMLInputElement
+              ? el.type.toLowerCase()
+              : el.tagName.toLowerCase());
+          const classes = Array.from(el.classList ?? [])
+            .filter((token) => checkedStateTokens.has(token))
+            .sort()
+            .join('.');
+          let labelSource = el.getAttribute('aria-label') || '';
+          if (!labelSource) {
+            if (el instanceof HTMLInputElement) {
+              labelSource =
+                Array.from(el.labels ?? [])
+                  .map((lbl) => safeDigestText(lbl, 60))
+                  .filter(Boolean)
+                  .join(' ') ||
+                (el.closest('label')
+                  ? safeDigestText(el.closest('label')!, 60)
+                  : '') ||
+                el.name ||
+                el.id ||
+                '';
+            } else if (
+              hasClass(el, 'el-checkbox__input') ||
+              hasClass(el, 'el-radio__input')
+            ) {
+              labelSource = safeDigestText(
+                el.closest('.el-checkbox,.el-radio') ?? el,
+                60,
+              );
+            } else if (
+              hasClass(el, 'ant-checkbox-checked') ||
+              hasClass(el, 'ant-radio-checked')
+            ) {
+              labelSource = safeDigestText(
+                el.closest('.ant-checkbox-wrapper,.ant-radio-wrapper') ?? el,
+                60,
+              );
+            } else {
+              labelSource = safeDigestText(el, 60);
+            }
+          }
+          if (!labelSource && el.closest('.el-cascader-node')) {
+            labelSource = safeDigestText(el.closest('.el-cascader-node')!, 60);
+          }
+          const label = labelSource.replace(/\s+/g, ' ').trim().slice(0, 60);
+          stateDigestParts.push(`checked:${elRole}:${classes}:${label}`);
+          checkedCount++;
         }
       } catch {
         // Minimal/mock DOM without full selector support degrades to node fields.

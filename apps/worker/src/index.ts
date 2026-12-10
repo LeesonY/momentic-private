@@ -605,6 +605,169 @@ const EXPLORE_WRITE_DENIAL = 'BUSINESS_WRITE_REQUIRES_CASE';
 // Give the model a chance to take an independent read route, but do not spend
 // the rest of the task's decision budget on refusals at an unchanged state.
 const EXPLORE_WRITE_NO_PROGRESS_LIMIT = 3;
+// Stop burning model turns once repeated-action denials stall without progress
+// (1 browser refusal + 2 worker pre-dispatch short-circuits).
+const REPEATED_ACTION_NO_PROGRESS_LIMIT = 3;
+
+function normalizeNavigateUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    return new URL(trimmed).toString();
+  } catch {
+    return trimmed;
+  }
+}
+
+/**
+ * Canonical task-local key for short-circuiting a tool call that already hit
+ * REPEATED_ACTION_LIMIT on the exact current snapshot. Returns null for
+ * malformed calls (so dispatcher reports VALIDATION_ERROR) and for targeted
+ * calls referencing a stale snapshot (so VERSION_CONFLICT still applies).
+ */
+export function repeatedActionShortCircuitKey(
+  rawCall: unknown,
+  currentSnapshotId: string | null | undefined,
+): string | null {
+  if (!currentSnapshotId) return null;
+  let call: ToolCall;
+  try {
+    call = parseContract('ToolCall', rawCall);
+  } catch {
+    return null;
+  }
+  switch (call.name) {
+    case 'click':
+    case 'hover': {
+      const { target } = call.args;
+      if (target.snapshotId !== currentSnapshotId) return null;
+      return JSON.stringify([
+        'target',
+        call.name,
+        target.pageId,
+        target.frameId ?? 'main',
+        target.nodeId,
+        target.snapshotId,
+      ]);
+    }
+    case 'press': {
+      const { target, key } = call.args;
+      if (target.snapshotId !== currentSnapshotId) return null;
+      return JSON.stringify([
+        'target',
+        call.name,
+        target.pageId,
+        target.frameId ?? 'main',
+        target.nodeId,
+        key,
+        target.snapshotId,
+      ]);
+    }
+    case 'select_option': {
+      const { target, value } = call.args;
+      if (target.snapshotId !== currentSnapshotId) return null;
+      return JSON.stringify([
+        'target',
+        call.name,
+        target.pageId,
+        target.frameId ?? 'main',
+        target.nodeId,
+        value,
+        target.snapshotId,
+      ]);
+    }
+    case 'type_text': {
+      const { target, text } = call.args;
+      if (target.snapshotId !== currentSnapshotId) return null;
+      return JSON.stringify([
+        'target',
+        call.name,
+        target.pageId,
+        target.frameId ?? 'main',
+        target.nodeId,
+        hashPayload(text),
+        target.snapshotId,
+      ]);
+    }
+    case 'wait_for': {
+      const { target, pageId, condition } = call.args;
+      if (target) {
+        if (target.snapshotId !== currentSnapshotId) return null;
+        return JSON.stringify([
+          'target',
+          call.name,
+          target.pageId,
+          target.frameId ?? 'main',
+          target.nodeId,
+          condition,
+          target.snapshotId,
+        ]);
+      }
+      return JSON.stringify([
+        'tool',
+        call.name,
+        pageId,
+        condition,
+        currentSnapshotId,
+      ]);
+    }
+    case 'navigate':
+      return JSON.stringify([
+        'navigate',
+        normalizeNavigateUrl(call.args.url),
+        currentSnapshotId,
+      ]);
+    case 'scroll':
+      return JSON.stringify([
+        'tool',
+        call.name,
+        call.args.pageId,
+        call.args.direction,
+        call.args.pixels,
+        currentSnapshotId,
+      ]);
+    case 'switch_page':
+      return JSON.stringify([
+        'tool',
+        call.name,
+        call.args.pageId,
+        currentSnapshotId,
+      ]);
+    case 'observe':
+      return JSON.stringify([
+        'tool',
+        call.name,
+        call.args.pageId ?? '',
+        currentSnapshotId,
+      ]);
+    case 'capture':
+      return JSON.stringify([
+        'tool',
+        call.name,
+        call.args.pageId,
+        call.args.reason,
+        currentSnapshotId,
+      ]);
+    case 'inspect_network':
+      return JSON.stringify([
+        'tool',
+        call.name,
+        call.args.pageId,
+        call.args.urlContains ?? '',
+        call.args.limit,
+        currentSnapshotId,
+      ]);
+    case 'assert_criterion':
+      return JSON.stringify([
+        'tool',
+        call.name,
+        call.args.criterionId,
+        currentSnapshotId,
+      ]);
+    default:
+      return null;
+  }
+}
 
 type DeniedControl = { role: string | null; name: string | null };
 type GrantDenial = DeniedControl & {
@@ -682,7 +845,7 @@ export function denialGuidance(
   if (reasonCode === 'POLICY_DENIED')
     return '这个动作被当前运行策略拒绝，没有执行。不要重复它；只使用工具列表里的工具，需要时先 observe 再用最新快照重试。';
   if (reasonCode === 'REPEATED_ACTION_LIMIT')
-    return '同一动作在同一页面状态上重复次数过多，已停止。点击仍受严格重复保护；刷新请用 navigate 到当前地址（重新加载文档），它有单独较宽的重复上限，仍计入动作预算。若刷新也达到上限，不要换工具绕过，请用已有证据结束并说明未覆盖部分。';
+    return '同一操作在当前页面状态下已重复被拒，不要再重试，平台不会再派发到浏览器；请换其他操作或结束当前用例（done=true）并说明未覆盖部分。点击仍受严格重复保护；刷新请用 navigate 到当前地址（重新加载文档），它有单独较宽的重复上限，仍计入动作预算。若刷新也达到上限，不要换工具绕过，请用已有证据结束并说明未覆盖部分。';
   if (reasonCode === 'ACTION_TIMEOUT')
     return '动作超时，没有确认执行结果。不要假定成功；先 observe 再判断。';
   if (reasonCode === 'CAPTURE_FAILED')
@@ -2990,6 +3153,8 @@ export class Worker {
           !work.definition
             ? createExploreWriteDenialGuard()
             : null;
+        const repeatedActionDeniedKeys = new Set<string>();
+        let consecutiveRepeatedActionDenials = 0;
         let pendingDecisionNote: unknown;
         let lastActionSeq: number | undefined;
         const grantDenials: GrantDenial[] = [];
@@ -4010,6 +4175,7 @@ export class Worker {
         ];
         let modelActionDenialCount = 0;
         let exploreWriteNoProgress = false;
+        let repeatedActionStalled = false;
         /** Denied (never granted) model actions, grouped by reason code. */
         const modelActionDenialReasons: Record<string, number> = {};
         const transientModelRetry: TransientModelRetryContext = {
@@ -4121,20 +4287,36 @@ export class Worker {
             let failedSnapshot: BrowserSnapshot | null = null;
             let preDispatchVersionConflict = false;
             let grantWasWrite = false;
-            try {
-              dispatch = await dispatcher.dispatch({
-                role,
-                call: effectiveCall,
-                knownEvidenceIds: Array.from(knownEvidenceIds),
-              });
-            } catch (error) {
-              // A settled, failed browser action is the agent's to handle:
-              // it sees the failure and decides the next step, as in Mo.
-              if (!(error instanceof ScopedBrowserActionFailure)) throw error;
-              dispatch = { status: 'failed', reasonCode: error.reasonCode };
-              failedSnapshot = error.refreshedSnapshot;
-              preDispatchVersionConflict = error.preDispatchVersionConflict;
-              grantWasWrite = error.grantWasWrite;
+            let shortCircuitedRepeatedAction = false;
+            const shortCircuitKey = repeatedActionShortCircuitKey(
+              effectiveCall,
+              before?.snapshotId,
+            );
+            if (
+              shortCircuitKey !== null &&
+              repeatedActionDeniedKeys.has(shortCircuitKey)
+            ) {
+              shortCircuitedRepeatedAction = true;
+              dispatch = {
+                status: 'denied',
+                reasonCode: 'REPEATED_ACTION_LIMIT',
+              };
+            } else {
+              try {
+                dispatch = await dispatcher.dispatch({
+                  role,
+                  call: effectiveCall,
+                  knownEvidenceIds: Array.from(knownEvidenceIds),
+                });
+              } catch (error) {
+                // A settled, failed browser action is the agent's to handle:
+                // it sees the failure and decides the next step, as in Mo.
+                if (!(error instanceof ScopedBrowserActionFailure)) throw error;
+                dispatch = { status: 'failed', reasonCode: error.reasonCode };
+                failedSnapshot = error.refreshedSnapshot;
+                preDispatchVersionConflict = error.preDispatchVersionConflict;
+                grantWasWrite = error.grantWasWrite;
+              }
             }
             if (authResponseDenied) throw new DomainError('AUTH_FAILED');
             if (work.authStateId && dispatch.reasonCode === 'AUTH_FAILED')
@@ -4358,6 +4540,7 @@ export class Worker {
                   !observePageId ||
                   observePageId === after?.pageId ||
                   observePageId === session?.activePageId);
+              let latestObservation: BrowserSnapshot | null = null;
               if (
                 reasonCode === 'VERSION_CONFLICT' ||
                 reasonCode === 'TARGET_NOT_FOUND' ||
@@ -4407,8 +4590,7 @@ export class Worker {
                     if (code === 'CASE_ACTION_LIMIT') caseLimitReached = true;
                   }
                 }
-                const latestObservation =
-                  refreshedObservation ?? failedSnapshot;
+                latestObservation = refreshedObservation ?? failedSnapshot;
                 if (latestObservation) {
                   content.push({
                     type: 'text',
@@ -4427,9 +4609,37 @@ export class Worker {
                   });
                 }
               }
+              const postDenialSnapshotId =
+                latestObservation?.snapshotId ??
+                (snapshot as BrowserSnapshot | null)?.snapshotId ??
+                null;
+              const snapshotAdvancedOnDenial =
+                postDenialSnapshotId !== null &&
+                postDenialSnapshotId !== currentSnapshotBeforeCall?.snapshotId;
+              if (reasonCode === 'REPEATED_ACTION_LIMIT') {
+                if (snapshotAdvancedOnDenial) {
+                  consecutiveRepeatedActionDenials = 0;
+                }
+                if (!shortCircuitedRepeatedAction) {
+                  const denialKey = repeatedActionShortCircuitKey(
+                    effectiveCall,
+                    postDenialSnapshotId,
+                  );
+                  if (denialKey !== null) {
+                    repeatedActionDeniedKeys.add(denialKey);
+                  }
+                }
+                consecutiveRepeatedActionDenials += 1;
+                repeatedActionStalled =
+                  consecutiveRepeatedActionDenials >=
+                  REPEATED_ACTION_NO_PROGRESS_LIMIT;
+              } else if (snapshotAdvancedOnDenial) {
+                consecutiveRepeatedActionDenials = 0;
+              }
               messages = [...messages, { role: 'tool', content }];
               break;
             }
+            consecutiveRepeatedActionDenials = 0;
             messages = [
               ...messages,
               {
@@ -4463,7 +4673,12 @@ export class Worker {
               },
             ];
           }
-          if (caseLimitReached || exploreWriteNoProgress) break;
+          if (
+            caseLimitReached ||
+            exploreWriteNoProgress ||
+            repeatedActionStalled
+          )
+            break;
         }
         if (!snapshot) throw new DomainError('NO_OBSERVATION');
         if (work.stage === 'explore') {

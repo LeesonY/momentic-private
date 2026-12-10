@@ -236,6 +236,7 @@ const files = [
   'packages/browser/test/p36-dom-witness.test.mjs',
   'packages/browser/test/p36-capture-fallback.test.mjs',
   'apps/worker/test/p36-version-conflict-retry.test.mjs',
+  'apps/worker/test/p36b-repeated-action-shortcircuit.test.mjs',
 ];
 
 const result = spawnSync(

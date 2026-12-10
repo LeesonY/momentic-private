@@ -2403,3 +2403,706 @@ test('guardClick allows mousedown-selecting options that update value and close 
     );
   }
 });
+
+test('Sample A prepended FcSearchPower .el-cascader supports 1-level leaves, 2-level paths, branch expansion guidance without Escape, collapse-tags, already-selected guard, and policy checks', async (t) => {
+  function buildFcSearchCascader({ includeRoleBranch = false } = {}) {
+    const page = dom();
+    const { el, body } = page;
+    const input = el('input', {
+      classes: 'el-input__inner',
+      attrs: { readonly: '', placeholder: '请选择', 'aria-expanded': 'false' },
+      value: '',
+    });
+    const elInput = el(
+      'div',
+      { classes: 'el-input el-input--default el-input--suffix' },
+      el('div', { classes: 'el-input__wrapper' }, input),
+    );
+    const tagsRoot = el('div', { classes: 'el-cascader__tags' });
+    const cascader = el(
+      'div',
+      { classes: 'el-cascader el-cascader--default el-tooltip__trigger' },
+      elInput,
+      tagsRoot,
+    );
+    const searchPower = el(
+      'div',
+      {
+        classes:
+          'el-input el-input-group el-input-group--prepend fc-search-power',
+      },
+      el('div', { classes: 'el-input-group__prepend' }, cascader),
+      el(
+        'div',
+        { classes: 'el-input__wrapper' },
+        el('input', {
+          classes: 'el-input__inner',
+          attrs: { placeholder: '请输入' },
+        }),
+      ),
+    );
+    const criteriaRoot = el('div', {
+      classes: 'fc-search-criteria',
+      style: { display: 'none' },
+    });
+    const searchWrap = el('div', {}, searchPower, criteriaRoot);
+    body.append(searchWrap);
+
+    const menu0List = el('ul', {
+      classes: 'el-cascader-menu__list',
+      attrs: { role: 'menu' },
+    });
+    const menu0 = el('div', { classes: 'el-cascader-menu' }, menu0List);
+    const panel = el('div', { classes: 'el-cascader-panel' }, menu0);
+    const popper = el(
+      'div',
+      {
+        classes: 'el-popper is-pure is-light el-cascader__dropdown',
+        attrs: { role: 'tooltip', 'aria-hidden': 'true' },
+        style: { display: 'none' },
+      },
+      panel,
+    );
+    body.append(popper);
+
+    const selected = [];
+    let leafNoopClicks = 0;
+    let parentCheckboxClicks = 0;
+    let menu1 = null;
+
+    const closePopper = () => {
+      popper.style.display = 'none';
+      popper.attrs['aria-hidden'] = 'true';
+      input.attrs['aria-expanded'] = 'false';
+      elInput.classes.delete('is-focus');
+    };
+    const openPopper = () => {
+      delete popper.style.display;
+      popper.attrs['aria-hidden'] = 'false';
+      input.attrs['aria-expanded'] = 'true';
+      elInput.classes.add('is-focus');
+    };
+    cascader.onClick = () => {
+      if (popper.style.display === 'none') openPopper();
+      else closePopper();
+    };
+    input.onKey = (key) => {
+      if (key === 'Escape') closePopper();
+    };
+
+    const renderTags = () => {
+      tagsRoot.children = [];
+      if (selected.length > 0) {
+        const first = selected[0];
+        tagsRoot.append(
+          el(
+            'span',
+            { classes: 'el-tag is-closable' },
+            el(
+              'span',
+              { classes: 'el-tag__content' },
+              el('span', { label: first.text }),
+            ),
+            el('i', { classes: 'el-tag__close', label: '×' }),
+          ),
+        );
+        if (selected.length > 1) {
+          tagsRoot.append(
+            el(
+              'span',
+              { classes: 'el-tag' },
+              el(
+                'span',
+                { classes: 'el-tag__content' },
+                el('span', { label: `+ ${selected.length - 1}` }),
+              ),
+            ),
+          );
+        }
+      }
+      input.value = selected.length > 0 ? ' ' : '';
+      const l2 = selected.filter((s) => s.parent);
+      criteriaRoot.children = [];
+      if (l2.length > 0) {
+        delete criteriaRoot.style.display;
+        for (const entry of l2) {
+          criteriaRoot.append(
+            el(
+              'div',
+              { classes: 'fc-search-criteria-item' },
+              el('label', { label: `${entry.parent}：${entry.text}` }),
+              el('i', { classes: 'fc-icon-close', label: '×' }),
+            ),
+          );
+        }
+      } else {
+        criteriaRoot.style.display = 'none';
+      }
+    };
+
+    const makeLeafNode = (label, parent = null) => {
+      const cbInput = el('input', {
+        classes: 'el-checkbox__original',
+        attrs: { type: 'checkbox' },
+      });
+      cbInput.checked = false;
+      const cbWrap = el(
+        'span',
+        { classes: 'el-checkbox__input', attrs: { 'aria-checked': 'false' } },
+        el('span', { classes: 'el-checkbox__inner' }),
+        cbInput,
+      );
+      const cbLabel = el('label', { classes: 'el-checkbox' }, cbWrap);
+      const li = el(
+        'li',
+        {
+          classes: 'el-cascader-node',
+          attrs: {
+            role: 'menuitem',
+            'aria-haspopup': 'false',
+            'aria-expanded': 'false',
+          },
+          onClick: () => {
+            // Exact Element Plus 2.1.10 multiple=true: clicking <li> text is a no-op
+            leafNoopClicks++;
+          },
+        },
+        cbLabel,
+        el(
+          'span',
+          { classes: 'el-cascader-node__label' },
+          el('label', { label }),
+        ),
+      );
+      cbLabel.onClick = () => {
+        cbInput.checked = !cbInput.checked;
+        if (cbInput.checked) {
+          cbLabel.classes.add('is-checked');
+          cbWrap.classes.add('is-checked');
+          li.classes.add('is-active');
+          selected.push({ text: label, parent });
+        } else {
+          cbLabel.classes.delete('is-checked');
+          cbWrap.classes.delete('is-checked');
+          li.classes.delete('is-active');
+          const idx = selected.findIndex((s) => s.text === label);
+          if (idx >= 0) selected.splice(idx, 1);
+        }
+        renderTags();
+        if (!parent) closePopper();
+      };
+      return { li, cbLabel, cbInput };
+    };
+
+    const nodes = {};
+    if (!includeRoleBranch) {
+      for (const name of ['操作人', '操作IP', '审计事件']) {
+        const built = makeLeafNode(name);
+        nodes[name] = built;
+        menu0List.append(built.li);
+      }
+    } else {
+      const roleName = makeLeafNode('角色名称');
+      nodes['角色名称'] = roleName;
+      menu0List.append(roleName.li);
+
+      const parentCb = el(
+        'label',
+        {
+          classes: 'el-checkbox',
+          onClick: () => {
+            parentCheckboxClicks++;
+          },
+        },
+        el(
+          'span',
+          { classes: 'el-checkbox__input', attrs: { 'aria-checked': 'false' } },
+          el('span', { classes: 'el-checkbox__inner' }),
+          el('input', {
+            classes: 'el-checkbox__original',
+            attrs: { type: 'checkbox' },
+          }),
+        ),
+      );
+      const branchLi = el(
+        'li',
+        {
+          classes: 'el-cascader-node',
+          attrs: {
+            role: 'menuitem',
+            'aria-haspopup': 'true',
+            'aria-expanded': 'false',
+          },
+        },
+        parentCb,
+        el(
+          'span',
+          { classes: 'el-cascader-node__label' },
+          el('label', { label: '角色类型' }),
+        ),
+        el('i', {
+          classes: 'el-icon arrow-right el-cascader-node__postfix',
+          label: '›',
+        }),
+      );
+      branchLi.onClick = () => {
+        branchLi.classes.add('in-active-path');
+        branchLi.attrs['aria-expanded'] = 'true';
+        if (menu1) menu1.remove();
+        const menu1List = el('ul', {
+          classes: 'el-cascader-menu__list',
+          attrs: { role: 'menu' },
+        });
+        const builtin = makeLeafNode('系统内置', '角色类型');
+        const custom = makeLeafNode('自定义角色', '角色类型');
+        nodes['系统内置'] = builtin;
+        nodes['自定义角色'] = custom;
+        menu1List.append(builtin.li);
+        menu1List.append(custom.li);
+        menu1 = el('div', { classes: 'el-cascader-menu' }, menu1List);
+        panel.append(menu1);
+      };
+      nodes['角色类型'] = { li: branchLi, cbLabel: parentCb };
+      menu0List.append(branchLi);
+    }
+
+    return {
+      ...page,
+      cascader,
+      input,
+      tagsRoot,
+      popper,
+      panel,
+      menu0List,
+      nodes,
+      getLeafNoopClicks: () => leafNoopClicks,
+      getParentCheckboxClicks: () => parentCheckboxClicks,
+    };
+  }
+
+  // 1. 1-level leaf clicks .el-checkbox (ignoring pre-existing decoy popper), rejects re-selecting already-checked leaf, and supports 2nd leaf via collapse-tags
+  {
+    const f = buildFcSearchCascader({ includeRoleBranch: false });
+    const decoyLeaf = f.el(
+      'li',
+      {
+        classes: 'el-cascader-node',
+        attrs: { role: 'menuitem' },
+        label: '操作人',
+      },
+      f.el('span', { classes: 'el-cascader-node__label', label: '操作人' }),
+    );
+    f.body.append(
+      f.el('div', { classes: 'el-popper el-cascader__dropdown' }, decoyLeaf),
+    );
+
+    assert.deepEqual(await f.select(f.cascader, '操作人'), {
+      status: 'succeeded',
+    });
+    assert.deepEqual(f.clicks, [f.cascader, f.nodes['操作人'].cbLabel]);
+    assert.equal(f.getLeafNoopClicks(), 0);
+    assert.equal(f.popper.style.display, 'none');
+
+    // Re-selecting already-checked "操作人" refuses with OPTION_NOT_APPLIED before clicking checkbox
+    f.clicks.length = 0;
+    const repeat = await f.select(f.cascader, '操作人');
+    assert.equal(repeat.reasonCode, 'OPTION_NOT_APPLIED');
+    assert.deepEqual(f.clicks, [f.cascader]);
+    assert.equal(f.nodes['操作人'].cbInput.checked, true);
+
+    // Selecting a 2nd leaf ("操作IP") with collapse-tags ("+ 1") succeeds
+    f.clicks.length = 0;
+    assert.deepEqual(await f.select(f.cascader, '操作IP'), {
+      status: 'succeeded',
+    });
+    assert.deepEqual(f.clicks, [f.cascader, f.nodes['操作IP'].cbLabel]);
+
+    // Targeting .el-tag__close directly is refused before clicking
+    f.clicks.length = 0;
+    const closeBtn = f.tagsRoot.querySelector('.el-tag__close');
+    assert.equal(
+      (await f.select(closeBtn, '审计事件')).reasonCode,
+      'SELECT_TARGET_UNSUPPORTED',
+    );
+    assert.deepEqual(f.clicks, []);
+  }
+
+  // 2. Branch-only "角色类型" expands level 2 WITHOUT Escape and returns child guidance; subsequent leaf "系统内置" succeeds directly
+  {
+    const f = buildFcSearchCascader({ includeRoleBranch: true });
+    const branchRes = await f.select(f.cascader, '角色类型');
+    assert.equal(branchRes.status, 'failed');
+    assert.equal(branchRes.reasonCode, 'SELECT_TARGET_UNSUPPORTED');
+    assert.match(branchRes.reason, /角色类型/);
+    assert.match(branchRes.reason, /系统内置/);
+    assert.match(branchRes.reason, /自定义角色/);
+    assert.match(branchRes.reason, /角色类型 \/ 系统内置/);
+    assert.match(branchRes.reason, /click/);
+    assert.deepEqual(f.clicks, [f.cascader, f.nodes['角色类型'].li]);
+    assert.equal(f.getParentCheckboxClicks(), 0);
+    assert.deepEqual(
+      f.presses,
+      [],
+      'expanded branch must NOT be dismissed with Escape',
+    );
+    assert.notEqual(f.popper.style.display, 'none');
+
+    // Immediately selecting the already-expanded level-2 leaf "系统内置" succeeds without toggling opener
+    f.clicks.length = 0;
+    assert.deepEqual(await f.select(f.cascader, '系统内置'), {
+      status: 'succeeded',
+    });
+    assert.deepEqual(f.clicks, [f.nodes['系统内置'].cbLabel]);
+    assert.equal(f.getParentCheckboxClicks(), 0);
+  }
+
+  // 3. Full path "角色类型 / 系统内置" (and compact "角色类型/自定义角色") expands branch and checks level-2 checkbox
+  for (const [pathValue, leafKey] of [
+    ['角色类型 / 系统内置', '系统内置'],
+    ['角色类型/自定义角色', '自定义角色'],
+  ]) {
+    const f = buildFcSearchCascader({ includeRoleBranch: true });
+    assert.deepEqual(await f.select(f.cascader, pathValue), {
+      status: 'succeeded',
+    });
+    assert.deepEqual(f.clicks, [
+      f.cascader,
+      f.nodes['角色类型'].li,
+      f.nodes[leafKey].cbLabel,
+    ]);
+    assert.equal(f.getParentCheckboxClicks(), 0);
+    assert.equal(f.getLeafNoopClicks(), 0);
+  }
+
+  // 4. Missing option on closed cascader-search returns OPTION_NOT_FOUND and dismisses with Escape
+  {
+    noWait(t);
+    const f = buildFcSearchCascader({ includeRoleBranch: false });
+    const res = await f.select(f.cascader, '不存在的筛选项');
+    assert.equal(res.reasonCode, 'OPTION_NOT_FOUND');
+    assert.deepEqual(f.presses, [[f.input, 'Escape']]);
+    assert.equal(f.popper.style.display, 'none');
+  }
+
+  // 5. Malicious nested submit button inside .el-cascader-node is blocked with POLICY_DENIED
+  {
+    const f = buildFcSearchCascader({ includeRoleBranch: false });
+    const dangerousCb = f.el(
+      'label',
+      { classes: 'el-checkbox' },
+      f.el(
+        'span',
+        { classes: 'el-checkbox__input' },
+        f.el('input', {
+          classes: 'el-checkbox__original',
+          attrs: { type: 'checkbox' },
+        }),
+      ),
+    );
+    const dangerousLi = f.el(
+      'li',
+      { classes: 'el-cascader-node', attrs: { role: 'menuitem' } },
+      dangerousCb,
+      f.el('span', { classes: 'el-cascader-node__label', label: '危险项' }),
+      f.el('button', { label: '提交' }),
+    );
+    f.menu0List.append(dangerousLi);
+    const res = await f.select(f.cascader, '危险项');
+    assert.equal(res.status, 'denied');
+    assert.equal(res.reasonCode, 'POLICY_DENIED');
+    assert.deepEqual(f.clicks, [f.cascader]);
+  }
+});
+
+test('standalone [role="menuitem"], .el-cascader-node, .ant-cascader, and .el-tree-select are refused pre-dispatch with click guidance', async () => {
+  const { el, body, select, clicks } = dom();
+  const menuItem = el('li', { attrs: { role: 'menuitem' }, label: '操作人' });
+  const menuRadio = el('li', {
+    attrs: { role: 'menuitemradio' },
+    label: '拓扑视图',
+  });
+  const casNode = el('li', {
+    classes: 'el-cascader-node',
+    label: '系统内置',
+  });
+  const antCas = el(
+    'div',
+    { classes: 'ant-cascader ant-select' },
+    el('div', { classes: 'ant-select-selector', label: '请选择' }),
+  );
+  const treeSelect = el(
+    'div',
+    { classes: 'el-tree-select el-select' },
+    el('div', { classes: 'el-select__wrapper', label: '请选择部门' }),
+  );
+  body.append(
+    el('ul', { attrs: { role: 'menu' } }, menuItem, menuRadio, casNode),
+  );
+  body.append(antCas);
+  body.append(treeSelect);
+
+  for (const [target, pattern] of [
+    [menuItem, /选项.*click|click/],
+    [menuRadio, /选项.*click|click/],
+    [casNode, /选项.*click|click/],
+    [antCas, /ant-cascader/],
+    [treeSelect, /el-tree-select/],
+  ]) {
+    const res = await select(target, '测试');
+    assert.equal(res.status, 'failed');
+    assert.equal(res.reasonCode, 'SELECT_TARGET_UNSUPPORTED');
+    assert.match(res.reason, pattern);
+    assert.match(res.reason, /click/);
+  }
+  assert.deepEqual(clicks, []);
+});
+
+test('generic combobox only accepts [role="menuitem"] / [role="menuitemradio"] from strictly proven-owned popups without standard options and never grabs persistent navigation menus', async (t) => {
+  // 1. aria-haspopup="listbox" lazily mounting body [role="menu"] succeeds while ignoring persistent nav menu and body menu decoys
+  {
+    const { el, body, select, clicks } = dom();
+    let navClicks = 0;
+    let bodyDecoyClicks = 0;
+    const navMenu = el(
+      'nav',
+      {},
+      el(
+        'ul',
+        { attrs: { role: 'menu' } },
+        el('li', {
+          attrs: { role: 'menuitem' },
+          label: '卡片视图',
+          onClick: () => {
+            navClicks++;
+          },
+        }),
+      ),
+    );
+    const bodyDecoyMenu = el(
+      'ul',
+      { attrs: { role: 'menu' } },
+      el('li', {
+        attrs: { role: 'menuitem' },
+        label: '卡片视图',
+        onClick: () => {
+          bodyDecoyClicks++;
+        },
+      }),
+    );
+    const trigger = el('button', {
+      attrs: {
+        type: 'button',
+        'aria-haspopup': 'listbox',
+        'aria-expanded': 'false',
+      },
+      label: '列表视图',
+    });
+    let cardItem = null;
+    let topoItem = null;
+    let popupMenu = null;
+    trigger.onClick = () => {
+      cardItem = el('li', {
+        attrs: { role: 'menuitem' },
+        label: '卡片视图',
+        onClick: () => {
+          trigger.label = '卡片视图';
+          trigger.attrs['aria-expanded'] = 'false';
+          popupMenu.remove();
+        },
+      });
+      topoItem = el('li', {
+        attrs: { role: 'menuitemradio' },
+        label: '拓扑视图',
+        onClick: () => {
+          trigger.label = '拓扑视图';
+          trigger.attrs['aria-expanded'] = 'false';
+          popupMenu.remove();
+        },
+      });
+      popupMenu = el('ul', { attrs: { role: 'menu' } }, cardItem, topoItem);
+      body.append(popupMenu);
+      trigger.attrs['aria-expanded'] = 'true';
+    };
+    body.append(navMenu);
+    body.append(bodyDecoyMenu);
+    body.append(trigger);
+
+    assert.deepEqual(await select(trigger, '卡片视图'), {
+      status: 'succeeded',
+    });
+    assert.deepEqual(clicks, [trigger, cardItem]);
+    assert.equal(navClicks, 0);
+    assert.equal(bodyDecoyClicks, 0);
+
+    clicks.length = 0;
+    assert.deepEqual(await select(trigger, '拓扑视图'), {
+      status: 'succeeded',
+    });
+    assert.deepEqual(clicks, [trigger, topoItem]);
+  }
+
+  // 2. Clicking a combobox that opens no popup NEVER grabs a pre-existing visible [role="menu"]
+  {
+    noWait(t);
+    const { el, body, select, clicks } = dom();
+    let navClicks = 0;
+    const navMenu = el(
+      'nav',
+      {},
+      el(
+        'ul',
+        { attrs: { role: 'menu' } },
+        el('li', {
+          attrs: { role: 'menuitem' },
+          label: '设置',
+          onClick: () => {
+            navClicks++;
+          },
+        }),
+      ),
+    );
+    const trigger = el('button', {
+      attrs: {
+        type: 'button',
+        'aria-haspopup': 'listbox',
+        'aria-expanded': 'false',
+      },
+      label: '默认',
+    });
+    body.append(navMenu);
+    body.append(trigger);
+    assert.equal(
+      (await select(trigger, '设置')).reasonCode,
+      'OPTION_NOT_FOUND',
+    );
+    assert.deepEqual(clicks, [trigger]);
+    assert.equal(navClicks, 0);
+  }
+
+  // 3. Unlinked already-open combobox (aria-expanded="true") does NOT grab a pre-existing global [role="menu"]
+  {
+    noWait(t);
+    const { el, body, select, clicks } = dom();
+    const globalMenu = el(
+      'ul',
+      { attrs: { role: 'menu' } },
+      el('li', { attrs: { role: 'menuitem' }, label: '全局项' }),
+    );
+    const trigger = el('button', {
+      attrs: {
+        type: 'button',
+        'aria-haspopup': 'listbox',
+        'aria-expanded': 'true',
+      },
+      label: '原值',
+    });
+    body.append(globalMenu);
+    body.append(trigger);
+    assert.equal(
+      (await select(trigger, '全局项')).reasonCode,
+      'OPTION_NOT_FOUND',
+    );
+    assert.deepEqual(clicks, []);
+  }
+
+  // 4. aria-controls-linked [role="menu"] IS strictly owned even when already open
+  {
+    const { el, body, select, clicks } = dom();
+    const trigger = el('button', {
+      attrs: {
+        type: 'button',
+        role: 'combobox',
+        'aria-controls': 'owned-menu',
+        'aria-expanded': 'true',
+      },
+      label: '原值',
+    });
+    const item = el('li', {
+      attrs: { role: 'menuitem' },
+      label: '新值',
+      onClick: () => {
+        trigger.label = '新值';
+      },
+    });
+    body.append(trigger);
+    body.append(el('ul', { attrs: { id: 'owned-menu', role: 'menu' } }, item));
+    assert.deepEqual(await select(trigger, '新值'), { status: 'succeeded' });
+    assert.deepEqual(clicks, [item]);
+  }
+
+  // 5. Proven-owned popup that ALSO has standard [role="option"] does NOT match [role="menuitem"]
+  {
+    noWait(t);
+    const { el, body, select, clicks } = dom();
+    const trigger = el('button', {
+      attrs: {
+        type: 'button',
+        role: 'combobox',
+        'aria-controls': 'mixed-list',
+        'aria-expanded': 'true',
+      },
+      label: '原值',
+    });
+    body.append(trigger);
+    body.append(
+      el(
+        'div',
+        { attrs: { id: 'mixed-list', role: 'listbox' } },
+        el('div', { attrs: { role: 'option' }, label: '标准项' }),
+        el('div', { attrs: { role: 'menuitem' }, label: '菜单项' }),
+      ),
+    );
+    assert.equal(
+      (await select(trigger, '菜单项')).reasonCode,
+      'OPTION_NOT_FOUND',
+    );
+    assert.deepEqual(clicks, []);
+  }
+
+  // 6. Proven-owned [role="menuitem"] that does not change displayValue() fails with OPTION_NOT_APPLIED
+  {
+    noWait(t);
+    const { el, body, select, clicks } = dom();
+    const trigger = el('button', {
+      attrs: {
+        type: 'button',
+        'aria-haspopup': 'listbox',
+        'aria-expanded': 'false',
+      },
+      label: '列表视图',
+    });
+    let noopItem = null;
+    trigger.onClick = () => {
+      noopItem = el('li', {
+        attrs: { role: 'menuitem' },
+        label: '无回显项',
+      });
+      body.append(el('ul', { attrs: { role: 'menu' } }, noopItem));
+      trigger.attrs['aria-expanded'] = 'true';
+    };
+    body.append(trigger);
+    assert.equal(
+      (await select(trigger, '无回显项')).reasonCode,
+      'OPTION_NOT_APPLIED',
+    );
+    assert.deepEqual(clicks, [trigger, noopItem]);
+  }
+
+  // 7. Element combobox whose proven-owned dropdown has only [role="menuitem"] rows succeeds on displayValue change
+  {
+    const { el, trigger, popup, select, clicks } = elementFixture();
+    const item = el('li', {
+      attrs: { role: 'menuitem' },
+      label: '审计视图',
+      onClick: () => {
+        trigger.value = '审计视图';
+        popup.attrs.hidden = '';
+      },
+    });
+    popup.append(item);
+    assert.deepEqual(await select(trigger, '审计视图'), {
+      status: 'succeeded',
+    });
+    assert.deepEqual(clicks, [trigger, item]);
+  }
+});

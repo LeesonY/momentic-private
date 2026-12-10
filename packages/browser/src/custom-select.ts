@@ -9,8 +9,18 @@ type ClickTarget = {
   name: string;
   text: string;
 };
+type ClickPhase = 'open' | 'choose' | 'expand';
 type OptionLookup =
-  | { kind: 'found'; element: DomElement; label?: string }
+  | { kind: 'found'; element: DomElement; label?: string; row?: DomElement }
+  | {
+      kind: 'expand_branch';
+      element: DomElement;
+      label: string;
+      isFinalSegment: boolean;
+      alreadyExpanded: boolean;
+      branchMenuIndex: number;
+      branchPath: string;
+    }
   | {
       kind:
         | 'no_popup'
@@ -140,19 +150,28 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
     return all.length === 1 ? all[0]! : null;
   };
 
-  if (approved.closest('.el-cascader')) return null;
-  if (approved.closest('.ant-select-clear')) return null;
-  if (
-    approved.closest(
-      '[role="option"], .el-select-dropdown__item, .el-select-dropdown__option-item, .ant-select-item-option, .ant-select-dropdown-menu-item',
-    )
-  )
+  const STANDARD_OPTION_SELECTOR =
+    '[role="option"], .el-select-dropdown__item, .el-select-dropdown__option-item, .ant-select-item-option, .ant-select-dropdown-menu-item';
+  const STANDALONE_OPTION_SELECTOR =
+    '[role="option"], [role="menuitem"], [role="menuitemradio"], .el-cascader-node, .el-select-dropdown__item, .el-select-dropdown__option-item, .ant-select-item-option, .ant-select-dropdown-menu-item';
+  if (approved.closest('.ant-select-clear, .el-tag__close, .el-input__clear'))
     return null;
+  if (approved.closest(STANDALONE_OPTION_SELECTOR)) return null;
+  if (approved.closest('.ant-cascader, .el-tree-select')) return null;
+  const elCascader = approved.closest('.el-cascader');
+  const searchCascader =
+    elCascader &&
+    elCascader.closest('.el-input-group__prepend, .fc-search-power')
+      ? elCascader
+      : null;
+  if (elCascader && !searchCascader) return null;
 
-  let elementSelect = approved.closest('.el-select, .el-select-v2');
-  let antSelect = approved.closest('.ant-select');
+  let elementSelect = searchCascader
+    ? null
+    : approved.closest('.el-select, .el-select-v2');
+  let antSelect = searchCascader ? null : approved.closest('.ant-select');
   let unwrappedFromContainer = false;
-  if (!elementSelect && !antSelect) {
+  if (!searchCascader && !elementSelect && !antSelect) {
     const paginationBox = approved.closest(
       '.el-pagination__sizes, .ant-pagination-options, .ant-pagination-options-size-changer',
     );
@@ -175,13 +194,19 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
     }
   }
   const ariaSelect =
-    !elementSelect && !antSelect
+    !searchCascader && !elementSelect && !antSelect
       ? approved.closest('[role="combobox"], [aria-haspopup="listbox"]')
       : null;
-  const container = elementSelect ?? antSelect ?? ariaSelect;
+  const container = searchCascader ?? elementSelect ?? antSelect ?? ariaSelect;
   if (!container) return null;
   const owner = container;
-  const family = elementSelect ? 'element' : antSelect ? 'ant' : 'aria';
+  const family: 'element' | 'ant' | 'aria' | 'cascader-search' = searchCascader
+    ? 'cascader-search'
+    : elementSelect
+      ? 'element'
+      : antSelect
+        ? 'ant'
+        : 'aria';
 
   const hasElementPlusWrapper =
     family === 'element' &&
@@ -201,7 +226,8 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
   if (hasElementPlusTrigger && !elementPlusTrigger) return null;
 
   const rawElementInputs =
-    family === 'element' && !elementPlusWrapper
+    (family === 'element' || family === 'cascader-search') &&
+    !elementPlusWrapper
       ? Array.from(owner.querySelectorAll<DomElement>('input.el-input__inner'))
       : [];
   const elementInput =
@@ -248,26 +274,51 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
     : null;
   if (hasAntSelector && !antSelector) return null;
 
+  const cascaderSearchClickable = (() => {
+    if (family !== 'cascader-search') return null;
+    if (typeof doc.elementFromPoint === 'function') {
+      const rect = owner.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const top = doc.elementFromPoint(
+          rect.left + rect.width / 2,
+          rect.top + rect.height / 2,
+        );
+        if (top?.closest('.el-tag__close, .el-input__clear')) {
+          const suffix = one(owner, '.el-input__suffix');
+          if (suffix && visible(suffix)) return suffix;
+        }
+      }
+    }
+    return owner as DomElement;
+  })();
+
   const clickable =
-    family === 'element'
-      ? (elementPlusWrapper ?? elementPlusTrigger ?? legacyElementClickable)
-      : family === 'ant'
-        ? (antSelector ??
-          one(owner, '[role="combobox"]') ??
-          (owner as DomElement))
-        : (ariaSelect as DomElement);
+    family === 'cascader-search'
+      ? cascaderSearchClickable
+      : family === 'element'
+        ? (elementPlusWrapper ?? elementPlusTrigger ?? legacyElementClickable)
+        : family === 'ant'
+          ? (antSelector ??
+            one(owner, '[role="combobox"]') ??
+            (owner as DomElement))
+          : (ariaSelect as DomElement);
   if (!clickable) return null;
   const trigger = clickable;
   const hitArea =
-    family === 'element'
-      ? (elementPlusWrapper ??
-        elementPlusTrigger ??
-        elementInput?.closest<DomElement>('.el-input') ??
-        trigger)
-      : trigger;
+    family === 'cascader-search'
+      ? (owner as DomElement)
+      : family === 'element'
+        ? (elementPlusWrapper ??
+          elementPlusTrigger ??
+          elementInput?.closest<DomElement>('.el-input') ??
+          trigger)
+        : trigger;
   const matchesApprovedTarget = () => {
-    if (approved.closest('.ant-select-clear')) return false;
+    if (approved.closest('.ant-select-clear, .el-tag__close, .el-input__clear'))
+      return false;
     if (unwrappedFromContainer) return approved.contains(owner);
+    if (family === 'cascader-search')
+      return approved === owner || owner.contains(approved);
     if (
       family === 'ant' &&
       owner.contains(approved) &&
@@ -284,32 +335,52 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
   };
   if (!matchesApprovedTarget()) return null;
 
-  // Only model the single-value interaction. Never toggle a multi-select tag.
+  // Only model the single-value interaction for standard selects. Prepended
+  // search cascaders (FcSearchPower) intentionally use Element Plus multiple
+  // tags to represent selected filter fields.
   const multiselect = () =>
-    owner.matches(
-      '.ant-select-multiple, .is-multiple, .el-select--multiple, .el-select-v2--multiple',
-    ) ||
-    owner.querySelector(
-      '.is-multiple, .el-select__tags, .el-select__tags-text, .el-select-v2__tags, .el-select__selected-item.el-tag, [aria-multiselectable="true"]',
-    ) !== null;
+    family === 'cascader-search'
+      ? false
+      : owner.matches(
+          '.ant-select-multiple, .is-multiple, .el-select--multiple, .el-select-v2--multiple',
+        ) ||
+        owner.querySelector(
+          '.is-multiple, .el-select__tags, .el-select__tags-text, .el-select-v2__tags, .el-select__selected-item.el-tag, [aria-multiselectable="true"]',
+        ) !== null;
   const popupSelector =
-    family === 'element'
-      ? '.el-select-dropdown'
-      : family === 'ant'
-        ? '.ant-select-dropdown'
-        : '[role="listbox"]';
+    family === 'cascader-search'
+      ? '.el-cascader__dropdown, .el-cascader-panel'
+      : family === 'element'
+        ? '.el-select-dropdown'
+        : family === 'ant'
+          ? '.ant-select-dropdown'
+          : '[role="listbox"]';
   const rowSelector =
-    family === 'element'
-      ? '.el-select-dropdown__item, .el-select-dropdown__option-item'
-      : family === 'ant'
-        ? '.ant-select-item-option, .ant-select-dropdown-menu-item'
-        : '[role="option"]';
+    family === 'cascader-search'
+      ? '.el-cascader-node'
+      : family === 'element'
+        ? '.el-select-dropdown__item, .el-select-dropdown__option-item'
+        : family === 'ant'
+          ? '.ant-select-item-option, .ant-select-dropdown-menu-item'
+          : '[role="option"]';
   const ownerSelector =
-    family === 'element'
-      ? '.el-select, .el-select-v2'
-      : family === 'ant'
-        ? '.ant-select'
-        : '[role="combobox"], [aria-haspopup="listbox"]';
+    family === 'cascader-search'
+      ? '.el-cascader'
+      : family === 'element'
+        ? '.el-select, .el-select-v2'
+        : family === 'ant'
+          ? '.ant-select'
+          : '[role="combobox"], [aria-haspopup="listbox"]';
+  const dedupePopups = (nodes: Element[]) =>
+    nodes.filter(
+      (node) => !nodes.some((other) => other !== node && other.contains(node)),
+    );
+  const isPersistentMenuHost = (node: Element) =>
+    Boolean(
+      node.closest(
+        'nav, header, [role="navigation"], [role="menubar"], [role="toolbar"]',
+      ),
+    );
   const triggerIntact = (allowSameOriginQueryChange = false) =>
     sameDocumentUrl(allowSameOriginQueryChange) &&
     approved.isConnected &&
@@ -328,11 +399,23 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
   // very node to body. Pin local nodes before opening; a concurrently opened
   // popup in body is not an ownership signal.
   const localPopups = new Set(
-    Array.from(owner.querySelectorAll(popupSelector)).filter(belongsHere),
+    dedupePopups(
+      Array.from(owner.querySelectorAll(popupSelector)).filter(belongsHere),
+    ),
   );
   const preexistingBodyPopups = new Set(
-    Array.from(doc.querySelectorAll(popupSelector)).filter(visible),
+    dedupePopups(
+      Array.from(doc.querySelectorAll(popupSelector)).filter(visible),
+    ),
   );
+  const preexistingMenuPopups = new Set(
+    family === 'cascader-search'
+      ? []
+      : dedupePopups(
+          Array.from(doc.querySelectorAll('[role="menu"]')).filter(visible),
+        ),
+  );
+  let openDispatched = false;
   const showsOpen = () => {
     const expanded = [
       owner,
@@ -346,6 +429,11 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
     if (expanded.includes('false')) return false;
     return (
       (family === 'ant' && owner.matches('.ant-select-open')) ||
+      (family === 'cascader-search' &&
+        (owner.querySelector('.el-input.is-focus') !== null ||
+          owner.querySelector(
+            '.icon-arrow-down.is-reverse, .el-input__icon.is-reverse, .el-cascader__caret.is-reverse',
+          ) !== null)) ||
       // Element Plus 2.0-2.4 and Element UI mark an open list on the .el-input
       // root. .el-input__wrapper.is-focus only says the input has focus, which
       // Element Plus keeps right after a pick while the list is closed.
@@ -360,7 +448,13 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
   };
   const initiallyShowsOpen = showsOpen();
 
-  function ownedPopups() {
+  function ownedPopups(): {
+    owned: boolean;
+    ambiguous: boolean;
+    strictlyOwned: boolean;
+    popups: Element[];
+    isMenuPopup?: boolean;
+  } {
     // Ant's aria-controls can name the virtual list's hidden ARIA mirror, and
     // Element Plus's aria-controls/aria-owns names the teleported #el-id-* ul
     // (or outer .el-popper). Resolve the enclosing/contained dropdown container.
@@ -384,20 +478,44 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
     );
     if (ids.size) {
       const popups = new Set<Element>();
+      let menuLinked = false;
       for (const id of ids) {
         const linked = doc.querySelectorAll(`#${win.CSS.escape(id)}`);
         if (linked.length > 1)
-          return { owned: true, ambiguous: true, popups: [] };
+          return {
+            owned: true,
+            ambiguous: true,
+            strictlyOwned: true,
+            popups: [],
+          };
         const node = linked[0];
-        const layer = node
+        let layer = node
           ? (node.closest(popupSelector) ?? one(node, popupSelector))
           : null;
+        if (!layer && node && family !== 'cascader-search') {
+          const menuLayer =
+            node.closest('[role="menu"]') ?? one(node, '[role="menu"]');
+          if (menuLayer) {
+            layer = menuLayer;
+            menuLinked = true;
+          }
+        }
         if (layer && belongsHere(layer)) popups.add(layer);
       }
       // A declared but missing link must not fall back to another open list.
-      return { owned: true, ambiguous: false, popups: [...popups] };
+      const resolved = dedupePopups([...popups]);
+      return {
+        owned: true,
+        ambiguous: false,
+        strictlyOwned: true,
+        popups: resolved,
+        isMenuPopup:
+          menuLinked &&
+          resolved.length > 0 &&
+          resolved.every((p) => p.matches('[role="menu"]')),
+      };
     }
-    if (family === 'element') {
+    if (family === 'element' || family === 'cascader-search') {
       const describedIds = new Set(
         controls.flatMap((control) =>
           (control.getAttribute('aria-describedby') ?? '')
@@ -411,11 +529,16 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
         for (const id of describedIds) {
           const linked = doc.querySelectorAll(`#${win.CSS.escape(id)}`);
           if (linked.length > 1)
-            return { owned: true, ambiguous: true, popups: [] };
+            return {
+              owned: true,
+              ambiguous: true,
+              strictlyOwned: true,
+              popups: [],
+            };
           const node = linked[0];
           const popper =
             node?.closest(
-              '.el-select__popper, .el-select-v2__popper, .el-select-dropdown',
+              '.el-select__popper, .el-select-v2__popper, .el-select-dropdown, .el-cascader__dropdown, .el-cascader-panel',
             ) ??
             node?.closest('.el-popper') ??
             null;
@@ -428,18 +551,23 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
           return {
             owned: true,
             ambiguous: false,
-            popups: [...describedPopups],
+            strictlyOwned: true,
+            popups: dedupePopups([...describedPopups]),
           };
         }
       }
     }
-    for (const popup of owner.querySelectorAll(popupSelector))
-      if (belongsHere(popup)) localPopups.add(popup);
-    const candidates = [...localPopups].filter(
-      (popup) =>
-        popup.ownerDocument === doc &&
-        popup.matches(popupSelector) &&
-        belongsHere(popup),
+    for (const popup of dedupePopups(
+      Array.from(owner.querySelectorAll(popupSelector)).filter(belongsHere),
+    ))
+      localPopups.add(popup);
+    const candidates = dedupePopups(
+      [...localPopups].filter(
+        (popup) =>
+          popup.ownerDocument === doc &&
+          popup.matches(popupSelector) &&
+          belongsHere(popup),
+      ),
     );
     if (family === 'element') {
       // An Element UI popup that was already portalled before this action
@@ -467,31 +595,118 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
         candidates.push(popup);
     }
     if (candidates.length === 0) {
-      const visibleBodyPopups = Array.from(
-        doc.querySelectorAll(popupSelector),
-      ).filter(
-        (popup) =>
-          popup.ownerDocument === doc && belongsHere(popup) && visible(popup),
+      const visibleBodyPopups = dedupePopups(
+        Array.from(doc.querySelectorAll(popupSelector)).filter(
+          (popup) =>
+            popup.ownerDocument === doc && belongsHere(popup) && visible(popup),
+        ),
       );
       const newlyVisible = visibleBodyPopups.filter(
         (popup) => !preexistingBodyPopups.has(popup),
       );
-      const teleported =
-        newlyVisible.length > 0
-          ? newlyVisible
-          : initiallyShowsOpen
-            ? visibleBodyPopups
-            : [];
-      if (teleported.length > 1)
-        return { owned: true, ambiguous: true, popups: [] };
-      if (teleported.length === 1)
-        return { owned: true, ambiguous: false, popups: teleported };
+      if (newlyVisible.length > 1)
+        return {
+          owned: true,
+          ambiguous: true,
+          strictlyOwned: true,
+          popups: [],
+        };
+      if (newlyVisible.length === 1)
+        return {
+          owned: true,
+          ambiguous: false,
+          strictlyOwned: true,
+          popups: newlyVisible,
+        };
+      if (initiallyShowsOpen) {
+        if (visibleBodyPopups.length > 1)
+          return {
+            owned: true,
+            ambiguous: true,
+            strictlyOwned: false,
+            popups: [],
+          };
+        if (visibleBodyPopups.length === 1)
+          return {
+            owned: true,
+            ambiguous: false,
+            strictlyOwned: false,
+            popups: visibleBodyPopups,
+          };
+      }
+      // Strictly proven newly-opened body [role="menu"] fallback for generic
+      // comboboxes: only after this action clicked the trigger, never reusing
+      // pre-existing navigation/toolbar menus.
+      if (family !== 'cascader-search' && openDispatched) {
+        const newlyVisibleMenus = dedupePopups(
+          Array.from(doc.querySelectorAll('[role="menu"]')).filter(
+            (popup) =>
+              popup.ownerDocument === doc &&
+              belongsHere(popup) &&
+              visible(popup) &&
+              !isPersistentMenuHost(popup) &&
+              !popup.closest('.el-cascader__dropdown, .el-cascader-panel') &&
+              !preexistingMenuPopups.has(popup),
+          ),
+        );
+        if (newlyVisibleMenus.length > 1)
+          return {
+            owned: true,
+            ambiguous: true,
+            strictlyOwned: true,
+            popups: [],
+            isMenuPopup: true,
+          };
+        if (newlyVisibleMenus.length === 1)
+          return {
+            owned: true,
+            ambiguous: false,
+            strictlyOwned: true,
+            popups: newlyVisibleMenus,
+            isMenuPopup: true,
+          };
+      }
     }
     return {
       owned: candidates.length > 0,
       ambiguous: false,
+      strictlyOwned: candidates.length > 0,
       popups: candidates,
     };
+  }
+
+  const searchBar =
+    family === 'cascader-search'
+      ? owner.closest('.fc-search-power, .el-input-group')
+      : null;
+
+  function extractCascaderTags(): string[] {
+    if (family !== 'cascader-search') return [];
+    const tagsRoot = owner.querySelector('.el-cascader__tags');
+    if (!tagsRoot) return [];
+    const tags = Array.from(tagsRoot.querySelectorAll('.el-tag')).filter(
+      (tag) => visible(tag),
+    );
+    const labels: string[] = [];
+    for (const tag of tags) {
+      const content = tag.querySelector('.el-tag__content');
+      const label =
+        content && visible(content)
+          ? textOf(content)
+          : textExcluding(tag, '.el-tag__close');
+      if (label) labels.push(label);
+    }
+    return labels;
+  }
+
+  function readCriteriaItems(): string[] {
+    if (family !== 'cascader-search') return [];
+    const scope = searchBar?.parentElement ?? owner.parentElement ?? null;
+    if (!scope) return [];
+    return Array.from(scope.querySelectorAll('.fc-search-criteria-item'))
+      .filter((item) => visible(item))
+      .map((item) => textExcluding(item, '.fc-icon-close, .el-tag__close'))
+      .filter(Boolean);
   }
 
   function extractElementSlotValue(root: Element): string | null {
@@ -514,6 +729,17 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
 
   function displayValue(allowSameOriginQueryChange = false): string | null {
     if (!triggerIntact(allowSameOriginQueryChange)) return null;
+    if (family === 'cascader-search') {
+      const tags = extractCascaderTags();
+      if (tags.length > 0) return tags.join(', ');
+      if (elementInput)
+        return normalize((elementInput as HTMLInputElement).value);
+      const visibleInputs = Array.from(
+        owner.querySelectorAll<HTMLInputElement>('input.el-input__inner'),
+      ).filter(visible);
+      if (visibleInputs.length === 1) return normalize(visibleInputs[0]!.value);
+      return '';
+    }
     if (elementPlusWrapper) {
       if (
         !elementPlusWrapper.querySelector(
@@ -573,16 +799,18 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
       return '';
     }
     // Generic comboboxes expose a value on the input or as the trigger's own
-    // label; strip any inline listbox so opening does not count as a change.
-    return textExcluding(trigger, popupSelector);
+    // label; strip any inline listbox/menu so opening does not count as a change.
+    return textExcluding(trigger, `${popupSelector}, [role="menu"]`);
   }
 
   // Element Plus marks a multiple select on its dropdown, not on the root,
   // until a tag is chosen.
   const multiplePopup = (popup: Element) =>
-    popup.matches('.is-multiple') ||
-    popup.getAttribute('aria-multiselectable') === 'true' ||
-    popup.querySelector('[aria-multiselectable="true"]') !== null;
+    family === 'cascader-search'
+      ? false
+      : popup.matches('.is-multiple') ||
+        popup.getAttribute('aria-multiselectable') === 'true' ||
+        popup.querySelector('[aria-multiselectable="true"]') !== null;
   const original = displayValue();
   if (original === null || multiselect()) return null;
   const initiallyOwned = ownedPopups();
@@ -609,6 +837,82 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
     );
 
   let matchedLabel = wanted;
+  const pathSegments =
+    family === 'cascader-search'
+      ? wanted
+          .split('/')
+          .map((part) => normalize(part))
+          .filter(Boolean)
+      : [wanted];
+  let cascaderStepIndex = 0;
+  const matchedCascaderPath: string[] = [];
+  let chosenCascaderRow: DomElement | null = null;
+  let preChooseDisplay: string | null = original;
+  let preChooseTags: string[] = extractCascaderTags();
+  let preChooseCriteria: string[] = readCriteriaItems();
+
+  const isCascaderBranch = (row: Element) =>
+    row.getAttribute('aria-haspopup') === 'true' ||
+    row.querySelector('.el-cascader-node__postfix, .arrow-right') !== null;
+
+  const isCascaderNodeChecked = (row: Element) => {
+    if (row.matches('.is-active')) return true;
+    const cb = row.querySelector('.el-checkbox');
+    if (cb?.matches('.is-checked')) return true;
+    const cbInputWrap = row.querySelector('.el-checkbox__input');
+    if (cbInputWrap?.matches('.is-checked')) return true;
+    const cbInput = row.querySelector<HTMLInputElement>(
+      'input.el-checkbox__original, input[type="checkbox"]',
+    );
+    return Boolean(cbInput?.checked);
+  };
+
+  const cascaderClickTarget = (row: DomElement): DomElement => {
+    const checkboxes = Array.from(
+      row.querySelectorAll<DomElement>('.el-checkbox'),
+    ).filter((cb) => cb.closest('.el-cascader-node') === row && visible(cb));
+    if (checkboxes.length === 1) return checkboxes[0]!;
+    const inputs = Array.from(
+      row.querySelectorAll<DomElement>('.el-checkbox__input'),
+    ).filter((cb) => cb.closest('.el-cascader-node') === row && visible(cb));
+    if (inputs.length === 1) return inputs[0]!;
+    return row;
+  };
+
+  function matchCascaderRows(
+    rows: DomElement[],
+    targetWanted: string,
+    targetCanonical: string,
+  ):
+    | { kind: 'found'; row: DomElement; label: string }
+    | { kind: 'none' }
+    | { kind: 'ambiguous' } {
+    let exactMatch: { row: DomElement; label: string } | null = null;
+    let exactAmbiguous = false;
+    let canonicalMatch: { row: DomElement; label: string } | null = null;
+    let canonicalAmbiguous = false;
+    for (const row of rows) {
+      if (!visible(row)) continue;
+      const labelNode = row.querySelector('.el-cascader-node__label') ?? row;
+      if (labelNode !== row && !visible(labelNode)) continue;
+      const labelText = textOf(labelNode);
+      if (labelText === targetWanted) {
+        if (exactMatch) {
+          exactAmbiguous = true;
+          break;
+        }
+        exactMatch = { row, label: labelText };
+      } else if (canonicalize(labelText) === targetCanonical) {
+        if (canonicalMatch) canonicalAmbiguous = true;
+        else canonicalMatch = { row, label: labelText };
+      }
+    }
+    if (exactAmbiguous) return { kind: 'ambiguous' };
+    if (exactMatch) return { kind: 'found', ...exactMatch };
+    if (canonicalAmbiguous) return { kind: 'ambiguous' };
+    if (canonicalMatch) return { kind: 'found', ...canonicalMatch };
+    return { kind: 'none' };
+  }
 
   function findOption(): OptionLookup {
     if (!triggerIntact()) return { kind: 'stale', element: null };
@@ -620,14 +924,123 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
     if (!popup) return { kind: 'no_popup', element: null };
     if (multiplePopup(popup) || multiselect())
       return { kind: 'multiple', element: null };
-    const rows = popup.querySelectorAll<DomElement>(rowSelector);
+
+    if (family === 'cascader-search') {
+      if (pathSegments.length === 0)
+        return { kind: 'no_option', element: null };
+      const visibleMenus = Array.from(
+        popup.querySelectorAll('.el-cascader-menu'),
+      ).filter(visible);
+      const collectRows = (scope: Element): DomElement[] =>
+        Array.from(scope.querySelectorAll<DomElement>(rowSelector)).filter(
+          (row) => {
+            const enclosingPopup = row.closest(popupSelector);
+            return (
+              enclosingPopup === popup ||
+              (enclosingPopup !== null && popup.contains(enclosingPopup))
+            );
+          },
+        );
+      // Support literal labels containing "/" before splitting into path steps.
+      if (cascaderStepIndex === 0 && pathSegments.length > 1) {
+        const allRows = collectRows(popup);
+        if (allRows.length > 3000) return { kind: 'scan_limit', element: null };
+        const direct = matchCascaderRows(allRows, wanted, wantedCanonical);
+        if (direct.kind === 'ambiguous')
+          return { kind: 'option_ambiguous', element: null };
+        if (direct.kind === 'found' && !isCascaderBranch(direct.row)) {
+          const targetEl = cascaderClickTarget(direct.row);
+          if (disabled(direct.row) || disabled(targetEl))
+            return { kind: 'disabled', element: null };
+          matchedLabel = direct.label;
+          return {
+            kind: 'found',
+            element: targetEl,
+            row: direct.row,
+            label: direct.label,
+          };
+        }
+      }
+      const segmentWanted = pathSegments[cascaderStepIndex];
+      if (!segmentWanted) return { kind: 'no_option', element: null };
+      const segmentCanonical = canonicalize(segmentWanted);
+      let scope: Element | null = null;
+      if (pathSegments.length === 1) {
+        scope = popup;
+      } else if (visibleMenus.length > 0) {
+        scope = visibleMenus[cascaderStepIndex] ?? null;
+      } else if (cascaderStepIndex === 0) {
+        scope = popup;
+      }
+      if (!scope) return { kind: 'no_option', element: null };
+      const rows = collectRows(scope);
+      if (rows.length > 3000) return { kind: 'scan_limit', element: null };
+      const match = matchCascaderRows(rows, segmentWanted, segmentCanonical);
+      if (match.kind === 'ambiguous')
+        return { kind: 'option_ambiguous', element: null };
+      if (match.kind === 'none') return { kind: 'no_option', element: null };
+      const isFinalSegment = cascaderStepIndex >= pathSegments.length - 1;
+      if (isCascaderBranch(match.row)) {
+        if (disabled(match.row)) return { kind: 'disabled', element: null };
+        const menuEl = match.row.closest('.el-cascader-menu');
+        const branchMenuIndex = menuEl ? visibleMenus.indexOf(menuEl) : -1;
+        const alreadyExpanded = Boolean(
+          (match.row.matches('.in-active-path') ||
+            match.row.getAttribute('aria-expanded') === 'true') &&
+          branchMenuIndex >= 0 &&
+          visibleMenus.length > branchMenuIndex + 1 &&
+          visible(visibleMenus[branchMenuIndex + 1]!),
+        );
+        const branchPath = [
+          ...matchedCascaderPath.slice(0, cascaderStepIndex),
+          match.label,
+        ].join(' / ');
+        return {
+          kind: 'expand_branch',
+          element: match.row,
+          label: match.label,
+          isFinalSegment,
+          alreadyExpanded,
+          branchMenuIndex,
+          branchPath,
+        };
+      }
+      if (!isFinalSegment) return { kind: 'no_option', element: null };
+      const targetEl = cascaderClickTarget(match.row);
+      if (disabled(match.row) || disabled(targetEl))
+        return { kind: 'disabled', element: null };
+      matchedLabel = match.label;
+      return {
+        kind: 'found',
+        element: targetEl,
+        row: match.row,
+        label: match.label,
+      };
+    }
+
+    const popupScopeSelector = association.isMenuPopup
+      ? '[role="menu"]'
+      : popupSelector;
+    let rows = Array.from(
+      popup.querySelectorAll<DomElement>(rowSelector),
+    ).filter((row) => row.closest(popupScopeSelector) === popup);
+    if (
+      rows.length === 0 &&
+      association.strictlyOwned &&
+      !popup.querySelector(STANDARD_OPTION_SELECTOR)
+    ) {
+      rows = Array.from(
+        popup.querySelectorAll<DomElement>(
+          '[role="menuitem"], [role="menuitemradio"]',
+        ),
+      ).filter((row) => row.closest(popupScopeSelector) === popup);
+    }
     if (rows.length > 3000) return { kind: 'scan_limit', element: null };
     let exactMatch: { element: DomElement; label: string } | null = null;
     let exactAmbiguous = false;
     let canonicalMatch: { element: DomElement; label: string } | null = null;
     let canonicalAmbiguous = false;
     for (const row of rows) {
-      if (row.closest(popupSelector) !== popup) continue;
       const labelNode =
         family === 'ant'
           ? (row.querySelector('.ant-select-item-option-content') ?? row)
@@ -670,10 +1083,33 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
     return { kind: 'no_option', element: null };
   }
 
+  function readCascaderChildLabels(branchMenuIndex: number): string[] {
+    if (family !== 'cascader-search') return [];
+    const association = ownedPopups();
+    const popup = association.popups.find(visible);
+    if (!popup) return [];
+    const menus = Array.from(
+      popup.querySelectorAll('.el-cascader-menu'),
+    ).filter(visible);
+    const childMenu =
+      branchMenuIndex >= 0 ? menus[branchMenuIndex + 1] : menus[1];
+    if (!childMenu) return [];
+    const labels: string[] = [];
+    for (const node of childMenu.querySelectorAll('.el-cascader-node')) {
+      if (!visible(node)) continue;
+      const labelNode = node.querySelector('.el-cascader-node__label') ?? node;
+      const text = textOf(labelNode);
+      if (text && !labels.includes(text)) labels.push(text);
+      if (labels.length >= 12) break;
+    }
+    return labels;
+  }
+
   const SCROLL_CONTAINER_SELECTORS = [
     '.rc-virtual-list-holder',
     '.el-vl__window',
     '.el-select-dropdown__wrap',
+    '.el-cascader-menu__wrap',
     '.el-scrollbar__wrap',
   ];
   const isScrollableElement = (node: Element, requireOverflowCss: boolean) => {
@@ -695,14 +1131,21 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
     return true;
   };
   function findScrollContainer(popup: Element): HTMLElement | null {
+    let scope: Element = popup;
+    if (family === 'cascader-search') {
+      const menus = Array.from(
+        popup.querySelectorAll('.el-cascader-menu'),
+      ).filter(visible);
+      if (menus[cascaderStepIndex]) scope = menus[cascaderStepIndex]!;
+    }
     for (const selector of SCROLL_CONTAINER_SELECTORS) {
-      if (popup.matches(selector) && isScrollableElement(popup, false))
-        return popup as HTMLElement;
-      for (const node of popup.querySelectorAll(selector)) {
+      if (scope.matches(selector) && isScrollableElement(scope, false))
+        return scope as HTMLElement;
+      for (const node of scope.querySelectorAll(selector)) {
         if (isScrollableElement(node, false)) return node as HTMLElement;
       }
     }
-    return isScrollableElement(popup, true) ? (popup as HTMLElement) : null;
+    return isScrollableElement(scope, true) ? (scope as HTMLElement) : null;
   }
   function dispatchScrollEvent(container: HTMLElement) {
     if (typeof container.dispatchEvent !== 'function') return;
@@ -844,17 +1287,43 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
     };
   }
 
+  const isSafeCascaderCheckboxLabel = (el: Element): boolean =>
+    el.localName === 'label' &&
+    el.matches('.el-checkbox') &&
+    Boolean(el.closest('.el-cascader-node'));
+  const isSafeCascaderCheckboxInput = (el: Element): boolean =>
+    el.localName === 'input' &&
+    (el as HTMLInputElement).type === 'checkbox' &&
+    Boolean(el.closest('.el-checkbox')) &&
+    Boolean(el.closest('.el-cascader-node'));
+  const isSafeCascaderTextLabel = (el: Element): boolean =>
+    el.localName === 'label' &&
+    !el.getAttribute('for') &&
+    Boolean(el.closest('.el-cascader-node__label')) &&
+    Boolean(el.closest('.el-cascader-node'));
+
   // Playwright can click a descendant at the center, and native/ARIA
   // activation can belong to an ancestor. Refuse both.
-  function unsafeSurface(phase: 'open' | 'choose', node: DomElement) {
+  function unsafeSurface(phase: ClickPhase, node: DomElement) {
     const activation = 'button, a, label, [role~="button"], [role~="link"]';
     const textInput = (element: Element) =>
       element.localName === 'input' &&
       ['text', 'search'].includes((element as HTMLInputElement).type);
     const sensitive =
       '[data-sensitive="true"], [autocomplete="current-password"], [autocomplete="new-password"], input[type="password"], input[type="hidden"]';
+    const allowCascaderParts =
+      family === 'cascader-search' &&
+      (phase === 'choose' || phase === 'expand');
+    const ancestorRoot =
+      allowCascaderParts &&
+      phase === 'choose' &&
+      node.matches('.el-checkbox__input') &&
+      node.parentElement &&
+      isSafeCascaderCheckboxLabel(node.parentElement)
+        ? node.parentElement.parentElement
+        : node.parentElement;
     return Boolean(
-      node.parentElement?.closest(activation) ||
+      ancestorRoot?.closest(activation) ||
       node.closest(sensitive) ||
       node.querySelector(sensitive) ||
       // A shadow or embedded browsing context could hide a nested hit target
@@ -872,6 +1341,11 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
           phase === 'open' &&
           node.localName === 'button' &&
           (node as HTMLButtonElement).type === 'button'
+        ) &&
+        !(
+          allowCascaderParts &&
+          phase === 'choose' &&
+          isSafeCascaderCheckboxLabel(node)
         )) ||
       (node.localName === 'input' && !(phase === 'open' && textInput(node))) ||
       Array.from(
@@ -884,16 +1358,19 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
             child.matches(
               'input[role="combobox"],.ant-select-selection-search-input,.ant-select-search__field,.el-select__input,.el-select-v2__combobox-input,.el-input__inner',
             )
+          ) &&
+          !(
+            allowCascaderParts &&
+            (isSafeCascaderCheckboxLabel(child) ||
+              isSafeCascaderCheckboxInput(child) ||
+              isSafeCascaderTextLabel(child))
           ),
       ) ||
       ['select', 'textarea'].includes(node.localName),
     );
   }
 
-  function inspectClick(
-    phase: 'open' | 'choose',
-    node: DomElement,
-  ): ActivationCheck {
+  function inspectClick(phase: ClickPhase, node: DomElement): ActivationCheck {
     if (!visible(node) || !triggerIntact()) return { kind: 'stale' };
     if (
       disabled(node) ||
@@ -902,9 +1379,22 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
     )
       return { kind: 'disabled' };
     let targetLabel = matchedLabel;
+    let semanticNode: DomElement = node;
     if (phase === 'open') {
       if (node !== trigger || showsOpen() || ownedPopups().popups.some(visible))
         return { kind: 'stale' };
+    } else if (phase === 'expand') {
+      const match = findOption();
+      if (
+        match.kind === 'popup_ambiguous' ||
+        match.kind === 'option_ambiguous' ||
+        match.kind === 'scan_limit'
+      )
+        return { kind: match.kind };
+      if (match.kind !== 'expand_branch' || match.element !== node)
+        return { kind: 'stale' };
+      targetLabel = match.label;
+      semanticNode = match.element;
     } else {
       const match = findOption();
       if (
@@ -916,31 +1406,65 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
       if (match.kind !== 'found' || match.element !== node)
         return { kind: 'stale' };
       targetLabel = match.label ?? matchedLabel;
+      semanticNode = match.row ?? node;
     }
-    if (unsafeSurface(phase, node)) return { kind: 'unsafe' };
+    if (
+      unsafeSurface(phase, node) ||
+      (semanticNode !== node && unsafeSurface(phase, semanticNode))
+    )
+      return { kind: 'unsafe' };
     if (phase === 'choose') {
-      // Opening may itself reset/change the visible value. Do not credit a
-      // subsequent click for a change that was already visible before it.
-      const current = displayValue();
-      if (
-        current === null ||
-        current === targetLabel ||
-        original === targetLabel
-      )
-        return { kind: 'no_change' };
+      if (family === 'cascader-search') {
+        if (isCascaderNodeChecked(semanticNode)) return { kind: 'no_change' };
+        const tags = extractCascaderTags();
+        const targetCanonical = canonicalize(targetLabel);
+        if (
+          tags.some(
+            (t) => t === targetLabel || canonicalize(t) === targetCanonical,
+          )
+        )
+          return { kind: 'no_change' };
+        if (!owner.querySelector('.el-cascader__tags')) {
+          const current = displayValue();
+          if (
+            current === null ||
+            current === targetLabel ||
+            original === targetLabel
+          )
+            return { kind: 'no_change' };
+        }
+      } else {
+        // Opening may itself reset/change the visible value. Do not credit a
+        // subsequent click for a change that was already visible before it.
+        const current = displayValue();
+        if (
+          current === null ||
+          current === targetLabel ||
+          original === targetLabel
+        )
+          return { kind: 'no_change' };
+      }
     }
-    const text = textOf(node).slice(0, 200);
+    const text = (
+      family === 'cascader-search' && phase !== 'open'
+        ? targetLabel
+        : textOf(semanticNode)
+    ).slice(0, 200);
     return {
       kind: 'safe',
       target: {
         role:
           node.localName === 'button'
             ? 'button'
-            : phase === 'choose'
-              ? 'option'
-              : 'combobox',
+            : phase === 'expand'
+              ? 'menuitem'
+              : phase === 'choose'
+                ? 'option'
+                : 'combobox',
         name: normalize(
-          node.getAttribute('aria-label') || node.getAttribute('title') || text,
+          semanticNode.getAttribute('aria-label') ||
+            semanticNode.getAttribute('title') ||
+            text,
         ).slice(0, 200),
         text,
       },
@@ -948,6 +1472,59 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
   }
 
   const applied = () => {
+    if (family === 'cascader-search') {
+      if (!triggerIntact(true)) return false;
+      const current = displayValue(true);
+      if (current === null) return false;
+      const tags = extractCascaderTags();
+      const criteria = readCriteriaItems();
+      const targetCanonical = canonicalize(matchedLabel);
+      const matchesLabel = (text: string) =>
+        text === matchedLabel || canonicalize(text) === targetCanonical;
+      const tagHasMatch = tags.some(matchesLabel);
+      const preHadTag = preChooseTags.some(matchesLabel);
+      if (tagHasMatch && !preHadTag) return true;
+      const fullPathExpected =
+        pathSegments.length > 1
+          ? canonicalize(
+              [
+                ...matchedCascaderPath.slice(0, cascaderStepIndex),
+                matchedLabel,
+              ].join('/'),
+            )
+          : targetCanonical;
+      if (
+        current !== original &&
+        current !== preChooseDisplay &&
+        (matchesLabel(current) || canonicalize(current) === fullPathExpected)
+      )
+        return true;
+      const nodeNowChecked = Boolean(
+        chosenCascaderRow &&
+        chosenCascaderRow.isConnected &&
+        isCascaderNodeChecked(chosenCascaderRow),
+      );
+      const tagsChanged =
+        tags.length !== preChooseTags.length ||
+        tags.some((t, i) => t !== preChooseTags[i]);
+      const parseCollapseCount = (list: string[]) => {
+        const badge = list.find((t) => /^\+\s*\d+$/.test(t));
+        return badge ? Number(badge.replace(/[^\d]/g, '')) : 0;
+      };
+      const collapseCountIncreased =
+        preChooseTags.length > 0 &&
+        parseCollapseCount(tags) > parseCollapseCount(preChooseTags);
+      const criteriaHasMatch = criteria.some(
+        (c) =>
+          !preChooseCriteria.includes(c) &&
+          (c.includes(matchedLabel) ||
+            canonicalize(c).includes(targetCanonical)),
+      );
+      if (criteriaHasMatch && (tagsChanged || nodeNowChecked)) return true;
+      if (nodeNowChecked && tagsChanged) return true;
+      if (collapseCountIncreased) return true;
+      return false;
+    }
     const current = displayValue(true);
     if (current === null) return false;
     return matchedLabel !== original && current === matchedLabel;
@@ -965,7 +1542,7 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
   // ambiguous match) under the pointer after we checked it. Restored as soon
   // as the click settles; this isn't a general interposition on page scripts.
   function guardClick(
-    phase: 'open' | 'choose',
+    phase: ClickPhase,
     node: DomElement,
     expected: ClickTarget,
   ) {
@@ -978,6 +1555,7 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
     ];
     let checked = false;
     let mousedownDispatched = false;
+    let clickValidated = false;
     let refused: ActivationFailure | null = null;
     const block = (event: Event) => {
       event.preventDefault();
@@ -989,7 +1567,18 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
         if (!refused) {
           if (unsafeSurface(phase, node)) refused = 'unsafe';
           else if (
+            family === 'cascader-search' &&
             phase === 'choose' &&
+            clickValidated &&
+            event.type === 'click' &&
+            event.target instanceof win.Element &&
+            node.contains(event.target) &&
+            isSafeCascaderCheckboxInput(event.target)
+          ) {
+            // Native <label> activation may forward a synthetic click to its
+            // nested checkbox input after the primary click already passed.
+          } else if (
+            (phase === 'choose' || phase === 'expand') &&
             mousedownDispatched &&
             (event.type === 'pointerup' ||
               event.type === 'mouseup' ||
@@ -1001,7 +1590,7 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
               !event.composedPath().includes(node) ||
               !visible(node) ||
               !isOpen() ||
-              applied();
+              (phase === 'choose' && applied());
             if (!alreadySelectedOrClosed) {
               if (!triggerIntact()) refused = 'stale';
               else if (event.type === 'click') {
@@ -1013,6 +1602,7 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
                   live.target.text !== expected.text
                 )
                   refused = 'stale';
+                else clickValidated = true;
               }
             }
           } else if (
@@ -1023,7 +1613,7 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
             refused = 'stale';
           else if (
             !checked ||
-            (phase === 'choose' &&
+            ((phase === 'choose' || phase === 'expand') &&
               (event.type === 'mousedown' || event.type === 'click'))
           ) {
             const live = inspectClick(phase, node);
@@ -1034,6 +1624,7 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
               live.target.text !== expected.text
             )
               refused = 'stale';
+            else if (event.type === 'click') clickValidated = true;
             checked = true;
           }
           if (!refused && event.type === 'mousedown') {
@@ -1071,6 +1662,25 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
     inspectClick,
     guardClick,
     applied,
+    markOpenDispatched: () => {
+      openDispatched = true;
+    },
+    prepareChoose: () => {
+      if (family !== 'cascader-search') return;
+      const match = findOption();
+      chosenCascaderRow =
+        match.kind === 'found' ? (match.row ?? match.element) : null;
+      preChooseDisplay = displayValue();
+      preChooseTags = extractCascaderTags();
+      preChooseCriteria = readCriteriaItems();
+    },
+    advanceCascaderStep: (branchLabel: string) => {
+      if (family !== 'cascader-search') return;
+      matchedCascaderPath[cascaderStepIndex] = branchLabel;
+      cascaderStepIndex++;
+      scrollState = null;
+    },
+    readCascaderChildLabels,
     // Whether this control's list shows now. Read-only, for closing a list
     // this action opened before it reports a failure.
     isOpen,
@@ -1083,7 +1693,7 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
         : (elementInput ??
           one(
             owner,
-            'input[role="combobox"], input.el-select__input, input.el-select-v2__combobox-input, input.ant-select-selection-search-input, input.ant-select-search__field',
+            'input[role="combobox"], input.el-select__input, input.el-select-v2__combobox-input, input.ant-select-selection-search-input, input.ant-select-search__field, input.el-input__inner',
           ) ??
           trigger),
   };
@@ -1161,6 +1771,7 @@ export async function selectCustomOption(
   // its full timeout). Only Escape on the select's own input is used; nothing
   // else on the page is clicked, and a list that was open before stays open.
   let openAttempted = false;
+  let keepOpenOnFailure = false;
   const isOpen = () =>
     probe.evaluate((state) => state?.isOpen?.() ?? false).catch(() => false);
   async function closeWhatThisCallOpened(): Promise<boolean> {
@@ -1190,13 +1801,15 @@ export async function selectCustomOption(
     if (!start) {
       const refusalKind = await approved
         .evaluate((element) => {
-          if (element.closest('.el-cascader')) return 'cascader';
           if (
             element.closest(
-              '[role="option"], .el-select-dropdown__item, .el-select-dropdown__option-item, .ant-select-item-option, .ant-select-dropdown-menu-item',
+              '[role="option"], [role="menuitem"], [role="menuitemradio"], .el-cascader-node, .el-select-dropdown__item, .el-select-dropdown__option-item, .ant-select-item-option, .ant-select-dropdown-menu-item',
             )
           )
             return 'option';
+          if (element.closest('.el-cascader')) return 'cascader';
+          if (element.closest('.ant-cascader')) return 'ant-cascader';
+          if (element.closest('.el-tree-select')) return 'tree-select';
           return 'other';
         })
         .catch(() => 'other');
@@ -1204,13 +1817,17 @@ export async function selectCustomOption(
         CODE.SELECT_TARGET_UNSUPPORTED,
         refusalKind === 'cascader'
           ? '目标是多级级联选择器（el-cascader），select_option 仅支持单级单选下拉；请使用 click 展开级联面板并逐级点击菜单项。'
-          : refusalKind === 'option'
-            ? '目标是已展开的下拉选项节点，而非下拉触发控件；请直接对该选项使用 click，或对下拉框触发器使用 select_option。'
-            : '目标不是支持的单选下拉控件。',
+          : refusalKind === 'ant-cascader'
+            ? '目标是多级级联选择器（ant-cascader），请使用 click 展开级联面板并逐级点击菜单项。'
+            : refusalKind === 'tree-select'
+              ? '目标是树形选择器（el-tree-select），请使用 click 展开树节点并逐级点击目标项。'
+              : refusalKind === 'option'
+                ? '目标是已展开的下拉选项节点，而非下拉触发控件；请直接对该选项使用 click，或对下拉框触发器使用 select_option。'
+                : '目标不是支持的单选下拉控件。',
       );
     }
     async function click(
-      phase: 'open' | 'choose',
+      phase: ClickPhase,
       element: Handle,
     ): Promise<Failure | null> {
       checkCancelled();
@@ -1272,6 +1889,9 @@ export async function selectCustomOption(
         openAttempted = true;
         const opened = await click('open', element);
         if (opened) return opened;
+        await probe
+          .evaluate((state) => state?.markOpenDispatched?.())
+          .catch(() => {});
       } finally {
         await handle.dispose().catch(() => {});
       }
@@ -1286,6 +1906,87 @@ export async function selectCustomOption(
       let shouldScrollPause = false;
       try {
         const kind = await match.evaluate((result) => result.kind);
+        if (kind === 'expand_branch') {
+          const branchInfo = await match.evaluate((result) =>
+            result.kind === 'expand_branch'
+              ? {
+                  label: result.label,
+                  isFinalSegment: result.isFinalSegment,
+                  alreadyExpanded: result.alreadyExpanded,
+                  branchMenuIndex: result.branchMenuIndex,
+                  branchPath: result.branchPath,
+                }
+              : null,
+          );
+          if (!branchInfo) return changed();
+          if (!branchInfo.alreadyExpanded) {
+            const handle = await match.evaluateHandle(
+              (result) => result.element,
+            );
+            try {
+              const element = handle.asElement();
+              if (!element) return changed();
+              const viewState = await probe
+                .evaluate(
+                  (state, el) => state?.ensureOptionInView?.(el) ?? null,
+                  element,
+                )
+                .catch(() => null);
+              if (
+                viewState &&
+                (viewState.scrolled || !viewState.connected) &&
+                !inViewRetried
+              ) {
+                inViewRetried = true;
+                await delay(50, undefined, { signal: options.signal });
+                continue;
+              }
+              const expanded = await click('expand', element);
+              if (expanded) return expanded;
+            } finally {
+              await handle.dispose().catch(() => {});
+            }
+          }
+          if (branchInfo.isFinalSegment) {
+            if (!branchInfo.alreadyExpanded) {
+              await options.settleAfterClick().catch(() => {});
+            }
+            let childLabels: string[] = [];
+            const expandDeadline = Math.min(deadline, Date.now() + 1500);
+            for (;;) {
+              checkCancelled();
+              childLabels = await probe
+                .evaluate(
+                  (state, idx) => state?.readCascaderChildLabels?.(idx) ?? [],
+                  branchInfo.branchMenuIndex,
+                )
+                .catch(() => []);
+              if (childLabels.length > 0 || Date.now() >= expandDeadline) break;
+              await pause();
+            }
+            keepOpenOnFailure = true;
+            const examplePath =
+              childLabels.length > 0
+                ? `${branchInfo.branchPath} / ${childLabels[0]}`
+                : `${branchInfo.branchPath} / 子项`;
+            const detail =
+              childLabels.length > 0
+                ? `已展开子选项：${childLabels.join('、')}`
+                : '已展开二级子菜单';
+            return failure(
+              CODE.SELECT_TARGET_UNSUPPORTED,
+              `「${branchInfo.label}」为级联父分类，${detail}，请用 click 或传入「${examplePath}」选择具体子项。`,
+            );
+          }
+          await probe.evaluate(
+            (state, label) => state!.advanceCascaderStep(label),
+            branchInfo.label,
+          );
+          optionDeadline = Math.min(deadline, Date.now() + 2500);
+          scrollStartedAt = null;
+          inViewRetried = false;
+          continue;
+        }
         if (kind === 'found') {
           const handle = await match.evaluateHandle((result) => result.element);
           try {
@@ -1306,6 +2007,9 @@ export async function selectCustomOption(
               await delay(50, undefined, { signal: options.signal });
               continue;
             }
+            await probe
+              .evaluate((state) => state?.prepareChoose?.())
+              .catch(() => {});
             const clicked = await click('choose', element);
             if (clicked) return clicked;
             break;
@@ -1388,7 +2092,11 @@ export async function selectCustomOption(
   };
   try {
     const result = await attempt();
-    if (result.status === 'succeeded' || (await closeWhatThisCallOpened()))
+    if (
+      result.status === 'succeeded' ||
+      keepOpenOnFailure ||
+      (await closeWhatThisCallOpened())
+    )
       return result;
     return {
       ...result,

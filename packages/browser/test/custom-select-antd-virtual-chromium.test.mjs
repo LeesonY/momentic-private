@@ -509,3 +509,263 @@ test('FIX-17 Scenarios 5 & 6: readonly Element + single .el-tag badge, mousedown
     },
   );
 });
+
+test('FIX-17 Scenario 7: 114 FcSearchPower prepended .el-cascader (1-level leaves, branch expansion, 2-level path) and generic owned [role="menu"] combobox echo values into combobox.value', async (t) => {
+  const origin = await host(t);
+  const manager = new BrowserManager();
+  t.after(() => manager.close());
+
+  // Session 1: 1-level leaves ("操作人", "操作IP", "角色名称"), branch-only ("角色类型"), standalone menuitem refusal, and generic owned [role="menu"] combobox
+  await withSession(
+    manager,
+    origin,
+    '/fix-17-custom-selects.html',
+    async (session, initial) => {
+      let snap = initial;
+
+      assert.equal(
+        byId(snap, 'testid_fc-audit-cascader-trigger')?.role,
+        'combobox',
+      );
+      assert.equal(
+        byId(snap, 'testid_fc-role-cascader-trigger')?.role,
+        'combobox',
+      );
+      assert.equal(
+        byId(snap, 'testid_aria-menu-combo-trigger')?.role,
+        'button',
+      );
+
+      // 7a. Operation log 1-level leaf "操作人" -> clicks nested .el-checkbox, closes popper, echoes combobox.value
+      const pickAudit1 = await selectOption(
+        session,
+        snap,
+        byId(snap, 'testid_fc-audit-cascader-trigger'),
+        '操作人',
+      );
+      assert.equal(
+        pickAudit1.status,
+        'succeeded',
+        JSON.stringify(pickAudit1.data),
+      );
+      snap = pickAudit1.data;
+      assert.equal(
+        byId(snap, 'testid_fc-audit-cascader-trigger')?.value,
+        '操作人',
+      );
+      assert.equal(
+        byId(snap, 'testid_fc-audit-result')?.text,
+        '当前操作日志维度：操作人',
+      );
+
+      // Re-selecting already-checked "操作人" returns OPTION_NOT_APPLIED without unchecking
+      const repeatAudit = await selectOption(
+        session,
+        snap,
+        byId(snap, 'testid_fc-audit-cascader-trigger'),
+        '操作人',
+      );
+      assert.equal(repeatAudit.status, 'failed');
+      assert.equal(repeatAudit.reasonCode, 'OPTION_NOT_APPLIED');
+      snap = repeatAudit.data.snapshot;
+      assert.equal(
+        byId(snap, 'testid_fc-audit-cascader-trigger')?.value,
+        '操作人',
+      );
+
+      // Selecting a 2nd leaf ("操作IP") succeeds under collapse-tags ("操作人, + 1")
+      const pickAudit2 = await selectOption(
+        session,
+        snap,
+        byId(snap, 'testid_fc-audit-cascader-trigger'),
+        '操作IP',
+      );
+      assert.equal(
+        pickAudit2.status,
+        'succeeded',
+        JSON.stringify(pickAudit2.data),
+      );
+      snap = pickAudit2.data;
+      assert.equal(
+        byId(snap, 'testid_fc-audit-cascader-trigger')?.value,
+        '操作人, + 1',
+      );
+
+      // 7c. Generic aria-haspopup="listbox" + body-mounted [role="menu"] > [role="menuitem"] / [role="menuitemradio"]
+      const pickCard = await selectOption(
+        session,
+        snap,
+        byId(snap, 'testid_aria-menu-combo-trigger'),
+        '卡片视图',
+      );
+      assert.equal(pickCard.status, 'succeeded', JSON.stringify(pickCard.data));
+      snap = pickCard.data;
+      assert.equal(
+        byId(snap, 'testid_aria-menu-combo-trigger')?.text,
+        '卡片视图',
+      );
+      assert.equal(
+        byId(snap, 'testid_aria-menu-combo-result')?.text,
+        '当前视图模式：卡片视图',
+      );
+
+      const pickTopo = await selectOption(
+        session,
+        snap,
+        byId(snap, 'testid_aria-menu-combo-trigger'),
+        '拓扑视图',
+      );
+      assert.equal(pickTopo.status, 'succeeded', JSON.stringify(pickTopo.data));
+      snap = pickTopo.data;
+      assert.equal(
+        byId(snap, 'testid_aria-menu-combo-trigger')?.text,
+        '拓扑视图',
+      );
+
+      // Missing item closes lazy [role="menu"] via Escape
+      const missingMenu = await selectOption(
+        session,
+        snap,
+        byId(snap, 'testid_aria-menu-combo-trigger'),
+        '不存在的视图',
+      );
+      assert.equal(missingMenu.status, 'failed');
+      assert.equal(missingMenu.reasonCode, 'OPTION_NOT_FOUND');
+      snap = missingMenu.data.snapshot;
+
+      // 7b. Role management 1-level leaf "角色名称"
+      const pickRoleName = await selectOption(
+        session,
+        snap,
+        byId(snap, 'testid_fc-role-cascader-trigger'),
+        '角色名称',
+      );
+      assert.equal(
+        pickRoleName.status,
+        'succeeded',
+        JSON.stringify(pickRoleName.data),
+      );
+      snap = pickRoleName.data;
+      assert.equal(
+        byId(snap, 'testid_fc-role-cascader-trigger')?.value,
+        '角色名称',
+      );
+      assert.equal(
+        byId(snap, 'testid_fc-role-result')?.text,
+        '当前角色筛选：角色名称',
+      );
+
+      // Branch-only "角色类型" expands level 2 WITHOUT Escape and returns clear child guidance
+      const branchRes = await selectOption(
+        session,
+        snap,
+        byId(snap, 'testid_fc-role-cascader-trigger'),
+        '角色类型',
+      );
+      assert.equal(branchRes.status, 'failed');
+      assert.equal(branchRes.reasonCode, 'SELECT_TARGET_UNSUPPORTED');
+      assert.match(branchRes.data.reason, /角色类型/);
+      assert.match(branchRes.data.reason, /系统内置/);
+      assert.match(branchRes.data.reason, /自定义角色/);
+      assert.match(branchRes.data.reason, /角色类型 \/ 系统内置/);
+      assert.match(branchRes.data.reason, /click/);
+      snap = branchRes.data.snapshot;
+
+      const builtinMenuItem = snap.nodes.find(
+        (n) => n.visible && n.role === 'menuitem' && n.text === '系统内置',
+      );
+      assert.ok(
+        builtinMenuItem?.enabled,
+        'level-2 menuitem "系统内置" remains visible in fresh snapshot after branch expansion',
+      );
+
+      // Standalone [role="menuitem"] is refused pre-dispatch with click guidance and keeps stateVersion unchanged
+      const refusedMenu = await selectOption(
+        session,
+        snap,
+        builtinMenuItem,
+        '系统内置',
+      );
+      assert.equal(refusedMenu.status, 'failed');
+      assert.equal(refusedMenu.reasonCode, 'SELECT_TARGET_UNSUPPORTED');
+      assert.match(refusedMenu.data.reason, /click/);
+      assert.equal(refusedMenu.data.snapshot.stateVersion, snap.stateVersion);
+
+      // Selecting already-expanded level-2 leaf "系统内置" via cascader trigger succeeds under collapse-tags
+      const pickExpandedLeaf = await selectOption(
+        session,
+        snap,
+        byId(snap, 'testid_fc-role-cascader-trigger'),
+        '系统内置',
+      );
+      assert.equal(
+        pickExpandedLeaf.status,
+        'succeeded',
+        JSON.stringify(pickExpandedLeaf.data),
+      );
+      snap = pickExpandedLeaf.data;
+      assert.equal(
+        byId(snap, 'testid_fc-role-cascader-trigger')?.value,
+        '角色名称, + 1',
+      );
+
+      const state1 = await session.getPage().evaluate(() => ({
+        ...window.customSelectFixture,
+        auditHidden:
+          document.getElementById('fc-audit-popper').style.display === 'none',
+        menuPopupGone: !document.getElementById('aria-menu-combo-popup'),
+      }));
+      assert.equal(state1.fcAuditPicked, 2);
+      assert.equal(state1.fcAuditLeafRowNoopClicks, 0);
+      assert.equal(state1.auditHidden, true);
+      assert.equal(state1.fcRolePicked, 2);
+      assert.equal(state1.fcRoleBranchExpanded, 1);
+      assert.equal(state1.fcRoleParentCheckboxClicked, 0);
+      assert.equal(state1.fcRoleLeafRowNoopClicks, 0);
+      assert.equal(state1.fcRoleEscaped, 0);
+      assert.equal(state1.ariaMenuComboPicked, 2);
+      assert.equal(state1.ariaMenuComboEscaped, 1);
+      assert.equal(state1.navMenuDecoyClicked, 0);
+      assert.equal(state1.menuPopupGone, true);
+    },
+  );
+
+  // Session 2: Fresh Role Management path "角色类型 / 系统内置" directly populates combobox.value === "系统内置" and .fc-search-criteria
+  await withSession(
+    manager,
+    origin,
+    '/fix-17-custom-selects.html',
+    async (session, initial) => {
+      const pickPath = await selectOption(
+        session,
+        initial,
+        byId(initial, 'testid_fc-role-cascader-trigger'),
+        '角色类型 / 系统内置',
+      );
+      assert.equal(pickPath.status, 'succeeded', JSON.stringify(pickPath.data));
+      const snap = pickPath.data;
+      assert.equal(
+        byId(snap, 'testid_fc-role-cascader-trigger')?.value,
+        '系统内置',
+      );
+      assert.equal(
+        byId(snap, 'testid_fc-role-result')?.text,
+        '当前角色筛选：角色类型 / 系统内置',
+      );
+      const criteriaText = await session
+        .getPage()
+        .evaluate(
+          () => document.getElementById('fc-role-criteria')?.innerText ?? '',
+        );
+      assert.match(criteriaText, /角色类型：系统内置/);
+      const state2 = await session
+        .getPage()
+        .evaluate(() => window.customSelectFixture);
+      assert.equal(state2.fcRoleOpened, 1);
+      assert.equal(state2.fcRoleBranchExpanded, 1);
+      assert.equal(state2.fcRolePicked, 1);
+      assert.equal(state2.fcRoleParentCheckboxClicked, 0);
+      assert.equal(state2.fcRoleLeafRowNoopClicks, 0);
+    },
+  );
+});

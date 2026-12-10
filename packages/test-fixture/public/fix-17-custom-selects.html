@@ -346,8 +346,443 @@
         padding: 0 12px;
         cursor: pointer;
       }
-      .cs-aria-listbox li[role='option']:hover {
+      .cs-aria-listbox li[role='option']:hover,
+      .cs-aria-listbox li[role='menuitem']:hover,
+      .cs-aria-listbox li[role='menuitemradio']:hover {
         background: #f3f4f6;
+      }
+      .cs-aria-listbox li[role='menuitem'],
+      .cs-aria-listbox li[role='menuitemradio'] {
+        height: 32px;
+        line-height: 32px;
+        padding: 0 12px;
+        cursor: pointer;
+      }
+      .cs-card-wide {
+        grid-column: 1 / -1;
+      }
+
+      /* Scenario 7: 114 FcSearchPower + Element Plus 2.1.10 ElCascader (multiple=true, collapse-tags) */
+      .fc-search-power.el-input-group {
+        display: inline-flex;
+        align-items: stretch;
+        width: 400px;
+        max-width: 100%;
+        box-sizing: border-box;
+      }
+      .fc-search-power .el-input-group__prepend {
+        display: inline-flex;
+        align-items: center;
+        padding: 0;
+        background: #ffffff;
+        border: none;
+      }
+      .fc-search-power > .el-input__wrapper {
+        flex: 1;
+        min-width: 0;
+        height: 32px;
+        border-top-left-radius: 0;
+        border-bottom-left-radius: 0;
+      }
+      .fc-search-power .suffix-box {
+        display: inline-flex;
+        align-items: center;
+        color: #606266;
+        cursor: pointer;
+      }
+      .el-cascader {
+        position: relative;
+        display: inline-block;
+        width: 160px;
+        height: 32px;
+        font-size: 14px;
+        line-height: 32px;
+        cursor: pointer;
+        box-sizing: border-box;
+      }
+      .el-cascader .el-input {
+        height: 32px;
+      }
+      .el-cascader .el-input__wrapper {
+        height: 32px;
+        padding: 1px 8px;
+        border-top-right-radius: 0;
+        border-bottom-right-radius: 0;
+        border-right: none;
+      }
+      .el-cascader .el-input__inner {
+        height: 28px;
+      }
+      .el-cascader .el-input__suffix {
+        display: inline-flex;
+        align-items: center;
+        color: #a8abb2;
+        margin-left: 4px;
+      }
+      .el-cascader .icon-arrow-down.is-reverse {
+        display: inline-block;
+        transform: rotate(180deg);
+      }
+      .el-cascader__tags {
+        position: absolute;
+        left: 4px;
+        right: 26px;
+        top: 50%;
+        transform: translateY(-50%);
+        display: flex;
+        flex-wrap: nowrap;
+        align-items: center;
+        gap: 4px;
+        overflow: hidden;
+        pointer-events: none;
+      }
+      .el-cascader__tags .el-tag {
+        pointer-events: auto;
+        color: #606266;
+        background: #f4f4f5;
+        border-color: #e9e9eb;
+        height: 22px;
+        line-height: 20px;
+        padding: 0 6px;
+        gap: 4px;
+      }
+      .el-cascader__tags .el-tag__close {
+        font-style: normal;
+        font-size: 12px;
+        color: #909399;
+        cursor: pointer;
+      }
+      .el-cascader__dropdown {
+        padding: 0;
+      }
+      .el-cascader-panel {
+        display: flex;
+        font-size: 14px;
+      }
+      .el-cascader-menu {
+        min-width: 180px;
+        box-sizing: border-box;
+        color: #606266;
+        border-right: 1px solid #e4e7ed;
+      }
+      .el-cascader-menu:last-child {
+        border-right: none;
+      }
+      .el-cascader-menu__wrap {
+        height: 204px;
+        overflow-y: auto;
+      }
+      .el-cascader-menu__list {
+        position: relative;
+        min-height: 100%;
+        margin: 0;
+        padding: 6px 0;
+        list-style: none;
+        box-sizing: border-box;
+      }
+      .el-cascader-node {
+        position: relative;
+        display: flex;
+        align-items: center;
+        height: 34px;
+        padding: 0 28px 0 12px;
+        line-height: 34px;
+        outline: none;
+        cursor: pointer;
+        box-sizing: border-box;
+      }
+      .el-cascader-node:hover {
+        background: #f5f7fa;
+      }
+      .el-cascader-node.is-active,
+      .el-cascader-node.in-active-path {
+        color: #409eff;
+        font-weight: 600;
+      }
+      .el-cascader-node__label {
+        flex: 1;
+        padding: 0 8px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .el-cascader-node__label label {
+        cursor: pointer;
+      }
+      .el-cascader-node__postfix {
+        position: absolute;
+        right: 10px;
+        font-style: normal;
+        color: #909399;
+      }
+      .fc-search-criteria {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 6px;
+      }
+      .fc-search-criteria-item {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 2px 8px;
+        background: #f0f2f5;
+        border: 1px solid #dcdfe6;
+        border-radius: 4px;
+        font-size: 12px;
+        color: #303133;
+      }
+      .fc-icon-close {
+        font-style: normal;
+        cursor: pointer;
+        color: #909399;
+      }
+      .cs-nav-menu-decoy {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 4px 8px;
+        background: #f8fafc;
+        border: 1px dashed #cbd5e1;
+        border-radius: 6px;
+        font-size: 12px;
+      }
+      .cs-nav-menu-decoy ul[role='menu'] {
+        display: inline-flex;
+        gap: 8px;
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+      .cs-nav-menu-decoy li[role='menuitem'] {
+        padding: 2px 8px;
+        border-radius: 4px;
+        background: #e2e8f0;
+        cursor: pointer;
+      }
+
+      /* Scenario 8: 114 FcTable + Element Plus 2.1.10 el-table sortable headers */
+      .cs-table-toolbar {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-top: 8px;
+      }
+      .cs-table-wrap {
+        width: 100%;
+        overflow-x: auto;
+        margin-top: 10px;
+        border: 1px solid #ebeef5;
+        border-radius: 4px;
+      }
+      .el-table {
+        width: max-content;
+        min-width: 100%;
+        border-collapse: collapse;
+        font-size: 13px;
+        color: #606266;
+        background: #ffffff;
+      }
+      .el-table th.el-table__cell {
+        padding: 8px 10px;
+        text-align: left;
+        background: #f5f7fa;
+        border-bottom: 1px solid #ebeef5;
+        color: #909399;
+        font-weight: 600;
+        white-space: nowrap;
+        user-select: none;
+      }
+      .el-table th.is-sortable {
+        cursor: pointer;
+      }
+      .el-table th.el-table__cell .cell {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        line-height: 17px;
+      }
+      .el-table .caret-wrapper {
+        display: inline-flex;
+        flex-direction: column;
+        align-items: center;
+        height: 14px;
+        width: 16px;
+        vertical-align: middle;
+        cursor: pointer;
+        position: relative;
+      }
+      .el-table .sort-caret {
+        width: 0;
+        height: 0;
+        border: solid 5px transparent;
+        position: absolute;
+        left: 3px;
+      }
+      .el-table .sort-caret.ascending {
+        border-bottom-color: #a8abb2;
+        top: -5px;
+      }
+      .el-table .sort-caret.descending {
+        border-top-color: #a8abb2;
+        bottom: -5px;
+      }
+      .el-table .ascending .sort-caret.ascending {
+        border-bottom-color: #409eff;
+      }
+      .el-table .descending .sort-caret.descending {
+        border-top-color: #409eff;
+      }
+      .el-table td.el-table__cell {
+        padding: 8px 10px;
+        border-bottom: 1px solid #ebeef5;
+        white-space: nowrap;
+      }
+      .el-table__empty-block {
+        padding: 18px;
+        text-align: center;
+        color: #909399;
+      }
+
+      /* Scenario 9: 114 Element Plus 2.1.10 ElCheckbox / disabled ElRadio / static tag */
+      .fc-d-f-a-c {
+        display: flex;
+        align-items: center;
+      }
+      .el-checkbox-group,
+      .el-radio-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 16px;
+      }
+      .el-checkbox {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+        font-size: 12px;
+        color: #303133;
+        cursor: pointer;
+        user-select: none;
+        white-space: nowrap;
+      }
+      .el-checkbox__input {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+        white-space: nowrap;
+        cursor: pointer;
+        outline: none;
+      }
+      .el-checkbox__inner {
+        display: inline-block;
+        position: relative;
+        width: 14px;
+        height: 14px;
+        border: 1px solid #dcdfe6;
+        border-radius: 2px;
+        background: #ffffff;
+        box-sizing: border-box;
+      }
+      .el-checkbox__input.is-checked .el-checkbox__inner {
+        background: #409eff;
+        border-color: #409eff;
+      }
+      .el-checkbox__input.is-checked .el-checkbox__inner::after {
+        content: '';
+        position: absolute;
+        left: 4px;
+        top: 1px;
+        width: 3px;
+        height: 7px;
+        border: 1.5px solid #ffffff;
+        border-left: 0;
+        border-top: 0;
+        transform: rotate(45deg);
+      }
+      .el-checkbox__input.is-indeterminate .el-checkbox__inner {
+        background: #409eff;
+        border-color: #409eff;
+      }
+      .el-checkbox__input.is-indeterminate .el-checkbox__inner::after {
+        content: '';
+        position: absolute;
+        left: 2px;
+        top: 5px;
+        right: 2px;
+        height: 2px;
+        background: #ffffff;
+      }
+      .el-checkbox__original {
+        opacity: 0;
+        outline: none;
+        position: absolute;
+        margin: 0;
+        width: 0;
+        height: 0;
+        z-index: -1;
+      }
+      .el-checkbox__label {
+        display: inline-block;
+        padding-left: 8px;
+        line-height: 1;
+        font-size: 12px;
+        color: #303133;
+      }
+      /* 114 CSS keeps label text color unchanged when checked */
+      .el-checkbox__input.is-checked + .el-checkbox__label {
+        color: #303133;
+      }
+      .el-radio {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+        font-size: 12px;
+        color: #303133;
+        cursor: pointer;
+        user-select: none;
+      }
+      .el-radio.is-disabled {
+        color: #c0c4cc;
+        cursor: not-allowed;
+      }
+      .el-radio__input {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+      }
+      .el-radio__inner {
+        display: inline-block;
+        width: 14px;
+        height: 14px;
+        border: 1px solid #dcdfe6;
+        border-radius: 50%;
+        background: #f5f7fa;
+        box-sizing: border-box;
+      }
+      .el-radio__original {
+        opacity: 0;
+        position: absolute;
+        width: 0;
+        height: 0;
+        margin: 0;
+        z-index: -1;
+      }
+      .el-radio__label {
+        display: inline-block;
+        padding-left: 8px;
+        line-height: 1;
+        font-size: 12px;
+      }
+      .fc-tag-in {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 6px;
+        font-size: 12px;
+        line-height: 1;
+        color: #606266;
+        background: #f4f4f5;
+        border: 1px solid #e9e9eb;
+        border-radius: 4px;
       }
     </style>
   </head>
@@ -368,7 +803,13 @@
         Plus <code>&lt;el-select-v2&gt;</code> 虚拟列表滚屏查找、AntD
         分页条数空格规范化与 URL query 同步、只读 Element + 单选
         <code>.el-tag</code> 徽标、<code>mousedown</code> 即时选值、懒挂载
-        <code>aria-haspopup="listbox"</code> 及负向安全契约。
+        <code>aria-haspopup="listbox"</code> 及负向安全契约；同时扩展 114
+        Element Plus 2.1.10 真实 DOM 场景：<code>FcSearchPower</code> 前置多选
+        <code>.el-cascader</code>（1 级叶子与 2 级分支）与通用
+        <code>[role="menu"]</code> 组合框、22 列
+        <code>FcTable</code>「更新时间」
+        排序表头，以及「未处置」<code>ElCheckbox</code>/禁用
+        <code>ElRadio</code>/静态标签。
       </div>
 
       <div class="cs-grid">
@@ -731,6 +1172,312 @@
             </form>
           </div>
         </section>
+
+        <!-- 7. Sample A: 114 FcSearchPower (.el-input-group__prepend > .el-cascader) + generic aria-haspopup="listbox" [role="menu"] -->
+        <section class="card" aria-labelledby="s7-title">
+          <h3 id="s7-title">
+            7. 样本 A：114 FcSearchPower 前置级联 &amp; 通用 menuitem 组合框
+          </h3>
+
+          <div class="cs-field">
+            <label>操作日志筛选（114 FcSearchPower 1 级叶子）</label>
+            <div
+              class="el-input el-input--default el-input-group el-input-group--prepend el-input--suffix fc-search-power"
+              id="fc-audit-search"
+            >
+              <div class="el-input-group__prepend">
+                <div
+                  class="el-cascader el-cascader--default el-tooltip__trigger"
+                  id="fc-audit-cascader"
+                  data-testid="fc-audit-cascader-trigger"
+                  style="width: 160px"
+                >
+                  <div class="el-input el-input--default el-input--suffix">
+                    <div class="el-input__wrapper">
+                      <input
+                        class="el-input__inner"
+                        type="text"
+                        readonly
+                        autocomplete="off"
+                        placeholder="请选择"
+                        aria-label="操作日志筛选维度"
+                        aria-expanded="false"
+                      />
+                    </div>
+                    <span class="el-input__suffix">
+                      <span class="el-input__suffix-inner">
+                        <i class="el-icon el-input__icon icon-arrow-down">▾</i>
+                      </span>
+                    </span>
+                  </div>
+                  <div class="el-cascader__tags" id="fc-audit-tags"></div>
+                </div>
+              </div>
+              <div class="el-input__wrapper">
+                <input
+                  class="el-input__inner"
+                  type="text"
+                  placeholder="请输入"
+                  aria-label="操作日志关键字"
+                />
+                <span class="el-input__suffix">
+                  <div class="suffix-box">
+                    <i class="el-icon-search">🔍</i>
+                  </div>
+                </span>
+              </div>
+            </div>
+            <div
+              class="cs-result"
+              id="fc-audit-result"
+              data-testid="fc-audit-result"
+            >
+              当前操作日志维度：未选择
+            </div>
+          </div>
+
+          <div class="cs-field">
+            <label>角色管理筛选（114 FcSearchPower 1 级叶子 + 2 级分支）</label>
+            <div id="fc-role-search-wrap">
+              <div
+                class="el-input el-input--default el-input-group el-input-group--prepend el-input--suffix fc-search-power"
+                id="fc-role-search"
+              >
+                <div class="el-input-group__prepend">
+                  <div
+                    class="el-cascader el-cascader--default el-tooltip__trigger"
+                    id="fc-role-cascader"
+                    data-testid="fc-role-cascader-trigger"
+                    style="width: 160px"
+                  >
+                    <div class="el-input el-input--default el-input--suffix">
+                      <div class="el-input__wrapper">
+                        <input
+                          class="el-input__inner"
+                          type="text"
+                          readonly
+                          autocomplete="off"
+                          placeholder="请选择"
+                          aria-label="角色管理筛选维度"
+                          aria-expanded="false"
+                        />
+                      </div>
+                      <span class="el-input__suffix">
+                        <span class="el-input__suffix-inner">
+                          <i class="el-icon el-input__icon icon-arrow-down"
+                            >▾</i
+                          >
+                        </span>
+                      </span>
+                    </div>
+                    <div class="el-cascader__tags" id="fc-role-tags"></div>
+                  </div>
+                </div>
+                <div class="el-input__wrapper">
+                  <input
+                    class="el-input__inner"
+                    type="text"
+                    placeholder="请输入"
+                    aria-label="角色关键字"
+                  />
+                  <span class="el-input__suffix">
+                    <div class="suffix-box">
+                      <i class="el-icon-search">🔍</i>
+                    </div>
+                  </span>
+                </div>
+              </div>
+              <div
+                class="fc-search-criteria"
+                id="fc-role-criteria"
+                data-testid="fc-role-criteria"
+                style="display: none"
+              ></div>
+            </div>
+            <div
+              class="cs-result"
+              id="fc-role-result"
+              data-testid="fc-role-result"
+            >
+              当前角色筛选：未选择
+            </div>
+          </div>
+
+          <div class="cs-field">
+            <label
+              >视图模式（通用 aria-haspopup="listbox" + body 挂载
+              [role="menu"]）</label
+            >
+            <button
+              type="button"
+              class="cs-aria-trigger"
+              id="aria-menu-combo-trigger"
+              data-testid="aria-menu-combo-trigger"
+              aria-haspopup="listbox"
+              aria-expanded="false"
+              aria-label="视图模式"
+            >
+              列表视图
+            </button>
+            <div
+              class="cs-nav-menu-decoy"
+              role="navigation"
+              aria-label="常驻导航菜单干扰项"
+            >
+              <span>常驻菜单干扰：</span>
+              <ul role="menu" id="persistent-nav-menu">
+                <li role="menuitem">卡片视图</li>
+                <li role="menuitem">拓扑视图</li>
+              </ul>
+            </div>
+            <div
+              class="cs-result"
+              id="aria-menu-combo-result"
+              data-testid="aria-menu-combo-result"
+            >
+              当前视图模式：列表视图
+            </div>
+          </div>
+        </section>
+
+        <!-- 9. Sample C: 114 "未处置" ElCheckbox + disabled ElRadio + static tag -->
+        <section class="card" aria-labelledby="s9-title">
+          <h3 id="s9-title">
+            9. 样本 C：114「未处置」ElCheckbox / 禁用 ElRadio / 静态标签
+          </h3>
+
+          <div class="cs-field">
+            <label
+              >导出报告复选框（Element Plus 2.1.10 aria-checked 恒为
+              "false"）</label
+            >
+            <div class="fc-d-f-a-c">
+              <div style="margin-right: 16px; font-size: 12px">处置状态</div>
+              <div class="el-checkbox-group" role="group">
+                <label
+                  class="el-checkbox"
+                  id="fc-unhandled-checkbox"
+                  data-testid="fc-unhandled-checkbox"
+                >
+                  <span class="el-checkbox__input" aria-checked="false">
+                    <span class="el-checkbox__inner"></span>
+                    <input
+                      class="el-checkbox__original"
+                      type="checkbox"
+                      aria-hidden="false"
+                      value="1"
+                    />
+                  </span>
+                  <span
+                    class="el-checkbox__label"
+                    data-testid="fc-unhandled-checkbox-label"
+                    >未处置</span
+                  >
+                </label>
+                <label class="el-checkbox" id="fc-handled-checkbox">
+                  <span class="el-checkbox__input" aria-checked="false">
+                    <span class="el-checkbox__inner"></span>
+                    <input
+                      class="el-checkbox__original"
+                      type="checkbox"
+                      aria-hidden="false"
+                      value="2"
+                    />
+                  </span>
+                  <span class="el-checkbox__label">已处置</span>
+                </label>
+              </div>
+            </div>
+            <div
+              class="cs-result"
+              id="fc-checkbox-result"
+              data-testid="fc-checkbox-result"
+            >
+              勾选状态：未处置=未勾选，已处置=未勾选
+            </div>
+          </div>
+
+          <div class="cs-field">
+            <label>处置弹框禁用单选（disabled ElRadio，点击无变化）</label>
+            <div class="el-radio-group" role="radiogroup">
+              <label
+                class="el-radio is-disabled"
+                id="fc-unhandled-radio-disabled"
+                data-testid="fc-unhandled-radio-disabled"
+                aria-disabled="true"
+              >
+                <span class="el-radio__input is-disabled">
+                  <span class="el-radio__inner"></span>
+                  <input
+                    class="el-radio__original"
+                    type="radio"
+                    disabled
+                    value="1"
+                  />
+                </span>
+                <span
+                  class="el-radio__label"
+                  data-testid="fc-unhandled-radio-disabled-label"
+                  >未处置</span
+                >
+              </label>
+            </div>
+            <div
+              class="cs-result"
+              id="fc-radio-result"
+              data-testid="fc-radio-result"
+            >
+              禁用单选状态：未变化（0 次点击）
+            </div>
+          </div>
+
+          <div class="cs-field">
+            <label>纯展示静态标签（无点击事件，0 DOM 变化）</label>
+            <div>
+              <span
+                class="fc-tag-in"
+                id="fc-unhandled-static-tag"
+                data-testid="fc-unhandled-static-tag"
+                ><span>未处置</span></span
+              >
+            </div>
+          </div>
+        </section>
+
+        <!-- 8. Sample B: 114 FcTable 22 sortable columns with defaultSort: descending on "更新时间" -->
+        <section class="card cs-card-wide" aria-labelledby="s8-title">
+          <h3 id="s8-title">
+            8. 样本 B：114 FcTable 22 列排序表头（更新时间默认 descending）
+          </h3>
+          <div class="cs-table-toolbar">
+            <button
+              type="button"
+              id="fc-table-toggle-rows"
+              data-testid="fc-table-toggle-rows"
+            >
+              切换数据行（当前：0 行）
+            </button>
+            <div
+              class="cs-result"
+              id="fc-table-sort-result"
+              data-testid="fc-table-sort-result"
+            >
+              当前排序：更新时间 descending（0 行）
+            </div>
+          </div>
+          <div class="cs-table-wrap">
+            <table
+              class="el-table"
+              id="fc-wide-table"
+              data-testid="fc-wide-table"
+            >
+              <thead>
+                <tr id="fc-wide-table-head-row"></tr>
+              </thead>
+              <tbody id="fc-wide-table-body"></tbody>
+            </table>
+          </div>
+        </section>
       </div>
     </main>
 
@@ -951,6 +1698,50 @@
       </div>
     </div>
 
+    <!-- Scenario 7a: 114 FcSearchPower Operation Log body-mounted ElCascader popper (no aria-controls) -->
+    <div
+      class="el-popper is-pure is-light el-cascader__dropdown"
+      id="fc-audit-popper"
+      role="tooltip"
+      aria-hidden="true"
+      data-popper-placement="bottom-start"
+      style="display: none"
+    >
+      <div class="el-cascader-panel" id="fc-audit-panel">
+        <div class="el-scrollbar el-cascader-menu">
+          <div class="el-cascader-menu__wrap el-scrollbar__wrap">
+            <ul
+              class="el-scrollbar__view el-cascader-menu__list"
+              role="menu"
+              id="fc-audit-menu-0"
+            ></ul>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Scenario 7b: 114 FcSearchPower Role Management body-mounted ElCascader popper (no aria-controls) -->
+    <div
+      class="el-popper is-pure is-light el-cascader__dropdown"
+      id="fc-role-popper"
+      role="tooltip"
+      aria-hidden="true"
+      data-popper-placement="bottom-start"
+      style="display: none"
+    >
+      <div class="el-cascader-panel" id="fc-role-panel">
+        <div class="el-scrollbar el-cascader-menu">
+          <div class="el-cascader-menu__wrap el-scrollbar__wrap">
+            <ul
+              class="el-scrollbar__view el-cascader-menu__list"
+              role="menu"
+              id="fc-role-menu-0"
+            ></ul>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <script>
       window.customSelectFixture = {
         antdPortalOpened: 0,
@@ -979,6 +1770,25 @@
         rollbackPicked: 0,
         unsafeOpened: 0,
         unsafeSubmitted: 0,
+        fcAuditOpened: 0,
+        fcAuditPicked: 0,
+        fcAuditEscaped: 0,
+        fcAuditLeafRowNoopClicks: 0,
+        fcRoleOpened: 0,
+        fcRolePicked: 0,
+        fcRoleEscaped: 0,
+        fcRoleBranchExpanded: 0,
+        fcRoleLeafRowNoopClicks: 0,
+        fcRoleParentCheckboxClicked: 0,
+        ariaMenuComboOpened: 0,
+        ariaMenuComboPicked: 0,
+        ariaMenuComboEscaped: 0,
+        navMenuDecoyClicked: 0,
+        fcTableSortClicks: 0,
+        fcTableSortOrder: 'descending',
+        fcTableRowCount: 0,
+        fcCheckboxToggles: 0,
+        fcDisabledRadioClicks: 0,
       };
 
       const openControllers = new Set();
@@ -1681,6 +2491,751 @@
             event.stopPropagation();
             ctrl.close();
           }
+        });
+      })();
+
+      // Scenario 7a: 114 FcSearchPower Operation Log ElCascader (1-level leaves, multiple=true + collapse-tags)
+      (function setupFcAuditCascader() {
+        const options = [
+          { text: '操作人', value: 'operator', leaf: true },
+          { text: '操作IP', value: 'ip', leaf: true },
+          { text: '审计事件', value: 'event', leaf: true },
+          { text: '审计时间', value: 'auditTime', leaf: true },
+        ];
+        const cascader = document.getElementById('fc-audit-cascader');
+        const elInput = cascader.querySelector('.el-input');
+        const input = cascader.querySelector('input.el-input__inner');
+        const arrow = cascader.querySelector('.icon-arrow-down');
+        const tagsRoot = document.getElementById('fc-audit-tags');
+        const popper = document.getElementById('fc-audit-popper');
+        const menuList = document.getElementById('fc-audit-menu-0');
+        const result = document.getElementById('fc-audit-result');
+        const selected = [];
+        let isOpen = false;
+
+        function renderTags() {
+          tagsRoot.innerHTML = '';
+          if (selected.length > 0) {
+            const first = selected[0];
+            const tag = document.createElement('span');
+            tag.className =
+              'el-tag is-closable el-tag--info el-tag--default el-tag--light';
+            tag.innerHTML =
+              '<span class="el-tag__content"><span></span></span><i class="el-icon el-tag__close">×</i>';
+            tag.querySelector('.el-tag__content span').textContent = first;
+            tag
+              .querySelector('.el-tag__close')
+              .addEventListener('click', (event) => {
+                event.stopPropagation();
+                const idx = selected.indexOf(first);
+                if (idx >= 0) selected.splice(idx, 1);
+                syncState();
+              });
+            tagsRoot.appendChild(tag);
+            if (selected.length > 1) {
+              const more = document.createElement('span');
+              more.className =
+                'el-tag el-tag--info el-tag--default el-tag--light';
+              more.innerHTML =
+                '<span class="el-tag__content"><span>+ ' +
+                (selected.length - 1) +
+                '</span></span>';
+              tagsRoot.appendChild(more);
+            }
+          }
+          // Element Plus multiple=true sets input.value to a single space while keeping placeholder="请选择"
+          input.value = selected.length > 0 ? ' ' : '';
+          result.textContent =
+            '当前操作日志维度：' +
+            (selected.length > 0 ? selected.join('、') : '未选择');
+        }
+
+        function syncState() {
+          for (const li of menuList.querySelectorAll('.el-cascader-node')) {
+            const label = li.dataset.label;
+            const checked = selected.includes(label);
+            li.classList.toggle('is-active', checked);
+            const cb = li.querySelector('label.el-checkbox');
+            const cbWrap = li.querySelector('.el-checkbox__input');
+            const cbInput = li.querySelector('input.el-checkbox__original');
+            cb.classList.toggle('is-checked', checked);
+            cbWrap.classList.toggle('is-checked', checked);
+            cbInput.checked = checked;
+          }
+          renderTags();
+        }
+
+        const ctrl = {
+          close() {
+            if (!isOpen) return;
+            isOpen = false;
+            popper.style.display = 'none';
+            popper.setAttribute('aria-hidden', 'true');
+            input.setAttribute('aria-expanded', 'false');
+            elInput.classList.remove('is-focus');
+            arrow.classList.remove('is-reverse');
+            openControllers.delete(ctrl);
+          },
+          open() {
+            closeAllExcept(ctrl);
+            isOpen = true;
+            placeLayer(cascader, popper, 210);
+            popper.style.display = 'block';
+            popper.setAttribute('aria-hidden', 'false');
+            input.setAttribute('aria-expanded', 'true');
+            elInput.classList.add('is-focus');
+            arrow.classList.add('is-reverse');
+            input.focus();
+            openControllers.add(ctrl);
+            window.customSelectFixture.fcAuditOpened++;
+          },
+        };
+
+        options.forEach((opt, idx) => {
+          const li = document.createElement('li');
+          li.id = 'cascader-menu-audit-0-' + idx;
+          li.className = 'el-cascader-node';
+          li.setAttribute('role', 'menuitem');
+          li.setAttribute('aria-haspopup', 'false');
+          li.setAttribute('aria-expanded', 'false');
+          li.setAttribute('tabindex', '-1');
+          li.dataset.label = opt.text;
+
+          const cbLabel = document.createElement('label');
+          cbLabel.className = 'el-checkbox';
+          cbLabel.innerHTML =
+            '<span class="el-checkbox__input" aria-checked="false"><span class="el-checkbox__inner"></span><input class="el-checkbox__original" type="checkbox" /></span>';
+          cbLabel.addEventListener('click', (event) => {
+            event.stopPropagation();
+          });
+          const cbInput = cbLabel.querySelector('input.el-checkbox__original');
+          cbInput.addEventListener('change', () => {
+            const idxSel = selected.indexOf(opt.text);
+            if (cbInput.checked && idxSel === -1) selected.push(opt.text);
+            else if (!cbInput.checked && idxSel >= 0)
+              selected.splice(idxSel, 1);
+            syncState();
+            window.customSelectFixture.fcAuditPicked++;
+            // FcSearchPower closes popper on 1-level leaf selection
+            ctrl.close();
+          });
+
+          const textSpan = document.createElement('span');
+          textSpan.className = 'el-cascader-node__label';
+          const innerLabel = document.createElement('label');
+          innerLabel.textContent = opt.text;
+          textSpan.appendChild(innerLabel);
+
+          li.appendChild(cbLabel);
+          li.appendChild(textSpan);
+          // Exact Element Plus 2.1.10 multiple=true: clicking 1-level leaf <li> text is a strict no-op
+          li.addEventListener('click', (event) => {
+            event.stopPropagation();
+            window.customSelectFixture.fcAuditLeafRowNoopClicks++;
+          });
+          menuList.appendChild(li);
+        });
+
+        cascader.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (isOpen) ctrl.close();
+          else ctrl.open();
+        });
+
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && isOpen) {
+            event.preventDefault();
+            event.stopPropagation();
+            window.customSelectFixture.fcAuditEscaped++;
+            ctrl.close();
+          }
+        });
+      })();
+
+      // Scenario 7b: 114 FcSearchPower Role Management ElCascader (1-level leaf + 2-level branch)
+      (function setupFcRoleCascader() {
+        const tree = [
+          { text: '角色名称', value: 'roleName', leaf: true },
+          {
+            text: '角色类型',
+            value: 'roleType',
+            leaf: false,
+            children: [
+              { text: '系统内置', value: '1,2,3', leaf: true },
+              { text: '自定义角色', value: '4', leaf: true },
+            ],
+          },
+        ];
+        const cascader = document.getElementById('fc-role-cascader');
+        const elInput = cascader.querySelector('.el-input');
+        const input = cascader.querySelector('input.el-input__inner');
+        const arrow = cascader.querySelector('.icon-arrow-down');
+        const tagsRoot = document.getElementById('fc-role-tags');
+        const criteriaRoot = document.getElementById('fc-role-criteria');
+        const popper = document.getElementById('fc-role-popper');
+        const panel = document.getElementById('fc-role-panel');
+        const menu0 = document.getElementById('fc-role-menu-0');
+        const result = document.getElementById('fc-role-result');
+        const selected = [];
+        let expandedBranch = null;
+        let menu1El = null;
+        let isOpen = false;
+
+        function renderTagsAndCriteria() {
+          tagsRoot.innerHTML = '';
+          if (selected.length > 0) {
+            const first = selected[0];
+            const tag = document.createElement('span');
+            tag.className =
+              'el-tag is-closable el-tag--info el-tag--default el-tag--light';
+            tag.innerHTML =
+              '<span class="el-tag__content"><span></span></span><i class="el-icon el-tag__close">×</i>';
+            tag.querySelector('.el-tag__content span').textContent = first.text;
+            tag
+              .querySelector('.el-tag__close')
+              .addEventListener('click', (event) => {
+                event.stopPropagation();
+                const idx = selected.findIndex((s) => s.text === first.text);
+                if (idx >= 0) selected.splice(idx, 1);
+                syncState();
+              });
+            tagsRoot.appendChild(tag);
+            if (selected.length > 1) {
+              const more = document.createElement('span');
+              more.className =
+                'el-tag el-tag--info el-tag--default el-tag--light';
+              more.innerHTML =
+                '<span class="el-tag__content"><span>+ ' +
+                (selected.length - 1) +
+                '</span></span>';
+              tagsRoot.appendChild(more);
+            }
+          }
+          input.value = selected.length > 0 ? ' ' : '';
+
+          const level2Selected = selected.filter((s) => s.parent);
+          criteriaRoot.innerHTML = '';
+          if (level2Selected.length > 0) {
+            criteriaRoot.style.display = 'flex';
+            for (const entry of level2Selected) {
+              const item = document.createElement('div');
+              item.className = 'fc-search-criteria-item';
+              item.innerHTML =
+                '<label class="fc-v-a-m"></label><i class="fc-v-a-m fc-icon-close">×</i>';
+              item.querySelector('label').textContent =
+                entry.parent + '：' + entry.text;
+              item
+                .querySelector('.fc-icon-close')
+                .addEventListener('click', (event) => {
+                  event.stopPropagation();
+                  const idx = selected.findIndex((s) => s.text === entry.text);
+                  if (idx >= 0) selected.splice(idx, 1);
+                  syncState();
+                });
+              criteriaRoot.appendChild(item);
+            }
+          } else {
+            criteriaRoot.style.display = 'none';
+          }
+
+          result.textContent =
+            '当前角色筛选：' +
+            (selected.length > 0
+              ? selected
+                  .map((s) => (s.parent ? s.parent + ' / ' + s.text : s.text))
+                  .join('、')
+              : '未选择');
+        }
+
+        function syncState() {
+          for (const li of panel.querySelectorAll('.el-cascader-node')) {
+            const label = li.dataset.label;
+            const isBranch = li.dataset.branch === 'true';
+            const cb = li.querySelector('label.el-checkbox');
+            const cbWrap = li.querySelector('.el-checkbox__input');
+            const cbInput = li.querySelector('input.el-checkbox__original');
+            if (isBranch) {
+              const branchNode = tree.find((n) => n.text === label);
+              const children = branchNode?.children ?? [];
+              const checkedCount = children.filter((c) =>
+                selected.some((s) => s.text === c.text),
+              ).length;
+              const allChecked =
+                children.length > 0 && checkedCount === children.length;
+              const partial = checkedCount > 0 && !allChecked;
+              cb.classList.toggle('is-checked', allChecked);
+              cbWrap.classList.toggle('is-checked', allChecked);
+              cbWrap.classList.toggle('is-indeterminate', partial);
+              cbWrap.setAttribute('aria-checked', partial ? 'mixed' : 'false');
+              cbInput.checked = allChecked;
+              li.classList.toggle('in-active-path', expandedBranch === label);
+              li.setAttribute(
+                'aria-expanded',
+                expandedBranch === label ? 'true' : 'false',
+              );
+            } else {
+              const checked = selected.some((s) => s.text === label);
+              li.classList.toggle('is-active', checked);
+              cb.classList.toggle('is-checked', checked);
+              cbWrap.classList.toggle('is-checked', checked);
+              cbInput.checked = checked;
+            }
+          }
+          renderTagsAndCriteria();
+        }
+
+        function renderLevel2(branchOpt) {
+          if (menu1El) {
+            menu1El.remove();
+            menu1El = null;
+          }
+          expandedBranch = branchOpt.text;
+          menu1El = document.createElement('div');
+          menu1El.className = 'el-scrollbar el-cascader-menu';
+          menu1El.innerHTML =
+            '<div class="el-cascader-menu__wrap el-scrollbar__wrap"><ul class="el-scrollbar__view el-cascader-menu__list" role="menu"></ul></div>';
+          const ul = menu1El.querySelector('ul');
+          branchOpt.children.forEach((child, idx) => {
+            const li = document.createElement('li');
+            li.id = 'cascader-menu-role-1-' + idx;
+            li.className = 'el-cascader-node';
+            li.setAttribute('role', 'menuitem');
+            li.setAttribute('aria-haspopup', 'false');
+            li.setAttribute('aria-expanded', 'false');
+            li.setAttribute('tabindex', '-1');
+            li.dataset.label = child.text;
+            li.dataset.branch = 'false';
+
+            const cbLabel = document.createElement('label');
+            cbLabel.className = 'el-checkbox';
+            cbLabel.innerHTML =
+              '<span class="el-checkbox__input" aria-checked="false"><span class="el-checkbox__inner"></span><input class="el-checkbox__original" type="checkbox" /></span>';
+            cbLabel.addEventListener('click', (event) => {
+              event.stopPropagation();
+            });
+            const cbInput = cbLabel.querySelector(
+              'input.el-checkbox__original',
+            );
+            cbInput.addEventListener('change', () => {
+              const idxSel = selected.findIndex((s) => s.text === child.text);
+              if (cbInput.checked && idxSel === -1) {
+                selected.push({ text: child.text, parent: branchOpt.text });
+              } else if (!cbInput.checked && idxSel >= 0) {
+                selected.splice(idxSel, 1);
+              }
+              syncState();
+              window.customSelectFixture.fcRolePicked++;
+              // Exact 114 behavior: path.length === 2 keeps popper open and writes .fc-search-criteria
+            });
+
+            const textSpan = document.createElement('span');
+            textSpan.className = 'el-cascader-node__label';
+            const innerLabel = document.createElement('label');
+            innerLabel.textContent = child.text;
+            textSpan.appendChild(innerLabel);
+
+            li.appendChild(cbLabel);
+            li.appendChild(textSpan);
+            li.addEventListener('click', (event) => {
+              event.stopPropagation();
+              window.customSelectFixture.fcRoleLeafRowNoopClicks++;
+            });
+            ul.appendChild(li);
+          });
+          panel.appendChild(menu1El);
+          syncState();
+        }
+
+        const ctrl = {
+          close() {
+            if (!isOpen) return;
+            isOpen = false;
+            popper.style.display = 'none';
+            popper.setAttribute('aria-hidden', 'true');
+            input.setAttribute('aria-expanded', 'false');
+            elInput.classList.remove('is-focus');
+            arrow.classList.remove('is-reverse');
+            openControllers.delete(ctrl);
+          },
+          open() {
+            closeAllExcept(ctrl);
+            isOpen = true;
+            placeLayer(cascader, popper, 210);
+            popper.style.display = 'block';
+            popper.setAttribute('aria-hidden', 'false');
+            input.setAttribute('aria-expanded', 'true');
+            elInput.classList.add('is-focus');
+            arrow.classList.add('is-reverse');
+            input.focus();
+            openControllers.add(ctrl);
+            window.customSelectFixture.fcRoleOpened++;
+          },
+        };
+
+        tree.forEach((opt, idx) => {
+          const li = document.createElement('li');
+          li.id = 'cascader-menu-role-0-' + idx;
+          li.className = 'el-cascader-node';
+          li.setAttribute('role', 'menuitem');
+          li.setAttribute('aria-haspopup', opt.leaf ? 'false' : 'true');
+          li.setAttribute('aria-expanded', 'false');
+          li.setAttribute('tabindex', '-1');
+          li.dataset.label = opt.text;
+          li.dataset.branch = opt.leaf ? 'false' : 'true';
+
+          const cbLabel = document.createElement('label');
+          cbLabel.className = 'el-checkbox';
+          cbLabel.innerHTML =
+            '<span class="el-checkbox__input" aria-checked="false"><span class="el-checkbox__inner"></span><input class="el-checkbox__original" type="checkbox" /></span>';
+          cbLabel.addEventListener('click', (event) => {
+            event.stopPropagation();
+          });
+          const cbInput = cbLabel.querySelector('input.el-checkbox__original');
+          cbInput.addEventListener('change', () => {
+            if (opt.leaf) {
+              const idxSel = selected.findIndex((s) => s.text === opt.text);
+              if (cbInput.checked && idxSel === -1)
+                selected.push({ text: opt.text, parent: null });
+              else if (!cbInput.checked && idxSel >= 0)
+                selected.splice(idxSel, 1);
+              syncState();
+              window.customSelectFixture.fcRolePicked++;
+              ctrl.close();
+            } else {
+              window.customSelectFixture.fcRoleParentCheckboxClicked++;
+              for (const child of opt.children) {
+                const idxSel = selected.findIndex((s) => s.text === child.text);
+                if (cbInput.checked && idxSel === -1)
+                  selected.push({ text: child.text, parent: opt.text });
+                else if (!cbInput.checked && idxSel >= 0)
+                  selected.splice(idxSel, 1);
+              }
+              syncState();
+            }
+          });
+
+          const textSpan = document.createElement('span');
+          textSpan.className = 'el-cascader-node__label';
+          const innerLabel = document.createElement('label');
+          innerLabel.textContent = opt.text;
+          textSpan.appendChild(innerLabel);
+
+          li.appendChild(cbLabel);
+          li.appendChild(textSpan);
+          if (!opt.leaf) {
+            const postfix = document.createElement('i');
+            postfix.className = 'el-icon arrow-right el-cascader-node__postfix';
+            postfix.textContent = '›';
+            li.appendChild(postfix);
+          }
+
+          li.addEventListener('click', (event) => {
+            event.stopPropagation();
+            if (opt.leaf) {
+              window.customSelectFixture.fcRoleLeafRowNoopClicks++;
+              return;
+            }
+            window.customSelectFixture.fcRoleBranchExpanded++;
+            renderLevel2(opt);
+          });
+          menu0.appendChild(li);
+        });
+
+        cascader.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (isOpen) ctrl.close();
+          else ctrl.open();
+        });
+
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && isOpen) {
+            event.preventDefault();
+            event.stopPropagation();
+            window.customSelectFixture.fcRoleEscaped++;
+            ctrl.close();
+          }
+        });
+      })();
+
+      // Scenario 7c: Generic aria-haspopup="listbox" + body-mounted [role="menu"] > [role="menuitem"]
+      (function setupAriaMenuCombo() {
+        const trigger = document.getElementById('aria-menu-combo-trigger');
+        const result = document.getElementById('aria-menu-combo-result');
+        const decoyNav = document.getElementById('persistent-nav-menu');
+        const items = [
+          { label: '列表视图', role: 'menuitem' },
+          { label: '卡片视图', role: 'menuitem' },
+          { label: '拓扑视图', role: 'menuitemradio' },
+        ];
+        let menuPopup = null;
+
+        decoyNav.addEventListener('click', () => {
+          window.customSelectFixture.navMenuDecoyClicked++;
+        });
+
+        const ctrl = {
+          close() {
+            if (!menuPopup) return;
+            menuPopup.remove();
+            menuPopup = null;
+            trigger.setAttribute('aria-expanded', 'false');
+            openControllers.delete(ctrl);
+          },
+          open() {
+            closeAllExcept(ctrl);
+            menuPopup = document.createElement('ul');
+            menuPopup.className = 'cs-aria-listbox';
+            menuPopup.id = 'aria-menu-combo-popup';
+            menuPopup.setAttribute('role', 'menu');
+            for (const entry of items) {
+              const li = document.createElement('li');
+              li.setAttribute('role', entry.role);
+              li.textContent = entry.label;
+              li.addEventListener('click', (event) => {
+                event.stopPropagation();
+                trigger.textContent = entry.label;
+                result.textContent = '当前视图模式：' + entry.label;
+                window.customSelectFixture.ariaMenuComboPicked++;
+                ctrl.close();
+              });
+              menuPopup.appendChild(li);
+            }
+            document.body.appendChild(menuPopup);
+            placeLayer(trigger, menuPopup, 110);
+            trigger.setAttribute('aria-expanded', 'true');
+            openControllers.add(ctrl);
+            window.customSelectFixture.ariaMenuComboOpened++;
+          },
+        };
+
+        trigger.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (menuPopup) ctrl.close();
+          else ctrl.open();
+        });
+
+        trigger.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && menuPopup) {
+            event.preventDefault();
+            event.stopPropagation();
+            window.customSelectFixture.ariaMenuComboEscaped++;
+            ctrl.close();
+          }
+        });
+      })();
+
+      // Scenario 8: 114 FcTable 22 sortable columns ("更新时间" defaultSort: descending, 0/3 row toggle)
+      (function setupFcWideTable() {
+        const columns = [
+          '序号',
+          '名称',
+          '类型',
+          '状态',
+          '来源',
+          '目标',
+          '策略',
+          '优先级',
+          '负责人',
+          '集群',
+          '节点',
+          '标签',
+          '版本',
+          '环境',
+          '耗时',
+          '成功率',
+          '触发方式',
+          '告警数',
+          '风险分',
+          '创建时间',
+          '更新时间',
+          '备注',
+        ];
+        const sampleRows = [
+          {
+            id: 1,
+            name: '基线巡检-A',
+            updatedAt: '2026-12-10 18:30:00',
+          },
+          {
+            id: 2,
+            name: '基线巡检-B',
+            updatedAt: '2026-12-09 12:15:00',
+          },
+          {
+            id: 3,
+            name: '基线巡检-C',
+            updatedAt: '2026-12-08 09:00:00',
+          },
+        ];
+        const headRow = document.getElementById('fc-wide-table-head-row');
+        const tbody = document.getElementById('fc-wide-table-body');
+        const toggleBtn = document.getElementById('fc-table-toggle-rows');
+        const sortResult = document.getElementById('fc-table-sort-result');
+        let showRows = false;
+        let sortProp = '更新时间';
+        let sortOrder = 'descending'; // Element Plus cycle: descending -> null -> ascending -> descending
+
+        function updateSortSummary() {
+          const count = showRows ? sampleRows.length : 0;
+          window.customSelectFixture.fcTableSortOrder = sortOrder;
+          window.customSelectFixture.fcTableRowCount = count;
+          sortResult.textContent =
+            '当前排序：' +
+            (sortOrder ? sortProp + ' ' + sortOrder : '无排序') +
+            '（' +
+            count +
+            ' 行）';
+          toggleBtn.textContent = '切换数据行（当前：' + count + ' 行）';
+        }
+
+        function renderRows() {
+          tbody.innerHTML = '';
+          if (!showRows) {
+            const tr = document.createElement('tr');
+            const td = document.createElement('td');
+            td.colSpan = columns.length;
+            td.className = 'el-table__empty-block';
+            td.textContent = '暂无数据';
+            tr.appendChild(td);
+            tbody.appendChild(tr);
+            updateSortSummary();
+            return;
+          }
+          const ordered = [...sampleRows];
+          if (sortOrder === 'ascending') {
+            ordered.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+          } else if (sortOrder === 'descending') {
+            ordered.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+          }
+          for (const row of ordered) {
+            const tr = document.createElement('tr');
+            columns.forEach((col, colIdx) => {
+              const td = document.createElement('td');
+              td.className = 'el-table__cell';
+              if (colIdx === 0) td.textContent = String(row.id);
+              else if (colIdx === 1) td.textContent = row.name;
+              else if (col === '更新时间') td.textContent = row.updatedAt;
+              else td.textContent = '-';
+              tr.appendChild(td);
+            });
+            tbody.appendChild(tr);
+          }
+          updateSortSummary();
+        }
+
+        function applySortOrder(targetTh, colName, nextOrder) {
+          for (const th of headRow.querySelectorAll('th')) {
+            th.classList.remove('ascending', 'descending');
+          }
+          sortProp = colName;
+          sortOrder = nextOrder;
+          if (nextOrder) targetTh.classList.add(nextOrder);
+          window.customSelectFixture.fcTableSortClicks++;
+          renderRows();
+        }
+
+        columns.forEach((colName, idx) => {
+          const th = document.createElement('th');
+          const isUpdatedAt = colName === '更新时间';
+          th.className =
+            'el-table_1_column_' +
+            (idx + 1) +
+            (isUpdatedAt ? ' descending' : '') +
+            ' is-leaf is-sortable el-table__cell';
+          th.colSpan = 1;
+          th.rowSpan = 1;
+          if (isUpdatedAt) {
+            th.id = 'fc-table-updated-at-th';
+            th.setAttribute('data-testid', 'fc-table-updated-at-th');
+            th.style.minWidth = '150px';
+          }
+          const cell = document.createElement('div');
+          cell.className = 'cell';
+          cell.appendChild(document.createTextNode(colName));
+          const caretWrap = document.createElement('span');
+          caretWrap.className = 'caret-wrapper';
+          const up = document.createElement('i');
+          up.className = 'sort-caret ascending';
+          const down = document.createElement('i');
+          down.className = 'sort-caret descending';
+          up.addEventListener('click', (event) => {
+            event.stopPropagation();
+            const next =
+              sortProp === colName && sortOrder === 'ascending'
+                ? null
+                : 'ascending';
+            applySortOrder(th, colName, next);
+          });
+          down.addEventListener('click', (event) => {
+            event.stopPropagation();
+            const next =
+              sortProp === colName && sortOrder === 'descending'
+                ? null
+                : 'descending';
+            applySortOrder(th, colName, next);
+          });
+          caretWrap.appendChild(up);
+          caretWrap.appendChild(down);
+          cell.appendChild(caretWrap);
+          th.appendChild(cell);
+
+          th.addEventListener('click', () => {
+            let next;
+            if (sortProp !== colName || sortOrder === null) next = 'ascending';
+            else if (sortOrder === 'ascending') next = 'descending';
+            else next = null;
+            applySortOrder(th, colName, next);
+          });
+          headRow.appendChild(th);
+        });
+
+        toggleBtn.addEventListener('click', () => {
+          showRows = !showRows;
+          renderRows();
+        });
+
+        renderRows();
+      })();
+
+      // Scenario 9: 114 "未处置" Element Plus 2.1.10 ElCheckbox (aria-checked stays "false") + disabled ElRadio + static tag
+      (function setupFcSampleC() {
+        const unhandledLabel = document.getElementById('fc-unhandled-checkbox');
+        const handledLabel = document.getElementById('fc-handled-checkbox');
+        const result = document.getElementById('fc-checkbox-result');
+        const disabledRadio = document.getElementById(
+          'fc-unhandled-radio-disabled',
+        );
+        const radioResult = document.getElementById('fc-radio-result');
+
+        function bindCheckbox(labelEl) {
+          const wrap = labelEl.querySelector('.el-checkbox__input');
+          const input = labelEl.querySelector('input.el-checkbox__original');
+          input.addEventListener('change', () => {
+            labelEl.classList.toggle('is-checked', input.checked);
+            wrap.classList.toggle('is-checked', input.checked);
+            // Exact Element Plus 2.1.10 quirk: aria-checked stays hardcoded "false"
+            wrap.setAttribute('aria-checked', 'false');
+            window.customSelectFixture.fcCheckboxToggles++;
+            const uChecked = unhandledLabel.querySelector(
+              'input.el-checkbox__original',
+            ).checked;
+            const hChecked = handledLabel.querySelector(
+              'input.el-checkbox__original',
+            ).checked;
+            result.textContent =
+              '勾选状态：未处置=' +
+              (uChecked ? '已勾选' : '未勾选') +
+              '，已处置=' +
+              (hChecked ? '已勾选' : '未勾选');
+          });
+        }
+        bindCheckbox(unhandledLabel);
+        bindCheckbox(handledLabel);
+
+        disabledRadio.addEventListener('click', () => {
+          window.customSelectFixture.fcDisabledRadioClicks++;
+          // Keep DOM text unchanged on disabled radio to faithfully reproduce 0-DOM-change behavior
+          void radioResult;
         });
       })();
 
