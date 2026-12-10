@@ -5,11 +5,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   BrowserManager,
   BrowserSessionImpl,
+  getPressNoEffectHint,
   isPreDispatchVersionConflict,
   type BrowserPort,
   type BrowserSession,
   type BrowserWriteEvidence,
   type BrowserWritePhase,
+  type PressNoEffectHint,
   type SessionRecording,
 } from '@localqa/browser';
 import {
@@ -108,8 +110,10 @@ import {
 import { observeWindow } from './observation-window.js';
 import {
   MAX_SELECTION_CHANGE_ITEMS,
+  MAX_SORT_CHANGE_ITEMS,
   MAX_TEXT_CHANGE_ITEMS,
   TRAIL_TEXT_CHANGE_ITEMS,
+  describeSortChanges,
   selectedLabels,
   selectionChanges,
   selectionChangeLine,
@@ -134,8 +138,10 @@ import {
 } from './transient-model-retry.js';
 export {
   MAX_SELECTION_CHANGE_ITEMS,
+  MAX_SORT_CHANGE_ITEMS,
   MAX_TEXT_CHANGE_ITEMS,
   TRAIL_TEXT_CHANGE_ITEMS,
+  describeSortChanges,
   type SelectionChangeSummary,
 };
 export {
@@ -995,6 +1001,8 @@ export interface AgentTrailEntry {
   focusChange?: string;
   /** Controls whose selected state changed, e.g. 「点击后选中：button 2；取消选中：button 1」. */
   selectionChanges?: string;
+  /** Table column sort direction transitions produced by this step. */
+  sortChanges?: string[];
   /** Native dialogs first seen in this observation and how they were answered. */
   dialogs?: readonly DialogNote[];
   /** Browser download events first seen in this observation. */
@@ -1044,6 +1052,7 @@ export function trailEntry(
   changes: TextChangeSummary | null = null,
   focus: FocusChange | null = null,
   selection: SelectionChangeSummary | null = null,
+  sortChanges: readonly string[] | null = null,
 ): AgentTrailEntry {
   const tool =
     call && typeof call === 'object'
@@ -1081,6 +1090,7 @@ export function trailEntry(
     ...(changeLine ? { textChanges: changeLine } : {}),
     ...(focusLine ? { focusChange: focusLine } : {}),
     ...(selectionLine ? { selectionChanges: selectionLine } : {}),
+    ...(sortChanges?.length ? { sortChanges: [...sortChanges] } : {}),
     ...(executed ? {} : { reasonCode: reasonCode ?? 'POLICY_DENIED' }),
   };
 }
@@ -1113,6 +1123,7 @@ export function actionObservation(
   focus: FocusChange | null = null,
   includeDialogs = true,
   selection: SelectionChangeSummary | null = null,
+  sortChanges: readonly string[] | null = null,
 ) {
   if (!snapshot) return null;
   const visible = snapshot.nodes.filter((node) => node.visible);
@@ -1130,6 +1141,7 @@ export function actionObservation(
     ...(changes ? { textChanges: changes } : {}),
     ...(focus ? { focusChange: focus } : {}),
     ...(selection ? { selectionChanges: selection } : {}),
+    ...(sortChanges?.length ? { sortChanges: [...sortChanges] } : {}),
     ...(includeDialogs && snapshot.downloads?.length
       ? {
           downloads: snapshot.downloads.map((download) => ({
@@ -1186,6 +1198,43 @@ export function actionObservation(
         }
       : {}),
   };
+}
+
+function buildPressNoEffectFeedback(
+  hint: PressNoEffectHint | null,
+  afterSnapshot: BrowserSnapshot | null,
+  observation: ReturnType<typeof actionObservation>,
+): { actionNotice: string; instructionSuffix: string } | null {
+  if (!hint) return null;
+  const rawButtonId = hint.searchButtonNodeId;
+  const inWindow =
+    rawButtonId && observation
+      ? observation.nodes.find(
+          (node) => node.nodeId === rawButtonId && node.enabled !== false,
+        )
+      : undefined;
+  const inAfter =
+    rawButtonId && afterSnapshot
+      ? afterSnapshot.nodes.find(
+          (node) => node.nodeId === rawButtonId && node.visible && node.enabled,
+        )
+      : undefined;
+  const matchedButton = inWindow ?? inAfter;
+  const verifiedButtonId = matchedButton?.nodeId;
+  const verifiedButtonName = matchedButton
+    ? clip(matchedButton.name || hint.searchButtonName || '搜索', 40)
+    : undefined;
+  const actionNotice = verifiedButtonId
+    ? hint.message.includes(verifiedButtonId)
+      ? hint.message
+      : `Enter 没有触发请求或页面变化，可改点搜索按钮（nodeId=${verifiedButtonId}，name=${verifiedButtonName}）。`
+    : rawButtonId
+      ? 'Enter 没有触发请求或页面变化，可改点页面上的搜索/查询按钮。'
+      : hint.message;
+  const instructionSuffix = verifiedButtonId
+    ? `注意：刚对输入框按 Enter 未触发业务请求或页面变化，请改用 click 点击关联搜索按钮（nodeId=${verifiedButtonId}${verifiedButtonName ? `，name=${verifiedButtonName}` : ''}）触发查询，不要重复按 Enter。`
+    : '注意：刚对输入框按 Enter 未触发业务请求或页面变化，请改用 click 点击页面上的搜索/查询按钮触发查询，不要重复按 Enter。';
+  return { actionNotice, instructionSuffix };
 }
 
 /** The final page as the agent reads it for its report: visible nodes only. */
@@ -1481,7 +1530,9 @@ function activeModalLabel(snapshot: BrowserSnapshot | null): string | null {
   return clip(modal.name || modal.text || modal.role, 80) || modal.role;
 }
 
-function extractFieldValues(snapshot: BrowserSnapshot | null): string[] {
+const DEFAULT_SORT_FIELD_VALUE = '排序：默认';
+
+export function extractFieldValues(snapshot: BrowserSnapshot | null): string[] {
   if (!snapshot) return [];
   const seen = new Set<string>();
   const values: string[] = [];
@@ -1495,8 +1546,10 @@ function extractFieldValues(snapshot: BrowserSnapshot | null): string[] {
     )
       continue;
     const val = node.value.replace(/\s+/g, ' ').trim();
-    if (!val) continue;
-    const label = clip(node.name || node.placeholder || node.role, 40);
+    if (!val || val === DEFAULT_SORT_FIELD_VALUE) continue;
+    const label = val.startsWith('排序：')
+      ? clip(node.text || node.name || node.role, 40)
+      : clip(node.name || node.placeholder || node.role, 40);
     const entry = `${label}=${clip(val, 60)}`;
     if (seen.has(entry)) continue;
     seen.add(entry);
@@ -2169,10 +2222,11 @@ function agentReportMessages(
     }
   }
   for (let index = actions.length - 1; index >= 0; index--) {
-    const { value, selectionChanges, textChanges, focusChange } =
+    const { value, selectionChanges, sortChanges, textChanges, focusChange } =
       actions[index]!;
     const entry = compact.actions[index]!;
     if (selectionChanges) keep(entry, 'selectionChanges', selectionChanges);
+    if (sortChanges) keep(entry, 'sortChanges', sortChanges);
     if (textChanges) keep(entry, 'textChanges', textChanges);
     if (focusChange) keep(entry, 'focusChange', focusChange);
     if (value !== undefined) keep(entry, 'value', value);
@@ -3160,6 +3214,7 @@ export class Worker {
         let consecutiveRepeatedActionDenials = 0;
         let pendingDecisionNote: unknown;
         let lastActionSeq: number | undefined;
+        let lastPressNoEffectHint: PressNoEffectHint | null;
         const grantDenials: GrantDenial[] = [];
         const exploreWriteRefusals = new Map<string, ExplorerWriteRefusal>();
         const execute = async (
@@ -3450,6 +3505,7 @@ export class Worker {
               return artifact;
             }
             const previousObservation = snapshot;
+            lastPressNoEffectHint = getPressNoEffectHint(result) ?? null;
             snapshot = parseContract('BrowserSnapshot', result.data);
             const docOrigin = normalizeDocumentStatusOrigin(
               snapshot.displayUrl,
@@ -4286,6 +4342,7 @@ export class Worker {
             }
             let before = currentSnapshotBeforeCall;
             lastActionSeq = undefined;
+            lastPressNoEffectHint = null;
             let dispatch: Pick<ToolResult, 'status' | 'reasonCode'>;
             let failedSnapshot: BrowserSnapshot | null = null;
             let preDispatchVersionConflict = false;
@@ -4407,6 +4464,7 @@ export class Worker {
                   preFetchedRecoveryObservation = null;
                   recoveryObserveAttempted = false;
                   lastActionSeq = undefined;
+                  lastPressNoEffectHint = null;
                   try {
                     dispatch = await dispatcher.dispatch({
                       role,
@@ -4434,6 +4492,7 @@ export class Worker {
               }
             }
             const executed = dispatch.status === 'succeeded';
+            const pressNoEffectHint = executed ? lastPressNoEffectHint : null;
             // `snapshot` may be reassigned by the dispatcher callback. Capture
             // returns an artifact and leaves that snapshot (and its IDs) intact.
             const after = snapshot as BrowserSnapshot | null;
@@ -4459,6 +4518,9 @@ export class Worker {
               : null;
             const focus = fresh ? focusChange(before, after) : null;
             const selection = fresh ? selectionChanges(before, after) : null;
+            const sortChanges = fresh
+              ? describeSortChanges(before, after)
+              : null;
             const dialogs = fresh ? after.dialogs : undefined;
             const downloads = fresh ? after.downloads : undefined;
             const recordedEntry: AgentTrailEntry = {
@@ -4470,6 +4532,7 @@ export class Worker {
                 stepChanges,
                 focus,
                 selection,
+                sortChanges,
               ),
               ...(dialogs?.length ? { dialogs } : {}),
               ...(downloads?.length ? { downloads } : {}),
@@ -4643,6 +4706,19 @@ export class Worker {
               break;
             }
             consecutiveRepeatedActionDenials = 0;
+            const latestActionObservation = actionObservation(
+              after,
+              stepChanges,
+              focus,
+              fresh,
+              selection,
+              sortChanges,
+            );
+            const pressFeedback = buildPressNoEffectFeedback(
+              pressNoEffectHint,
+              after,
+              latestActionObservation,
+            );
             messages = [
               ...messages,
               {
@@ -4655,21 +4731,19 @@ export class Worker {
                   {
                     type: 'text',
                     text: JSON.stringify({
-                      observation: actionObservation(
-                        after,
-                        stepChanges,
-                        focus,
-                        fresh,
-                        selection,
-                      ),
+                      observation: latestActionObservation,
+                      ...(pressFeedback
+                        ? { actionNotice: pressFeedback.actionNotice }
+                        : {}),
                       ...(work.definition
                         ? { assignedCase: work.definition }
                         : {}),
                       ...(work.definition
                         ? { caseBudget: caseActionBudget() }
                         : {}),
-                      instruction:
-                        '这是操作后的最新观察。下一轮只提出一条动作，目标必须来自此观察；步骤完成或被阻止时停止。',
+                      instruction: pressFeedback
+                        ? `这是操作后的最新观察。下一轮只提出一条动作，目标必须来自此观察；步骤完成或被阻止时停止。${pressFeedback.instructionSuffix}`
+                        : '这是操作后的最新观察。下一轮只提出一条动作，目标必须来自此观察；步骤完成或被阻止时停止。',
                     }),
                   },
                 ],

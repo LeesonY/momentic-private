@@ -11,15 +11,29 @@ import {
 import {
   beginWriteDomSettle,
   watchWriteNetwork,
+  type DomSettleResult as WriteDomSettleResult,
   type WriteDomOptions,
   type WriteDomSettle,
   type WriteNetworkWatch,
 } from './write-observation.js';
-export type {
-  DomSettleResult,
-  WriteDomSettle,
-  WriteNetworkWatch,
-} from './write-observation.js';
+export interface DomSettleResult extends WriteDomSettleResult {
+  structuralMutations?: number | undefined;
+}
+export type { WriteDomSettle, WriteNetworkWatch } from './write-observation.js';
+
+function withStructuralMutations(
+  result: { stable: boolean; waitedMs: number },
+  structuralMutations: number,
+): DomSettleResult {
+  // Keep structuralMutations non-enumerable so existing callers/tests asserting
+  // exact `{ stable, waitedMs }` shape stay 100% backward compatible.
+  Object.defineProperty(result, 'structuralMutations', {
+    value: structuralMutations,
+    enumerable: false,
+    configurable: true,
+  });
+  return result as DomSettleResult;
+}
 
 function isNavigationContextDestroyedError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? '');
@@ -338,10 +352,7 @@ export class WaitAndRecoveryManager {
       streamGraceMs?: number | undefined;
     } = {},
   ): Promise<{
-    settle: (signal?: AbortSignal) => Promise<{
-      stable: boolean;
-      waitedMs: number;
-    }>;
+    settle: (signal?: AbortSignal) => Promise<DomSettleResult>;
     stop: () => Promise<void>;
   }> {
     const quietMs = options.quietMs ?? 300;
@@ -451,19 +462,20 @@ export class WaitAndRecoveryManager {
       await installed.evaluate((probe) => probe.stop()).catch(() => {});
     };
     return {
-      settle: async (signal?: AbortSignal) => {
+      settle: async (signal?: AbortSignal): Promise<DomSettleResult> => {
         // Measured from here, not from `beginDomSettle`: an action installs the
         // observer before it acts and settles afterwards, and its own duration
         // must not eat the quiet window that follows it.
         const startedAt = Date.now();
+        let lastStructural = 0;
         try {
           for (;;) {
             const observedAt = Date.now();
             if (signal?.aborted)
-              return {
-                stable: false,
-                waitedMs: observedAt - startedAt,
-              };
+              return withStructuralMutations(
+                { stable: false, waitedMs: observedAt - startedAt },
+                lastStructural,
+              );
             let state: {
               structural: number;
               lastAt: number;
@@ -485,6 +497,7 @@ export class WaitAndRecoveryManager {
                 evalError,
               );
             }
+            lastStructural = state.structural;
             // With no structural change yet the page is already as it will be
             // (a value change does not rearrange anything): wait out the quiet
             // window once and stop. After a change, wait for the UI to finish.
@@ -508,8 +521,15 @@ export class WaitAndRecoveryManager {
               !requestInFlight &&
               !navPending
             )
-              return { stable: true, waitedMs: elapsed };
-            if (elapsed >= maxMs) return { stable: false, waitedMs: elapsed };
+              return withStructuralMutations(
+                { stable: true, waitedMs: elapsed },
+                state.structural,
+              );
+            if (elapsed >= maxMs)
+              return withStructuralMutations(
+                { stable: false, waitedMs: elapsed },
+                state.structural,
+              );
             await new Promise((resolve) => setTimeout(resolve, pollMs));
           }
         } finally {

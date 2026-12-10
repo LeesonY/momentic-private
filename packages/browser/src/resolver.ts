@@ -11,6 +11,7 @@ import {
   ELEMENT_PLUS_SELECT_TRIGGER,
   isSameOriginOwnedFrame,
   snapshotFrameUnchanged,
+  snapshotIsPinnedIconButton,
   snapshotRegistryElement,
   snapshotTargetIdentity,
   snapshotTargetUnchanged,
@@ -108,9 +109,10 @@ export async function resolveTarget(
     page,
     node,
     frame,
-    currentSnapshot.snapshotId,
+    currentSnapshot,
     options,
   );
+  if (pinned.status === 'rejected') return pinned;
   let bound: Awaited<ReturnType<typeof bindUniqueTarget>>;
   if (pinned.status === 'bound') {
     bound = pinned;
@@ -384,6 +386,7 @@ async function pinnedLocatorFor(
   node: SnapshotNode,
   frame: Frame,
   element: ElementHandle<SVGElement | HTMLElement>,
+  snapshot: BrowserSnapshot,
 ): Promise<Locator | null> {
   const indexIn = (locator: Locator) =>
     locator
@@ -424,11 +427,16 @@ async function pinnedLocatorFor(
     const index = await indexIn(locator);
     if (index >= 0) return locator.nth(index);
   }
-  // Nothing describes a nameless element but the element itself: locate the
-  // pinned object among elements of its tag. Only for such nodes, so a named
-  // element that no longer matches its name is still refused; the freshness
-  // check after binding still rejects a changed element.
-  if (hasSyntheticName(node)) {
+  // Nothing describes a nameless element (or a synthetic pure-icon button with
+  // no text/ARIA role, e.g. `<div class="suffix-box"><i class="el-icon-search"></i></div>`)
+  // but the element itself: locate the pinned object among elements of its tag.
+  // Only for such nodes, so a named element that no longer matches its name is
+  // still refused; the freshness check after binding still rejects a changed element.
+  if (
+    hasSyntheticName(node) ||
+    (!node.text.trim() &&
+      snapshotIsPinnedIconButton(snapshot, node.frameId ?? 'main', node.nodeId))
+  ) {
     const tag = await element
       .evaluate((el) => el.tagName.toLowerCase())
       .catch(() => null);
@@ -456,12 +464,12 @@ async function bindPinnedTarget(
   page: Page,
   node: SnapshotNode,
   frame: Frame,
-  snapshotId: string,
+  snapshot: BrowserSnapshot,
   options: ResolveTargetOptions,
 ): Promise<PinnedBinding | ResolveTargetFailure> {
   const elementHandle = await snapshotRegistryElement(
     page,
-    snapshotId,
+    snapshot.snapshotId,
     node.frameId,
     frame,
     node.nodeId,
@@ -480,13 +488,99 @@ async function bindPinnedTarget(
     // TARGET_HIDDEN from "another element was revealed" (VERSION_CONFLICT).
     if (!visible && !options.allowHiddenForWait) return { status: 'unusable' };
     const enabled = await elementHandle.isEnabled().catch(() => true);
-    if (!enabled)
+    const isPinnedIcon = snapshotIsPinnedIconButton(
+      snapshot,
+      node.frameId ?? 'main',
+      node.nodeId,
+    );
+    const nonNativeDisabled = enabled
+      ? await elementHandle
+          .evaluate((element, pinnedIcon) => {
+            const tag =
+              typeof element.tagName === 'string'
+                ? element.tagName.toLowerCase()
+                : '';
+            if (
+              !tag ||
+              tag === 'button' ||
+              tag === 'input' ||
+              tag === 'select' ||
+              tag === 'textarea' ||
+              tag === 'option' ||
+              tag === 'fieldset'
+            ) {
+              return false;
+            }
+            if (
+              typeof element.getAttribute === 'function' &&
+              element.getAttribute('aria-disabled') === 'true'
+            ) {
+              return true;
+            }
+            const classes = Array.from(element.classList ?? []);
+            if (classes.includes('is-disabled')) return true;
+            if (typeof element.closest === 'function') {
+              try {
+                if (
+                  element.closest(
+                    '.is-disabled,.ant-input-affix-wrapper-disabled,.ant-input-disabled,[aria-disabled="true"],fieldset:disabled',
+                  )
+                ) {
+                  return true;
+                }
+                if (pinnedIcon) {
+                  const wrapper = element.closest(
+                    '.el-input__wrapper,.ant-input-affix-wrapper',
+                  );
+                  if (
+                    wrapper &&
+                    typeof wrapper.querySelectorAll === 'function'
+                  ) {
+                    const inputs = Array.from(
+                      wrapper.querySelectorAll('input'),
+                    ).filter(
+                      (inp) =>
+                        inp instanceof HTMLInputElement &&
+                        ![
+                          'hidden',
+                          'checkbox',
+                          'radio',
+                          'button',
+                          'submit',
+                          'reset',
+                          'image',
+                          'file',
+                        ].includes((inp.type || 'text').toLowerCase()),
+                    );
+                    if (
+                      inputs.length === 1 &&
+                      (inputs[0]!.disabled ||
+                        inputs[0]!.getAttribute('aria-disabled') === 'true')
+                    ) {
+                      return true;
+                    }
+                  }
+                }
+              } catch {
+                // Ignore minimal mock elements without full selector support
+              }
+            }
+            return false;
+          }, isPinnedIcon)
+          .catch(() => false)
+      : false;
+    if (!enabled || nonNativeDisabled)
       return {
         status: 'rejected',
         reasonCode: STABLE_REASON_CODES.TARGET_DISABLED,
         message: `Target element '${node.name || node.nodeId}' is disabled or has aria-disabled='true'. Refusing interaction.`,
       };
-    const locator = await pinnedLocatorFor(node, frame, elementHandle);
+    const locator = await pinnedLocatorFor(
+      node,
+      frame,
+      elementHandle,
+      snapshot,
+    );
     if (!locator) return { status: 'unusable' };
     keep = true;
     return { status: 'bound', locator, elementHandle };

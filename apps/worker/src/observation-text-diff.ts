@@ -67,9 +67,25 @@ export const MAX_TEXT_CHANGE_ITEMS = 32;
  */
 export const TRAIL_TEXT_CHANGE_ITEMS = 8;
 export const MAX_SELECTION_CHANGE_ITEMS = 16;
+export const MAX_SORT_CHANGE_ITEMS = 6;
 const TEXT_LIMIT = 80;
 const OWNER_LIMIT = 40;
 const SELECTION_LABEL_LIMIT = 60;
+const SORT_LABEL_LIMIT = 40;
+const SORT_VALUE_LIMIT = 40;
+const SORT_VALUE_PREFIX = /^排序：/;
+const DEFAULT_SORT_VALUE = '排序：默认';
+const NON_SORT_HEADER_ROLES = new Set([
+  'textbox',
+  'searchbox',
+  'combobox',
+  'textarea',
+  'spinbutton',
+  'password',
+  'hidden',
+  'checkbox',
+  'radio',
+]);
 
 const clip = (value: string, max: number) => {
   const flat = value.replace(/\s+/g, ' ').trim();
@@ -250,6 +266,86 @@ export function selectionChanges(
     selected: collect(gained, MAX_SELECTION_CHANGE_ITEMS).items,
     deselected: collect(lost, MAX_SELECTION_CHANGE_ITEMS).items,
   };
+}
+
+interface SortHeaderEntry {
+  label: string;
+  value: string | null;
+}
+
+function sortHeaderState(
+  snapshot: BrowserSnapshot | null,
+): Map<string, SortHeaderEntry> {
+  const entries = new Map<string, SortHeaderEntry>();
+  if (!snapshot) return entries;
+  for (const node of snapshot.nodes) {
+    if (!node.visible || node.sensitive) continue;
+    if (NON_SORT_HEADER_ROLES.has(node.role)) continue;
+    // Prefer rendered column header text over a data-testid carried in node.name
+    // so a <th data-testid="..."> and its inner statictext deduplicate cleanly.
+    const label = clip(node.text || node.name, SORT_LABEL_LIMIT);
+    if (!label) continue;
+    const rawValue =
+      typeof node.value === 'string'
+        ? node.value.replace(/\s+/g, ' ').trim()
+        : '';
+    const sortValue = SORT_VALUE_PREFIX.test(rawValue)
+      ? clip(rawValue, SORT_VALUE_LIMIT)
+      : null;
+    const key = `${node.frameId ?? 'main'}\u0000${label}`;
+    const existing = entries.get(key);
+    if (!existing) {
+      entries.set(key, { label, value: sortValue });
+    } else if (sortValue !== null) {
+      if (
+        existing.value === null ||
+        (existing.value === DEFAULT_SORT_VALUE &&
+          sortValue !== DEFAULT_SORT_VALUE)
+      ) {
+        existing.value = sortValue;
+      }
+    }
+  }
+  return entries;
+}
+
+/**
+ * Table column sort direction transitions between two observations, e.g.
+ * ["更新时间：排序：降序 → 排序：默认"]. Returns null when no sortable header
+ * changed direction so ordinary steps stay quiet.
+ */
+export function describeSortChanges(
+  before: BrowserSnapshot | null,
+  after: BrowserSnapshot | null,
+): string[] | null {
+  if (!before || !after) return null;
+  const previous = sortHeaderState(before);
+  const next = sortHeaderState(after);
+  const changes: string[] = [];
+  for (const [key, afterEntry] of next) {
+    const beforeEntry = previous.get(key);
+    if (!beforeEntry) continue;
+    const beforeVal = beforeEntry.value;
+    const afterVal = afterEntry.value;
+    if (beforeVal === afterVal) continue;
+    if (beforeVal !== null && afterVal !== null) {
+      changes.push(`${afterEntry.label}：${beforeVal} → ${afterVal}`);
+    } else if (
+      beforeVal === null &&
+      afterVal !== null &&
+      afterVal !== DEFAULT_SORT_VALUE
+    ) {
+      changes.push(`${afterEntry.label}：无 → ${afterVal}`);
+    } else if (
+      beforeVal !== null &&
+      beforeVal !== DEFAULT_SORT_VALUE &&
+      afterVal === null
+    ) {
+      changes.push(`${afterEntry.label}：${beforeVal} → 无`);
+    }
+    if (changes.length >= MAX_SORT_CHANGE_ITEMS) break;
+  }
+  return changes.length > 0 ? changes : null;
 }
 
 /**

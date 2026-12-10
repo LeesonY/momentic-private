@@ -5,6 +5,7 @@ import {
   type ElementHandle,
   type Frame,
   type Page,
+  type Request,
 } from 'playwright';
 import { randomUUID } from 'node:crypto';
 import type {
@@ -44,8 +45,11 @@ import { WaitAndRecoveryManager } from './waiter.js';
 import { watchWriteEvidence } from './write-evidence.js';
 import {
   ToolExecutor,
+  getPressNoEffectHint,
   isPreDispatchVersionConflict,
   markPreDispatchVersionConflict,
+  markPressNoEffectHint,
+  normalizePollingSignature,
 } from './executor.js';
 import {
   buildOriginSummarySnapshot,
@@ -193,6 +197,7 @@ const RRWEB_SYNC_INLINE_NODE_BUDGET = 64;
 const RRWEB_MIN_EVENT_BYTES = 16;
 const RRWEB_MAX_PENDING_BATCHES = 512;
 const RRWEB_MAX_PENDING_EVENTS = 50_000;
+const MAX_IDLE_POLLING_SIGNATURES = 200;
 
 interface PendingRrwebBatch {
   items: unknown[];
@@ -956,6 +961,7 @@ export class BrowserSessionImpl implements BrowserSession {
   >();
   private sessionStorageValueVersion = 0;
   private readonly screenshotMaskOrigins = new Set<string>();
+  private readonly idlePollingSignatures = new Set<string>();
   private toolExecutionInProgress = false;
   private recordingPublicationSynchronized = false;
   private recordingBarrierFailed = false;
@@ -1020,6 +1026,45 @@ export class BrowserSessionImpl implements BrowserSession {
     });
   }
 
+  /** Records autonomous XHR/fetch requests emitted while idle between tools. */
+  private recordIdlePollingRequest(page: Page, req: Request): void {
+    if (
+      this.taskDataReleased ||
+      this.isClosed ||
+      this.privateAuthentication ||
+      this.toolExecutionInProgress
+    ) {
+      return;
+    }
+    if (!this.policy.checkActivePageOrigin(safePageUrl(page)).allowed) {
+      return;
+    }
+    try {
+      const resourceType =
+        typeof req.resourceType === 'function'
+          ? req.resourceType().toLowerCase()
+          : '';
+      if (resourceType !== 'xhr' && resourceType !== 'fetch') return;
+      const method =
+        typeof req.method === 'function' ? req.method().toUpperCase() : '';
+      if (!method || method === 'OPTIONS' || method === 'HEAD') return;
+      const rawUrl = typeof req.url === 'function' ? req.url() : '';
+      if (!rawUrl) return;
+      const safeUrl = sanitizeUrl(
+        this.recorder.redactAuthenticationText(rawUrl),
+      );
+      const signature = normalizePollingSignature(method, safeUrl);
+      if (!signature || this.idlePollingSignatures.has(signature)) return;
+      if (this.idlePollingSignatures.size >= MAX_IDLE_POLLING_SIGNATURES) {
+        const oldest = this.idlePollingSignatures.values().next().value;
+        if (oldest !== undefined) this.idlePollingSignatures.delete(oldest);
+      }
+      this.idlePollingSignatures.add(signature);
+    } catch {
+      // Non-blocking: ignore malformed request doubles or closing pages.
+    }
+  }
+
   constructor(
     id: string,
     options: BrowserSessionOptions,
@@ -1066,7 +1111,9 @@ export class BrowserSessionImpl implements BrowserSession {
 
     trackContextMainDocumentResponses(context);
     this.recorder.attachToPage(page);
-    trackPageMainDocumentResponses(page);
+    trackPageMainDocumentResponses(page, (req) =>
+      this.recordIdlePollingRequest(page, req),
+    );
     this.trackSocketFrames(page);
 
     const telemetryFilter = createOriginTelemetryFilter(options.allowedOrigins);
@@ -1095,7 +1142,9 @@ export class BrowserSessionImpl implements BrowserSession {
       redactText: (value) => this.recorder.redactAuthenticationText(value),
       onPageRegistered: (newPage) => {
         this.recorder.attachToPage(newPage);
-        trackPageMainDocumentResponses(newPage);
+        trackPageMainDocumentResponses(newPage, (req) =>
+          this.recordIdlePollingRequest(newPage, req),
+        );
         this.trackSocketFrames(newPage);
       },
       onPageClosed: (closedPageId) => {
@@ -1939,6 +1988,7 @@ export class BrowserSessionImpl implements BrowserSession {
             reconcileActivePage: () => this.tabs.reconcileActivePage(),
             restoreActivePage: (pageId) => this.tabs.restoreActivePage(pageId),
             privateAuthentication: this.privateAuthentication,
+            getIdlePollingSignatures: () => this.idlePollingSignatures,
             onWritePhase: onWritePhase
               ? (phase) => {
                   if (phase === 'unconfirmed') writeUnconfirmed = true;
@@ -1949,6 +1999,7 @@ export class BrowserSessionImpl implements BrowserSession {
         );
         const preDispatchVersionConflict =
           isPreDispatchVersionConflict(rawResult);
+        const pressNoEffectHint = getPressNoEffectHint(rawResult);
         const result = rawResult;
         // Authentication may rotate its token during this action. Harvest it
         // before exposing the executor-produced snapshot and diagnostics.
@@ -1988,6 +2039,21 @@ export class BrowserSessionImpl implements BrowserSession {
         result.data = this.redactRrwebValue(result.data) as ToolResult['data'];
         if (preDispatchVersionConflict) {
           markPreDispatchVersionConflict(result);
+        }
+        if (pressNoEffectHint) {
+          markPressNoEffectHint(result, {
+            ...pressNoEffectHint,
+            ...(pressNoEffectHint.searchButtonName !== undefined
+              ? {
+                  searchButtonName: this.recorder.redactAuthenticationText(
+                    pressNoEffectHint.searchButtonName,
+                  ),
+                }
+              : {}),
+            message: this.recorder.redactAuthenticationText(
+              pressNoEffectHint.message,
+            ),
+          });
         }
         this.stateVersion = snapshot.stateVersion;
         if (mutating)
@@ -2170,6 +2236,7 @@ export class BrowserSessionImpl implements BrowserSession {
   public beginPrivateAuthentication(): void {
     if (this.taskDataReleased) return;
     this.privateAuthentication = true;
+    this.idlePollingSignatures.clear();
     this.recorder.beginPrivateAuthentication();
     this.replayAssets?.clear();
     this.resetRrwebState();
@@ -2179,6 +2246,7 @@ export class BrowserSessionImpl implements BrowserSession {
 
   public endPrivateAuthentication(): void {
     this.privateAuthentication = false;
+    this.idlePollingSignatures.clear();
     this.pauseRecordingAfterPrivateAuthentication = true;
     this.dropRrwebThroughTimestamp = Date.now();
     this.currentSnapshot = null;
@@ -2603,6 +2671,7 @@ export class BrowserSessionImpl implements BrowserSession {
     this.activeAuthValueSet.clear();
     this.authValuesRevision = 0;
     this.screenshotMaskOrigins.clear();
+    this.idlePollingSignatures.clear();
     this.sessionStorageValueVersion = 0;
     this.privateAuthentication = false;
     this.dropRrwebThroughTimestamp = 0;

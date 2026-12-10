@@ -233,6 +233,10 @@ export const ELEMENT_PLUS_DROPDOWN_OPTION =
   '.el-select-dropdown__item,.el-select-dropdown__option-item,.ant-select-item-option,.ant-select-dropdown-menu-item,.el-cascader-node';
 
 const snapshotStateDigests = new WeakMap<BrowserSnapshot, string>();
+const snapshotPinnedIconButtons = new WeakMap<
+  BrowserSnapshot,
+  ReadonlySet<string>
+>();
 
 /**
  * Process-local hashed semantic state digest captured alongside a snapshot
@@ -244,6 +248,22 @@ export function getSnapshotStateDigest(
   snapshot: BrowserSnapshot | null | undefined,
 ): string | undefined {
   return snapshot ? snapshotStateDigests.get(snapshot) : undefined;
+}
+
+/**
+ * True when `(frameId, nodeId)` was emitted by `captureBrowserSnapshot` as a
+ * synthetic pure-icon clickable button (e.g., `<div class="suffix-box"><i class="el-icon-search"></i></div>`).
+ * Process-local only; never serialized into BrowserSnapshot.
+ */
+export function snapshotIsPinnedIconButton(
+  snapshot: BrowserSnapshot | null | undefined,
+  frameId: string | null | undefined,
+  nodeId: string | null | undefined,
+): boolean {
+  if (!snapshot || !nodeId) return false;
+  const keys = snapshotPinnedIconButtons.get(snapshot);
+  if (!keys) return false;
+  return keys.has(`${frameId || 'main'}\u0000${nodeId}`);
 }
 
 /**
@@ -424,6 +444,7 @@ const handledNavigationRequests = new WeakSet<object>();
 const handledNavigationResponses = new WeakSet<object>();
 const handledFailedNavigationRequests = new WeakSet<object>();
 const trackedResponsePages = new WeakSet<object>();
+const pageRequestObservers = new WeakMap<object, Set<(req: Request) => void>>();
 const trackedResponseContexts = new WeakSet<object>();
 const MAX_DEFERRED_NAV_RESPONSES = 50;
 const deferredNavResponses = new WeakMap<
@@ -883,12 +904,22 @@ export function trackContextMainDocumentResponses(
  * A navigation that commits nothing (download, 204/205, aborted or failed
  * request without an error page) leaves the shown document's status as is.
  */
-export function trackPageMainDocumentResponses(page: Page): void {
-  if (
-    !page ||
-    typeof (page as { on?: unknown }).on !== 'function' ||
-    trackedResponsePages.has(page)
-  ) {
+export function trackPageMainDocumentResponses(
+  page: Page,
+  onRequest?: (req: Request) => void,
+): void {
+  if (!page || typeof (page as { on?: unknown }).on !== 'function') {
+    return;
+  }
+  if (onRequest) {
+    let observers = pageRequestObservers.get(page);
+    if (!observers) {
+      observers = new Set();
+      pageRequestObservers.set(page, observers);
+    }
+    observers.add(onRequest);
+  }
+  if (trackedResponsePages.has(page)) {
     return;
   }
   trackedResponsePages.add(page);
@@ -899,6 +930,16 @@ export function trackPageMainDocumentResponses(page: Page): void {
       }
     } catch {
       // Ignore detached frames or non-standard mock objects
+    }
+    const observers = pageRequestObservers.get(page);
+    if (observers) {
+      for (const observer of observers) {
+        try {
+          observer(req);
+        } catch {
+          // Non-blocking: observer errors must never disturb main-document tracking
+        }
+      }
     }
   });
   page.on('response', (res) => {
@@ -1627,6 +1668,7 @@ export async function captureBrowserSnapshot(
   const frameIds: string[] = ['main'];
   const allNodes: SnapshotNode[] = [];
   const frameStateDigests: string[] = [];
+  const pinnedIconNodeKeys = new Set<string>();
   const domWitnesses = new Map<string, DomWitness>();
   const assertActive = prepare
     ? () => {
@@ -1734,6 +1776,14 @@ export async function captureBrowserSnapshot(
       const remaining = Math.max(0, 1000 - allNodes.length);
       if (frameNodes.length > remaining) isTruncated = true;
       const admittedNodes = frameNodes.slice(0, remaining);
+      if (frameExtract.pinnedIconNodeIds?.length) {
+        const admittedIds = new Set(admittedNodes.map((node) => node.nodeId));
+        for (const iconNodeId of frameExtract.pinnedIconNodeIds) {
+          if (admittedIds.has(iconNodeId)) {
+            pinnedIconNodeKeys.add(`${frameId}\u0000${iconNodeId}`);
+          }
+        }
+      }
       const hintCandidates = admittedNodes
         .filter(isNamelessInteractiveControl)
         .map((node) => node.nodeId);
@@ -1803,6 +1853,11 @@ export async function captureBrowserSnapshot(
       !presentNodeIds.has(`${node.frameId}\u0000${node.enterButtonNodeId}`)
     )
       delete node.enterButtonNodeId;
+    if (
+      node.relatedNodeId &&
+      !presentNodeIds.has(`${node.frameId}\u0000${node.relatedNodeId}`)
+    )
+      delete node.relatedNodeId;
     if (node.nativeImplicitSubmitNodeId) {
       const submitterKey = `${node.frameId}\u0000${node.nativeImplicitSubmitNodeId}`;
       if (
@@ -1898,6 +1953,9 @@ export async function captureBrowserSnapshot(
         .slice(0, 16),
     );
   }
+  if (pinnedIconNodeKeys.size > 0) {
+    snapshotPinnedIconButtons.set(snapshot, pinnedIconNodeKeys);
+  }
   // Capture attaches a contract-approved iconHint directly to its SnapshotNode.
 
   assertActive?.();
@@ -1990,6 +2048,7 @@ async function extractNodesFromFrame(
   truncated: boolean;
   modalBlocksSubframes: boolean;
   stateDigest?: string;
+  pinnedIconNodeIds?: string[];
   registry: JSHandle<{ byNodeId: Map<string, Element> }>;
 }> {
   const args = {
@@ -2686,8 +2745,726 @@ async function extractNodesFromFrame(
         };
       }
     >();
+    const PRIVATE_CONTROL =
+      '[data-sensitive="true"],[autocomplete="current-password"],[autocomplete="new-password"],input[type="password" i],input[type="hidden" i]';
+    const closestSafe = (el: Element | null, css: string): Element | null => {
+      if (!el || typeof el.closest !== 'function') return null;
+      try {
+        return el.closest(css);
+      } catch {
+        return null;
+      }
+    };
+    const getClassTokens = (el: Element | null): string[] => {
+      if (!el) return [];
+      const list = Array.from(el.classList ?? []);
+      if (list.length > 0) return list;
+      const attr =
+        typeof el.getAttribute === 'function' ? el.getAttribute('class') : null;
+      return attr ? attr.split(/\s+/).filter(Boolean) : [];
+    };
+    const ownProp = (object: unknown, key: string): unknown => {
+      if (!object || typeof object !== 'object') return undefined;
+      try {
+        const descriptor = Object.getOwnPropertyDescriptor(object, key);
+        return descriptor && 'value' in descriptor
+          ? descriptor.value
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const isInAllowedModalRoots = (el: Element): boolean =>
+      Boolean(
+        allowedModalRoots?.some((modalRoot) =>
+          containsAcrossShadow(modalRoot, el),
+        ),
+      );
+    const isSortDecorationElement = (el: Element, header: Element): boolean => {
+      for (
+        let cur: Element | null = el;
+        cur && cur !== header;
+        cur = cur.parentElement ?? null
+      ) {
+        for (const cls of getClassTokens(cur)) {
+          if (
+            cls === 'sort-caret' ||
+            cls === 'caret-wrapper' ||
+            cls === 'ant-table-column-sorter' ||
+            cls.startsWith('ant-table-column-sorter-') ||
+            cls === 'vxe-cell--sort' ||
+            cls === 'vxe-sort--asc-btn' ||
+            cls === 'vxe-sort--desc-btn'
+          ) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+    const extractColumnSortState = (
+      header: Element | null,
+    ): '排序：升序' | '排序：降序' | '排序：默认' | undefined => {
+      if (!header) return undefined;
+      if (
+        matchesSafe(header, PRIVATE_CONTROL) ||
+        closestSafe(header, PRIVATE_CONTROL) ||
+        (typeof header.querySelector === 'function' &&
+          header.querySelector(PRIVATE_CONTROL))
+      ) {
+        return undefined;
+      }
+      const ariaSort = (
+        typeof header.getAttribute === 'function'
+          ? (header.getAttribute('aria-sort') ?? '')
+          : ''
+      )
+        .trim()
+        .toLowerCase();
+      if (ariaSort === 'ascending') return '排序：升序';
+      if (ariaSort === 'descending') return '排序：降序';
+
+      const headerClasses = new Set(getClassTokens(header));
+      if (headerClasses.has('ascending') || headerClasses.has('is-ascending')) {
+        return '排序：升序';
+      }
+      if (
+        headerClasses.has('descending') ||
+        headerClasses.has('is-descending')
+      ) {
+        return '排序：降序';
+      }
+
+      const findOwned = (css: string): Element | null => {
+        if (typeof header.querySelectorAll !== 'function') return null;
+        try {
+          for (const item of header.querySelectorAll(css)) {
+            if (closestSafe(item, 'th,[role="columnheader"]') === header) {
+              return item;
+            }
+          }
+        } catch {
+          return null;
+        }
+        return null;
+      };
+      if (
+        findOwned(
+          '.ant-table-column-sorter-up.active,.vxe-sort--asc-btn.sort--active,[aria-sort="ascending"]',
+        )
+      ) {
+        return '排序：升序';
+      }
+      if (
+        findOwned(
+          '.ant-table-column-sorter-down.active,.vxe-sort--desc-btn.sort--active,[aria-sort="descending"]',
+        )
+      ) {
+        return '排序：降序';
+      }
+
+      const hasAriaSortAttr =
+        typeof header.hasAttribute === 'function' &&
+        header.hasAttribute('aria-sort');
+      if (
+        hasAriaSortAttr ||
+        headerClasses.has('is-sortable') ||
+        headerClasses.has('sortable') ||
+        headerClasses.has('ant-table-column-has-sorters') ||
+        headerClasses.has('ant-table-column-sort') ||
+        headerClasses.has('is--sortable') ||
+        findOwned(
+          '.caret-wrapper,.ant-table-column-sorter,.vxe-cell--sort,[aria-sort]',
+        ) !== null
+      ) {
+        return '排序：默认';
+      }
+      return undefined;
+    };
+
+    // ---- Pure-icon clickable buttons (strict allowlist + 5 guardrails) ---
+    const MAX_CLICKABLE_ICON_NODES = 40;
+    const ICON_WHITELIST: Record<string, string> = {
+      search: '搜索',
+      find: '搜索',
+      magnifier: '搜索',
+      clear: '清除',
+      'circle-close': '清除',
+      'close-circle': '清除',
+      refresh: '刷新',
+      'refresh-right': '刷新',
+      'refresh-left': '刷新',
+      reload: '刷新',
+      sync: '刷新',
+      filter: '筛选',
+      funnel: '筛选',
+      close: '关闭',
+      'dialog-close': '关闭',
+      'modal-close': '关闭',
+    };
+    const FORBIDDEN_ICON_CLASSES = new Set([
+      'sort-caret',
+      'caret-wrapper',
+      'el-select__caret',
+      'el-cascader__arrow',
+      'el-input__validateicon',
+      'el-tag__close',
+    ]);
+    const EXPLICIT_ICON_CLASSES = new Set([
+      'el-input__clear',
+      'ant-input-clear-icon',
+      'ant-input-search-icon',
+      'el-dialog__close',
+      'dialog__close',
+      'modal-close',
+      'ant-modal-close',
+      'ant-modal-close-icon',
+      'el-drawer__close',
+      'el-message-box__close',
+    ]);
+    const KNOWN_INTERACTIVE_ICON_CLASSES = new Set([
+      'el-input__clear',
+      'ant-input-clear-icon',
+      'ant-input-search-icon',
+      'el-dialog__close',
+      'dialog__close',
+      'modal-close',
+      'ant-modal-close',
+      'ant-modal-close-icon',
+      'el-drawer__close',
+      'el-message-box__close',
+    ]);
+    const INPUT_AFFIX_CONTAINER_SELECTOR =
+      '.el-input__suffix,.el-input__prefix,.el-input-group__append,.suffix-box,.prefix-box,.ant-input-suffix,.ant-input-prefix,.ant-input-search-icon,.ant-input-clear-icon,.el-input__clear';
+    const INPUT_AFFIX_SLOT_CLASSES = new Set([
+      'el-input__suffix',
+      'el-input__suffix-inner',
+      'el-input__prefix',
+      'el-input__prefix-inner',
+      'ant-input-suffix',
+      'ant-input-prefix',
+    ]);
+    const EXISTING_INTERACTIVE_ROLES = new Set([
+      'button',
+      'link',
+      'menuitem',
+      'menuitemcheckbox',
+      'menuitemradio',
+      'tab',
+      'checkbox',
+      'radio',
+      'combobox',
+      'switch',
+    ]);
+    const SVG_SHAPE_TAGS = new Set([
+      'path',
+      'g',
+      'circle',
+      'rect',
+      'line',
+      'polygon',
+      'polyline',
+      'ellipse',
+      'defs',
+      'clippath',
+      'mask',
+      'lineargradient',
+      'radialgradient',
+      'stop',
+      'title',
+      'desc',
+    ]);
+    const CLASS_ICON_PREFIX =
+      /^(?:fc-icon|el-icon|anticon|ep-icon|svg-icon|i-ep|icon|ico)[-_]/i;
+    const CLASS_ICON_SUFFIX =
+      /^(?:search|find|magnifier|clear|circle-close|close-circle|refresh|refresh-right|refresh-left|reload|sync|filter|funnel|close)[-_]icon$/i;
+    const isForbiddenIconToken = (raw: string): boolean => {
+      const lower = raw
+        .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+        .toLowerCase()
+        .replace(/_/g, '-');
+      return (
+        /^(?:(?:el|fc|ant|icon|ico|svg-icon)-)?arrow(?:-|$)/i.test(lower) ||
+        /(?:^|-)arrow-(?:up|down|left|right)$/i.test(lower) ||
+        /(?:^|-)(?:delete|trash|remove|reset)(?:-|$)/i.test(lower)
+      );
+    };
+    const isForbiddenIconElement = (el: Element): boolean => {
+      for (const cls of getClassTokens(el)) {
+        const lower = cls.toLowerCase();
+        if (FORBIDDEN_ICON_CLASSES.has(lower)) return true;
+        if (isForbiddenIconToken(cls)) return true;
+      }
+      const dataIcon =
+        typeof el.getAttribute === 'function'
+          ? (el.getAttribute('data-icon') ?? '')
+          : '';
+      if (dataIcon && isForbiddenIconToken(dataIcon)) return true;
+      return false;
+    };
+    const normalizeIconTokenToName = (raw: string): string | null => {
+      if (!raw) return null;
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed.length > 80) return null;
+      const lowerRaw = trimmed.toLowerCase();
+      if (
+        lowerRaw === 'el-input__clear' ||
+        lowerRaw === 'ant-input-clear-icon'
+      ) {
+        return '清除';
+      }
+      if (lowerRaw === 'ant-input-search-icon') {
+        return '搜索';
+      }
+      if (
+        lowerRaw === 'dialog__close' ||
+        lowerRaw.endsWith('-dialog__close') ||
+        lowerRaw === 'el-dialog__close' ||
+        lowerRaw === 'modal-close' ||
+        lowerRaw.endsWith('-modal-close') ||
+        lowerRaw === 'ant-modal-close' ||
+        lowerRaw === 'ant-modal-close-icon' ||
+        lowerRaw === 'el-drawer__close' ||
+        lowerRaw === 'el-message-box__close'
+      ) {
+        return '关闭';
+      }
+      if (isForbiddenIconToken(trimmed)) return null;
+      let token = trimmed
+        .replace(/\.svg$/iu, '')
+        .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+        .toLowerCase()
+        .replace(/_/g, '-');
+      token = token.replace(
+        /^(?:fc-icon|el-icon|anticon|ep-icon|svg-icon|i-ep|icon|ico)-/,
+        '',
+      );
+      if (ICON_WHITELIST[token]) return ICON_WHITELIST[token]!;
+      const stripped = token.replace(
+        /-(?:outlined|filled|two-tone|line|fill|o|icon)$/,
+        '',
+      );
+      return ICON_WHITELIST[stripped] ?? null;
+    };
+    const extractUseHrefToken = (el: Element): string => {
+      const raw =
+        (typeof el.getAttribute === 'function'
+          ? el.getAttribute('href') || el.getAttribute('xlink:href')
+          : '') || '';
+      if (!raw) return '';
+      const hashIdx = raw.lastIndexOf('#');
+      const fragment = hashIdx >= 0 ? raw.slice(hashIdx + 1) : raw;
+      return fragment.split(/[\s/?]/)[0] ?? '';
+    };
+    const extractVueIconComponentName = (el: Element): string => {
+      const tag = el.tagName.toLowerCase();
+      if (tag !== 'svg' && tag !== 'i' && tag !== 'el-icon' && tag !== 'span') {
+        return '';
+      }
+      const vnodeComp = ownProp(ownProp(el, '__vnode'), 'component');
+      const parentComp = ownProp(el, '__vueParentComponent');
+      for (const comp of [vnodeComp, parentComp]) {
+        if (!comp || typeof comp !== 'object') continue;
+        const subEl = ownProp(ownProp(comp, 'subTree'), 'el');
+        const vnodeEl = ownProp(ownProp(comp, 'vnode'), 'el');
+        if (
+          subEl !== el &&
+          vnodeEl !== el &&
+          !(subEl === undefined && vnodeEl === undefined && tag === 'svg')
+        ) {
+          continue;
+        }
+        const typeObj = ownProp(comp, 'type');
+        const name = String(
+          ownProp(typeObj, 'name') ?? ownProp(typeObj, '__name') ?? '',
+        ).trim();
+        if (name) return name;
+      }
+      const vue2 = ownProp(el, '__vue__');
+      if (vue2 && typeof vue2 === 'object') {
+        const vmEl = ownProp(vue2, '$el');
+        if (vmEl === undefined || vmEl === el) {
+          const opts = ownProp(vue2, '$options');
+          const name = String(
+            ownProp(opts, 'name') ?? ownProp(opts, '_componentTag') ?? '',
+          ).trim();
+          if (name) return name;
+        }
+      }
+      return '';
+    };
+    const deriveIconButtonName = (el: Element): string | null => {
+      if (isForbiddenIconElement(el)) return null;
+      for (const cls of getClassTokens(el)) {
+        const lower = cls.toLowerCase();
+        if (
+          EXPLICIT_ICON_CLASSES.has(lower) ||
+          lower.endsWith('dialog__close') ||
+          lower.endsWith('-modal-close') ||
+          CLASS_ICON_PREFIX.test(cls) ||
+          CLASS_ICON_SUFFIX.test(cls)
+        ) {
+          const mapped = normalizeIconTokenToName(cls);
+          if (mapped) return mapped;
+        }
+      }
+      const dataIcon =
+        typeof el.getAttribute === 'function'
+          ? (el.getAttribute('data-icon') ?? '')
+          : '';
+      if (dataIcon) {
+        const mapped = normalizeIconTokenToName(dataIcon);
+        if (mapped) return mapped;
+      }
+      const tag = el.tagName.toLowerCase();
+      if (tag === 'use') {
+        const mapped = normalizeIconTokenToName(extractUseHrefToken(el));
+        if (mapped) return mapped;
+      } else if (tag === 'svg' && typeof el.querySelector === 'function') {
+        const useEl = el.querySelector('use');
+        if (useEl) {
+          const mapped = normalizeIconTokenToName(extractUseHrefToken(useEl));
+          if (mapped) return mapped;
+        }
+      }
+      const compName = extractVueIconComponentName(el);
+      if (compName) {
+        const mapped = normalizeIconTokenToName(compName);
+        if (mapped) return mapped;
+      }
+      return null;
+    };
+    const isExistingInteractiveControl = (el: Element): boolean => {
+      const tag = el.tagName.toLowerCase();
+      if (
+        tag === 'button' ||
+        tag === 'input' ||
+        tag === 'select' ||
+        tag === 'textarea' ||
+        tag === 'summary' ||
+        (tag === 'a' &&
+          typeof el.hasAttribute === 'function' &&
+          el.hasAttribute('href'))
+      ) {
+        return true;
+      }
+      const role = (
+        typeof el.getAttribute === 'function'
+          ? (el.getAttribute('role') ?? '')
+          : ''
+      )
+        .trim()
+        .toLowerCase();
+      if (EXISTING_INTERACTIVE_ROLES.has(role)) return true;
+      const tabIndex =
+        typeof el.getAttribute === 'function'
+          ? el.getAttribute('tabindex')
+          : null;
+      if (tabIndex !== null && tabIndex.trim() !== '-1') return true;
+      for (const cls of getClassTokens(el)) {
+        if (
+          cls === 'el-select' ||
+          cls === 'el-select-v2' ||
+          cls === 'el-cascader' ||
+          cls === 'ant-select'
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const hasExistingInteractiveAncestor = (el: Element): boolean => {
+      for (
+        let cur: Element | null = el;
+        cur && cur !== document.documentElement;
+        cur = cur.parentElement ?? null
+      ) {
+        if (isExistingInteractiveControl(cur)) return true;
+      }
+      return false;
+    };
+    const isAlreadyCapturedNonImgControl = (el: Element): boolean => {
+      if (isExistingInteractiveControl(el)) return true;
+      if (!matchesSafe(el, selector)) return false;
+      if (
+        typeof el.hasAttribute === 'function' &&
+        (el.hasAttribute('data-testid') ||
+          el.hasAttribute('data-test') ||
+          el.hasAttribute('tabindex'))
+      ) {
+        return true;
+      }
+      const role = (
+        typeof el.getAttribute === 'function'
+          ? (el.getAttribute('role') ?? '')
+          : ''
+      )
+        .trim()
+        .toLowerCase();
+      if (role === 'img' || role === 'presentation' || role === 'none') {
+        const tag = el.tagName.toLowerCase();
+        return !['span', 'i', 'div', 'svg', 'el-icon', 'em', 'b'].includes(tag);
+      }
+      return true;
+    };
+    const hasVisibleReadableText = (el: Element): boolean => {
+      const stripped = (el.textContent || '')
+        .replace(/\p{Co}/gu, '')
+        .replace(/[\u200B-\u200D\uFEFF]/gu, '')
+        .replace(/\s+/gu, ' ')
+        .trim();
+      if (!stripped) return false;
+      if (/[\p{L}\p{N}]/u.test(stripped)) return true;
+      return Array.from(stripped).length > 2;
+    };
+    const isKnownInteractiveIconClass = (el: Element): boolean => {
+      for (const cls of getClassTokens(el)) {
+        const lower = cls.toLowerCase();
+        if (
+          KNOWN_INTERACTIVE_ICON_CLASSES.has(lower) ||
+          lower.endsWith('dialog__close') ||
+          lower.endsWith('-modal-close')
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const hasDirectClickBinding = (el: Element): boolean => {
+      if (typeof (el as { onclick?: unknown }).onclick === 'function') {
+        return true;
+      }
+      if (typeof el.hasAttribute === 'function' && el.hasAttribute('onclick')) {
+        return true;
+      }
+      const vei = ownProp(el, '_vei');
+      if (vei && typeof vei === 'object') {
+        for (const key of Object.keys(vei)) {
+          if (/^onClick(?:Capture|Once|Passive)?$/.test(key)) {
+            const handler = ownProp(vei, key);
+            if (
+              typeof handler === 'function' ||
+              (handler &&
+                typeof handler === 'object' &&
+                typeof ownProp(handler, 'value') === 'function')
+            ) {
+              return true;
+            }
+          }
+        }
+      }
+      const vnodeProps = ownProp(ownProp(el, '__vnode'), 'props');
+      if (vnodeProps && typeof vnodeProps === 'object') {
+        const onClick = ownProp(vnodeProps, 'onClick');
+        if (typeof onClick === 'function' || Array.isArray(onClick)) {
+          return true;
+        }
+      }
+      const vue2 = ownProp(el, '__vue__');
+      if (vue2 && typeof vue2 === 'object') {
+        const vmEl = ownProp(vue2, '$el');
+        if (vmEl === undefined || vmEl === el) {
+          const clickListener = ownProp(ownProp(vue2, '$listeners'), 'click');
+          if (
+            typeof clickListener === 'function' ||
+            Array.isArray(clickListener)
+          ) {
+            return true;
+          }
+          const vnodeData = ownProp(ownProp(vue2, '$vnode'), 'data');
+          const onClick = ownProp(ownProp(vnodeData, 'on'), 'click');
+          const nativeClick = ownProp(ownProp(vnodeData, 'nativeOn'), 'click');
+          if (
+            typeof onClick === 'function' ||
+            Array.isArray(onClick) ||
+            typeof nativeClick === 'function' ||
+            Array.isArray(nativeClick)
+          ) {
+            return true;
+          }
+        }
+      }
+      try {
+        for (const key of Object.keys(el)) {
+          if (
+            key.startsWith('__reactProps$') ||
+            key.startsWith('__reactEventHandlers$')
+          ) {
+            const props = ownProp(el, key);
+            if (typeof ownProp(props, 'onClick') === 'function') {
+              return true;
+            }
+          }
+        }
+      } catch {
+        // Ignore exotic host objects
+      }
+      return false;
+    };
+    const isPrivateIconSubtree = (el: Element): boolean =>
+      matchesSafe(el, PRIVATE_CONTROL) ||
+      Boolean(closestSafe(el, PRIVATE_CONTROL)) ||
+      Boolean(
+        typeof el.querySelector === 'function' &&
+        el.querySelector(PRIVATE_CONTROL),
+      );
+    const hasBlockingSiblingOrControl = (
+      container: Element,
+      anchor: Element,
+    ): boolean => {
+      if (typeof container.querySelectorAll !== 'function') return false;
+      let checked = 0;
+      for (const desc of container.querySelectorAll('*')) {
+        if (desc === anchor) continue;
+        const dTag = desc.tagName.toLowerCase();
+        if (SVG_SHAPE_TAGS.has(dTag)) continue;
+        if (
+          containsAcrossShadow(anchor, desc) ||
+          containsAcrossShadow(desc, anchor)
+        ) {
+          continue;
+        }
+        if (++checked > 30) return true;
+        if (isExistingInteractiveControl(desc)) return true;
+        if (isForbiddenIconElement(desc)) return true;
+        if (deriveIconButtonName(desc) !== null) return true;
+      }
+      return false;
+    };
+    const claimedIconSurfaces = new Set<Element>();
+    const isInsideElementSet = (
+      el: Element,
+      surfaceSet: Set<Element>,
+    ): boolean => {
+      if (surfaceSet.size === 0) return false;
+      for (
+        let cur: Element | null = el;
+        cur && cur !== document.documentElement;
+        cur = cur.parentElement ?? null
+      ) {
+        if (surfaceSet.has(cur)) return true;
+      }
+      return false;
+    };
+    const resolveClickableIconSurface = (
+      rawEl: Element,
+    ): { surface: Element; isAffix: boolean } | null => {
+      const anchor =
+        rawEl.tagName.toLowerCase() === 'use'
+          ? (closestSafe(rawEl, 'svg') ?? rawEl)
+          : rawEl;
+      if (isInsideElementSet(anchor, claimedIconSurfaces)) return null;
+      if (isPrivateIconSubtree(anchor)) return null;
+      if (hasExistingInteractiveAncestor(anchor)) return null;
+      // Reject if anchor or immediate icon wrappers carry a forbidden icon class
+      for (
+        let check: Element | null = anchor, d = 0;
+        check && d <= 2;
+        d++, check = check.parentElement ?? null
+      ) {
+        if (isForbiddenIconElement(check)) return null;
+      }
+      const anchorStyle = window.getComputedStyle(anchor);
+      if (
+        anchorStyle.display === 'none' ||
+        anchorStyle.visibility === 'hidden' ||
+        anchorStyle.opacity === '0'
+      ) {
+        return null;
+      }
+
+      let bestSurface: Element | null = null;
+      let bestHasDirectBinding = false;
+      let bestHasKnownClass = false;
+      for (
+        let cur: Element | null = anchor, depth = 0;
+        cur && depth <= 2;
+        depth++, cur = cur.parentElement ?? null
+      ) {
+        if (
+          cur === document.body ||
+          cur === document.documentElement ||
+          isStructural(cur)
+        ) {
+          break;
+        }
+        if (allowedModalRoots && !isInAllowedModalRoots(cur)) break;
+        if (isPrivateIconSubtree(cur)) break;
+        if (isAlreadyCapturedNonImgControl(cur)) break;
+        if (hasVisibleReadableText(cur)) break;
+        if (hasBlockingSiblingOrControl(cur, anchor)) break;
+
+        const directBinding = hasDirectClickBinding(cur);
+        const knownClass = isKnownInteractiveIconClass(cur);
+        const isAffixSlot = getClassTokens(cur).some((cls) =>
+          INPUT_AFFIX_SLOT_CLASSES.has(cls),
+        );
+        if (depth > 0 && bestSurface) {
+          if (bestHasDirectBinding && !directBinding) break;
+          if (isAffixSlot && !directBinding) break;
+        }
+        const style = window.getComputedStyle(cur);
+        const pointerOk = String(style.pointerEvents ?? 'auto') !== 'none';
+        const visibleOk =
+          style.display !== 'none' &&
+          style.visibility !== 'hidden' &&
+          style.opacity !== '0' &&
+          checkVisibility(cur);
+        const rect = cur.getBoundingClientRect();
+        const sizeOk =
+          rect.width > 0 &&
+          rect.height > 0 &&
+          rect.width <= 120 &&
+          rect.height <= 120;
+        const pointerCursor = String(style.cursor ?? '') === 'pointer';
+        const clickable =
+          pointerOk && (directBinding || knownClass || pointerCursor);
+        if (visibleOk && sizeOk && clickable) {
+          bestSurface = cur;
+          bestHasDirectBinding = directBinding;
+          bestHasKnownClass = knownClass;
+        }
+      }
+      if (!bestSurface) return null;
+      if (isInsideElementSet(bestSurface, claimedIconSurfaces)) return null;
+      const isAffix =
+        matchesSafe(bestSurface, INPUT_AFFIX_CONTAINER_SELECTOR) ||
+        Boolean(closestSafe(bestSurface, INPUT_AFFIX_CONTAINER_SELECTOR)) ||
+        matchesSafe(anchor, INPUT_AFFIX_CONTAINER_SELECTOR) ||
+        Boolean(closestSafe(anchor, INPUT_AFFIX_CONTAINER_SELECTOR));
+      // Avoid emitting a redundant icon button when the icon merely inherited
+      // `cursor: pointer` from an immediate text-bearing clickable container
+      // (e.g. `<div style="cursor:pointer"><i class="el-icon-refresh"></i>刷新</div>`).
+      if (
+        !bestHasDirectBinding &&
+        !bestHasKnownClass &&
+        !isAffix &&
+        bestSurface.parentElement &&
+        hasVisibleReadableText(bestSurface.parentElement) &&
+        String(
+          window.getComputedStyle(bestSurface.parentElement).cursor ?? '',
+        ) === 'pointer'
+      ) {
+        return null;
+      }
+      return { surface: bestSurface, isAffix };
+    };
+    const elementOrder = new Map<Element, number>();
+    const affixIconCandidates: Array<{
+      surface: Element;
+      name: string;
+      isAffix: boolean;
+      order: number;
+    }> = [];
+    const generalIconCandidates: Array<{
+      surface: Element;
+      name: string;
+      isAffix: boolean;
+      order: number;
+    }> = [];
     const visitElement = (el: Element, root: Document | ShadowRoot): void => {
       if (scanned++ >= MAX_SCAN || elements.length >= MAX_CONTROLS) return;
+      const orderSeq = scanned;
       if (
         el.matches(selector) ||
         (el.matches(elOpt) &&
@@ -2695,6 +3472,7 @@ async function extractNodesFromFrame(
           checkVisibility(el))
       ) {
         elements.push(el);
+        elementOrder.set(el, orderSeq);
         const submitter = isNativeSubmitter(el);
         const blocker =
           el instanceof HTMLInputElement &&
@@ -2721,6 +3499,36 @@ async function extractNodesFromFrame(
           else textCandidateOverflow = true;
         }
       }
+      if (!isInsideElementSet(el, claimedIconSurfaces)) {
+        const iconName = deriveIconButtonName(el);
+        if (iconName) {
+          const resolvedIcon = resolveClickableIconSurface(el);
+          if (resolvedIcon) {
+            const alreadyOwnsDescendant = Array.from(claimedIconSurfaces).some(
+              (existing) =>
+                containsAcrossShadow(resolvedIcon.surface, existing),
+            );
+            if (!alreadyOwnsDescendant) {
+              claimedIconSurfaces.add(resolvedIcon.surface);
+              const entry = {
+                surface: resolvedIcon.surface,
+                name: iconName,
+                isAffix: resolvedIcon.isAffix,
+                order: elementOrder.get(resolvedIcon.surface) ?? orderSeq,
+              };
+              if (resolvedIcon.isAffix) {
+                if (affixIconCandidates.length < MAX_CLICKABLE_ICON_NODES) {
+                  affixIconCandidates.push(entry);
+                }
+              } else if (
+                generalIconCandidates.length < MAX_CLICKABLE_ICON_NODES
+              ) {
+                generalIconCandidates.push(entry);
+              }
+            }
+          }
+        }
+      }
       if (el.shadowRoot) scan(el.shadowRoot);
     };
     const scan = (root: Document | ShadowRoot | Element): void => {
@@ -2736,8 +3544,6 @@ async function extractNodesFromFrame(
         visitElement(el, treeRoot);
       }
     };
-    const PRIVATE_CONTROL =
-      '[data-sensitive="true"],[autocomplete="current-password"],[autocomplete="new-password"],input[type="password" i],input[type="hidden" i]';
     const BACKGROUND_TEXT_ROLES = new Set([
       'statictext',
       'paragraph',
@@ -2778,12 +3584,6 @@ async function extractNodesFromFrame(
       return attr !== null && attr.toLowerCase() !== 'false';
     };
     let bgScanned = 0;
-    const isInAllowedModalRoots = (el: Element): boolean =>
-      Boolean(
-        allowedModalRoots?.some((modalRoot) =>
-          containsAcrossShadow(modalRoot, el),
-        ),
-      );
     const visitBackgroundTextElement = (el: Element): void => {
       if (isInAllowedModalRoots(el)) return;
       if (bgScanned++ >= MAX_SCAN) return;
@@ -2854,6 +3654,43 @@ async function extractNodesFromFrame(
     } else {
       scan(document);
     }
+    const hitControlCap = elements.length >= MAX_CONTROLS;
+    // Admit pure-icon clickable buttons with a dedicated hard cap of 40
+    // (prioritizing input affix icons ahead of general clickable icons) while
+    // sharing MAX_CONTROLS and preserving DOM order.
+    const admittedIconMap = new Map<
+      Element,
+      { name: string; isAffix: boolean }
+    >();
+    const admittedIconSurfaceSet = new Set<Element>();
+    const prioritizedIcons = [
+      ...affixIconCandidates.slice(0, MAX_CLICKABLE_ICON_NODES),
+      ...generalIconCandidates.slice(
+        0,
+        Math.max(0, MAX_CLICKABLE_ICON_NODES - affixIconCandidates.length),
+      ),
+    ];
+    let addedIconElements = false;
+    for (const item of prioritizedIcons) {
+      const alreadyInElements = elementOrder.has(item.surface);
+      if (!alreadyInElements && elements.length >= MAX_CONTROLS) continue;
+      admittedIconMap.set(item.surface, {
+        name: item.name,
+        isAffix: item.isAffix,
+      });
+      admittedIconSurfaceSet.add(item.surface);
+      if (!alreadyInElements) {
+        elements.push(item.surface);
+        elementOrder.set(item.surface, item.order);
+        addedIconElements = true;
+      }
+    }
+    if (addedIconElements) {
+      elements.sort(
+        (left, right) =>
+          (elementOrder.get(left) ?? 0) - (elementOrder.get(right) ?? 0),
+      );
+    }
     // A focused element the selector does not cover (a contenteditable block, an
     // iframe that owns the focus) is still where Tab went: report it, marked
     // focused, instead of dropping the only focus evidence the page has. Focus
@@ -2872,13 +3709,181 @@ async function extractNodesFromFrame(
     const results: ExtractedNode[] = [];
     const byNodeId = new Map<string, Element>();
     const nodeIdByElement = new Map<Element, string>();
+    const pinnedIconNodeIds: string[] = [];
     // id referenced by a control through ARIA -> that control.
     const referenceOwner = new Map<string, Element>();
+
+    const SINGLE_LINE_INPUT_ROLES = new Set([
+      'textbox',
+      'text',
+      'search',
+      'number',
+      'email',
+      'tel',
+      'url',
+    ]);
+    const NON_TEXT_INPUT_TYPES = new Set([
+      'hidden',
+      'checkbox',
+      'radio',
+      'button',
+      'submit',
+      'reset',
+      'image',
+      'file',
+    ]);
+    const findOwningSingleLineInput = (
+      iconEl: Element,
+      isAffix: boolean,
+      snapshotNodeIds?: Map<Element, string>,
+      nodeByIdMap?: Map<string, ExtractedNode>,
+    ): { input: HTMLInputElement; nodeId?: string } | null => {
+      if (!isAffix) return null;
+      const containerSelectors = [
+        '.el-input__wrapper',
+        '.el-input',
+        '.ant-input-affix-wrapper',
+        '.el-input-group,.ant-input-search,.fc-search-power',
+      ];
+      const containers: Element[] = [];
+      for (const css of containerSelectors) {
+        const found = closestSafe(iconEl, css);
+        if (found && !containers.includes(found)) containers.push(found);
+      }
+      if (
+        containers.length === 0 &&
+        (hasClass(iconEl, 'suffix-box') ||
+          hasClass(iconEl, 'prefix-box') ||
+          closestSafe(iconEl, '.suffix-box,.prefix-box') !== null)
+      ) {
+        const parent = iconEl.parentElement;
+        if (parent && !isStructural(parent)) containers.push(parent);
+      }
+      for (const container of containers) {
+        if (typeof container.querySelectorAll !== 'function') continue;
+        const matches: Array<{ input: HTMLInputElement; nodeId?: string }> = [];
+        for (const candidate of container.querySelectorAll('input')) {
+          if (!(candidate instanceof HTMLInputElement)) continue;
+          const t = (candidate.type || 'text').toLowerCase();
+          if (NON_TEXT_INPUT_TYPES.has(t) || t === 'password') continue;
+          if (
+            candidate.getAttribute('role') === 'combobox' ||
+            matchesSafe(candidate, PRIVATE_CONTROL) ||
+            closestSafe(candidate, PRIVATE_CONTROL)
+          ) {
+            continue;
+          }
+          if (snapshotNodeIds && nodeByIdMap) {
+            const cid = snapshotNodeIds.get(candidate);
+            if (!cid) continue;
+            // Skip readonly inputs whose nodeId points to a promoted .el-cascader/.el-select wrapper
+            if (byNodeId.get(cid) !== candidate) continue;
+            const node = nodeByIdMap.get(cid);
+            if (
+              !node ||
+              !node.visible ||
+              node.isSensitive ||
+              node.role === 'combobox' ||
+              !SINGLE_LINE_INPUT_ROLES.has(node.role)
+            ) {
+              continue;
+            }
+            matches.push({ input: candidate, nodeId: cid });
+          } else {
+            if (
+              candidate.readOnly &&
+              closestSafe(
+                candidate,
+                '.el-select,.el-select-v2,.el-cascader,.ant-select',
+              )
+            ) {
+              continue;
+            }
+            if (!checkVisibility(candidate)) continue;
+            matches.push({ input: candidate });
+          }
+        }
+        if (matches.length === 1) return matches[0]!;
+        if (matches.length > 1) return null;
+      }
+      return null;
+    };
+    const isIconButtonEnabled = (
+      iconEl: Element,
+      isAffix: boolean,
+    ): boolean => {
+      if ((iconEl as HTMLButtonElement).disabled) return false;
+      if (iconEl.getAttribute('aria-disabled') === 'true') return false;
+      if (hasClass(iconEl, 'is-disabled')) return false;
+      if (
+        closestSafe(
+          iconEl,
+          '.is-disabled,.ant-input-affix-wrapper-disabled,.ant-input-disabled,[aria-disabled="true"]',
+        )
+      ) {
+        return false;
+      }
+      const owning = findOwningSingleLineInput(iconEl, isAffix);
+      if (owning) {
+        if (
+          owning.input.disabled ||
+          owning.input.getAttribute('aria-disabled') === 'true' ||
+          Boolean(
+            closestSafe(
+              owning.input,
+              '.is-disabled,.ant-input-affix-wrapper-disabled,.ant-input-disabled,[aria-disabled="true"]',
+            ),
+          )
+        ) {
+          return false;
+        }
+      }
+      return true;
+    };
 
     let counter = 0;
 
     for (const el of elements) {
       if (counter >= MAX_CONTROLS) break;
+
+      const admittedIconInfo = admittedIconMap.get(el);
+      if (admittedIconInfo) {
+        const rect = el.getBoundingClientRect();
+        const nodeId = `${fId}_node_${counter}`.slice(0, 120);
+        byNodeId.set(nodeId, el);
+        nodeIdByElement.set(el, nodeId);
+        pinnedIconNodeIds.push(nodeId);
+        results.push({
+          nodeId,
+          frameId: fId,
+          role: 'button',
+          name: admittedIconInfo.name,
+          text: '',
+          ...(el === focusedElement ? { focused: true } : {}),
+          ...(isSelected(el) ? { selected: true } : {}),
+          visible: true,
+          enabled: isIconButtonEnabled(el, admittedIconInfo.isAffix),
+          bounds: {
+            left: Math.round(rect.left),
+            top: Math.round(rect.top),
+            width: Math.max(0, Math.round(rect.width)),
+            height: Math.max(0, Math.round(rect.height)),
+          },
+          isSensitive: false,
+        });
+        counter++;
+        continue;
+      }
+      if (
+        admittedIconSurfaceSet.size > 0 &&
+        el.parentElement &&
+        isInsideElementSet(el.parentElement, admittedIconSurfaceSet) &&
+        !isAlreadyCapturedNonImgControl(el)
+      ) {
+        // Non-interactive role="img" inside an admitted clickable icon surface
+        // is already represented by the outer synthetic icon button.
+        continue;
+      }
 
       const tag = el.tagName.toLowerCase();
       const inputType =
@@ -3188,6 +4193,35 @@ async function extractNodesFromFrame(
           : raw.replace(/\s+/g, ' ').trim().slice(0, VALUE_LIMIT);
       }
 
+      if (value === undefined && !isSensitive) {
+        const isColumnHeader =
+          tag === 'th' || el.getAttribute('role') === 'columnheader';
+        const isHeaderSortButton =
+          !isColumnHeader &&
+          !(el instanceof HTMLInputElement) &&
+          !(el instanceof HTMLSelectElement) &&
+          !(el instanceof HTMLTextAreaElement) &&
+          !antSelect &&
+          !elPlusControl &&
+          (tag === 'button' || role === 'button') &&
+          !closestSafe(
+            el,
+            '.el-table__column-filter-trigger,.ant-table-filter-trigger',
+          );
+        if (isColumnHeader || isHeaderSortButton) {
+          const sortHeader = isColumnHeader
+            ? el
+            : closestSafe(el, 'th,[role="columnheader"]');
+          if (
+            sortHeader &&
+            (isColumnHeader || !isSortDecorationElement(el, sortHeader))
+          ) {
+            const sortState = extractColumnSortState(sortHeader);
+            if (sortState) value = sortState;
+          }
+        }
+      }
+
       // A form/test name is not an accessible caption. Keep only explicit
       // pager digits, without changing the legacy name used by policy.
       const caption =
@@ -3396,10 +4430,32 @@ async function extractNodesFromFrame(
       counter++;
     }
 
+    // Phase 2: bind `relatedNodeId` for input-affix icon buttons after every
+    // control has its nodeId (handles prefix icons placed before <input>).
+    if (pinnedIconNodeIds.length > 0) {
+      const nodeByIdMap = new Map<string, ExtractedNode>();
+      for (const node of results) nodeByIdMap.set(node.nodeId, node);
+      for (const iconNodeId of pinnedIconNodeIds) {
+        const iconEl = byNodeId.get(iconNodeId);
+        const info = iconEl ? admittedIconMap.get(iconEl) : undefined;
+        if (!iconEl || !info?.isAffix) continue;
+        const owning = findOwningSingleLineInput(
+          iconEl,
+          true,
+          nodeIdByElement,
+          nodeByIdMap,
+        );
+        if (owning?.nodeId) {
+          const iconNode = nodeByIdMap.get(iconNodeId);
+          if (iconNode) iconNode.relatedNodeId = owning.nodeId;
+        }
+      }
+    }
+
     // Provenance only for a usable field and its native same-owner default;
     // never fall through a native-disabled first submitter. A form with no
     // submitter invokes its own method when there is exactly one blocker.
-    const completeScan = scanned < MAX_SCAN && elements.length < MAX_CONTROLS;
+    const completeScan = scanned < MAX_SCAN && !hitControlCap;
     for (const node of results) {
       if (
         !node.visible ||
@@ -3503,6 +4559,7 @@ async function extractNodesFromFrame(
       const el = candidate.el;
       // A focused element pushed in above is reported as a control, once.
       if (nodeIdByElement.has(el)) continue;
+      if (isInsideElementSet(el, admittedIconSurfaceSet)) continue;
       if (el.closest(CONTROL_TEXT_OWNER)) continue;
       if (el.closest('svg')) continue;
       const liveRegion = el.closest(LIVE_REGION);
@@ -3603,12 +4660,18 @@ async function extractNodesFromFrame(
                 : 'statictext');
       const nodeId = `${fId}_text_${textCounter++}`.slice(0, 120);
       if (!item.background) byNodeId.set(nodeId, item.el);
+      const sortHeader = closestSafe(item.el, 'th,[role="columnheader"]');
+      const sortState =
+        sortHeader && !isSortDecorationElement(item.el, sortHeader)
+          ? extractColumnSortState(sortHeader)
+          : undefined;
       results.push({
         nodeId,
         frameId: fId,
         role: role.slice(0, 120),
         name: item.name,
         text: item.text.slice(0, TEXT_LIMIT),
+        ...(sortState ? { value: sortState } : {}),
         visible: true,
         enabled: !item.background,
         bounds: {
@@ -3902,10 +4965,11 @@ async function extractNodesFromFrame(
       truncated:
         scanned >= MAX_SCAN ||
         bgScanned >= MAX_SCAN ||
-        elements.length >= MAX_CONTROLS ||
+        hitControlCap ||
         textClipped,
       modalBlocksSubframes,
       stateDigestParts,
+      pinnedIconNodeIds,
       byNodeId,
       baseUri,
     };
@@ -3916,6 +4980,7 @@ async function extractNodesFromFrame(
     truncated: boolean;
     modalBlocksSubframes?: boolean | undefined;
     stateDigestParts?: string[] | undefined;
+    pinnedIconNodeIds?: string[] | undefined;
     baseUri?: string | undefined;
   };
   try {
@@ -3925,6 +4990,7 @@ async function extractNodesFromFrame(
       truncated: value.truncated,
       modalBlocksSubframes: value.modalBlocksSubframes,
       stateDigestParts: value.stateDigestParts,
+      pinnedIconNodeIds: value.pinnedIconNodeIds,
       baseUri: value.baseUri,
     }));
     assertActive?.();
@@ -3998,6 +5064,10 @@ async function extractNodesFromFrame(
     truncated: rawNodes.truncated,
     modalBlocksSubframes: Boolean(rawNodes.modalBlocksSubframes),
     ...(stateDigest ? { stateDigest } : {}),
+    ...(Array.isArray(rawNodes.pinnedIconNodeIds) &&
+    rawNodes.pinnedIconNodeIds.length > 0
+      ? { pinnedIconNodeIds: rawNodes.pinnedIconNodeIds }
+      : {}),
     registry: handle,
   };
 }

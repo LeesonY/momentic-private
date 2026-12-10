@@ -1,4 +1,4 @@
-import type { ElementHandle, Frame, JSHandle, Page } from 'playwright';
+import type { ElementHandle, Frame, JSHandle, Page, Request } from 'playwright';
 import { randomUUID } from 'node:crypto';
 import type {
   ToolCall,
@@ -12,6 +12,7 @@ import type {
   Finding,
   Reproduction,
   JsonValue,
+  NetworkEntry,
 } from '@localqa/contracts';
 import {
   getRootValidator,
@@ -40,6 +41,7 @@ import {
   recordTrackedMainDocumentStatus,
   resolveFallbackMainDocumentStatus,
   snapshotEnterButton,
+  snapshotIsPinnedIconButton,
   snapshotNodeElement,
   type SnapshotOptions,
   type SnapshotPublication,
@@ -78,6 +80,296 @@ export function isPreDispatchVersionConflict(
     result.reasonCode === STABLE_REASON_CODES.VERSION_CONFLICT &&
     preDispatchVersionConflictResults.has(result),
   );
+}
+
+export interface PressNoEffectHint {
+  key: string;
+  inputNodeId?: string | undefined;
+  searchButtonNodeId?: string | undefined;
+  searchButtonName?: string | undefined;
+  message: string;
+}
+
+const pressNoEffectHints = new WeakMap<ToolResult, PressNoEffectHint>();
+
+export function markPressNoEffectHint(
+  result: ToolResult,
+  hint: PressNoEffectHint,
+): ToolResult {
+  pressNoEffectHints.set(result, { ...hint });
+  return result;
+}
+
+export function getPressNoEffectHint(
+  result: ToolResult | null | undefined,
+): PressNoEffectHint | undefined {
+  if (!result) return undefined;
+  const hint = pressNoEffectHints.get(result);
+  return hint ? { ...hint } : undefined;
+}
+
+const CACHE_BUST_QUERY_PARAMS = new Set([
+  '_t',
+  't',
+  'ts',
+  'timestamp',
+  '_',
+  'nonce',
+  'rand',
+  'r',
+]);
+
+const NOISE_OR_HEARTBEAT_URL_REGEX =
+  /(?:^|[/._?&=-])(?:heartbeat|healthz?|livez|readyz?|ping|keep[-_]?alive|session[-_]?check|refresh[-_]?token|unread[-_]?(?:count|msg|message|notice|num)|notice[-_]?count|message[-_]?count|poll(?:ing)?|metrics|telemetry|analytics|track(?:ing)?|beacon|collect|sentry|apm|rum|sockjs-node|__vite_ping|hot-update)(?=$|[/._?&=-])/;
+
+const POLLING_HISTORY_WINDOW_MS = 60_000;
+const PRESS_BUSINESS_REQUEST_WAIT_MS = 1_200;
+const PRESS_BUSINESS_RENDER_QUIET_MS = 150;
+
+const SINGLE_LINE_TEXT_INPUT_ROLES = new Set([
+  'text',
+  'search',
+  'searchbox',
+  'textbox',
+  'number',
+  'email',
+  'tel',
+  'url',
+]);
+
+const SEARCH_BUTTON_SEMANTIC_REGEX = /搜索|查询|检索|search/i;
+const CLEAR_BUTTON_SEMANTIC_REGEX =
+  /清除|清空|clear|close-circle|circle-close/i;
+
+/**
+ * Normalizes an HTTP(S) request into a stable signature for polling detection,
+ * stripping common cache-busting query parameters while keeping semantic params
+ * in deterministic sorted order.
+ */
+export function normalizePollingSignature(
+  method: string,
+  rawUrl: string,
+): string | null {
+  if (!rawUrl) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+  const entries: Array<[string, string]> = [];
+  for (const [key, value] of parsed.searchParams.entries()) {
+    if (CACHE_BUST_QUERY_PARAMS.has(key.toLowerCase())) continue;
+    entries.push([key, value]);
+  }
+  entries.sort((a, b) =>
+    a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0]),
+  );
+  const remaining = new URLSearchParams();
+  for (const [key, value] of entries) {
+    remaining.append(key, value);
+  }
+  const search = remaining.toString();
+  const remainingSearch = search ? `?${search}` : '';
+  const normalizedMethod = (method || 'GET').trim().toUpperCase();
+  return `${normalizedMethod} ${parsed.origin}${parsed.pathname}${remainingSearch}`;
+}
+
+/**
+ * Identifies background heartbeat, health-check, unread-badge polling,
+ * telemetry/analytics, or dev hot-reload URLs that should not count as
+ * user-triggered business requests during press(Enter).
+ */
+export function isLikelyNoiseOrHeartbeatUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  let target: string;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    target = `${parsed.hostname}${parsed.pathname}${parsed.search}`;
+  } catch {
+    target = rawUrl.split('#')[0] ?? rawUrl;
+  }
+  const normalized = target
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+    .toLowerCase();
+  return NOISE_OR_HEARTBEAT_URL_REGEX.test(normalized);
+}
+
+/**
+ * Builds the combined polling signature set from recent [REQ] initiation rows
+ * in SessionRecorder history (last 60s, count >= 2) and idle-period XHR/fetch
+ * signatures collected while no tool was executing.
+ */
+export function collectPollingSignatures(
+  rawNetwork: readonly Pick<
+    NetworkEntry,
+    'at' | 'method' | 'url' | 'status' | 'failed' | 'resourceType'
+  >[],
+  idleSignatures?: ReadonlySet<string>,
+  nowMs = Date.now(),
+): Set<string> {
+  const polling = new Set<string>();
+  if (idleSignatures) {
+    for (const sig of idleSignatures) {
+      if (sig) polling.add(sig);
+    }
+  }
+  const counts = new Map<string, number>();
+  const cutoff = nowMs - POLLING_HISTORY_WINDOW_MS;
+  for (const entry of rawNetwork) {
+    // Strictly count only [REQ] initiation rows (status === null && !failed);
+    // never double-count [REQ] + [200] or [REQ] + [FAILED] as 2 requests.
+    if (entry.status !== null || entry.failed === true) continue;
+    const method = (entry.method || '').toUpperCase();
+    if (!method || method === 'OPTIONS' || method === 'HEAD') continue;
+    if (
+      entry.resourceType &&
+      !['xhr', 'fetch', 'document'].includes(entry.resourceType.toLowerCase())
+    ) {
+      continue;
+    }
+    const ts = Date.parse(entry.at);
+    if (!Number.isFinite(ts) || ts < cutoff) continue;
+    const sig = normalizePollingSignature(method, entry.url);
+    if (!sig) continue;
+    const next = (counts.get(sig) ?? 0) + 1;
+    counts.set(sig, next);
+    if (next >= 2) {
+      polling.add(sig);
+    }
+  }
+  return polling;
+}
+
+function isSingleLineTextInputNode(
+  node: BrowserSnapshot['nodes'][number] | null | undefined,
+): boolean {
+  if (!node || node.sensitive) return false;
+  const role = (node.role || '').toLowerCase();
+  if (role === 'textarea' || role === 'button' || role === 'link') return false;
+  const inputType = (node.inputType || '').toLowerCase();
+  if (inputType && !SINGLE_LINE_TEXT_INPUT_ROLES.has(inputType)) {
+    return false;
+  }
+  return SINGLE_LINE_TEXT_INPUT_ROLES.has(role);
+}
+
+function isSearchButtonNode(
+  node: BrowserSnapshot['nodes'][number] | null | undefined,
+): boolean {
+  if (!node || !node.visible || !node.enabled || node.sensitive) return false;
+  if (node.role !== 'button') return false;
+  const labelText = [
+    node.name ?? '',
+    node.text ?? '',
+    node.iconHint?.text ?? '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  if (!labelText) return false;
+  if (CLEAR_BUTTON_SEMANTIC_REGEX.test(labelText)) return false;
+  return SEARCH_BUTTON_SEMANTIC_REGEX.test(labelText);
+}
+
+function findRelatedSearchButton(
+  postSnapshot: BrowserSnapshot,
+  inputNode: BrowserSnapshot['nodes'][number] | undefined,
+): BrowserSnapshot['nodes'][number] | undefined {
+  if (!inputNode) return undefined;
+  const inputFrameId = inputNode.frameId ?? 'main';
+  const related = postSnapshot.nodes.find(
+    (node) =>
+      (node.frameId ?? 'main') === inputFrameId &&
+      node.relatedNodeId === inputNode.nodeId &&
+      isSearchButtonNode(node),
+  );
+  if (related) return related;
+
+  if (inputNode.enterButtonNodeId) {
+    const enterButton = postSnapshot.nodes.find(
+      (node) =>
+        (node.frameId ?? 'main') === inputFrameId &&
+        node.nodeId === inputNode.enterButtonNodeId &&
+        isSearchButtonNode(node),
+    );
+    if (enterButton) return enterButton;
+  }
+
+  return undefined;
+}
+
+function sameOpenPages(
+  pre: BrowserSnapshot['openPages'],
+  post: BrowserSnapshot['openPages'],
+): boolean {
+  const before = pre ?? [];
+  const after = post ?? [];
+  if (before.length !== after.length) return false;
+  for (let i = 0; i < before.length; i += 1) {
+    const left = before[i]!;
+    const right = after[i]!;
+    if (
+      left.pageId !== right.pageId ||
+      left.active !== right.active ||
+      left.displayUrl !== right.displayUrl ||
+      Boolean(right.openedByAction)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function requestContainsInputValue(
+  request: Request,
+  rawUrl: string,
+  inputValue: string,
+): boolean {
+  if (inputValue.length < 1) return false;
+  const encoded = encodeURIComponent(inputValue);
+  const plusEncoded = encoded.replace(/%20/g, '+');
+  const matches = (haystack: string): boolean =>
+    haystack.includes(inputValue) ||
+    haystack.includes(encoded) ||
+    (plusEncoded !== encoded && haystack.includes(plusEncoded));
+  if (matches(rawUrl)) return true;
+  if (typeof request.postData === 'function') {
+    try {
+      const postData = request.postData();
+      if (typeof postData === 'string' && postData.length > 0) {
+        return matches(postData);
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+async function waitForAbortableTimeout(
+  ms: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    await new Promise<void>((resolve) => {
+      onAbort = () => resolve();
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      timer = setTimeout(resolve, ms);
+    });
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  }
 }
 
 /**
@@ -185,6 +477,7 @@ export interface ExecutorContext {
   reconcileActivePage?: () => { pageId: string; page: Page } | null;
   restoreActivePage?: (pageId: string) => boolean;
   privateAuthentication?: boolean | undefined;
+  getIdlePollingSignatures?: (() => ReadonlySet<string>) | undefined;
 }
 
 function getTargetPage(ctx: ExecutorContext, pageId?: string): Page | null {
@@ -472,9 +765,11 @@ type ResolvedTarget = Extract<
 >;
 
 /** Policy hints are read from the current DOM, never from the model. */
-async function inspectedTargetMetadata(
+export async function inspectedTargetMetadata(
   resolved: Pick<ResolvedTarget, 'elementHandle' | 'node'>,
   page: Pick<Page, 'url'>,
+  /** Allowlisted pure-icon control (search, clear, ...) found by the snapshot. */
+  pinnedIcon = false,
 ): Promise<ActionTargetMetadata> {
   const handle = resolved.elementHandle;
   const attr = (name: string): Promise<string | null> =>
@@ -490,13 +785,20 @@ async function inspectedTargetMetadata(
       .evaluate((node) => {
         const form = node.closest('form');
         const anchor = node.closest('a[href]');
+        const rawTag =
+          typeof (node as { tagName?: unknown }).tagName === 'string'
+            ? node.tagName.toLowerCase()
+            : typeof (node as { localName?: unknown }).localName === 'string'
+              ? (node as { localName: string }).localName.toLowerCase()
+              : null;
         return {
           action: form?.getAttribute('action') ?? null,
           method: form?.getAttribute('method') ?? null,
           href: anchor?.getAttribute('href') ?? null,
+          tagName: rawTag,
         };
       })
-      .catch(() => ({ action: null, method: null, href: null })),
+      .catch(() => ({ action: null, method: null, href: null, tagName: null })),
   ]);
   const absolute = (value: string | null) => {
     if (!value) return undefined;
@@ -506,6 +808,15 @@ async function inspectedTargetMetadata(
       return value;
     }
   };
+  // Only an allowlisted icon is exempt: any other button-like element in a
+  // mutating form may submit it from script.
+  const canTriggerNativeFormSubmit =
+    !pinnedIcon ||
+    owner.tagName === null ||
+    owner.tagName === 'button' ||
+    owner.tagName === 'input' ||
+    formAction !== null ||
+    formMethod !== null;
   return {
     nodeId: resolved.node.nodeId,
     role: resolved.node.role,
@@ -515,10 +826,11 @@ async function inspectedTargetMetadata(
     href: absolute(href ?? owner.href),
     actionUrl: absolute(formAction ?? owner.action),
     isDangerousMutation:
+      canTriggerNativeFormSubmit &&
       ['post', 'put', 'patch', 'delete'].includes(
         (formMethod ?? owner.method ?? '').toLowerCase(),
       ) &&
-      (type === 'submit' || resolved.node.role === 'button'),
+      (type?.toLowerCase() === 'submit' || resolved.node.role === 'button'),
   };
 }
 
@@ -1594,7 +1906,15 @@ export class ToolExecutor {
           // Policy check on target
           const policyCheck = ctx.policy.checkAction(
             toolCall,
-            await inspectedTargetMetadata(resolved, targetPage),
+            await inspectedTargetMetadata(
+              resolved,
+              targetPage,
+              snapshotIsPinnedIconButton(
+                ctx.currentSnapshot,
+                resolved.node.frameId,
+                resolved.node.nodeId,
+              ),
+            ),
             targetPage.url(),
           );
 
@@ -2587,6 +2907,200 @@ export class ToolExecutor {
 
           // Watch the page before the key: a blur-triggered validation message
           // appears as a structure change right after Tab or Enter.
+          const preSnapshot = ctx.currentSnapshot!;
+          const isPlainEnterKey = /^(?:enter|numpadenter)$/i.test(key);
+          const navGenBefore = isPlainEnterKey
+            ? getTrackedMainDocumentGeneration(targetPage)
+            : 0;
+          let preInputNode: BrowserSnapshot['nodes'][number] | undefined;
+          let targetIsSingleLineTextInput = false;
+          let pressInputValue = '';
+          let businessRequestCount = 0;
+          const pendingBusinessRequests = new Set<Request>();
+          let resolveAllBusinessSettled: (() => void) | null = null;
+          let pollingSignatures: ReadonlySet<string> = new Set<string>();
+          let pressListenersAttached = false;
+
+          const onPressRequest = (request: Request) => {
+            try {
+              const rawUrl =
+                typeof request.url === 'function' ? request.url() : '';
+              if (!/^https?:\/\//i.test(rawUrl)) return;
+              const method =
+                typeof request.method === 'function'
+                  ? request.method().toUpperCase()
+                  : '';
+              if (!method || method === 'OPTIONS' || method === 'HEAD') return;
+              const resourceType =
+                typeof request.resourceType === 'function'
+                  ? request.resourceType().toLowerCase()
+                  : '';
+              const isNavigation =
+                typeof request.isNavigationRequest === 'function'
+                  ? Boolean(request.isNavigationRequest())
+                  : false;
+              if (
+                !isNavigation &&
+                resourceType !== 'xhr' &&
+                resourceType !== 'fetch' &&
+                resourceType !== 'document'
+              ) {
+                return;
+              }
+              const matchesInputValue = requestContainsInputValue(
+                request,
+                rawUrl,
+                pressInputValue,
+              );
+              if (!matchesInputValue) {
+                if (isLikelyNoiseOrHeartbeatUrl(rawUrl)) return;
+                const rawSig = normalizePollingSignature(method, rawUrl);
+                const redactedUrl =
+                  typeof ctx.recorder?.redactAuthenticationText === 'function'
+                    ? ctx.recorder.redactAuthenticationText(rawUrl)
+                    : rawUrl;
+                const sanitizedSig = normalizePollingSignature(
+                  method,
+                  sanitizeUrl(redactedUrl),
+                );
+                if (
+                  (rawSig !== null && pollingSignatures.has(rawSig)) ||
+                  (sanitizedSig !== null && pollingSignatures.has(sanitizedSig))
+                ) {
+                  return;
+                }
+              }
+              businessRequestCount += 1;
+              pendingBusinessRequests.add(request);
+            } catch {
+              // Non-blocking: ignore malformed request doubles.
+            }
+          };
+
+          const onPressRequestDone = (request: Request) => {
+            if (pendingBusinessRequests.delete(request)) {
+              if (pendingBusinessRequests.size === 0) {
+                resolveAllBusinessSettled?.();
+              }
+            }
+          };
+
+          const attachPressRequestListeners = () => {
+            if (
+              pressListenersAttached ||
+              !isPlainEnterKey ||
+              typeof targetPage.on !== 'function'
+            ) {
+              return;
+            }
+            const rawNetwork =
+              typeof ctx.recorder?.getRawNetwork === 'function'
+                ? ctx.recorder.getRawNetwork()
+                : [];
+            pollingSignatures = collectPollingSignatures(
+              rawNetwork,
+              ctx.getIdlePollingSignatures?.(),
+            );
+            pressListenersAttached = true;
+            targetPage.on('request', onPressRequest);
+            targetPage.on('requestfinished', onPressRequestDone);
+            targetPage.on('requestfailed', onPressRequestDone);
+          };
+
+          const detachPressRequestListeners = () => {
+            if (!pressListenersAttached) return;
+            pressListenersAttached = false;
+            const off =
+              typeof targetPage.off === 'function'
+                ? (event: string, fn: (req: Request) => void) =>
+                    targetPage.off(event as 'request', fn)
+                : typeof (targetPage as { removeListener?: unknown })
+                      .removeListener === 'function'
+                  ? (event: string, fn: (req: Request) => void) =>
+                      (
+                        targetPage as unknown as {
+                          removeListener: (
+                            event: string,
+                            listener: (req: Request) => void,
+                          ) => void;
+                        }
+                      ).removeListener(event, fn)
+                  : null;
+            if (!off) return;
+            off('request', onPressRequest);
+            off('requestfinished', onPressRequestDone);
+            off('requestfailed', onPressRequestDone);
+          };
+
+          const waitForPendingBusinessRequests = async (): Promise<void> => {
+            if (
+              pendingBusinessRequests.size === 0 ||
+              ctx.signal?.aborted ||
+              isPageClosed(targetPage)
+            ) {
+              return;
+            }
+            const waitStart = Date.now();
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            let onAbort: (() => void) | undefined;
+            let onClose: (() => void) | undefined;
+            try {
+              await new Promise<void>((resolve) => {
+                const done = () => {
+                  resolveAllBusinessSettled = null;
+                  resolve();
+                };
+                resolveAllBusinessSettled = done;
+                onAbort = done;
+                onClose = done;
+                if (ctx.signal) {
+                  ctx.signal.addEventListener('abort', onAbort, { once: true });
+                }
+                if (typeof targetPage.once === 'function') {
+                  targetPage.once('close', onClose);
+                }
+                timer = setTimeout(done, PRESS_BUSINESS_REQUEST_WAIT_MS);
+                if (pendingBusinessRequests.size === 0) done();
+              });
+            } finally {
+              resolveAllBusinessSettled = null;
+              if (timer !== undefined) clearTimeout(timer);
+              if (ctx.signal && onAbort) {
+                ctx.signal.removeEventListener('abort', onAbort);
+              }
+              if (onClose) {
+                if (typeof targetPage.off === 'function') {
+                  targetPage.off('close', onClose);
+                } else if (
+                  typeof (targetPage as { removeListener?: unknown })
+                    .removeListener === 'function'
+                ) {
+                  (
+                    targetPage as unknown as {
+                      removeListener: (
+                        event: string,
+                        listener: () => void,
+                      ) => void;
+                    }
+                  ).removeListener('close', onClose);
+                }
+              }
+            }
+            const elapsed = Date.now() - waitStart;
+            const remaining = PRESS_BUSINESS_REQUEST_WAIT_MS - elapsed;
+            if (
+              pendingBusinessRequests.size === 0 &&
+              remaining > 0 &&
+              !ctx.signal?.aborted &&
+              !isPageClosed(targetPage)
+            ) {
+              await waitForAbortableTimeout(
+                Math.min(PRESS_BUSINESS_RENDER_QUIET_MS, remaining),
+                ctx.signal,
+              );
+            }
+          };
+
           const domSettle = await beginActionDomSettle(targetPage);
           let settled: DomSettleResult;
           let closedWithFallback: { pageId: string; page: Page } | null = null;
@@ -2689,6 +3203,38 @@ export class ToolExecutor {
                   );
                 }
               }
+              preInputNode = resolved.node;
+              if (isPlainEnterKey && isSingleLineTextInputNode(resolved.node)) {
+                const liveInput = await resolved.elementHandle
+                  .evaluate((node) => {
+                    const tag =
+                      typeof (node as { tagName?: unknown }).tagName ===
+                      'string'
+                        ? node.tagName.toLowerCase()
+                        : typeof (node as { localName?: unknown }).localName ===
+                            'string'
+                          ? (
+                              node as { localName: string }
+                            ).localName.toLowerCase()
+                          : '';
+                    if (tag === 'textarea') {
+                      return { isTextarea: true, value: '' };
+                    }
+                    const rawValue = (node as { value?: unknown }).value;
+                    const value = typeof rawValue === 'string' ? rawValue : '';
+                    return { isTextarea: false, value };
+                  })
+                  .catch(() => ({ isTextarea: false, value: '' }));
+                if (!liveInput.isTextarea) {
+                  targetIsSingleLineTextInput = true;
+                  pressInputValue = (
+                    liveInput.value ||
+                    resolved.node.value ||
+                    ''
+                  ).trim();
+                  attachPressRequestListeners();
+                }
+              }
               try {
                 await dispatchWithDialogAnswer(
                   ctx,
@@ -2729,6 +3275,22 @@ export class ToolExecutor {
                 await resolved.elementHandle.dispose().catch(() => undefined);
               }
             } else {
+              if (isPlainEnterKey) {
+                const preFocusedNode = preSnapshot.nodes.find(
+                  (node) => node.focused === true,
+                );
+                if (
+                  !preFocusedNode ||
+                  isSingleLineTextInputNode(preFocusedNode)
+                ) {
+                  if (preFocusedNode) {
+                    preInputNode = preFocusedNode;
+                    targetIsSingleLineTextInput = true;
+                    pressInputValue = (preFocusedNode.value ?? '').trim();
+                  }
+                  attachPressRequestListeners();
+                }
+              }
               try {
                 await dispatchWithDialogAnswer(
                   ctx,
@@ -2803,7 +3365,16 @@ export class ToolExecutor {
                 }
               }
             }
+            if (
+              !closedWithFallback &&
+              !writeNetwork &&
+              !ctx.signal?.aborted &&
+              pendingBusinessRequests.size > 0
+            ) {
+              await waitForPendingBusinessRequests();
+            }
           } finally {
+            detachPressRequestListeners();
             if (!writeDom) await domSettle.stop().catch(() => undefined);
           }
           // A key press can change form state (submit, tab, clear) without
@@ -2887,18 +3458,96 @@ export class ToolExecutor {
             );
           }
 
-          return finalizeWriteResult(
-            {
-              requestId,
-              actionId,
-              status: 'succeeded',
-              // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
-              data: snapshot as unknown as JsonValue,
-              reasonCode: null,
-              evidenceRefs: [],
-            },
-            snapshot,
-          );
+          let pressNoEffectHint: PressNoEffectHint | undefined;
+          if (
+            isPlainEnterKey &&
+            !ctx.signal?.aborted &&
+            !closedWithFallback &&
+            businessRequestCount === 0
+          ) {
+            const postInputNode = target
+              ? targetIsSingleLineTextInput
+                ? (snapshot.nodes.find(
+                    (node) =>
+                      node.nodeId === target.nodeId &&
+                      (node.frameId ?? 'main') === (target.frameId ?? 'main') &&
+                      isSingleLineTextInputNode(node),
+                  ) ??
+                  snapshot.nodes.find(
+                    (node) =>
+                      node.focused === true && isSingleLineTextInputNode(node),
+                  ))
+                : undefined
+              : (snapshot.nodes.find(
+                  (node) =>
+                    node.focused === true && isSingleLineTextInputNode(node),
+                ) ??
+                (preInputNode
+                  ? snapshot.nodes.find(
+                      (node) =>
+                        node.nodeId === preInputNode!.nodeId &&
+                        (node.frameId ?? 'main') ===
+                          (preInputNode!.frameId ?? 'main') &&
+                        isSingleLineTextInputNode(node),
+                    )
+                  : undefined));
+
+            const isEligibleSingleLineInput = target
+              ? targetIsSingleLineTextInput
+              : Boolean(postInputNode);
+
+            if (
+              isEligibleSingleLineInput &&
+              preSnapshot.displayUrl === snapshot.displayUrl &&
+              typeof ctx.waiter.computeFingerprint === 'function' &&
+              ctx.waiter.computeFingerprint(preSnapshot) ===
+                ctx.waiter.computeFingerprint(snapshot) &&
+              (settled.structuralMutations ?? 0) === 0 &&
+              !settled.observationFailed &&
+              getTrackedMainDocumentGeneration(targetPage) === navGenBefore &&
+              (snapshot.dialogs?.length ?? 0) === 0 &&
+              (snapshot.downloads?.length ?? 0) === 0 &&
+              sameOpenPages(preSnapshot.openPages, snapshot.openPages)
+            ) {
+              const searchButton = findRelatedSearchButton(
+                snapshot,
+                postInputNode,
+              );
+              const inputNodeId =
+                postInputNode?.nodeId ?? preInputNode?.nodeId ?? target?.nodeId;
+              if (searchButton) {
+                const searchButtonName = searchButton.name || '搜索';
+                pressNoEffectHint = {
+                  key,
+                  ...(inputNodeId ? { inputNodeId } : {}),
+                  searchButtonNodeId: searchButton.nodeId,
+                  searchButtonName,
+                  message: `Enter 没有触发请求或页面变化，可改点搜索按钮（nodeId=${searchButton.nodeId}，name=${searchButtonName}）。`,
+                };
+              } else {
+                pressNoEffectHint = {
+                  key,
+                  ...(inputNodeId ? { inputNodeId } : {}),
+                  message:
+                    'Enter 没有触发请求或页面变化，可改点页面上的搜索/查询按钮。',
+                };
+              }
+            }
+          }
+
+          const pressResult: ToolResult = {
+            requestId,
+            actionId,
+            status: 'succeeded',
+            // SAFETY: the snapshot/result object is JSON-serializable; the ToolResult contract types data as JsonValue.
+            data: snapshot as unknown as JsonValue,
+            reasonCode: null,
+            evidenceRefs: [],
+          };
+          if (pressNoEffectHint) {
+            markPressNoEffectHint(pressResult, pressNoEffectHint);
+          }
+          return finalizeWriteResult(pressResult, snapshot);
         }
 
         case 'scroll': {

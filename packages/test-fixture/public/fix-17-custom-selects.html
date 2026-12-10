@@ -384,11 +384,63 @@
         border-top-left-radius: 0;
         border-bottom-left-radius: 0;
       }
+      .fc-search-power > .el-input__wrapper > .el-input__inner {
+        cursor: text;
+      }
+      .fc-search-power > .el-input__wrapper > .el-input__suffix {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+      .fc-search-power > .el-input__wrapper .el-input__suffix-inner {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+      }
       .fc-search-power .suffix-box {
         display: inline-flex;
         align-items: center;
+        justify-content: center;
+        width: 22px;
+        height: 22px;
         color: #606266;
         cursor: pointer;
+      }
+      .fc-search-power .el-icon-search {
+        display: inline-block;
+        width: 16px;
+        height: 16px;
+        background-repeat: no-repeat;
+        background-position: center;
+        background-size: 14px 14px;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23606266' stroke-width='1.6'%3E%3Ccircle cx='7' cy='7' r='4.5'/%3E%3Cline x1='10.4' y1='10.4' x2='14' y2='14' stroke-linecap='round'/%3E%3C/svg%3E");
+      }
+      .fc-search-power .el-input__clear.el-icon-circle-close {
+        display: inline-block;
+        width: 16px;
+        height: 16px;
+        cursor: pointer;
+        background-repeat: no-repeat;
+        background-position: center;
+        background-size: 14px 14px;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23909399' stroke-width='1.5'%3E%3Ccircle cx='8' cy='8' r='6'/%3E%3Cline x1='5.5' y1='5.5' x2='10.5' y2='10.5' stroke-linecap='round'/%3E%3Cline x1='10.5' y1='5.5' x2='5.5' y2='10.5' stroke-linecap='round'/%3E%3C/svg%3E");
+      }
+      .fc-search-list {
+        list-style: none;
+        margin: 4px 0 0;
+        padding: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        font-size: 12px;
+        color: #303133;
+      }
+      .fc-search-list li {
+        padding: 4px 8px;
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 4px;
       }
       .el-cascader {
         position: relative;
@@ -1221,12 +1273,19 @@
                   aria-label="操作日志关键字"
                 />
                 <span class="el-input__suffix">
+                  <span class="el-input__suffix-inner"></span>
                   <div class="suffix-box">
-                    <i class="el-icon-search">🔍</i>
+                    <i class="el-icon-search"></i>
                   </div>
                 </span>
               </div>
             </div>
+            <div
+              class="fc-search-criteria"
+              id="fc-audit-criteria"
+              data-testid="fc-audit-criteria"
+              style="display: none"
+            ></div>
             <div
               class="cs-result"
               id="fc-audit-result"
@@ -1234,6 +1293,18 @@
             >
               当前操作日志维度：未选择
             </div>
+            <div
+              class="cs-result"
+              id="fc-audit-list-summary"
+              data-testid="fc-audit-list-summary"
+            >
+              操作日志列表：共 4 条
+            </div>
+            <ul
+              class="fc-search-list"
+              id="fc-audit-list"
+              data-testid="fc-audit-list"
+            ></ul>
           </div>
 
           <div class="cs-field">
@@ -1281,8 +1352,9 @@
                     aria-label="角色关键字"
                   />
                   <span class="el-input__suffix">
+                    <span class="el-input__suffix-inner"></span>
                     <div class="suffix-box">
-                      <i class="el-icon-search">🔍</i>
+                      <i class="el-icon-search"></i>
                     </div>
                   </span>
                 </div>
@@ -1301,6 +1373,18 @@
             >
               当前角色筛选：未选择
             </div>
+            <div
+              class="cs-result"
+              id="fc-role-list-summary"
+              data-testid="fc-role-list-summary"
+            >
+              角色列表：共 3 条
+            </div>
+            <ul
+              class="fc-search-list"
+              id="fc-role-list"
+              data-testid="fc-role-list"
+            ></ul>
           </div>
 
           <div class="cs-field">
@@ -1789,6 +1873,13 @@
         fcTableRowCount: 0,
         fcCheckboxToggles: 0,
         fcDisabledRadioClicks: 0,
+        searchEnterIgnored: 0,
+        searchIconTriggered: 0,
+        searchIconOpenedCascader: 0,
+        searchIconFocusedInput: 0,
+        searchClearClicked: 0,
+        fcAuditSearchRequests: 0,
+        fcRoleSearchRequests: 0,
       };
 
       const openControllers = new Set();
@@ -2642,6 +2733,177 @@
           else ctrl.open();
         });
 
+        const searchRoot = document.getElementById('fc-audit-search');
+        const keywordInput = searchRoot.querySelector(
+          ':scope > .el-input__wrapper > input.el-input__inner',
+        );
+        const suffixInner = searchRoot.querySelector(
+          ':scope > .el-input__wrapper > .el-input__suffix > .el-input__suffix-inner',
+        );
+        const suffixBox = searchRoot.querySelector(
+          ':scope > .el-input__wrapper > .el-input__suffix > .suffix-box',
+        );
+        const auditCriteria = document.getElementById('fc-audit-criteria');
+        const auditListSummary = document.getElementById(
+          'fc-audit-list-summary',
+        );
+        const auditList = document.getElementById('fc-audit-list');
+        const auditRecords = [
+          {
+            operator: 'admin',
+            ip: '192.168.111.10',
+            event: '角色权限变更',
+            auditTime: '2026-12-10 18:20:00',
+          },
+          {
+            operator: 'auditor',
+            ip: '192.168.111.22',
+            event: '日志导出',
+            auditTime: '2026-12-10 17:10:00',
+          },
+          {
+            operator: 'ops_user',
+            ip: '10.0.0.8',
+            event: '策略下发',
+            auditTime: '2026-12-09 15:40:00',
+          },
+          {
+            operator: 'sec_bot',
+            ip: '10.0.0.9',
+            event: '基线扫描',
+            auditTime: '2026-12-08 09:05:00',
+          },
+        ];
+        const fieldKeyByLabel = {
+          操作人: 'operator',
+          操作IP: 'ip',
+          审计事件: 'event',
+          审计时间: 'auditTime',
+        };
+        let appliedSearch = null;
+
+        function renderAuditList() {
+          const rows = appliedSearch
+            ? auditRecords.filter((row) => {
+                const prop = fieldKeyByLabel[appliedSearch.field] || 'operator';
+                return String(row[prop])
+                  .toLowerCase()
+                  .includes(appliedSearch.keyword.toLowerCase());
+              })
+            : auditRecords;
+          auditCriteria.innerHTML = '';
+          if (appliedSearch) {
+            auditCriteria.style.display = 'flex';
+            const chip = document.createElement('div');
+            chip.className = 'fc-search-criteria-item';
+            chip.innerHTML =
+              '<label class="fc-v-a-m"></label><i class="fc-v-a-m fc-icon-close">×</i>';
+            chip.querySelector('label').textContent =
+              appliedSearch.field + '：' + appliedSearch.keyword;
+            chip
+              .querySelector('.fc-icon-close')
+              .addEventListener('click', (event) => {
+                event.stopPropagation();
+                appliedSearch = null;
+                keywordInput.value = '';
+                syncClearIcon();
+                renderAuditList();
+              });
+            auditCriteria.appendChild(chip);
+          } else {
+            auditCriteria.style.display = 'none';
+          }
+          auditListSummary.textContent = appliedSearch
+            ? '操作日志列表：命中 ' +
+              rows.length +
+              ' 条（' +
+              appliedSearch.field +
+              '：' +
+              appliedSearch.keyword +
+              '）'
+            : '操作日志列表：共 ' + rows.length + ' 条';
+          auditList.innerHTML = '';
+          if (rows.length === 0) {
+            const emptyLi = document.createElement('li');
+            emptyLi.textContent = '无匹配操作日志';
+            auditList.appendChild(emptyLi);
+            return;
+          }
+          for (const row of rows) {
+            const li = document.createElement('li');
+            li.textContent =
+              row.operator +
+              ' | ' +
+              row.ip +
+              ' | ' +
+              row.event +
+              ' | ' +
+              row.auditTime;
+            auditList.appendChild(li);
+          }
+        }
+
+        function syncClearIcon() {
+          const hasText = keywordInput.value.length > 0;
+          const existing = suffixInner.querySelector('.el-input__clear');
+          if (hasText && !existing) {
+            const clearIcon = document.createElement('i');
+            clearIcon.className = 'el-input__clear el-icon-circle-close';
+            clearIcon.addEventListener('click', (event) => {
+              event.stopPropagation();
+              keywordInput.value = '';
+              appliedSearch = null;
+              window.customSelectFixture.searchClearClicked++;
+              syncClearIcon();
+              renderAuditList();
+            });
+            suffixInner.appendChild(clearIcon);
+          } else if (!hasText && existing) {
+            existing.remove();
+          }
+        }
+
+        keywordInput.addEventListener('input', () => {
+          syncClearIcon();
+        });
+
+        // Exact 114 FcSearchPower behavior: pressing Enter in the keyword box
+        // does not fire a list query or mutate the DOM.
+        keywordInput.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' || event.key === 'NumpadEnter') {
+            window.customSelectFixture.searchEnterIgnored++;
+          }
+        });
+
+        suffixBox.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (selected.length === 0) {
+            window.customSelectFixture.searchIconOpenedCascader++;
+            ctrl.open();
+            return;
+          }
+          const keyword = keywordInput.value.trim();
+          if (!keyword) {
+            window.customSelectFixture.searchIconFocusedInput++;
+            keywordInput.focus();
+            return;
+          }
+          const field = selected[0];
+          window.customSelectFixture.searchIconTriggered++;
+          window.customSelectFixture.fcAuditSearchRequests++;
+          const queryUrl =
+            '/fix-17-custom-selects.html?searchScope=audit&searchField=' +
+            encodeURIComponent(field) +
+            '&keyword=' +
+            encodeURIComponent(keyword);
+          fetch(queryUrl)
+            .catch(() => {})
+            .finally(() => {
+              appliedSearch = { field, keyword };
+              renderAuditList();
+            });
+        });
+
         input.addEventListener('keydown', (event) => {
           if (event.key === 'Escape' && isOpen) {
             event.preventDefault();
@@ -2650,6 +2912,8 @@
             ctrl.close();
           }
         });
+
+        renderAuditList();
       })();
 
       // Scenario 7b: 114 FcSearchPower Role Management ElCascader (1-level leaf + 2-level branch)
@@ -2676,10 +2940,89 @@
         const panel = document.getElementById('fc-role-panel');
         const menu0 = document.getElementById('fc-role-menu-0');
         const result = document.getElementById('fc-role-result');
+        const searchRoot = document.getElementById('fc-role-search');
+        const keywordInput = searchRoot.querySelector(
+          ':scope > .el-input__wrapper > input.el-input__inner',
+        );
+        const suffixInner = searchRoot.querySelector(
+          ':scope > .el-input__wrapper > .el-input__suffix > .el-input__suffix-inner',
+        );
+        const suffixBox = searchRoot.querySelector(
+          ':scope > .el-input__wrapper > .el-input__suffix > .suffix-box',
+        );
+        const roleListSummary = document.getElementById('fc-role-list-summary');
+        const roleList = document.getElementById('fc-role-list');
+        const roleRecords = [
+          { roleName: '系统管理员', roleType: '系统内置' },
+          { roleName: '安全审计员', roleType: '系统内置' },
+          { roleName: '自定义运营角色', roleType: '自定义角色' },
+        ];
         const selected = [];
+        let appliedRoleKeywordSearch = null;
         let expandedBranch = null;
         let menu1El = null;
         let isOpen = false;
+
+        function renderRoleList() {
+          const level2Types = selected
+            .filter((s) => s.parent === '角色类型')
+            .map((s) => s.text);
+          const rows = roleRecords.filter((row) => {
+            if (level2Types.length > 0 && !level2Types.includes(row.roleType)) {
+              return false;
+            }
+            if (appliedRoleKeywordSearch) {
+              const targetText =
+                appliedRoleKeywordSearch.field === '角色类型'
+                  ? row.roleType
+                  : row.roleName;
+              if (
+                !targetText
+                  .toLowerCase()
+                  .includes(appliedRoleKeywordSearch.keyword.toLowerCase())
+              ) {
+                return false;
+              }
+            }
+            return true;
+          });
+          roleListSummary.textContent =
+            appliedRoleKeywordSearch || level2Types.length > 0
+              ? '角色列表：命中 ' + rows.length + ' 条'
+              : '角色列表：共 ' + rows.length + ' 条';
+          roleList.innerHTML = '';
+          if (rows.length === 0) {
+            const emptyLi = document.createElement('li');
+            emptyLi.textContent = '无匹配角色';
+            roleList.appendChild(emptyLi);
+            return;
+          }
+          for (const row of rows) {
+            const li = document.createElement('li');
+            li.textContent = row.roleName + '（' + row.roleType + '）';
+            roleList.appendChild(li);
+          }
+        }
+
+        function syncRoleClearIcon() {
+          const hasText = keywordInput.value.length > 0;
+          const existing = suffixInner.querySelector('.el-input__clear');
+          if (hasText && !existing) {
+            const clearIcon = document.createElement('i');
+            clearIcon.className = 'el-input__clear el-icon-circle-close';
+            clearIcon.addEventListener('click', (event) => {
+              event.stopPropagation();
+              keywordInput.value = '';
+              appliedRoleKeywordSearch = null;
+              window.customSelectFixture.searchClearClicked++;
+              syncRoleClearIcon();
+              renderTagsAndCriteria();
+            });
+            suffixInner.appendChild(clearIcon);
+          } else if (!hasText && existing) {
+            existing.remove();
+          }
+        }
 
         function renderTagsAndCriteria() {
           tagsRoot.innerHTML = '';
@@ -2715,7 +3058,7 @@
 
           const level2Selected = selected.filter((s) => s.parent);
           criteriaRoot.innerHTML = '';
-          if (level2Selected.length > 0) {
+          if (level2Selected.length > 0 || appliedRoleKeywordSearch) {
             criteriaRoot.style.display = 'flex';
             for (const entry of level2Selected) {
               const item = document.createElement('div');
@@ -2734,6 +3077,26 @@
                 });
               criteriaRoot.appendChild(item);
             }
+            if (appliedRoleKeywordSearch) {
+              const item = document.createElement('div');
+              item.className = 'fc-search-criteria-item';
+              item.innerHTML =
+                '<label class="fc-v-a-m"></label><i class="fc-v-a-m fc-icon-close">×</i>';
+              item.querySelector('label').textContent =
+                appliedRoleKeywordSearch.field +
+                '：' +
+                appliedRoleKeywordSearch.keyword;
+              item
+                .querySelector('.fc-icon-close')
+                .addEventListener('click', (event) => {
+                  event.stopPropagation();
+                  appliedRoleKeywordSearch = null;
+                  keywordInput.value = '';
+                  syncRoleClearIcon();
+                  renderTagsAndCriteria();
+                });
+              criteriaRoot.appendChild(item);
+            }
           } else {
             criteriaRoot.style.display = 'none';
           }
@@ -2745,6 +3108,7 @@
                   .map((s) => (s.parent ? s.parent + ' / ' + s.text : s.text))
                   .join('、')
               : '未选择');
+          renderRoleList();
         }
 
         function syncState() {
@@ -2947,6 +3311,46 @@
           else ctrl.open();
         });
 
+        keywordInput.addEventListener('input', () => {
+          syncRoleClearIcon();
+        });
+
+        keywordInput.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' || event.key === 'NumpadEnter') {
+            window.customSelectFixture.searchEnterIgnored++;
+          }
+        });
+
+        suffixBox.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (selected.length === 0) {
+            window.customSelectFixture.searchIconOpenedCascader++;
+            ctrl.open();
+            return;
+          }
+          const keyword = keywordInput.value.trim();
+          if (!keyword) {
+            window.customSelectFixture.searchIconFocusedInput++;
+            keywordInput.focus();
+            return;
+          }
+          const leafEntry = selected.find((s) => !s.parent) || selected[0];
+          const field = leafEntry.parent || leafEntry.text;
+          window.customSelectFixture.searchIconTriggered++;
+          window.customSelectFixture.fcRoleSearchRequests++;
+          const queryUrl =
+            '/fix-17-custom-selects.html?searchScope=role&searchField=' +
+            encodeURIComponent(field) +
+            '&keyword=' +
+            encodeURIComponent(keyword);
+          fetch(queryUrl)
+            .catch(() => {})
+            .finally(() => {
+              appliedRoleKeywordSearch = { field, keyword };
+              renderTagsAndCriteria();
+            });
+        });
+
         input.addEventListener('keydown', (event) => {
           if (event.key === 'Escape' && isOpen) {
             event.preventDefault();
@@ -2955,6 +3359,8 @@
             ctrl.close();
           }
         });
+
+        renderRoleList();
       })();
 
       // Scenario 7c: Generic aria-haspopup="listbox" + body-mounted [role="menu"] > [role="menuitem"]
@@ -3052,14 +3458,14 @@
         ];
         const sampleRows = [
           {
-            id: 1,
-            name: '基线巡检-A',
-            updatedAt: '2026-12-10 18:30:00',
-          },
-          {
             id: 2,
             name: '基线巡检-B',
             updatedAt: '2026-12-09 12:15:00',
+          },
+          {
+            id: 1,
+            name: '基线巡检-A',
+            updatedAt: '2026-12-10 18:30:00',
           },
           {
             id: 3,
@@ -3102,10 +3508,15 @@
             return;
           }
           const ordered = [...sampleRows];
+          const compareRows = (a, b) => {
+            if (sortProp === '序号') return a.id - b.id;
+            if (sortProp === '名称') return a.name.localeCompare(b.name);
+            return a.updatedAt.localeCompare(b.updatedAt);
+          };
           if (sortOrder === 'ascending') {
-            ordered.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+            ordered.sort(compareRows);
           } else if (sortOrder === 'descending') {
-            ordered.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+            ordered.sort((a, b) => compareRows(b, a));
           }
           for (const row of ordered) {
             const tr = document.createElement('tr');

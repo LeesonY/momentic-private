@@ -237,6 +237,9 @@ const files = [
   'packages/browser/test/p36-capture-fallback.test.mjs',
   'apps/worker/test/p36-version-conflict-retry.test.mjs',
   'apps/worker/test/p36b-repeated-action-shortcircuit.test.mjs',
+  'packages/browser/test/p39a-icon-and-sort.test.mjs',
+  'packages/browser/test/p39a-press-enter-hint.test.mjs',
+  'apps/worker/test/p39a-press-enter-and-sort.test.mjs',
 ];
 
 const result = spawnSync(
