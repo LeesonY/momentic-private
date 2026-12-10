@@ -1049,8 +1049,8 @@ test('two sessions racing to sign in with the same profile version: exactly one 
   const a = leases.get(first.taskIds[0]);
   const b = leases.get(second.taskIds[0]);
 
-  // Hold the profile row so both allocations queue at the same lock, then
-  // release them together.
+  // Hold the profile row: one allocation waits there with the account's
+  // admission lock, the other waits for that lock. Then release them.
   const gate = await root.connect();
   let results;
   try {
@@ -1065,12 +1065,15 @@ test('two sessions racing to sign in with the same profile version: exactly one 
       waiting = Number(
         (
           await root.query(
-            "SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%FOR SHARE OF p%'",
+            `SELECT count(*) AS n FROM pg_stat_activity
+             WHERE wait_event_type='Lock'
+               AND (query LIKE '%FOR SHARE OF p%'
+                 OR query LIKE '%pg_advisory_xact_lock%')`,
           )
         ).rows[0].n,
       );
     }
-    assert.equal(waiting, 2, 'both allocations wait on the profile lock');
+    assert.equal(waiting, 2, 'both allocations wait on the account');
     await gate.query('COMMIT');
     results = await Promise.race([
       racing,
@@ -1340,6 +1343,11 @@ test('sign-in retry on PostgreSQL: contention requeues without touching the hold
       backoff.wait <= SIGN_IN_RETRY_DELAYS_SECONDS[0],
   );
 
+  // The waiter's live ticket would go first; park it while this part runs.
+  await root.query(
+    "UPDATE jobs SET available_at=clock_timestamp()+interval '60 seconds' WHERE id=$1",
+    [waiterTask],
+  );
   // A submit intent was recorded: the outcome is unknown, never replayed.
   const submitLease = leases.get(submitTask);
   const submitter = await allocate(submitLease);
@@ -1479,8 +1487,9 @@ test('contention retries preserve a stable FIFO order across several waiters wit
      FROM audit_log
      WHERE project_id=$1 AND action='auth.sign_in.retry_scheduled'
        AND redacted_summary->>'source'='contention'
+       AND redacted_summary->>'taskId'=ANY($2::text[])
      ORDER BY (redacted_summary->>'queuePosition')::integer`,
-    [project.id],
+    [project.id, waiters],
   );
   assert.deepEqual(
     scheduledAudit.rows.map((row) => Number(row.position)),
@@ -2099,7 +2108,8 @@ test('an expired lease releases the in-flight sign-in lock so the account is not
 
 // --- Bounded parallel sign-ins (KNOWN_GOOD_SIGN_IN_CONCURRENCY) ---
 
-/** Queues every allocation on the profile row lock, releases them together,
+/** Queues every allocation on the account (the profile row or the admission
+ * lock the first one holds), releases them together,
  * and fails instead of hanging if they deadlock. */
 async function race(entries) {
   const gate = await root.connect();
@@ -2116,7 +2126,10 @@ async function race(entries) {
       waiting = Number(
         (
           await root.query(
-            "SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%FOR SHARE OF p%'",
+            `SELECT count(*) AS n FROM pg_stat_activity
+             WHERE wait_event_type='Lock'
+               AND (query LIKE '%FOR SHARE OF p%'
+                 OR query LIKE '%pg_advisory_xact_lock%')`,
           )
         ).rows[0].n,
       );
@@ -2124,7 +2137,7 @@ async function race(entries) {
     assert.equal(
       waiting,
       entries.length,
-      'every allocation waits on the profile lock',
+      'every allocation waits on the account',
     );
     await gate.query('COMMIT');
     open = false;
