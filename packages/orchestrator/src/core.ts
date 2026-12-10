@@ -5595,7 +5595,7 @@ export class Coordinator {
           source_role: string | null;
           source_stage: string | null;
         }>(
-          `SELECT c.id AS case_id,v.verdict_id,
+          `SELECT c.id AS case_id,v.id AS verdict_id,
                   v.document->>'reasonCode' AS reason_code,
                   v.source_role,
                   v.source_stage

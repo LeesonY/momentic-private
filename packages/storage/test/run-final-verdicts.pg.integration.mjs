@@ -262,11 +262,13 @@ before(async () => {
   admin = { userId: boot.id };
   [viewer, outsider] = await Promise.all(
     ['viewer@p33.test', 'outsider@p33.test'].map(async (email) =>
-      accounts.create(admin, {
-        email,
-        displayName: 'P33 ' + email,
-        password: randomPass(),
-      }),
+      accounts
+        .create(admin, {
+          email,
+          displayName: 'P33 ' + email,
+          password: randomPass(),
+        })
+        .then((user) => ({ ...user, userId: user.id })),
     ),
   );
   const a = await projects.create(admin, { name: 'P33 Project A' });
