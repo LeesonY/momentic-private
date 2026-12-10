@@ -8,8 +8,9 @@
 #   deploy/66/deploy.sh                     # 2) promote to localqa-test (:8390)
 #
 # Only the services whose code changed since the release running on the target
-# stack are rebuilt (in parallel when memory permits, serially on low-memory
-# hosts). The host side (deploy/66/remote.sh) refuses to swap while
+# stack are rebuilt (auto uses the existing parallel/serial memory choice and
+# retries the unfinished services serially after a recoverable low-memory event).
+# The host side (deploy/66/remote.sh) refuses to swap while
 # jobs are running, backs up the database, keeps the old images as :before-<tag>,
 # waits for the new containers to be healthy and rolls back on any failure.
 #
@@ -19,8 +20,8 @@
 #   deploy/66/deploy.sh --all               rebuild all four services
 #   deploy/66/deploy.sh --force             swap even while jobs run (interrupted)
 #
-# Env: LQA66_STACK (test|next, default test); DEPLOY_HOST (default
-# root@192.168.111.66);
+# Env: LQA66_STACK (test|next, default test); DEPLOY_BUILD_MODE
+# (auto|serial|parallel, default auto); DEPLOY_HOST (default root@192.168.111.66);
 # DEPLOY_PROXY, an ssh ProxyCommand such as
 # '/usr/bin/nc -X 5 -x 127.0.0.1:6790 %h %p' when the LAN is only reachable
 # through a SOCKS proxy.
@@ -30,11 +31,16 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 usage() {
   cat <<'EOF'
 Usage: deploy/66/deploy.sh [--stack test|next] [--dry-run] [--all] [--force]
-  Env: LQA66_STACK=test|next (default: test), DEPLOY_HOST, DEPLOY_PROXY
+  Env: LQA66_STACK=test|next (default: test), DEPLOY_BUILD_MODE=auto|serial|parallel (default: auto), DEPLOY_HOST, DEPLOY_PROXY
 EOF
 }
 
 STACK=${LQA66_STACK:-test}
+DEPLOY_BUILD_MODE=${DEPLOY_BUILD_MODE:-auto}
+case "$DEPLOY_BUILD_MODE" in
+  auto|serial|parallel) ;;
+  *) echo "invalid DEPLOY_BUILD_MODE '$DEPLOY_BUILD_MODE': expected auto, serial, or parallel" >&2; usage >&2; exit 2 ;;
+esac
 ALL=0 DRY=0 FORCE=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -153,6 +159,7 @@ if [ -n "$BASE" ]; then
   { git --no-pager log --oneline --no-decorate "$BASE..HEAD" 2>/dev/null || true; } | head -20 | sed 's/^/          /'
 fi
 echo "rebuild:  ${SERVICES:-(nothing)}"
+echo "build mode: $DEPLOY_BUILD_MODE"
 [ $DRY = 1 ] && exit 0
 if [ -z "$SERVICES" ]; then
   echo "no service changed since $BASE on $HOST_LABEL [$STACK]; nothing to deploy"
@@ -218,7 +225,7 @@ pid=$(remote "set -e
   chmod 755 $runner
   grep -q 'LQA66_STACK' $runner
   cd $ROOT
-  LQA66_STACK=$STACK setsid nohup bash $runner $TAG '$SERVICES' $FORCE > $log 2>&1 < /dev/null &
+  LQA66_STACK=$STACK DEPLOY_BUILD_MODE=$DEPLOY_BUILD_MODE setsid nohup bash $runner $TAG '$SERVICES' $FORCE > $log 2>&1 < /dev/null &
   echo \$!" < "$SCRIPT_DIR/remote.sh")
 echo "running on $HOST_LABEL [$STACK] (pid $pid); log: $log"
 remote "tail -n +1 -f --pid=$pid $log" || true

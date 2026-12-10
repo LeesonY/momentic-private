@@ -1,10 +1,11 @@
 #!/bin/bash
 # Host side of deploy/66/deploy.sh; runs on 66 for a target LocalQA stack.
-#   LQA66_STACK=test|next remote.sh [--stack test|next] <tag> "<services>" <force 0|1>
-# Builds the services for releases/<tag> (in parallel when MemAvailable >= 6000M,
-# or serially one-by-one on low-memory hosts), then swaps them in:
-# refuse while jobs run, pg_dump backup, keep :before-<tag>, migrate, restart,
-# wait until healthy, roll back on failure, record it in README.txt.
+#   LQA66_STACK=test|next DEPLOY_BUILD_MODE=auto|serial|parallel remote.sh [--stack test|next] <tag> "<services>" <force 0|1>
+# Builds in parallel when memory permits, with a serial fallback after an
+# interrupted low-memory parallel batch; then swaps services in:
+# refuse while jobs run, pg_dump backup, keep :before-<tag>, quiesce the old
+# orchestrator and worker around migrations, restart them, health-check and
+# roll back on any failure; record the result in README.txt.
 set -euo pipefail
 case ":${PATH:-}:" in
   *:/usr/local/docker:*) ;;
@@ -12,6 +13,12 @@ case ":${PATH:-}:" in
 esac
 say() { echo "$(date +%T) $*"; }
 fail() { say "$1"; echo "DEPLOY-FAILED $(date +%T)"; exit "${2:-1}"; }
+
+DEPLOY_BUILD_MODE=${DEPLOY_BUILD_MODE:-auto}
+case "$DEPLOY_BUILD_MODE" in
+  auto|serial|parallel) ;;
+  *) fail "invalid DEPLOY_BUILD_MODE '$DEPLOY_BUILD_MODE'; expected auto|serial|parallel" 2 ;;
+esac
 
 STACK=${LQA66_STACK:-}
 while [ "$#" -gt 0 ]; do
@@ -75,27 +82,29 @@ mkdir -p deploy-logs
 PREV=$(readlink src || true)
 psql_() { docker exec "${STACK_PROJECT}-postgres-1" psql -U localqa -d localqa -Atc "$1" | tr -d '[:space:]'; }
 say "stack $STACK ($STACK_PROJECT, port $GATEWAY_PORT), release $REL, services: ${SVCS[*]}"
+# Migrations may need AccessExclusiveLock on run_budgets and write audit_log.
+# Always quiesce the old lock-producing services around migration; --force is
+# already required when jobs are active, so this does not introduce a new loss
+# mode. These two services are resumed even when only an unrelated image changed.
+DEPLOY_SERVICES=("${SVCS[@]}")
+for core_service in orchestrator worker; do
+  found=0
+  for service in "${DEPLOY_SERVICES[@]}"; do
+    [ "$service" = "$core_service" ] && found=1
+  done
+  [ "$found" = 1 ] || DEPLOY_SERVICES+=("$core_service")
+done
 
-MEMINFO_FILE=${LQA_MEMINFO_FILE:-/proc/meminfo}
 LOW_MEM_LIMIT_MB=1500
 SERIAL_MEM_THRESHOLD_MB=6000
 WATCH_INTERVAL=${LQA_MEM_WATCH_INTERVAL:-3}
-mem_available_mb() {
-  [ -r "$MEMINFO_FILE" ] || return 0
-  awk '
-    /^MemAvailable:/ { avail = int($2 / 1024); has = 1; exit }
-    /^MemFree:/      { free = $2 }
-    /^Buffers:/      { buf = $2 }
-    /^Cached:/       { cached = $2 }
-    END {
-      if (has) print avail
-      else if (free != "") print int((free + buf + cached) / 1024)
-    }
-  ' "$MEMINFO_FILE"
-}
+BUILD_HELPER="$REL/deploy/66/build-images.sh"
+[ -r "$BUILD_HELPER" ] || fail "missing build helper $BUILD_HELPER in release"
+# shellcheck source=deploy/66/build-images.sh
+source "$BUILD_HELPER"
 
-# 1. Build needed images (parallel when memory >= 6000M, serial on low-memory
-#    hosts). Always stop builds if MemAvailable drops below 1500M.
+# 1. Build needed images; auto preserves the original startup threshold and
+#    adds a bounded serial fallback when a parallel batch is interrupted.
 to_build=()
 for s in "${SVCS[@]}"; do
   if docker image inspect "${STACK_PROJECT}-$s:$TAG" >/dev/null 2>&1; then
@@ -106,83 +115,7 @@ for s in "${SVCS[@]}"; do
 done
 
 if [ -n "${to_build[0]+x}" ]; then
-  init_avail=$(mem_available_mb)
-  if [ -n "$init_avail" ] && [ "$init_avail" -lt "$LOW_MEM_LIMIT_MB" ]; then
-    fail "LOW MEMORY (${init_avail}M available < ${LOW_MEM_LIMIT_MB}M); refusing to start builds"
-  fi
-
-  build_mode=parallel
-  if [ -n "$init_avail" ] && [ "$init_avail" -lt "$SERIAL_MEM_THRESHOLD_MB" ]; then
-    build_mode=serial
-  fi
-  say "build mode: $build_mode (MemAvailable=${init_avail:-unknown}M, serial_below=${SERIAL_MEM_THRESHOLD_MB}M, abort_below=${LOW_MEM_LIMIT_MB}M)"
-
-  lowmem_flag="deploy-logs/.lowmem-$TAG.$$"
-  rm -f "$lowmem_flag"
-  (
-    n=0
-    while sleep "$WATCH_INTERVAL"; do
-      avail=$(mem_available_mb)
-      [ -n "$avail" ] || continue
-      n=$((n + 1))
-      [ $((n % 10)) = 0 ] && say "memory available ${avail}M"
-      if [ "$avail" -lt "$LOW_MEM_LIMIT_MB" ]; then
-        : > "$lowmem_flag"
-        say "LOW MEMORY (${avail}M available < ${LOW_MEM_LIMIT_MB}M); stopping the builds"
-        pkill -f "[-]t ${STACK_PROJECT}-[a-z]*:$TAG" || true
-        exit 0
-      fi
-    done
-  ) &
-  watcher=$!
-  failed=0
-
-  if [ "$build_mode" = serial ]; then
-    for s in ${to_build[@]+"${to_build[@]}"}; do
-      cur_avail=$(mem_available_mb)
-      if [ -f "$lowmem_flag" ] || { [ -n "$cur_avail" ] && [ "$cur_avail" -lt "$LOW_MEM_LIMIT_MB" ]; }; then
-        say "LOW MEMORY (${cur_avail:-low}M available < ${LOW_MEM_LIMIT_MB}M); aborting before $s"
-        failed=1
-        break
-      fi
-      say "build $s (${STACK_PROJECT}-$s:$TAG) [serial, MemAvailable=${cur_avail:-unknown}M]"
-      (cd "$REL" && DOCKER_BUILDKIT=0 docker build -f "deploy/images/$s.Dockerfile" \
-        --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
-        -t "${STACK_PROJECT}-$s:$TAG" .) > "deploy-logs/$TAG-$s.build.log" 2>&1 &
-      bpid=$!
-      if wait "$bpid" && [ ! -f "$lowmem_flag" ]; then
-        say "built $s"
-      else
-        say "BUILD FAILED $s; last lines of deploy-logs/$TAG-$s.build.log:"
-        tail -n 25 "deploy-logs/$TAG-$s.build.log" || true
-        failed=1
-        break
-      fi
-    done
-  else
-    pids=()
-    for s in ${to_build[@]+"${to_build[@]}"}; do
-      say "build $s (${STACK_PROJECT}-$s:$TAG)"
-      (cd "$REL" && DOCKER_BUILDKIT=0 docker build -f "deploy/images/$s.Dockerfile" \
-        --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
-        -t "${STACK_PROJECT}-$s:$TAG" .) > "deploy-logs/$TAG-$s.build.log" 2>&1 &
-      pids+=("$!:$s")
-    done
-    # ${a[@]+...}: bash 4.2 on this host treats an empty array as unset under -u.
-    for p in ${pids[@]+"${pids[@]}"}; do
-      if wait "${p%%:*}" && [ ! -f "$lowmem_flag" ]; then
-        say "built ${p#*:}"
-      else
-        say "BUILD FAILED ${p#*:}; last lines of deploy-logs/$TAG-${p#*:}.build.log:"
-        tail -n 25 "deploy-logs/$TAG-${p#*:}.build.log" || true
-        failed=1
-      fi
-    done
-  fi
-
-  { kill "$watcher" && wait "$watcher"; } 2>/dev/null || true
-  rm -f "$lowmem_flag"
-  [ "$failed" = 0 ] || fail "build failed; nothing was deployed"
+  deploy_build_images "${to_build[@]}" || fail "build failed; nothing was deployed"
 fi
 # Unchanged services keep their image; tag it so the release names all four.
 for s in api orchestrator worker web; do
@@ -200,7 +133,7 @@ if [ "$active" != 0 ]; then
   fi
 fi
 
-# 3. Back up, swap, migrate, restart.
+# 3. Back up, quiesce legacy lock writers, migrate, then restart and health-check.
 mkdir -p "backups-$TAG"
 docker exec "${STACK_PROJECT}-postgres-1" pg_dump -U localqa -Fc localqa > "backups-$TAG/database-before.dump"
 say "database backup $(du -h "backups-$TAG/database-before.dump" | cut -f1)"
@@ -209,7 +142,7 @@ rollback() {
   trap - ERR
   say "ROLLBACK to the previous images"
   for s in "${SVCS[@]}"; do docker tag "${STACK_PROJECT}-$s:before-$TAG" "${STACK_PROJECT}-$s:latest"; done
-  ./dc.sh up -d --no-deps "${SVCS[@]}" || true
+  ./dc.sh up -d --no-deps "${DEPLOY_SERVICES[@]}" || true
   docker exec "${STACK_PROJECT}-gateway-1" nginx -s reload || true
   [ -n "$PREV" ] && ln -sfn "$PREV" src
   say "migrations are not reverted; restore backups-$TAG/database-before.dump if needed"
@@ -218,11 +151,14 @@ rollback() {
 }
 trap rollback ERR
 for s in "${SVCS[@]}"; do docker tag "${STACK_PROJECT}-$s:$TAG" "${STACK_PROJECT}-$s:latest"; done
+say "stop orchestrator and worker before migrations to release legacy writer locks"
+./dc.sh stop orchestrator worker
+say "old orchestrator and worker stopped; running migrations without concurrent run_budgets/audit_log writers"
 ./dc.sh run -T --rm --no-deps --entrypoint node api /app/deploy/scripts/migrate.mjs < /dev/null
-./dc.sh up -d --no-deps "${SVCS[@]}"
+say "migrations complete; restarting deployed services plus orchestrator and worker"
+./dc.sh up -d --no-deps "${DEPLOY_SERVICES[@]}"
 docker exec "${STACK_PROJECT}-gateway-1" nginx -s reload
-for s in "${SVCS[@]}"; do
-  state=unknown
+for s in "${DEPLOY_SERVICES[@]}"; do
   for _ in $(seq 1 90); do
     state=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "${STACK_PROJECT}-$s-1" 2>/dev/null || echo missing)
     [ "$state" = healthy ] && break
@@ -244,7 +180,7 @@ README_PATH="$ROOT/README.txt" \
 STACK_PROJECT="$STACK_PROJECT" \
 NOTE="【$(date '+%F %H:%M')，${RUNBOOK_LABEL}】$(IFS=/; echo "${SVCS[*]}") = ${REL}（镜像 :${TAG}，提交 $(cat "$REL/.deployment-revision")），其余服务镜像未变；src 已指向它。备份 backups-${TAG}/。
   改动：$(awk 'NR>1{printf "；"}{printf "%s",$0}' "$REL/.deployment-changes" 2>/dev/null || true)
-  回滚：for s in ${SVCS[*]}; do docker tag ${STACK_PROJECT}-\$s:before-${TAG} ${STACK_PROJECT}-\$s:latest; done && ./dc.sh up -d --no-deps ${SVCS[*]} && docker exec ${STACK_PROJECT}-gateway-1 nginx -s reload && ln -sfn ${PREV:-$REL} src" \
+  回滚：for s in ${SVCS[*]}; do docker tag ${STACK_PROJECT}-\$s:before-${TAG} ${STACK_PROJECT}-\$s:latest; done && ./dc.sh up -d --no-deps ${DEPLOY_SERVICES[*]} && docker exec ${STACK_PROJECT}-gateway-1 nginx -s reload && ln -sfn ${PREV:-$REL} src" \
   python3 - <<'PY'
 import os
 
