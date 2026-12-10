@@ -569,8 +569,8 @@ async function seedVolumeRun(runId, count) {
   );
   await mainClient.query(
     `INSERT INTO run_cases(id,project_id,run_id,document,criteria_hash)
-     SELECT case_id,$1,$2,
-            jsonb_build_object('id',case_id,'projectId',$1,'runId',$2,'version',1,
+     SELECT case_id,$1::uuid,$2::uuid,
+            jsonb_build_object('id',case_id,'projectId',$1::uuid,'runId',$2::uuid,'version',1,
               'title','P33 volume','summary','volume','preconditions','[]'::jsonb,
               'outline','[]'::jsonb,'criteria','[]'::jsonb),$3
        FROM pg_temp.p33_seed_ids`,
@@ -579,8 +579,8 @@ async function seedVolumeRun(runId, count) {
   await mainClient.query(
     `INSERT INTO jobs(id,project_id,run_id,case_id,unique_key,role,status,attempt,
                       document,worker_id,lease_until,fencing_token)
-     SELECT seed.task_id,$1,$2,seed.case_id,'p33:'||seed.task_id::text,'executor',
-            'running',1,jsonb_build_object('id',seed.task_id,'runId',$2,
+     SELECT seed.task_id,$1::uuid,$2::uuid,seed.case_id,'p33:'||seed.task_id::text,'executor',
+            'running',1,jsonb_build_object('id',seed.task_id,'runId',$2::uuid,
               'role','executor','caseId',seed.case_id,'status','running',
               'attempt',1,'summary','executor'),'p33-volume',
             clock_timestamp()+interval '1 day',1
