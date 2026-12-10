@@ -1422,6 +1422,30 @@ function reproductionRetryFixture(
       assert.match(sql, /FOR UPDATE SKIP LOCKED/u);
       return rows();
     }
+    if (sql.includes('pg_advisory_xact_lock'))
+      return rows([{ pg_advisory_xact_lock: null }]);
+    if (sql.includes('ticket_at') && sql.includes('claimed_at'))
+      return {
+        rows: [
+          {
+            now_at: new Date().toISOString(),
+            ahead: 0,
+            retry_at: new Date(Date.now() + 15_000).toISOString(),
+          },
+        ],
+        rowCount: 1,
+      };
+    if (sql.includes('ticket_at') && sql.includes('claimed_at'))
+      return {
+        rows: [
+          {
+            now_at: new Date().toISOString(),
+            ahead: 0,
+            retry_at: new Date(Date.now() + 15_000).toISOString(),
+          },
+        ],
+        rowCount: 1,
+      };
     if (sql.includes('auth_profile_login_breaker_open('))
       return { rows: [{ open: false }], rowCount: 1 };
     if (sql.startsWith("SELECT c.id,v.document->>'status' status")) {

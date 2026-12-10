@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import {
   SIGN_IN_CONTENTION_RETRY_SECONDS,
-  SIGN_IN_CONTENTION_WAIT_LIMIT_SECONDS,
   SIGN_IN_RETRY_DELAYS_SECONDS,
   deferTaskForModelOutage,
   deferTaskForSignInRetry,
@@ -19,6 +18,8 @@ function harness({
   historicalUnknownSubmit = false,
   breaker = false,
   session = true,
+  queueAhead = 0,
+  expiredContention = false,
   signInRetry = undefined,
   sessionManaged = true,
 } = {}) {
@@ -51,7 +52,10 @@ function harness({
     executionMode,
     terminationReason: null,
     budgetUsed: { activeSeconds: 0 },
-    effectiveConfig: { budget: { maxActiveSeconds: 600 } },
+    effectiveConfig: {
+      authProfileId: randomUUID(),
+      budget: { maxActiveSeconds: 600 },
+    },
   };
   let current;
   const client = {
@@ -68,22 +72,39 @@ function harness({
       }
       if (sql.includes('auth_profile_login_breaker_open('))
         return { rows: breaker ? [{}] : [], rowCount: breaker ? 1 : 0 };
+      if (sql.includes(' AS expired'))
+        return { rows: [{ expired: expiredContention }], rowCount: 1 };
+      if (sql.includes('AS now_at') && sql.includes('AS ahead'))
+        return {
+          rows: [
+            {
+              now_at: new Date().toISOString(),
+              ahead: queueAhead,
+              retry_at: new Date(Date.now() + 15_000).toISOString(),
+            },
+          ],
+          rowCount: 1,
+        };
+      if (sql.includes('SELECT auth_profile_id FROM runs'))
+        return {
+          rows: [{ auth_profile_id: run.effectiveConfig.authProfileId }],
+          rowCount: 1,
+        };
+      if (sql.includes('AS ahead'))
+        return { rows: [{ ahead: queueAhead }], rowCount: 1 };
+      if (sql.includes('AS available_at'))
+        return {
+          rows: [{ available_at: new Date().toISOString() }],
+          rowCount: 1,
+        };
       if (
         sql.includes('FROM auth_execution_sessions') &&
         sql.includes('fencing_token')
       )
         return { rows: session ? [{}] : [], rowCount: session ? 1 : 0 };
-      if (sql.includes('make_interval(secs => $2::integer)')) {
+      if (sql.includes('AS since')) {
         const since = values[0] ? new Date(values[0]) : new Date();
-        return {
-          rows: [
-            {
-              since: since.toISOString(),
-              open: since.getTime() + values[1] * 1000 > Date.now(),
-            },
-          ],
-          rowCount: 1,
-        };
+        return { rows: [{ since: since.toISOString() }], rowCount: 1 };
       }
       if (sql.startsWith('SELECT event_seq FROM runs'))
         return { rows: [{ event_seq: '1' }], rowCount: 1 };
@@ -216,7 +237,24 @@ test('reproducer receives only bounded pure-contention retries, without provider
   assert.equal(await first.defer('RATE_LIMITED'), true);
   const requeue = requeueOf(first);
   assert.equal(requeue.values[2], SIGN_IN_CONTENTION_RETRY_SECONDS);
-  assert.equal(JSON.parse(requeue.values[1]).signInRetry.providerRetries, 3);
+  const firstState = JSON.parse(requeue.values[1]);
+  assert.equal(firstState.providerRetries, 3);
+  assert.equal(firstState.source, 'contention');
+
+  const providerAfterContention = harness({
+    signInRetry: {
+      providerRetries: 2,
+      source: 'provider',
+      contentionSince: new Date(Date.now() - 100_000).toISOString(),
+    },
+  });
+  assert.equal(await providerAfterContention.defer('RATE_LIMITED'), true);
+  const providerState = JSON.parse(
+    requeueOf(providerAfterContention).values[1],
+  );
+  assert.equal(providerState.source, 'provider');
+  assert.equal(providerState.providerRetries, 3);
+  assert.equal(providerState.contentionSince, null);
 
   const provider = harness({
     role: 'reproducer',
@@ -239,8 +277,10 @@ test('provider failures retry at most three times with 20/60/180 s backoff', asy
     const requeue = requeueOf(h);
     assert.equal(requeue.values[2], SIGN_IN_RETRY_DELAYS_SECONDS[prior]);
     const patch = JSON.parse(requeue.values[1]);
-    assert.equal(patch.signInRetry.providerRetries, prior + 1);
-    assert.equal(patch.signInRetry.lastCode, 'MODEL_TIMEOUT');
+    assert.equal(patch.providerRetries, prior + 1);
+    assert.equal(patch.lastCode, 'MODEL_TIMEOUT');
+    assert.equal(patch.source, 'provider');
+    assert.equal(patch.contentionSince, null);
   }
   const spent = harness({ signInRetry: { providerRetries: 3 } });
   assert.equal(await spent.defer('MODEL_TIMEOUT'), false);
@@ -251,36 +291,63 @@ test('provider failures retry at most three times with 20/60/180 s backoff', asy
   assert.equal(await limited.defer('RATE_LIMITED'), false);
 });
 
-test("waiting for another task's in-flight sign-in is bounded by time, not by provider retries", async () => {
-  const first = harness({
+test('sign-in contention waits up to 60 minutes, preserves FIFO rank, and does not spend provider retries', async () => {
+  const scheduled = harness({
     session: false,
+    queueAhead: 7,
     signInRetry: { providerRetries: 3 },
   });
-  assert.equal(await first.defer('RATE_LIMITED'), true);
-  const requeue = requeueOf(first);
+  assert.equal(await scheduled.defer('RATE_LIMITED'), true);
+  const requeue = requeueOf(scheduled);
   assert.equal(requeue.values[2], SIGN_IN_CONTENTION_RETRY_SECONDS);
+  assert.equal(
+    requeue.values[4],
+    7,
+    'the older claim receives the first microsecond FIFO slot',
+  );
   const patch = JSON.parse(requeue.values[1]);
-  assert.equal(typeof patch.signInRetry.contentionSince, 'string');
-  assert.equal(patch.signInRetry.providerRetries, 3);
+  assert.equal(typeof patch.contentionSince, 'string');
+  assert.equal(patch.providerRetries, 3);
+  assert.equal(patch.source, 'contention');
 
   const recent = new Date(Date.now() - 60_000).toISOString();
   const again = harness({
     session: false,
-    signInRetry: { contentionSince: recent },
+    signInRetry: { contentionSince: recent, source: 'contention' },
   });
   assert.equal(await again.defer('RATE_LIMITED'), true);
   assert.equal(
-    JSON.parse(requeueOf(again).values[1]).signInRetry.contentionSince,
+    JSON.parse(requeueOf(again).values[1]).contentionSince,
     recent,
-    'the window starts at the first contention',
+    'the FIFO position starts at the first contention',
   );
 
-  const old = new Date(
-    Date.now() - (SIGN_IN_CONTENTION_WAIT_LIMIT_SECONDS + 5) * 1000,
-  ).toISOString();
+  const old = new Date(Date.now() - 59 * 60_000).toISOString();
+  const stillWaiting = harness({
+    session: false,
+    signInRetry: { contentionSince: old, source: 'contention' },
+  });
+  assert.equal(await stillWaiting.defer('RATE_LIMITED'), true);
+  assert.equal(
+    JSON.parse(requeueOf(stillWaiting).values[1]).contentionSince,
+    old,
+    'a long wait does not turn contention into a blocked case',
+  );
+});
+
+test('contention older than 60 minutes is reported as RATE_LIMITED instead of being requeued', async () => {
   const expired = harness({
     session: false,
-    signInRetry: { contentionSince: old },
+    expiredContention: true,
+    signInRetry: {
+      providerRetries: 0,
+      lastCode: 'RATE_LIMITED',
+      source: 'contention',
+      contentionSince: new Date(Date.now() - 61 * 60_000).toISOString(),
+      queuePosition: 1,
+      contentionAvailableAt: new Date().toISOString(),
+      admittedAt: null,
+    },
   });
   assert.equal(await expired.defer('RATE_LIMITED'), false);
   assert.equal(requeueOf(expired), undefined);
@@ -311,8 +378,10 @@ test('a requeued sign-in releases only its own task: lease, slot, session; never
     'contention',
     'delaySeconds',
     'providerRetries',
+    'queuePosition',
     'reasonCode',
     'role',
+    'source',
     'taskId',
   ]);
   assert.equal(probe.length, 1);

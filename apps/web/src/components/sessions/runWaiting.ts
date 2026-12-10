@@ -94,7 +94,7 @@ const DEFAULT_WAITING_COPY: Record<
   auth_sign_in_busy: {
     summary: RUN_AUTH_SIGN_IN_BUSY_SUMMARY,
     short: '同账号被占用',
-    detail: `${RUN_AUTH_SIGN_IN_BUSY_HOLDER}，本任务每 15 秒重试一次；${RUN_AUTH_SIGN_IN_BUSY_CAP_NOTICE}。`,
+    detail: `${RUN_AUTH_SIGN_IN_BUSY_HOLDER}，本任务每 15 秒按队列顺序重试；${RUN_AUTH_SIGN_IN_BUSY_CAP_NOTICE}。`,
   },
   exclusive_run: {
     summary: '等待独占登录账号释放',
@@ -262,11 +262,9 @@ export function formatRunWaitingShortText(
   }
   const waitedMs = effectiveWaitedMs(waiting, now);
   if (waiting.reason === 'auth_sign_in_busy') {
-    if (waitedMs >= 60_000) {
-      return `${short}（已累计等 ${formatWaitDuration(waitedMs)}）`;
-    }
-    const deadline = formatWaitClockTime(waiting.deadlineAt, now);
-    return deadline ? `${short}（最多等至 ${deadline}）` : short;
+    return waitedMs >= 60_000
+      ? `${short}（已累计等 ${formatWaitDuration(waitedMs)}）`
+      : short;
   }
   if (waiting.reason === 'retry_backoff') {
     return waitedMs >= 60_000
@@ -311,23 +309,18 @@ export function formatRunWaitingListText(
   if (waiting.reason === 'auth_sign_in_busy') {
     const nextTry = formatWaitClockTime(waiting.availableAt, now);
     const limit = formatWaitDuration(
-      waiting.maxWaitMs != null && waiting.maxWaitMs > 0
-        ? waiting.maxWaitMs
-        : RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+      waiting.maxWaitMs ?? RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
     );
-    const deadline = formatWaitClockTime(waiting.deadlineAt, now);
     const metaParts: string[] = [];
-    if (nextTry) {
-      metaParts.push(`预计 ${nextTry} 重试`);
-    }
+    if (nextTry) metaParts.push(`预计 ${nextTry} 重试`);
     metaParts.push(
       authBusySinceKnown(waiting)
-        ? `已累计等 ${formatWaitDuration(waitedMs)} / 上限 ${limit}`
-        : `上限 ${limit}`,
+        ? `已累计等待 ${formatWaitDuration(waitedMs)} / 最长 ${limit}`
+        : `最长等待 ${limit}`,
     );
-    if (deadline) {
-      metaParts.push(`最多等至 ${deadline}`);
-    }
+    const deadline = formatWaitClockTime(waiting.deadlineAt, now);
+    if (deadline) metaParts.push(`截止 ${deadline}`);
+    metaParts.push('登录空闲后按队列顺序继续');
     return `等待原因：${summary}（${metaParts.join(' · ')}）`;
   }
 
@@ -427,42 +420,32 @@ export function describeRunWaitingDetail(
   if (waiting.reason === 'auth_sign_in_busy') {
     const availableAt = formatWaitClockTime(waiting.availableAt, now);
     const deadline = formatWaitClockTime(waiting.deadlineAt, now);
-    const limit = formatWaitDuration(
-      waiting.maxWaitMs != null && waiting.maxWaitMs > 0
-        ? waiting.maxWaitMs
-        : RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
-    );
-
     const sinceKnown = authBusySinceKnown(waiting);
+    const limit = formatWaitDuration(
+      waiting.maxWaitMs ?? RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+    );
     metrics.push({
-      label: '累计等待 / 上限',
+      label: '已等待 / 上限',
       value: `${sinceKnown ? waitedLabel : '未知'} / 最长 ${limit}`,
     });
-    if (availableAt) {
+    if (availableAt)
       metrics.push({ label: '预计下次重试', value: availableAt });
-    }
-    if (deadline) {
-      metrics.push({ label: '最多等到', value: deadline });
-    }
-
-    const timelineParts: string[] = [];
-    if (availableAt) {
-      timelineParts.push(`预计 ${availableAt} 重试`);
-    }
-    timelineParts.push(
-      sinceKnown ? `已累计等 ${waitedLabel} / 上限 ${limit}` : `上限 ${limit}`,
-    );
-    if (deadline) {
-      timelineParts.push(`最多等至 ${deadline}`);
-    }
-
+    if (deadline) metrics.push({ label: '等待截止时间', value: deadline });
+    metrics.push({ label: '登录队列', value: '登录空闲后按队列顺序继续' });
     return {
       reason: waiting.reason,
       tone: 'warning',
       shortLabel,
       headline: `当前等待原因：${summary}`,
       description,
-      timelineLine: `${summary}（${timelineParts.join(' · ')}）`,
+      timelineLine: `${summary}（${[
+        ...(availableAt ? [`预计 ${availableAt} 重试`] : []),
+        ...(sinceKnown
+          ? [`已累计等 ${waitedLabel} / 最长 ${limit}`]
+          : [`最长等待 ${limit}`]),
+        ...(deadline ? [`截止 ${deadline}`] : []),
+        '登录空闲后按队列顺序继续',
+      ].join(' · ')}）`,
       metrics,
     };
   }

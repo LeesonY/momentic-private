@@ -109,6 +109,20 @@ interface RawSessionRow {
   end_reason: string | null;
   expires_at: Date;
   created_at: Date;
+  /** True only when this transaction inserted the run_auth_scopes row. */
+  scope_created?: boolean;
+}
+export class AuthSignInContentionError extends StorageError {
+  constructor(
+    readonly sessionId: string,
+    readonly contentionSince: string,
+    readonly queuePosition: number,
+    readonly retryAt: string,
+    readonly scopeCreated = false,
+  ) {
+    super('RATE_LIMITED');
+    this.name = 'AuthSignInContentionError';
+  }
 }
 
 function toBinding(row: RawSessionRow): AuthSessionBinding {
@@ -195,7 +209,7 @@ export const KNOWN_GOOD_SIGN_IN_CONCURRENCY = 3;
  * counts its in-flight sign-ins, so racing allocations never both see the same
  * free slot. Transaction-scoped: released at commit or rollback.
  */
-async function lockSignInAdmission(
+export async function lockSignInAdmission(
   client: PoolClient,
   projectId: string,
   profileId: string,
@@ -394,11 +408,164 @@ export class AuthExecutionManager {
       );
   }
 
+  private contentionTicketSince(job: JobRow): string | null {
+    const raw = job.result?.['signInRetry'];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const retry = raw as Record<string, unknown>;
+    const admittedAt = retry['admittedAt'];
+    const source = retry['source'];
+    const since = retry['contentionSince'];
+    if (typeof since !== 'string' || !Number.isFinite(Date.parse(since)))
+      return null;
+    return (source === 'contention' ||
+      source === null ||
+      source === undefined) &&
+      admittedAt == null &&
+      retry['lastCode'] === 'RATE_LIMITED'
+      ? new Date(Date.parse(since)).toISOString()
+      : null;
+  }
+
+  private async activeContentionAhead(
+    client: PoolClient,
+    job: JobRow,
+    session: RawSessionRow,
+    currentSince: string | null,
+  ): Promise<{ now: string; ahead: number; retryAt: string }> {
+    const row = (
+      await client.query<{
+        now_at: string;
+        ahead: number;
+        retry_at: string;
+      }>(
+        `WITH clock AS MATERIALIZED (
+           SELECT clock_timestamp() AS at
+         ), current_ticket AS MATERIALIZED (
+           SELECT clock.at,
+                  CASE
+                    WHEN COALESCE($4::text,'')
+                           ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?([Zz]|[+-][0-9]{2}(:?[0-9]{2})?)?$'
+                      AND pg_input_is_valid($4::text,'timestamptz')
+                    THEN $4::text::timestamptz
+                    ELSE NULL::timestamptz
+                  END AS since
+           FROM clock
+         ), waiting AS MATERIALIZED (
+           SELECT waiting.id,
+                  COALESCE((
+                    CASE
+                      WHEN COALESCE(waiting.result->'signInRetry'->>'contentionSince','')
+                             ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?([Zz]|[+-][0-9]{2}(:?[0-9]{2})?)?$'
+                        AND pg_input_is_valid(waiting.result->'signInRetry'->>'contentionSince','timestamptz')
+                      THEN (waiting.result->'signInRetry'->>'contentionSince')::timestamptz
+                      ELSE NULL::timestamptz
+                    END
+                  ), waiting.available_at) AS ticket_at
+           FROM jobs waiting
+           JOIN runs waiting_run ON waiting_run.project_id=waiting.project_id
+             AND waiting_run.id=waiting.run_id
+           LEFT JOIN task_leases current_lease
+             ON current_lease.project_id=waiting.project_id
+            AND current_lease.task_id=waiting.id
+            AND current_lease.fencing_token=waiting.fencing_token
+           CROSS JOIN clock
+           WHERE waiting.project_id=$1 AND waiting.id<>$2::uuid
+             AND waiting.status IN ('queued','running')
+             AND waiting_run.status IN ('queued','running')
+             AND waiting_run.termination_reason IS NULL
+             AND waiting_run.auth_profile_id=$3
+             AND waiting.result->'signInRetry'->>'lastCode'='RATE_LIMITED'
+             AND waiting.result->'signInRetry'->>'source' IS DISTINCT FROM 'provider'
+             AND waiting.result->'signInRetry'->>'admittedAt' IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM auth_execution_sessions used_session
+               WHERE used_session.project_id=waiting.project_id
+                 AND used_session.task_id=waiting.id
+                 AND used_session.fencing_token=waiting.fencing_token
+             )
+             AND (
+               (waiting.status='queued'
+                 AND waiting.available_at >= clock.at-interval '30 seconds'
+                 AND waiting.available_at <= clock.at+interval '20 seconds')
+               OR
+               (waiting.status='running'
+                 AND waiting.lease_until > clock.at
+                 AND current_lease.lease_until > clock.at
+                 AND current_lease.released_at IS NULL
+                 AND current_lease.claimed_at >= clock.at-interval '30 seconds')
+             )
+         )
+         SELECT current_ticket.at::text AS now_at,
+                count(waiting.id) FILTER (
+                  WHERE waiting.id IS NOT NULL
+                    AND (waiting.ticket_at,waiting.id)
+                      < (COALESCE(current_ticket.since,current_ticket.at),$2::uuid)
+                )::integer AS ahead,
+                (current_ticket.at+interval '15 seconds'
+                  +count(waiting.id) FILTER (
+                    WHERE waiting.id IS NOT NULL
+                      AND (waiting.ticket_at,waiting.id)
+                        < (COALESCE(current_ticket.since,current_ticket.at),$2::uuid)
+                  )*interval '1 microsecond')::text AS retry_at
+         FROM current_ticket LEFT JOIN waiting ON true
+         GROUP BY current_ticket.at,current_ticket.since`,
+        [session.project_id, job.id, session.auth_profile_id, currentSince],
+      )
+    ).rows[0];
+    if (!row?.now_at || !row.retry_at)
+      throw new StorageError('SERVICE_UNAVAILABLE');
+    return {
+      now: row.now_at,
+      ahead: Math.max(0, Number(row.ahead) || 0),
+      retryAt: row.retry_at,
+    };
+  }
+
+  private async assertContentionQueueTurn(
+    client: PoolClient,
+    job: JobRow,
+    session: RawSessionRow,
+    availableSlots: number,
+  ): Promise<void> {
+    const currentSince = this.contentionTicketSince(job);
+    const { ahead } = await this.activeContentionAhead(
+      client,
+      job,
+      session,
+      currentSince,
+    );
+    // Reservations already in flight consume the first (limit-inFlight) slots;
+    // active tickets ahead may fill only those remaining slots. A stale queue
+    // head does not block a free account slot indefinitely.
+    if (ahead >= availableSlots)
+      await this.throwContention(client, job, session);
+  }
+
+  private async throwContention(
+    client: PoolClient,
+    job: JobRow,
+    session: RawSessionRow,
+  ): Promise<never> {
+    const currentSince = this.contentionTicketSince(job);
+    const ticket = await this.activeContentionAhead(
+      client,
+      job,
+      session,
+      currentSince,
+    );
+    throw new AuthSignInContentionError(
+      session.id,
+      currentSince ?? ticket.now,
+      ticket.ahead + 1,
+      ticket.retryAt,
+      session.scope_created === true,
+    );
+  }
   private async assertNoOtherCredentialLogin(
     client: PoolClient,
     scope: WorkerScope,
-    profileId: string,
-    sessionId: string,
+    job: JobRow,
+    session: RawSessionRow,
   ): Promise<void> {
     const active = (
       await client.query(
@@ -408,10 +575,10 @@ export class AuthExecutionManager {
          WHERE s.project_id=$1 AND s.auth_profile_id=$2 AND s.purpose='initializer'
            AND s.status IN ('allocated','active') AND s.id<>$3
            AND j.status='running' LIMIT 1`,
-        [scope.projectId, profileId, sessionId],
+        [scope.projectId, session.auth_profile_id, session.id],
       )
     ).rowCount;
-    if (active) throw new StorageError('RATE_LIMITED');
+    if (active) await this.throwContention(client, job, session);
   }
 
   /**
@@ -426,11 +593,12 @@ export class AuthExecutionManager {
   private async admitSharedCredentialLogin(
     client: PoolClient,
     scope: WorkerScope,
-    runId: string,
+    job: JobRow,
     session: RawSessionRow,
     fresh: boolean,
-  ): Promise<void> {
-    await lockSignInAdmission(client, scope.projectId, session.auth_profile_id);
+  ): Promise<number> {
+    // allocateAuthSession holds the per-account advisory lock from before
+    // scope/session allocation through its commit or rollback.
     // A parallel attempt may have opened the breaker while this one waited.
     if (
       await authProfileLoginBreakerOpen(
@@ -459,7 +627,7 @@ export class AuthExecutionManager {
     const limit =
       latest?.known_good === true ? KNOWN_GOOD_SIGN_IN_CONCURRENCY : 1;
     if (limit === 1 && fresh)
-      await this.holdCredential(client, scope, runId, session);
+      await this.holdCredential(client, scope, job, session);
     const inFlight =
       (
         await client.query<{ in_flight: number }>(
@@ -473,7 +641,8 @@ export class AuthExecutionManager {
           [scope.projectId, session.auth_profile_id, session.id],
         )
       ).rows[0]?.in_flight ?? 0;
-    if (inFlight >= limit) throw new StorageError('RATE_LIMITED');
+    if (inFlight >= limit) await this.throwContention(client, job, session);
+    return limit - inFlight;
   }
 
   private async validateImporterCaller(
@@ -495,6 +664,24 @@ export class AuthExecutionManager {
         proof,
         sessionId,
       );
+  }
+
+  private async markContentionTicketAdmitted(
+    client: PoolClient,
+    job: JobRow,
+  ): Promise<void> {
+    if (!this.contentionTicketSince(job)) return;
+    const updated = await client.query(
+      `UPDATE jobs SET result=jsonb_set(
+         COALESCE(result,'{}'::jsonb),'{signInRetry}',
+         (CASE WHEN jsonb_typeof(result->'signInRetry')='object'
+           THEN result->'signInRetry' ELSE '{}'::jsonb END)
+         ||jsonb_build_object('admittedAt',clock_timestamp()::text),true)
+       WHERE project_id=$1 AND id=$2 AND worker_id=$3
+         AND fencing_token=$4 AND status='running'`,
+      [job.project_id, job.id, job.worker_id, job.fencing_token],
+    );
+    if (updated.rowCount !== 1) throw new StorageError('LEASE_EXPIRED');
   }
 
   allocateAuthImporterSession(
@@ -552,6 +739,8 @@ export class AuthExecutionManager {
       ))
     )
       throw new StorageError('RATE_LIMITED', AUTH_PROFILE_BREAKER_MESSAGE);
+    if (credentialLogin || exclusive)
+      await lockSignInAdmission(client, scope.projectId, profileDoc.id);
 
     // 3. Lock scope FOR UPDATE
     let scopeRow = (
@@ -612,6 +801,7 @@ export class AuthExecutionManager {
     const currentLeaseUntil = await verifyLeaseNotExpired(client, proof);
 
     // Validate scope row if already existed
+    const scopeCreated = !scopeRow;
     if (!scopeRow) {
       scopeRow = (
         await client.query<{
@@ -668,34 +858,45 @@ export class AuthExecutionManager {
         throw new StorageError('LEASE_EXPIRED');
       }
       if (existing.status === 'allocated') {
-        if (credentialLogin && !exclusive)
-          await this.admitSharedCredentialLogin(
-            client,
-            scope,
-            run.id,
-            existing,
-            false,
-          );
-        else if (credentialLogin) {
-          if (
-            await authProfileLoginBreakerOpen(
+        let availableSlots = 1;
+        if (credentialLogin) {
+          if (!exclusive) {
+            availableSlots = await this.admitSharedCredentialLogin(
               client,
-              scope.projectId,
-              profileDoc.id,
-              profileDoc.version,
-            )
-          )
-            throw new StorageError(
-              'RATE_LIMITED',
-              AUTH_PROFILE_BREAKER_MESSAGE,
+              scope,
+              job,
+              existing,
+              false,
             );
-          await this.assertNoOtherCredentialLogin(
-            client,
-            scope,
-            profileDoc.id,
-            existing.id,
-          );
+          } else {
+            if (
+              await authProfileLoginBreakerOpen(
+                client,
+                scope.projectId,
+                profileDoc.id,
+                profileDoc.version,
+              )
+            )
+              throw new StorageError(
+                'RATE_LIMITED',
+                AUTH_PROFILE_BREAKER_MESSAGE,
+              );
+            await this.assertNoOtherCredentialLogin(
+              client,
+              scope,
+              job,
+              existing,
+            );
+          }
         }
+        if (credentialLogin || exclusive)
+          await this.assertContentionQueueTurn(
+            client,
+            job,
+            existing,
+            availableSlots,
+          );
+        await this.markContentionTicketAdmitted(client, job);
         return toBinding(existing);
       }
       throw new StorageError('VERSION_CONFLICT');
@@ -713,7 +914,7 @@ export class AuthExecutionManager {
       throw new StorageError('VALIDATION_ERROR');
     const contextId = kind === 'self' ? (taskContext as string) : randomUUID();
 
-    const inserted = (
+    const insertedRow = (
       await client.query<RawSessionRow>(
         `INSERT INTO auth_execution_sessions(
            id, project_id, run_id, task_id, worker_id, fencing_token, context_version,
@@ -740,19 +941,18 @@ export class AuthExecutionManager {
         ],
       )
     ).rows[0]!;
+    const inserted = scopeCreated
+      ? { ...insertedRow, scope_created: true }
+      : insertedRow;
 
+    let availableSlots = 1;
     if (exclusive) {
-      await this.holdCredential(client, scope, run.id, inserted);
+      await this.holdCredential(client, scope, job, inserted);
       // Recheck after taking the per-profile in-flight lock. A prior attempt
       // may have opened the breaker while this transaction waited on the
       // unique profile lock; rollback releases this lock/session without login.
       if (credentialLogin) {
-        await this.assertNoOtherCredentialLogin(
-          client,
-          scope,
-          profileDoc.id,
-          inserted.id,
-        );
+        await this.assertNoOtherCredentialLogin(client, scope, job, inserted);
         if (
           await authProfileLoginBreakerOpen(
             client,
@@ -763,14 +963,23 @@ export class AuthExecutionManager {
         )
           throw new StorageError('RATE_LIMITED', AUTH_PROFILE_BREAKER_MESSAGE);
       }
-    } else if (credentialLogin)
-      await this.admitSharedCredentialLogin(
+    } else if (credentialLogin) {
+      availableSlots = await this.admitSharedCredentialLogin(
         client,
         scope,
-        run.id,
+        job,
         inserted,
         true,
       );
+    }
+    if (credentialLogin || exclusive)
+      await this.assertContentionQueueTurn(
+        client,
+        job,
+        inserted,
+        availableSlots,
+      );
+    await this.markContentionTicketAdmitted(client, job);
     if (
       kind === 'self' &&
       profileDoc.version !== run.effectiveConfig.authProfileVersion
@@ -800,7 +1009,7 @@ export class AuthExecutionManager {
   private async holdCredential(
     client: PoolClient,
     scope: WorkerScope,
-    runId: string,
+    job: JobRow,
     session: RawSessionRow,
   ): Promise<void> {
     const held = (
@@ -826,8 +1035,8 @@ export class AuthExecutionManager {
     ).rows[0];
     if (held) {
       // Another run's lock (or its run-level auth state) stays untouched.
-      if (held.run_id !== runId || held.holder_running)
-        throw new StorageError('RATE_LIMITED');
+      if (held.run_id !== job.run_id || held.holder_running)
+        await this.throwContention(client, job, session);
       await client.query(
         "UPDATE auth_profile_run_locks SET status='released',released_at=clock_timestamp(),release_reason='holder_ended' WHERE id=$1",
         [held.id],
@@ -842,7 +1051,7 @@ export class AuthExecutionManager {
         randomUUID(),
         scope.projectId,
         session.auth_profile_id,
-        runId,
+        job.run_id,
         session.id,
         session.auth_epoch,
       ],
@@ -854,7 +1063,7 @@ export class AuthExecutionManager {
       )
     ).rows[0];
     if (acquired?.auth_session_id !== session.id)
-      throw new StorageError('RATE_LIMITED');
+      await this.throwContention(client, job, session);
   }
 
   async issueAuthActivationTicket(

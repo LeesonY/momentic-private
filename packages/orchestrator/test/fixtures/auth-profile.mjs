@@ -56,6 +56,7 @@ export function authProfileFixture({
     heldSessionId: null,
     /** Keys of the per-account sign-in admission locks taken. */
     admissionLocks: [],
+    queueAhead: 0,
   };
   const scope = { projectId: run.projectId, workerId: 'fixture-worker' };
   let task;
@@ -91,6 +92,17 @@ export function authProfileFixture({
     decrypt: ({ ciphertext }) => ciphertext.toString('utf8'),
   };
   const rows = (items = []) => ({ rows: items, rowCount: items.length });
+  coordinator.db = {
+    actor: async (_actor, work) => {
+      const held = auth.heldSessionId;
+      try {
+        return await work(fixture.client);
+      } catch (error) {
+        auth.heldSessionId = held;
+        throw error;
+      }
+    },
+  };
   const versionFor = (
     self,
     taskId = proof.taskId,
@@ -167,6 +179,26 @@ export function authProfileFixture({
       auth.admissionLocks.push(params[0]);
       return rows([{}]);
     }
+    if (sql.startsWith('SELECT clock_timestamp()::text AS available_at'))
+      return rows([{ available_at: new Date().toISOString() }]);
+    if (sql.includes('AS now_at') && sql.includes('AS ahead'))
+      return rows([
+        {
+          now_at: new Date().toISOString(),
+          ahead: auth.queueAhead,
+          retry_at: new Date(Date.now() + 15_000).toISOString(),
+        },
+      ]);
+    if (sql.includes('AS queue_position')) {
+      const session = auth.sessions.get(params[1]);
+      return rows([
+        {
+          contention_since: new Date().toISOString(),
+          queue_position: 1,
+          retry_at: new Date(Date.now() + 15_000).toISOString(),
+        },
+      ]);
+    }
     if (sql.includes('AS known_good')) {
       const [projectId, profileId, version] = params;
       const latest = [...auth.sessions.values()]
@@ -215,6 +247,10 @@ export function authProfileFixture({
         );
       });
       return rows(active ? [{}] : []);
+    }
+    if (sql.startsWith('DELETE FROM auth_execution_sessions')) {
+      const deleted = auth.sessions.delete(params[1]);
+      return rows(deleted ? [{}] : []);
     }
     if (
       sql.includes('FROM auth_execution_sessions') &&
@@ -652,7 +688,12 @@ export function authProfileFixture({
         return rows();
       }
       if (sql.startsWith('UPDATE auth_profile_run_locks')) {
-        auth.heldSessionId = null;
+        const heldSession = auth.sessions.get(auth.heldSessionId);
+        if (
+          params.includes(auth.heldSessionId) ||
+          (heldSession && params.includes(heldSession.run_id))
+        )
+          auth.heldSessionId = null;
         return rows();
       }
       if (sql.includes('SELECT auth_session_id'))
@@ -714,6 +755,27 @@ export function authProfileFixture({
       return rows([session]);
     }
     if (sql.includes('UPDATE auth_execution_sessions')) return rows();
+    if (sql.includes("jsonb_build_object('admittedAt'")) {
+      const job = state.jobs.get(params[1]);
+      if (job?.result?.['signInRetry'])
+        job.result['signInRetry']['admittedAt'] = new Date().toISOString();
+      return rows(job ? [{ id: job.id }] : []);
+    }
+    if (sql.startsWith('UPDATE jobs SET result=jsonb_set')) {
+      const job = state.jobs.get(params[1]);
+      if (job) {
+        job.result ??= {};
+        job.result['signInRetry'] = {
+          ...(job.result['signInRetry'] ?? {}),
+          lastCode: 'RATE_LIMITED',
+          source: 'contention',
+          contentionSince: params[4],
+          queuePosition: params[5],
+          contentionAvailableAt: params[6],
+        };
+      }
+      return rows(job ? [{ id: job.id }] : []);
+    }
     if (sql.includes("UPDATE auth_profile_run_locks SET status='released'")) {
       if (
         params[1] === auth.heldSessionId ||

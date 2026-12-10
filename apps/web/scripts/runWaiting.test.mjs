@@ -105,8 +105,9 @@ test('formatWaitDuration and formatWaitClockTime cover 60-minute cap, cross-day 
   assert.equal(formatWaitDuration(4 * 60_000), '4 分钟');
   assert.equal(
     formatWaitDuration(RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS),
-    '10 分钟',
+    '60 分钟',
   );
+
   assert.equal(formatWaitDuration(RUN_MODEL_OUTAGE_MAX_WAIT_MS), '60 分钟');
   assert.equal(formatWaitDuration(75 * 60_000), '1 小时 15 分钟');
   assert.equal(formatWaitDuration(120 * 60_000), '2 小时');
@@ -210,25 +211,24 @@ test('model_outage never shows an expired cooldown: it reads as waiting for the 
   assert.match(detail.timelineLine, /等待探测恢复/);
 });
 
-test('auth_sign_in_busy says the account is in use by another task, with a cumulative 10m cap per task, deadline, and unknown since', () => {
+test('auth_sign_in_busy describes a capped FIFO retry without lease or active-budget consumption', () => {
   const retryAtIso = new Date(NOW.getTime() + 15_000).toISOString();
-  const signInDeadlineIso = new Date(NOW.getTime() + 8 * 60_000).toISOString();
   const retryClock = formatWaitClockTime(retryAtIso, NOW);
-  const deadlineClock = formatWaitClockTime(signInDeadlineIso, NOW);
-
   const run = makeRun({
     status: 'running',
     waiting: makeWaiting({
       reason: 'auth_sign_in_busy',
       summary: '同一账号正被其他任务使用',
       detail:
-        '同一账号正被其他任务使用（正在登录，或独占运行占用），本任务预计 15 秒后重试登录；每个任务最多累计等待 10 分钟，超时后按登录未成功处理（已累计等待 2 分钟，最多再等 8 分钟）。',
+        '同一账号正被其他任务使用（正在登录，或独占运行占用），本任务预计 15 秒后重试登录；登录空闲后按队列顺序继续（已累计等待 2 分钟，排队期间不占用执行租约或活跃预算）。',
       since: new Date(NOW.getTime() - 2 * 60_000).toISOString(),
       waitedMs: 2 * 60_000,
       cooldownUntil: null,
       availableAt: retryAtIso,
       maxWaitMs: RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
-      deadlineAt: signInDeadlineIso,
+      deadlineAt: new Date(
+        NOW.getTime() - 2 * 60_000 + RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+      ).toISOString(),
     }),
   });
 
@@ -240,7 +240,7 @@ test('auth_sign_in_busy says the account is in use by another task, with a cumul
   assert.equal(short, '同账号被占用（已累计等 2 分钟）');
   assert.equal(
     list,
-    `等待原因：同一账号正被其他任务使用（预计 ${retryClock} 重试 · 已累计等 2 分钟 / 上限 10 分钟 · 最多等至 ${deadlineClock}）`,
+    `等待原因：同一账号正被其他任务使用（预计 ${retryClock} 重试 · 已累计等待 2 分钟 / 最长 60 分钟 · 截止 ${formatWaitClockTime(new Date(NOW.getTime() - 2 * 60_000 + RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS).toISOString(), NOW)} · 登录空闲后按队列顺序继续）`,
   );
   assert.ok(detail);
   assert.equal(detail.reason, 'auth_sign_in_busy');
@@ -249,15 +249,22 @@ test('auth_sign_in_busy says the account is in use by another task, with a cumul
   assert.equal(detail.headline, '当前等待原因：同一账号正被其他任务使用');
   assert.equal(
     detail.timelineLine,
-    `同一账号正被其他任务使用（预计 ${retryClock} 重试 · 已累计等 2 分钟 / 上限 10 分钟 · 最多等至 ${deadlineClock}）`,
+    `同一账号正被其他任务使用（预计 ${retryClock} 重试 · 已累计等 2 分钟 / 最长 60 分钟 · 截止 ${formatWaitClockTime(new Date(NOW.getTime() - 2 * 60_000 + RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS).toISOString(), NOW)} · 登录空闲后按队列顺序继续）`,
   );
   assert.deepEqual(detail.metrics, [
-    { label: '累计等待 / 上限', value: '2 分钟 / 最长 10 分钟' },
+    { label: '已等待 / 上限', value: '2 分钟 / 最长 60 分钟' },
     { label: '预计下次重试', value: retryClock },
-    { label: '最多等到', value: deadlineClock },
+    {
+      label: '等待截止时间',
+      value: formatWaitClockTime(
+        new Date(
+          NOW.getTime() - 2 * 60_000 + RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+        ).toISOString(),
+        NOW,
+      ),
+    },
+    { label: '登录队列', value: '登录空闲后按队列顺序继续' },
   ]);
-
-  // Never mislabels same-account sign-in contention as transient retry backoff or queue wait
   for (const text of [
     short,
     list,
@@ -266,10 +273,9 @@ test('auth_sign_in_busy says the account is in use by another task, with a cumul
     detail.timelineLine,
     ...detail.metrics.map((m) => m.label),
   ]) {
-    assert.doesNotMatch(text, /重试退避|瞬态错误|已排队/);
+    assert.doesNotMatch(text, /重试退避|瞬态错误|上限 10 分钟/);
   }
 
-  // Under 1 minute shows deadline directly in short chip when available
   const freshRun = makeRun({
     status: 'running',
     waiting: makeWaiting({
@@ -281,19 +287,17 @@ test('auth_sign_in_busy says the account is in use by another task, with a cumul
       cooldownUntil: null,
       availableAt: retryAtIso,
       maxWaitMs: RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
-      deadlineAt: signInDeadlineIso,
+      deadlineAt: new Date(
+        NOW.getTime() - 15_000 + RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+      ).toISOString(),
     }),
   });
-  assert.equal(
-    formatRunWaitingShortText(freshRun, NOW),
-    `同账号被占用（最多等至 ${deadlineClock}）`,
-  );
+  assert.equal(formatRunWaitingShortText(freshRun, NOW), '同账号被占用');
   assert.equal(
     formatRunWaitingListText(freshRun, NOW),
-    `等待原因：同一账号正被其他任务使用（预计 ${retryClock} 重试 · 已累计等 15 秒 / 上限 10 分钟 · 最多等至 ${deadlineClock}）`,
+    `等待原因：同一账号正被其他任务使用（预计 ${retryClock} 重试 · 已累计等待 15 秒 / 最长 60 分钟 · 截止 ${formatWaitClockTime(new Date(NOW.getTime() - 15_000 + RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS).toISOString(), NOW)} · 登录空闲后按队列顺序继续）`,
   );
 
-  // Graceful fallback when optional timestamps/summary/detail/maxWaitMs are absent
   const fallbackRun = makeRun({
     status: 'queued',
     waiting: makeWaiting({
@@ -304,31 +308,29 @@ test('auth_sign_in_busy says the account is in use by another task, with a cumul
       waitedMs: 0,
       cooldownUntil: null,
       availableAt: null,
-      maxWaitMs: null,
+      maxWaitMs: RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
       deadlineAt: null,
     }),
   });
   assert.equal(formatRunWaitingShortText(fallbackRun, NOW), '同账号被占用');
   assert.equal(
     formatRunWaitingListText(fallbackRun, NOW),
-    '等待原因：同一账号正被其他任务使用（上限 10 分钟）',
+    '等待原因：同一账号正被其他任务使用（最长等待 60 分钟 · 登录空闲后按队列顺序继续）',
   );
   const fallbackDetail = describeRunWaitingDetail(fallbackRun, NOW);
   assert.ok(fallbackDetail);
-  assert.doesNotMatch(fallbackDetail.description, /单次/);
   assert.equal(
     fallbackDetail.timelineLine,
-    '同一账号正被其他任务使用（上限 10 分钟）',
+    '同一账号正被其他任务使用（最长等待 60 分钟 · 登录空闲后按队列顺序继续）',
   );
   assert.equal(
     fallbackDetail.description,
-    '同一账号正被其他任务使用（正在登录，或独占运行占用），本任务每 15 秒重试一次；每个任务最多累计等待 10 分钟，超时后按登录未成功处理。',
+    '同一账号正被其他任务使用（正在登录，或独占运行占用），本任务每 15 秒按队列顺序重试；最长等待 60 分钟；超时后按登录未成功处理，等待期间不占用任务租约或活跃预算。',
   );
   assert.deepEqual(fallbackDetail.metrics, [
-    { label: '累计等待 / 上限', value: '未知 / 最长 10 分钟' },
+    { label: '已等待 / 上限', value: '未知 / 最长 60 分钟' },
+    { label: '登录队列', value: '登录空闲后按队列顺序继续' },
   ]);
-
-  // Same-account sign-in contention never triggers model-outage startup banner
   assert.equal(resolveCreatedRunStartupNotice(run), null);
   assert.equal(recordRunStartupNotice(run), null);
 });
@@ -805,13 +807,9 @@ export const useRunStore = () => ({
     );
     assert.doesNotMatch(rowCompletedHtml, /session-waiting-/);
 
-    // 1b. SessionListRow + WorkbenchPage + SessionTimeline render auth_sign_in_busy with 10m cap and deadline
+    // 1b. SessionListRow + WorkbenchPage + SessionTimeline render capped FIFO auth_sign_in_busy waiting
     const signInRetryIso = new Date(NOW.getTime() + 15_000).toISOString();
-    const signInDeadlineIso = new Date(
-      NOW.getTime() + 8 * 60_000,
-    ).toISOString();
     const signInRetryClock = formatWaitClockTime(signInRetryIso, NOW);
-    const signInDeadlineClock = formatWaitClockTime(signInDeadlineIso, NOW);
     const signInBusyRun = makeRun({
       id: 'run-list-signin-busy',
       status: 'running',
@@ -820,13 +818,15 @@ export const useRunStore = () => ({
         reason: 'auth_sign_in_busy',
         summary: '同一账号正被其他任务使用',
         detail:
-          '同一账号正被其他任务使用（正在登录，或独占运行占用），本任务每 15 秒重试一次；每个任务最多累计等待 10 分钟，超时后按登录未成功处理。',
+          '同一账号正被其他任务使用（正在登录，或独占运行占用），本任务预计 15 秒后重试登录；登录空闲后按队列顺序继续（已累计等待 2 分钟，排队期间不占用执行租约或活跃预算）。',
         since: new Date(NOW.getTime() - 2 * 60_000).toISOString(),
         waitedMs: 2 * 60_000,
         cooldownUntil: null,
         availableAt: signInRetryIso,
         maxWaitMs: RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
-        deadlineAt: signInDeadlineIso,
+        deadlineAt: new Date(
+          NOW.getTime() - 2 * 60_000 + RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+        ).toISOString(),
       }),
     });
     const rowSignInBusyHtml = harness.renderSessionRow(signInBusyRun, NOW);
@@ -834,16 +834,9 @@ export const useRunStore = () => ({
       rowSignInBusyHtml,
       /data-testid="session-waiting-run-list-signin-busy"/,
     );
-    assert.ok(
-      rowSignInBusyHtml.includes(
-        `等待原因：同一账号正被其他任务使用（预计 ${signInRetryClock} 重试 · 已累计等 2 分钟 / 上限 10 分钟 · 最多等至 ${signInDeadlineClock}）`,
-      ),
-    );
+    assert.ok(rowSignInBusyHtml.includes('已累计等待 2 分钟 / 最长 60 分钟'));
 
     const liveSignInRetryIso = new Date(Date.now() + 15_000).toISOString();
-    const liveSignInDeadlineIso = new Date(
-      Date.now() + 8 * 60_000,
-    ).toISOString();
     const signInBusyWorkbenchHtml = harness.renderWorkbench({
       runId: 'run-signin-busy-wb',
       storeRun: makeRun({
@@ -855,13 +848,15 @@ export const useRunStore = () => ({
           reason: 'auth_sign_in_busy',
           summary: '同一账号正被其他任务使用',
           detail:
-            '同一账号正被其他任务使用（正在登录，或独占运行占用），本任务每 15 秒重试一次；每个任务最多累计等待 10 分钟，超时后按登录未成功处理。',
+            '同一账号正被其他任务使用（正在登录，或独占运行占用），本任务预计 15 秒后重试登录；登录空闲后按队列顺序继续（已累计等待 2 分钟，排队期间不占用执行租约或活跃预算）。',
           since: new Date(Date.now() - 2 * 60_000).toISOString(),
           waitedMs: 2 * 60_000,
           cooldownUntil: null,
           availableAt: liveSignInRetryIso,
           maxWaitMs: RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
-          deadlineAt: liveSignInDeadlineIso,
+          deadlineAt: new Date(
+            Date.now() - 2 * 60_000 + RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+          ).toISOString(),
         }),
       }),
     });
@@ -882,9 +877,9 @@ export const useRunStore = () => ({
       /data-waiting-reason="auth_sign_in_busy"/,
     );
     assert.ok(signInBusyWorkbenchHtml.includes('同一账号正被其他任务使用'));
-    assert.ok(signInBusyWorkbenchHtml.includes('累计等待 / 上限'));
-    assert.ok(signInBusyWorkbenchHtml.includes('2 分钟 / 最长 10 分钟'));
-    assert.ok(signInBusyWorkbenchHtml.includes('最多等到'));
+    assert.ok(signInBusyWorkbenchHtml.includes('已等待 / 上限'));
+    assert.ok(signInBusyWorkbenchHtml.includes('2 分钟'));
+    assert.ok(signInBusyWorkbenchHtml.includes('登录空闲后按队列顺序继续'));
     assert.doesNotMatch(
       signInBusyWorkbenchHtml,
       /重试退避|瞬态错误|AI 正在工作/,

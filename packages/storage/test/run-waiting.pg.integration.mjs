@@ -1717,7 +1717,7 @@ test('P19: auth_sign_in_busy distinguishes same-account sign-in contention from 
     releasedOffsetSec: -2,
   });
 
-  // (a2) Contention already past 10-minute cap -> waitedMs clamped to 600_000
+  // (a2) Contention already past the 60-minute cumulative cap.
   const cappedRunId = await insertSeededRun({
     phase: 'explore',
     authProfileId: sharedAuthA.id,
@@ -1725,7 +1725,7 @@ test('P19: auth_sign_in_busy distinguishes same-account sign-in contention from 
     createdOffsetSec: -3000,
     updatedOffsetSec: -3000,
   });
-  const contentionSince11m = await pgClockText(-660);
+  const cappedContentionSince = await pgClockText(-3660);
   await insertSeededJob({
     runId: cappedRunId,
     role: 'explorer',
@@ -1736,7 +1736,7 @@ test('P19: auth_sign_in_busy distinguishes same-account sign-in contention from 
     result: {
       signInRetry: {
         lastCode: 'RATE_LIMITED',
-        contentionSince: contentionSince11m,
+        contentionSince: cappedContentionSince,
         providerRetries: 0,
       },
     },
@@ -1851,6 +1851,42 @@ test('P19: auth_sign_in_busy distinguishes same-account sign-in contention from 
     taskId: modelRateJobId,
     fencingToken: 3,
     authProfile: sharedAuthA,
+  });
+
+  // (b4) The deployed 055 function predates source='provider': a model-side
+  // RATE_LIMITED without a current auth session looks like contention in SQL,
+  // but readRunWaitingMap must preserve its provider backoff classification.
+  const providerRateNoSessionRunId = await insertSeededRun({
+    phase: 'execute',
+    authProfileId: sharedAuthA.id,
+    authProfileVersion: sharedAuthA.version,
+    createdOffsetSec: -3000,
+    updatedOffsetSec: -3000,
+  });
+  const providerRateNoSessionCase = await insertSeededCase({
+    runId: providerRateNoSessionRunId,
+  });
+  const providerRateNoSessionJobId = await insertSeededJob({
+    runId: providerRateNoSessionRunId,
+    caseId: providerRateNoSessionCase,
+    role: 'executor',
+    status: 'queued',
+    summary: 'execute',
+    availableOffsetSec: 30,
+    fencingToken: 4,
+    result: {
+      signInRetry: {
+        lastCode: 'RATE_LIMITED',
+        contentionSince: null,
+        providerRetries: 1,
+        source: 'provider',
+      },
+    },
+  });
+  await insertReleasedLease({
+    taskId: providerRateNoSessionJobId,
+    fencingToken: 4,
+    releasedOffsetSec: -5,
   });
 
   // (c1) controlRetry (coordinator/plan) with delaySeconds=60, available=+50s (waited ~10s)
@@ -2064,6 +2100,7 @@ test('P19: auth_sign_in_busy distinguishes same-account sign-in contention from 
     providerWithOldContentionRunId,
     providerFallbackRunId,
     modelRateLimitedRunId,
+    providerRateNoSessionRunId,
     controlRetryRunId,
     expiredContentionRunId,
     mixedContentionWinsRunId,
@@ -2090,6 +2127,21 @@ test('P19: auth_sign_in_busy distinguishes same-account sign-in contention from 
     'transient_retry',
   );
   assert.equal(rawByRun.get(modelRateLimitedRunId)?.reason, 'retry_backoff');
+  assert.equal(
+    rawByRun.get(providerRateNoSessionRunId)?.reason,
+    'auth_sign_in_busy',
+  );
+  const sourceRows = await db.actor(asActor(viewerUser), (client) =>
+    client.query(
+      'SELECT * FROM public.run_waiting_sign_in_sources($1::uuid,$2::uuid[])',
+      [projectA.id, [providerRateNoSessionRunId]],
+    ),
+  );
+  assert.equal(sourceRows.rows.length, 1);
+  assert.equal(sourceRows.rows[0]?.has_contention, false);
+  assert.equal(sourceRows.rows[0]?.has_provider, true);
+  assert.ok(sourceRows.rows[0]?.provider_since);
+  assert.ok(sourceRows.rows[0]?.provider_available_at);
   for (const runId of badDateRunIds) {
     const row = rawByRun.get(runId);
     assert.equal(row?.reason, 'auth_sign_in_busy');
@@ -2111,10 +2163,11 @@ test('P19: auth_sign_in_busy distinguishes same-account sign-in contention from 
   assert.equal(wContention?.cooldownUntil, null);
   assert.ok(wContention?.since, 'contention since must be set');
   assert.ok(wContention?.availableAt, 'contention availableAt must be set');
-  assert.ok(wContention?.deadlineAt, 'contention deadlineAt must be set');
   assert.equal(
-    Date.parse(wContention.deadlineAt) - Date.parse(wContention.since),
-    RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+    wContention?.deadlineAt,
+    new Date(
+      Date.parse(wContention?.since ?? '') + RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+    ).toISOString(),
   );
   assert.ok(
     wContention.waitedMs >= 105_000 && wContention.waitedMs <= 140_000,
@@ -2123,7 +2176,7 @@ test('P19: auth_sign_in_busy distinguishes same-account sign-in contention from 
   assert.equal(wContention.summary, '同一账号正被其他任务使用');
   assert.match(
     wContention.detail,
-    /正在登录，或独占运行占用.*每个任务最多累计等待 10 分钟，超时后按登录未成功处理（已累计等待/,
+    /正在登录，或独占运行占用.*登录空闲后按队列顺序继续（已累计等待/u,
   );
 
   // Assert (d)
@@ -2132,19 +2185,23 @@ test('P19: auth_sign_in_busy distinguishes same-account sign-in contention from 
     assert.equal(w?.reason, 'auth_sign_in_busy');
     assert.equal(w?.since, null);
     assert.equal(w?.deadlineAt, null);
+    assert.equal(w?.maxWaitMs, RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS);
     assert.equal(w?.waitedMs, 0);
-    assert.match(
-      w?.detail ?? '',
-      /每个任务最多累计等待 10 分钟，超时后按登录未成功处理。$/,
-    );
+    assert.match(w?.detail ?? '', /排队期间不占用执行租约或活跃预算/u);
     assert.doesNotMatch(w?.detail ?? '', /已累计等待/);
   }
 
   // Assert (a2)
   const wCapped = map.get(cappedRunId)?.waiting;
   assert.equal(wCapped?.reason, 'auth_sign_in_busy');
-  assert.equal(wCapped?.waitedMs, RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS);
+  assert.ok(wCapped?.waitedMs > RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS);
   assert.equal(wCapped?.maxWaitMs, RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS);
+  assert.equal(
+    wCapped?.deadlineAt,
+    new Date(
+      Date.parse(wCapped?.since ?? '') + RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+    ).toISOString(),
+  );
 
   // Assert (b1)
   const wProvider1 = map.get(providerWithOldContentionRunId)?.waiting;
@@ -2175,6 +2232,16 @@ test('P19: auth_sign_in_busy distinguishes same-account sign-in contention from 
   assert.ok(
     wModel429.waitedMs >= 3_000 && wModel429.waitedMs <= 25_000,
     `expected ~8s backoff wait for model-side 429, got ${wModel429.waitedMs}ms`,
+  );
+
+  const wProviderRateNoSession = map.get(providerRateNoSessionRunId)?.waiting;
+  assert.equal(wProviderRateNoSession?.reason, 'retry_backoff');
+  assert.equal(wProviderRateNoSession?.maxWaitMs, null);
+  assert.equal(wProviderRateNoSession?.deadlineAt, null);
+  assert.ok(
+    wProviderRateNoSession.waitedMs >= 2_000 &&
+      wProviderRateNoSession.waitedMs <= 20_000,
+    `expected ~5s provider wait without an auth session, got ${wProviderRateNoSession.waitedMs}ms`,
   );
 
   // Assert (c1)
@@ -2360,6 +2427,7 @@ test('P19: 055_run_waiting_sign_in_busy.sql applies cleanly after 001-053, is id
   assert.ok(applied.includes('051_run_waiting.sql'));
   assert.ok(applied.includes('053_project_claim_probe_index.sql'));
   assert.ok(applied.includes('055_run_waiting_sign_in_busy.sql'));
+  assert.ok(applied.includes('063_run_waiting_sign_in_sources.sql'));
 
   // Re-applying 055 directly is idempotent
   const sql055 = readFileSync(

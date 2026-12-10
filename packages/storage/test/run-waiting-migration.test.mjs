@@ -25,6 +25,10 @@ const signInBusyMigrationSql = readFileSync(
   new URL('055_run_waiting_sign_in_busy.sql', migrationsDir),
   'utf8',
 );
+const signInSourceMigrationSql = readFileSync(
+  new URL('063_run_waiting_sign_in_sources.sql', migrationsDir),
+  'utf8',
+);
 
 test('051_run_waiting.sql defines partial slot index, SECURITY DEFINER batch function, and b3d709a ownership joins', () => {
   assert.ok(readdirSync(migrationsDir).includes('051_run_waiting.sql'));
@@ -159,6 +163,9 @@ test('055_run_waiting_sign_in_busy.sql replaces run_waiting with auth_sign_in_bu
     signInBusyMigrationSql,
     /WHEN 'auth_sign_in_busy' THEN 'sign_in_contention'/,
   );
+  // 055 is already deployed and retains its legacy capped SQL projection;
+  // the TypeScript DTO intentionally discards that cap and recomputes elapsed
+  // contention from the persisted since timestamp.
   assert.match(
     signInBusyMigrationSql,
     /WHEN 'auth_sign_in_busy' THEN 600000::bigint/,
@@ -166,6 +173,10 @@ test('055_run_waiting_sign_in_busy.sql replaces run_waiting with auth_sign_in_bu
   assert.match(
     signInBusyMigrationSql,
     /WHEN 'auth_sign_in_busy' THEN d\.sign_in_busy_since \+ interval '600 seconds'/,
+  );
+  assert.match(
+    signInBusyMigrationSql,
+    /LEAST\(\s*600000::bigint,[\s\S]*?d\.now_at - d\.sign_in_busy_since/,
   );
   // Ownership-scoped O(1) lookups for sign-in contention and lease release
   assert.match(
@@ -192,9 +203,9 @@ test('055_run_waiting_sign_in_busy.sql replaces run_waiting with auth_sign_in_bu
   );
 });
 
-test('buildRunWaitingDto formats auth_sign_in_busy with 10-minute cap and retry_backoff current-backoff semantics', () => {
+test('buildRunWaitingDto shows 60-minute FIFO sign-in contention and retry-backoff current-window semantics', () => {
   assert.ok(RUN_WAITING_REASONS.includes('auth_sign_in_busy'));
-  assert.equal(RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS, 600_000);
+  assert.equal(RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS, 3_600_000);
   const nowMs = Date.parse('2026-12-08T08:17:50.000Z');
 
   const busy = buildRunWaitingDto(
@@ -217,12 +228,12 @@ test('buildRunWaitingDto formats auth_sign_in_busy with 10-minute cap and retry_
   assert.equal(busy?.maxWaitMs, RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS);
   assert.equal(busy?.since, '2026-12-08T08:15:50.000Z');
   assert.equal(busy?.availableAt, '2026-12-08T08:18:05.000Z');
-  assert.equal(busy?.deadlineAt, '2026-12-08T08:25:50.000Z');
+  assert.equal(busy?.deadlineAt, '2026-12-08T09:15:50.000Z');
   assert.equal(busy?.cooldownUntil, null);
   assert.equal(busy?.summary, '同一账号正被其他任务使用');
   assert.equal(
     busy?.detail,
-    '同一账号正被其他任务使用（正在登录，或独占运行占用），本任务预计 15 秒后重试登录；每个任务最多累计等待 10 分钟，超时后按登录未成功处理（已累计等待 2 分钟，最多再等 8 分钟）。',
+    '同一账号正被其他任务使用（正在登录，或独占运行占用），本任务预计 15 秒后重试登录；登录空闲后按队列顺序继续（已累计等待 2 分钟 / 最长 1 小时，最迟 58 分钟后按登录未成功处理；排队期间不占用执行租约或活跃预算）。',
   );
 
   // Default maxWaitMs and due retry / reached deadline degrade cleanly
@@ -242,9 +253,10 @@ test('buildRunWaitingDto formats auth_sign_in_busy with 10-minute cap and retry_
     nowMs,
   );
   assert.equal(due?.maxWaitMs, RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS);
+  assert.equal(due?.deadlineAt, '2026-12-08T09:07:50.000Z');
   assert.equal(
     due?.detail,
-    '同一账号正被其他任务使用（正在登录，或独占运行占用），本任务即将重试登录；每个任务最多累计等待 10 分钟，超时后按登录未成功处理（已累计等待 10 分钟）。',
+    '同一账号正被其他任务使用（正在登录，或独占运行占用），本任务即将重试登录；登录空闲后按队列顺序继续（已累计等待 10 分钟 / 最长 1 小时，最迟 50 分钟后按登录未成功处理；排队期间不占用执行租约或活跃预算）。',
   );
 
   // Unreadable contentionSince: since/deadline unknown, no elapsed time claimed.
@@ -266,10 +278,11 @@ test('buildRunWaitingDto formats auth_sign_in_busy with 10-minute cap and retry_
   assert.equal(unknown?.reason, 'auth_sign_in_busy');
   assert.equal(unknown?.since, null);
   assert.equal(unknown?.deadlineAt, null);
+  assert.equal(unknown?.maxWaitMs, RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS);
   assert.equal(unknown?.waitedMs, 0);
   assert.equal(
     unknown?.detail,
-    '同一账号正被其他任务使用（正在登录，或独占运行占用），本任务预计 15 秒后重试登录；每个任务最多累计等待 10 分钟，超时后按登录未成功处理。',
+    '同一账号正被其他任务使用（正在登录，或独占运行占用），本任务预计 15 秒后重试登录；登录空闲后按队列顺序继续（最长等待 1 小时，最迟 1 小时后按登录未成功处理；排队期间不占用执行租约或活跃预算）。',
   );
 
   const backoff = buildRunWaitingDto(
@@ -293,6 +306,102 @@ test('buildRunWaitingDto formats auth_sign_in_busy with 10-minute cap and retry_
   assert.match(
     backoff?.detail ?? '',
     /预计 10 秒后自动重试（本次退避已等 10 秒）/,
+  );
+});
+
+test('readRunWaitingMap separates provider RATE_LIMITED retries from 055 auth contention without a current session', async () => {
+  const runId = '00000000-0000-4000-8000-000000000020';
+  const now = Date.parse('2026-12-08T08:18:00.000Z');
+  const queries = [];
+  const client = {
+    async query(sql, params = []) {
+      queries.push({ sql, params });
+      if (sql.startsWith('SELECT\n           run_id'))
+        return {
+          rows: [
+            {
+              run_id: runId,
+              reason: 'auth_sign_in_busy',
+              subreason: 'sign_in_contention',
+              since: '2026-12-08T08:17:50.000Z',
+              waited_ms: '10000',
+              cooldown_until: null,
+              available_at: '2026-12-08T08:18:15.000Z',
+              max_wait_ms: '600000',
+              deadline_at: null,
+              model_outage_active: false,
+            },
+          ],
+        };
+      if (sql.includes('run_waiting_sign_in_sources'))
+        return {
+          rows: [
+            {
+              run_id: runId,
+              has_contention: false,
+              has_provider: true,
+              provider_since: '2026-12-08T08:17:30.000Z',
+              provider_available_at: '2026-12-08T08:18:15.000Z',
+            },
+          ],
+        };
+      return { rows: [] };
+    },
+  };
+  const map = await readRunWaitingMap(
+    client,
+    '00000000-0000-4000-8000-000000000001',
+    [runId],
+    {},
+    now,
+  );
+  const waiting = map.get(runId)?.waiting;
+  assert.equal(waiting?.reason, 'retry_backoff');
+  assert.equal(waiting?.since, '2026-12-08T08:17:30.000Z');
+  assert.equal(waiting?.waitedMs, 30_000);
+  assert.equal(waiting?.maxWaitMs, null);
+  assert.equal(waiting?.deadlineAt, null);
+  assert.equal(
+    queries.filter(({ sql }) => sql.includes('run_waiting_sign_in_sources'))
+      .length,
+    1,
+  );
+});
+
+test('063 exposes only source-aware retry timing through a viewer-authorized SECURITY DEFINER function', () => {
+  assert.ok(
+    readdirSync(migrationsDir).includes('063_run_waiting_sign_in_sources.sql'),
+  );
+  assert.match(
+    signInSourceMigrationSql,
+    /ALTER TABLE public\.task_leases\s+ADD COLUMN IF NOT EXISTS claimed_at timestamptz NOT NULL DEFAULT '-infinity'::timestamptz;\s+ALTER TABLE public\.task_leases\s+ALTER COLUMN claimed_at SET DEFAULT clock_timestamp\(\)/,
+  );
+  assert.match(
+    signInSourceMigrationSql,
+    /CREATE OR REPLACE FUNCTION public\.run_waiting_sign_in_sources\(\s*pid uuid,\s*rids uuid\[\]\s*\)\s*RETURNS TABLE\(\s*run_id uuid,\s*has_contention boolean,\s*has_provider boolean,\s*provider_since timestamptz,\s*provider_available_at timestamptz\s*\)\s*LANGUAGE sql STABLE SECURITY DEFINER\s+SET search_path TO pg_catalog, public\s+SET row_security TO off/,
+  );
+  assert.match(
+    signInSourceMigrationSql,
+    /SELECT public\.can_project\(pid, 'viewer'\) AS allowed/,
+  );
+  assert.match(
+    signInSourceMigrationSql,
+    /public\.run_visible\(pid,j\.run_id\)/,
+  );
+  assert.match(signInSourceMigrationSql, /j\.run_id=ANY\(rids\[1:200\]\)/);
+  assert.match(signInSourceMigrationSql, /j\.status='queued'/);
+  assert.match(signInSourceMigrationSql, /c\.retry->>'source'='provider'/);
+  assert.match(
+    signInSourceMigrationSql,
+    /REVOKE ALL ON FUNCTION public\.run_waiting_sign_in_sources\(uuid, uuid\[\]\) FROM PUBLIC/,
+  );
+  assert.match(
+    signInSourceMigrationSql,
+    /GRANT EXECUTE ON FUNCTION public\.run_waiting_sign_in_sources\(uuid, uuid\[\]\) TO localqa_app/,
+  );
+  assert.doesNotMatch(
+    signInSourceMigrationSql,
+    /platform_secrets|secret_versions|ciphertext/,
   );
 });
 

@@ -1281,6 +1281,9 @@ test('sign-in retry on PostgreSQL: contention requeues without touching the hold
   assert.equal(requeued.released, true);
   assert.equal(requeued.slots, 0);
   assert.equal(typeof requeued.retry.contentionSince, 'string');
+  assert.equal(requeued.retry.source, 'contention');
+  assert.equal(requeued.retry.queuePosition, 1);
+  assert.equal(typeof requeued.retry.contentionAvailableAt, 'string');
   assert.ok(
     requeued.wait > SIGN_IN_CONTENTION_RETRY_SECONDS - 5 &&
       requeued.wait <= SIGN_IN_CONTENTION_RETRY_SECONDS,
@@ -1299,6 +1302,8 @@ test('sign-in retry on PostgreSQL: contention requeues without touching the hold
   ).rows;
   assert.equal(scheduled.length, 1);
   assert.equal(scheduled[0].redacted_summary.contention, true);
+  assert.equal(scheduled[0].redacted_summary.source, 'contention');
+  assert.equal(scheduled[0].redacted_summary.queuePosition, 1);
 
   // The holder's model call times out before any submit: its own retry.
   const holderLease = leases.get(holderTask);
@@ -1328,6 +1333,8 @@ test('sign-in retry on PostgreSQL: contention requeues without touching the hold
   ).rows[0];
   assert.equal(backoff.status, 'queued');
   assert.equal(backoff.retry.providerRetries, 1);
+  assert.equal(backoff.retry.source, 'provider');
+  assert.equal(backoff.retry.contentionSince, null);
   assert.ok(
     backoff.wait > SIGN_IN_RETRY_DELAYS_SECONDS[0] - 5 &&
       backoff.wait <= SIGN_IN_RETRY_DELAYS_SECONDS[0],
@@ -1397,6 +1404,416 @@ test('sign-in retry on PostgreSQL: contention requeues without touching the hold
   assert.ok(reclaimed.lease.fencingToken > waiter.lease.fencingToken);
   const second = await allocate(reclaimed);
   assert.equal(second.taskId, waiterTask);
+});
+
+test('contention retries preserve a stable FIFO order across several waiters within the 60-minute cap', async () => {
+  await reset();
+  // Seed a successful sign-in to activate the existing, safety-bounded
+  // known-good concurrency of three; do not raise that admission limit.
+  const history = await seedRun({ jobs: 1 });
+  const historyLease = (await claimAll(1)).get(history.taskIds[0]);
+  const historySession = await allocate(historyLease);
+  await root.query(
+    "UPDATE auth_execution_sessions SET status='ended',ended_at=clock_timestamp(),end_reason='signed_in' WHERE id=$1",
+    [historySession.sessionId],
+  );
+  await root.query(
+    "UPDATE jobs SET status='succeeded',lease_until=NULL,finished_at=clock_timestamp() WHERE id=$1",
+    [history.taskIds[0]],
+  );
+
+  const run = await seedRun({ jobs: 5 });
+  const leases = await claimAll(5);
+  const holders = [];
+  for (const taskId of run.taskIds.slice(0, 3))
+    holders.push(await allocate(leases.get(taskId)));
+  const waiters = run.taskIds.slice(3);
+  for (const taskId of waiters)
+    await assert.rejects(allocate(leases.get(taskId)), {
+      code: 'RATE_LIMITED',
+    });
+  // Deliberately defer in reverse worker-response order: persisted admission
+  // tickets, not deferral callback timing, must control the eventual FIFO.
+  for (const taskId of [...waiters].reverse()) {
+    const lease = leases.get(taskId);
+    assert.equal(
+      await deferTaskForSignInRetry(
+        coordinator,
+        lease.scope,
+        proofOf(lease.lease),
+        { code: 'RATE_LIMITED' },
+      ),
+      true,
+    );
+  }
+  const scheduled = (
+    await root.query(
+      `SELECT id,available_at,result->'signInRetry' AS retry,
+              (SELECT count(*)::int FROM budget_reservations b
+                WHERE b.task_id=jobs.id AND b.kind='concurrency'
+                  AND b.status='reserved') AS active_slots
+       FROM jobs WHERE id=ANY($1::uuid[])`,
+      [waiters],
+    )
+  ).rows;
+  const byTask = new Map(scheduled.map((row) => [row.id, row]));
+  const first = byTask.get(waiters[0]);
+  const second = byTask.get(waiters[1]);
+  assert.ok(first && second);
+  assert.equal(first.retry.queuePosition, 1);
+  assert.equal(second.retry.queuePosition, 2);
+  assert.ok(
+    new Date(first.available_at).getTime() <=
+      new Date(second.available_at).getTime(),
+    'earlier contention retains the earlier retry slot',
+  );
+  assert.equal(first.retry.source, 'contention');
+  assert.equal(second.retry.source, 'contention');
+  assert.equal(first.retry.providerRetries, 0);
+  assert.equal(second.retry.providerRetries, 0);
+  assert.equal(first.active_slots, 0);
+  assert.equal(second.active_slots, 0);
+  assert.ok(first.available_at < second.available_at);
+  const scheduledAudit = await root.query(
+    `SELECT redacted_summary->>'queuePosition' AS position
+     FROM audit_log
+     WHERE project_id=$1 AND action='auth.sign_in.retry_scheduled'
+       AND redacted_summary->>'source'='contention'
+     ORDER BY (redacted_summary->>'queuePosition')::integer`,
+    [project.id],
+  );
+  assert.deepEqual(
+    scheduledAudit.rows.map((row) => Number(row.position)),
+    [1, 2],
+  );
+  assert.ok(
+    (await heldLocks()).every((row) =>
+      holders.some((holder) => holder.sessionId === row.auth_session_id),
+    ),
+    'waiter requeues never release holders or weaken the breaker',
+  );
+});
+
+test('a later contention ticket cannot take a newly freed sign-in slot ahead of the FIFO head', async () => {
+  await reset();
+  const history = await seedRun({ jobs: 1 });
+  const historyLease = (await claimAll(1)).get(history.taskIds[0]);
+  const historySession = await allocate(historyLease);
+  await root.query(
+    "UPDATE auth_execution_sessions SET status='ended',ended_at=clock_timestamp(),end_reason='signed_in' WHERE id=$1",
+    [historySession.sessionId],
+  );
+  await root.query(
+    "UPDATE jobs SET status='succeeded',lease_until=NULL,finished_at=clock_timestamp() WHERE id=$1",
+    [history.taskIds[0]],
+  );
+
+  const run = await seedRun({ jobs: 5 });
+  const leases = await claimAll(5);
+  const holders = [];
+  for (const taskId of run.taskIds.slice(0, 3))
+    holders.push(await allocate(leases.get(taskId)));
+  const waiters = run.taskIds.slice(3);
+  for (const taskId of waiters)
+    await assert.rejects(allocate(leases.get(taskId)), {
+      code: 'RATE_LIMITED',
+    });
+
+  const tickets = (
+    await root.query(
+      `SELECT id,result->'signInRetry' AS retry FROM jobs WHERE id=ANY($1::uuid[])`,
+      [waiters],
+    )
+  ).rows;
+  const ticketById = new Map(tickets.map((row) => [row.id, row.retry]));
+  assert.equal(ticketById.get(waiters[0]).queuePosition, 1);
+  assert.equal(ticketById.get(waiters[1]).queuePosition, 2);
+
+  // Free one slot, then deliberately let ticket #2 retry before ticket #1.
+  // Capacity exists, but the transactionally persisted queue head still wins.
+  await root.query(
+    "UPDATE auth_execution_sessions SET status='ended',ended_at=clock_timestamp(),end_reason='model_transient' WHERE id=$1",
+    [holders[0].sessionId],
+  );
+  await assert.rejects(allocate(leases.get(waiters[1])), {
+    code: 'RATE_LIMITED',
+  });
+  const stillSecond = (
+    await root.query(
+      "SELECT result->'signInRetry' AS retry FROM jobs WHERE id=$1",
+      [waiters[1]],
+    )
+  ).rows[0]?.retry;
+  assert.equal(stillSecond?.queuePosition, 2);
+
+  const firstRetry = await allocate(leases.get(waiters[0]));
+  assert.equal(firstRetry.taskId, waiters[0]);
+  await root.query(
+    "UPDATE auth_execution_sessions SET status='ended',ended_at=clock_timestamp(),end_reason='model_transient' WHERE id=ANY($1::uuid[])",
+    [
+      [
+        ...holders.slice(1).map((holder) => holder.sessionId),
+        firstRetry.sessionId,
+      ],
+    ],
+  );
+});
+
+test('a queued FIFO head idle for over 30 seconds no longer blocks an available login slot', async () => {
+  await reset();
+  await signedInBefore();
+  const holdersRun = await seedRun({ jobs: 2 });
+  const candidateRun = await seedRun({ jobs: 1 });
+  const leases = await claimAll(3);
+  const holders = [];
+  for (const taskId of holdersRun.taskIds)
+    holders.push(await allocate(leases.get(taskId)));
+  const candidateLease = leases.get(candidateRun.taskIds[0]);
+
+  const staleRun = await seedRun({ jobs: 1 });
+  const staleTask = staleRun.taskIds[0];
+  await root.query(
+    `UPDATE jobs SET result=jsonb_build_object('signInRetry',jsonb_build_object(
+       'lastCode','RATE_LIMITED','source','contention',
+       'contentionSince',clock_timestamp()-interval '10 minutes',
+       'queuePosition',1,'admittedAt',NULL)),
+       available_at=clock_timestamp()-interval '31 seconds'
+     WHERE id=$1`,
+    [staleTask],
+  );
+
+  const admitted = await allocate(candidateLease);
+  assert.equal(admitted.taskId, candidateRun.taskIds[0]);
+  assert.equal(await inFlight(), 3);
+  await root.query(
+    "UPDATE auth_execution_sessions SET status='ended',ended_at=clock_timestamp(),end_reason='model_transient' WHERE id=ANY($1::uuid[])",
+    [[...holders.map((session) => session.sessionId), admitted.sessionId]],
+  );
+});
+
+test('known-good capacity admits one active ticket with one in-flight login and refuses two', async () => {
+  await reset();
+  await signedInBefore();
+  const holderRun = await seedRun({ jobs: 1 });
+  const candidatesRun = await seedRun({ jobs: 3 });
+  const leases = await claimAll(4);
+  const holder = await allocate(leases.get(holderRun.taskIds[0]));
+
+  const ticketRun1 = await seedRun({ jobs: 1 });
+  const ticket1 = ticketRun1.taskIds[0];
+  await root.query(
+    `UPDATE jobs SET result=jsonb_build_object('signInRetry',jsonb_build_object(
+       'lastCode','RATE_LIMITED','source','contention',
+       'contentionSince',clock_timestamp()-interval '2 minutes',
+       'queuePosition',1,'admittedAt',NULL)),
+       available_at=clock_timestamp()-interval '5 seconds'
+     WHERE id=$1`,
+    [ticket1],
+  );
+  const admitted = await allocate(leases.get(candidatesRun.taskIds[0]));
+  assert.equal(admitted.taskId, candidatesRun.taskIds[0]);
+  assert.equal(await inFlight(), 2);
+  await finishSession(admitted.sessionId, 'model_transient');
+
+  const ticketRun2 = await seedRun({ jobs: 1 });
+  const ticket2 = ticketRun2.taskIds[0];
+  await root.query(
+    `UPDATE jobs SET result=jsonb_build_object('signInRetry',jsonb_build_object(
+       'lastCode','RATE_LIMITED','source','contention',
+       'contentionSince',clock_timestamp()-interval '1 minute',
+       'queuePosition',2,'admittedAt',NULL)),
+       available_at=clock_timestamp()-interval '5 seconds'
+     WHERE id=$1`,
+    [ticket2],
+  );
+  await assert.rejects(allocate(leases.get(candidatesRun.taskIds[1])), {
+    code: 'RATE_LIMITED',
+  });
+  assert.equal(await inFlight(), 1);
+  await finishSession(holder.sessionId, 'model_transient');
+});
+
+test('a successful ticket remains in diagnostics but is not a FIFO head after requeue', async () => {
+  await reset();
+  await signedInBefore();
+  const holdersRun = await seedRun({ jobs: 2 });
+  const ticketRun = await seedRun({ jobs: 1 });
+  const candidateRun = await seedRun({ jobs: 1 });
+  const leases = await claimAll(4);
+  const holders = [];
+  for (const taskId of holdersRun.taskIds)
+    holders.push(await allocate(leases.get(taskId)));
+  const ticketLease = leases.get(ticketRun.taskIds[0]);
+  const candidateLease = leases.get(candidateRun.taskIds[0]);
+  await root.query(
+    `UPDATE jobs SET result=jsonb_build_object('authContextId',result->>'authContextId',
+       'signInRetry',jsonb_build_object('lastCode','RATE_LIMITED',
+         'source','contention','contentionSince',clock_timestamp()-interval '2 minutes',
+         'queuePosition',1,'contentionAvailableAt',clock_timestamp(),'admittedAt',NULL))
+     WHERE id=$1`,
+    [ticketRun.taskIds[0]],
+  );
+  const admittedTicket = await allocate(ticketLease);
+  const persisted = (
+    await root.query(
+      `SELECT result->'signInRetry' AS retry FROM jobs WHERE id=$1`,
+      [ticketRun.taskIds[0]],
+    )
+  ).rows[0]?.retry;
+  assert.equal(typeof persisted?.admittedAt, 'string');
+
+  await finishSession(admittedTicket.sessionId, 'model_transient');
+  await root.query(
+    'UPDATE task_leases SET released_at=clock_timestamp() WHERE task_id=$1 AND fencing_token=$2',
+    [ticketRun.taskIds[0], ticketLease.lease.fencingToken],
+  );
+  await root.query(
+    `UPDATE jobs SET status='queued',worker_id=NULL,lease_until=NULL,
+       available_at=clock_timestamp()-interval '5 seconds' WHERE id=$1`,
+    [ticketRun.taskIds[0]],
+  );
+  const requeued = await coordinator.claim(
+    scope('admitted-ticket-reclaim'),
+    45,
+  );
+  assert.equal(requeued?.task.id, ticketRun.taskIds[0]);
+  assert.ok(requeued.fencingToken > ticketLease.lease.fencingToken);
+
+  const candidate = await allocate(candidateLease);
+  assert.equal(candidate.taskId, candidateRun.taskIds[0]);
+  assert.equal(await inFlight(), 3);
+  await root.query(
+    "UPDATE auth_execution_sessions SET status='ended',ended_at=clock_timestamp(),end_reason='model_transient' WHERE id=ANY($1::uuid[])",
+    [[...holders.map((session) => session.sessionId), candidate.sessionId]],
+  );
+});
+
+test('two concurrent admissions preserve both FIFO order and the known-good concurrency ceiling', async () => {
+  await reset();
+  await signedInBefore();
+  const holderRun = await seedRun({ jobs: 1 });
+  const candidatesRun = await seedRun({ jobs: 4 });
+  const leases = await claimAll(5);
+  const recentClaims = await root.query(
+    `SELECT count(*)::int AS n FROM task_leases
+     WHERE project_id=$1 AND task_id=ANY($2::uuid[])
+       AND claimed_at>=clock_timestamp()-interval '30 seconds'`,
+    [project.id, [holderRun.taskIds[0], ...candidatesRun.taskIds]],
+  );
+  assert.equal(recentClaims.rows[0].n, 5);
+  const holder = await allocate(leases.get(holderRun.taskIds[0]));
+  const ticketRun = await seedRun({ jobs: 1 });
+  await root.query(
+    `UPDATE jobs SET result=jsonb_build_object('signInRetry',jsonb_build_object(
+       'lastCode','RATE_LIMITED','source','contention',
+       'contentionSince',clock_timestamp()-interval '30 seconds',
+       'queuePosition',1,'admittedAt',NULL)),
+       available_at=clock_timestamp()-interval '5 seconds'
+     WHERE id=$1`,
+    [ticketRun.taskIds[0]],
+  );
+
+  const results = await Promise.allSettled(
+    candidatesRun.taskIds.map((taskId) => allocate(leases.get(taskId))),
+  );
+  const winners = results.filter((result) => result.status === 'fulfilled');
+  const refusals = results.filter(
+    (result) =>
+      result.status === 'rejected' && result.reason.code === 'RATE_LIMITED',
+  );
+  assert.equal(
+    winners.length,
+    1,
+    'the earlier ticket keeps one of two free slots',
+  );
+  assert.equal(refusals.length, 3);
+  assert.equal(await inFlight(), 2);
+  const tickets = (
+    await root.query(
+      `SELECT result->'signInRetry' AS retry FROM jobs WHERE id=ANY($1::uuid[])`,
+      [
+        candidatesRun.taskIds.filter(
+          (taskId, index) => results[index].status === 'rejected',
+        ),
+      ],
+    )
+  ).rows.map((row) => row.retry);
+  assert.ok(tickets.every((ticket) => ticket.source === 'contention'));
+  assert.equal(new Set(tickets.map((ticket) => ticket.queuePosition)).size, 3);
+  assert.ok((await inFlight()) <= KNOWN_GOOD_SIGN_IN_CONCURRENCY);
+  await root.query(
+    "UPDATE auth_execution_sessions SET status='ended',ended_at=clock_timestamp(),end_reason='model_transient' WHERE project_id=$1 AND auth_profile_id=$2 AND status IN ('allocated','active')",
+    [project.id, profile.id],
+  );
+});
+
+test('sign-in contention older than 60 minutes is not requeued, so the worker reports it', async () => {
+  await reset();
+  const run = await seedRun({ jobs: 1 });
+  const claimed = (await claimAll(1)).get(run.taskIds[0]);
+  const { lease, scope: taskScope } = claimed;
+  await root.query(
+    `UPDATE jobs SET result=COALESCE(result,'{}'::jsonb)||jsonb_build_object(
+       'signInRetry',jsonb_build_object('providerRetries',0,'lastCode','RATE_LIMITED',
+         'source','contention','contentionSince',clock_timestamp()-interval '61 minutes',
+         'queuePosition',1,'contentionAvailableAt',clock_timestamp()-interval '1 second',
+         'admittedAt',NULL)) WHERE id=$1`,
+    [run.taskIds[0]],
+  );
+  const proof = proofOf(lease);
+  assert.equal(
+    await deferTaskForSignInRetry(coordinator, taskScope, proof, {
+      code: 'RATE_LIMITED',
+    }),
+    false,
+    'expired waiting goes to the ordinary blocked report',
+  );
+  const job = (
+    await root.query('SELECT status FROM jobs WHERE id=$1', [run.taskIds[0]])
+  ).rows[0];
+  assert.equal(job.status, 'running', 'the worker still owns the final report');
+});
+
+test('an expired contention ticket is refused as contention, not AUTH_FAILED, at the concurrency ceiling', async () => {
+  await reset();
+  await signedInBefore();
+  const holdersRun = await seedRun({ jobs: 3 });
+  const candidateRun = await seedRun({ jobs: 1 });
+  const leases = await claimAll(4);
+  const holders = [];
+  for (const taskId of holdersRun.taskIds)
+    holders.push(await allocate(leases.get(taskId)));
+  const candidateLease = leases.get(candidateRun.taskIds[0]);
+  const proof = proofOf(candidateLease.lease);
+  await root.query(
+    `UPDATE jobs SET result=COALESCE(result,'{}'::jsonb)||jsonb_build_object(
+       'signInRetry',jsonb_build_object('providerRetries',0,'lastCode','RATE_LIMITED',
+         'source','contention','contentionSince',clock_timestamp()-interval '61 minutes',
+         'queuePosition',1,'contentionAvailableAt',clock_timestamp()-interval '1 second',
+         'admittedAt',NULL)) WHERE id=$1`,
+    [candidateRun.taskIds[0]],
+  );
+  await assert.rejects(
+    coordinator.allocateAuthSession(candidateLease.scope, proof),
+    { code: 'RATE_LIMITED' },
+  );
+  assert.equal(
+    await deferTaskForSignInRetry(coordinator, candidateLease.scope, proof, {
+      code: 'RATE_LIMITED',
+    }),
+    false,
+  );
+  assert.equal(await inFlight(), KNOWN_GOOD_SIGN_IN_CONCURRENCY);
+  const currentFenceSessions = await root.query(
+    `SELECT count(*)::int AS n FROM auth_execution_sessions
+     WHERE project_id=$1 AND task_id=$2 AND fencing_token=$3`,
+    [project.id, proof.taskId, proof.fencingToken],
+  );
+  assert.equal(currentFenceSessions.rows[0].n, 0);
+  await root.query(
+    "UPDATE auth_execution_sessions SET status='ended',ended_at=clock_timestamp(),end_reason='model_transient' WHERE id=ANY($1::uuid[])",
+    [holders.map((session) => session.sessionId)],
+  );
 });
 
 test('sign-in retry ignores submit_auth history from a prior fencing token after a requeue', async () => {

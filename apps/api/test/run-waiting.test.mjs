@@ -192,12 +192,12 @@ test('buildRunWaitingDto formats all seven waiting reasons into contract-valid C
   assert.equal(signInBusy?.maxWaitMs, RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS);
   assert.equal(signInBusy?.waitedMs, 120_000);
   assert.equal(signInBusy?.availableAt, '2026-12-07T08:10:15.000Z');
-  assert.equal(signInBusy?.deadlineAt, '2026-12-07T08:18:00.000Z');
+  assert.equal(signInBusy?.deadlineAt, '2026-12-07T09:08:00.000Z');
   assert.equal(signInBusy?.cooldownUntil, null);
   assert.equal(signInBusy?.summary, '同一账号正被其他任务使用');
   assert.match(
     signInBusy?.detail ?? '',
-    /正在登录，或独占运行占用.*预计 15 秒后重试登录；每个任务最多累计等待 10 分钟，超时后按登录未成功处理（已累计等待 2 分钟，最多再等 8 分钟）/,
+    /正在登录，或独占运行占用.*预计 15 秒后重试登录；登录空闲后按队列顺序继续/u,
   );
 
   const cases = [
@@ -223,16 +223,16 @@ test('buildRunWaitingDto formats all seven waiting reasons into contract-valid C
             ? '2026-12-07T08:11:00.000Z'
             : null,
         max_wait_ms:
-          subreason === 'write_hold'
-            ? 15_000
-            : reason === 'auth_sign_in_busy'
-              ? 600_000
+          reason === 'auth_sign_in_busy'
+            ? null
+            : subreason === 'write_hold'
+              ? 15_000
               : null,
         deadline_at:
-          subreason === 'write_hold'
-            ? '2026-12-07T08:09:45.000Z'
-            : reason === 'auth_sign_in_busy'
-              ? '2026-12-07T08:19:30.000Z'
+          reason === 'auth_sign_in_busy'
+            ? null
+            : subreason === 'write_hold'
+              ? '2026-12-07T08:09:45.000Z'
               : null,
         model_outage_active: false,
       },
@@ -273,7 +273,7 @@ test('GET /api/v1/runs issues 0 waiting queries for terminal pages and 1 batch q
   const makeClient = (runsById, waitingRows) => ({
     async query(sql, params) {
       if (
-        /^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT) run_waiting_read$/.test(
+        /^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT) run_waiting_(read|source_read)$/.test(
           sql,
         )
       )
@@ -302,6 +302,18 @@ test('GET /api/v1/runs issues 0 waiting queries for terminal pages and 1 batch q
         const hit = runsById.get(params[1]);
         return { rows: hit ? [{ dto: hit }] : [] };
       }
+      if (sql.includes('run_waiting_sign_in_sources'))
+        return {
+          rows: waitingRows
+            .filter((row) => row.reason === 'auth_sign_in_busy')
+            .map((row) => ({
+              run_id: row.run_id,
+              has_contention: true,
+              has_provider: false,
+              provider_since: null,
+              provider_available_at: null,
+            })),
+        };
       if (sql.includes('FROM run_waiting(')) {
         waitingQueries.push(params);
         return { rows: waitingRows };
@@ -404,8 +416,8 @@ test('GET /api/v1/runs issues 0 waiting queries for terminal pages and 1 batch q
       waited_ms: 120_000,
       cooldown_until: null,
       available_at: '2026-12-07T08:10:15.000Z',
-      max_wait_ms: 600_000,
-      deadline_at: '2026-12-07T08:18:00.000Z',
+      max_wait_ms: null,
+      deadline_at: null,
       model_outage_active: false,
     },
     {
@@ -462,6 +474,10 @@ test('GET /api/v1/runs issues 0 waiting queries for terminal pages and 1 batch q
   assert.equal(
     mixedPage.items[2].waiting?.maxWaitMs,
     RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+  );
+  assert.equal(
+    mixedPage.items[2].waiting?.deadlineAt,
+    '2026-12-07T09:08:00.000Z',
   );
   assert.equal(mixedPage.items[2].waiting?.summary, '同一账号正被其他任务使用');
   assert.equal(mixedPage.items[3].waiting, null);

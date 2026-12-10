@@ -48,6 +48,7 @@ import {
 } from './auth-import-service.js';
 import {
   AuthExecutionManager,
+  AuthSignInContentionError,
   authProfileLoginBreakerOpen,
   isInvalidCredentialLoginFailure,
   openAuthProfileLoginBreaker,
@@ -1217,13 +1218,78 @@ export class Coordinator {
       );
     });
   }
-  allocateAuthSession(
+  async allocateAuthSession(
     scope: WorkerScope,
     proof: LeaseProof,
   ): Promise<AuthSessionBinding> {
-    return this.tx((client) =>
-      this.authExecution.allocateAuthSession(client, scope, proof),
-    );
+    const binding = await this.tx(async (client) => {
+      try {
+        return await this.authExecution.allocateAuthSession(
+          client,
+          scope,
+          proof,
+        );
+      } catch (error) {
+        if (!(error instanceof AuthSignInContentionError)) throw error;
+        const deleted = await client.query(
+          `DELETE FROM auth_execution_sessions
+           WHERE project_id=$1 AND id=$2 AND task_id=$3
+             AND fencing_token=$4 AND status='allocated'`,
+          [scope.projectId, error.sessionId, proof.taskId, proof.fencingToken],
+        );
+        if (deleted.rowCount !== 1)
+          throw new StorageError('SERVICE_UNAVAILABLE');
+        if (error.scopeCreated) {
+          const scopeCleanup = await client.query(
+            `DELETE FROM run_auth_scopes c
+             WHERE c.project_id=$1
+               AND c.run_id=(SELECT j.run_id FROM jobs j
+                             WHERE j.project_id=$1 AND j.id=$2)
+               AND c.context_version=$3 AND c.auth_epoch=1
+               AND c.status='initializing'
+               AND NOT EXISTS (
+                 SELECT 1 FROM auth_execution_sessions s
+                 WHERE s.project_id=c.project_id AND s.run_id=c.run_id
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM run_auth_states a
+                 WHERE a.project_id=c.project_id AND a.run_id=c.run_id
+               )`,
+            [scope.projectId, proof.taskId, proof.contextVersion],
+          );
+          if (scopeCleanup.rowCount !== 1)
+            throw new StorageError('SERVICE_UNAVAILABLE');
+        }
+        // Keep the refusal ticket durable inside the account admission-lock
+        // transaction; deferral callback order cannot alter FIFO placement.
+        const updated = await client.query(
+          `UPDATE jobs SET result=jsonb_set(
+             COALESCE(result,'{}'::jsonb),'{signInRetry}',
+             (CASE WHEN jsonb_typeof(result->'signInRetry')='object'
+               THEN result->'signInRetry' ELSE '{}'::jsonb END)
+             || jsonb_build_object(
+               'lastCode','RATE_LIMITED','source','contention',
+               'contentionSince',$5::text,'queuePosition',$6::integer,
+               'contentionAvailableAt',$7::text,'admittedAt',NULL
+             ),true)
+           WHERE project_id=$1 AND id=$2 AND worker_id=$3
+             AND fencing_token=$4 AND status='running'`,
+          [
+            scope.projectId,
+            proof.taskId,
+            scope.workerId,
+            proof.fencingToken,
+            error.contentionSince,
+            error.queuePosition,
+            error.retryAt,
+          ],
+        );
+        if (updated.rowCount !== 1) throw new StorageError('LEASE_EXPIRED');
+        return null;
+      }
+    });
+    if (!binding) throw new StorageError('RATE_LIMITED');
+    return binding;
   }
   issueAuthActivationTicket(
     scope: WorkerScope,

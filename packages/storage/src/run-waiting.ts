@@ -1,7 +1,6 @@
 import type { PoolClient } from 'pg';
 import {
   MODEL_OUTAGE_STARTUP_NOTICE,
-  RUN_AUTH_SIGN_IN_BUSY_CAP_NOTICE,
   RUN_AUTH_SIGN_IN_BUSY_HOLDER,
   RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
   RUN_AUTH_SIGN_IN_BUSY_SUMMARY,
@@ -95,6 +94,7 @@ function describeRunWaiting(
   subreason: string | null,
   input: {
     waitedMs: number;
+    since: string | null;
     cooldownUntil: string | null;
     availableAt: string | null;
     maxWaitMs: number | null;
@@ -102,7 +102,8 @@ function describeRunWaiting(
     nowMs: number;
   },
 ): { summary: string; detail: string } {
-  const { waitedMs, cooldownUntil, availableAt, deadlineAt, nowMs } = input;
+  const { waitedMs, cooldownUntil, availableAt, maxWaitMs, deadlineAt, nowMs } =
+    input;
   switch (reason) {
     case 'model_outage': {
       const waitedLabel = formatRunWaitingDurationZh(waitedMs);
@@ -128,25 +129,30 @@ function describeRunWaiting(
       };
     }
     case 'auth_sign_in_busy': {
-      // since/deadline are unknown (null) when the task's contentionSince
-      // could not be read; then no elapsed time is claimed.
+      // Sign-in contention has a cumulative wall-clock cap. The retry worker
+      // releases its lease, browser slot and active-time budget while waiting.
       const retryMs =
         availableAt !== null ? Date.parse(availableAt) - nowMs : 0;
-      const untilDeadlineMs =
-        deadlineAt !== null ? Date.parse(deadlineAt) - nowMs : Number.NaN;
       const next =
         Number.isFinite(retryMs) && retryMs > 0
           ? `本任务预计 ${formatRunWaitingDurationZh(retryMs)}后重试登录`
           : '本任务即将重试登录';
+      const maxWaitMs = input.maxWaitMs ?? RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS;
+      const deadlineMs =
+        deadlineAt !== null
+          ? Date.parse(deadlineAt) - nowMs
+          : (maxWaitMs ?? RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS) - waitedMs;
+      const deadlineText =
+        deadlineMs > 0
+          ? `，最迟 ${formatRunWaitingDurationZh(deadlineMs)}后按登录未成功处理`
+          : '，已达等待上限，按登录未成功处理';
       const waited =
-        deadlineAt === null
-          ? ''
-          : Number.isFinite(untilDeadlineMs) && untilDeadlineMs > 0
-            ? `（已累计等待 ${formatRunWaitingDurationZh(waitedMs)}，最多再等 ${formatRunWaitingDurationZh(untilDeadlineMs)}）`
-            : `（已累计等待 ${formatRunWaitingDurationZh(waitedMs)}）`;
+        input.since === null
+          ? `（最长等待 ${formatRunWaitingDurationZh(maxWaitMs)}${deadlineText}；排队期间不占用执行租约或活跃预算）`
+          : `（已累计等待 ${formatRunWaitingDurationZh(waitedMs)} / 最长 ${formatRunWaitingDurationZh(maxWaitMs)}${deadlineText}；排队期间不占用执行租约或活跃预算）`;
       return {
         summary: RUN_AUTH_SIGN_IN_BUSY_SUMMARY,
-        detail: `${RUN_AUTH_SIGN_IN_BUSY_HOLDER}，${next}；${RUN_AUTH_SIGN_IN_BUSY_CAP_NOTICE}${waited}。`,
+        detail: `${RUN_AUTH_SIGN_IN_BUSY_HOLDER}，${next}；登录空闲后按队列顺序继续${waited}。`,
       };
     }
     case 'exclusive_run':
@@ -214,7 +220,13 @@ export function buildRunWaitingDto(
   }
   const reason = row.reason as RunWaitingReason;
   const since = toIsoString(row.since);
-  const waitedMs = toSafeInt(row.waited_ms, 0);
+  const waitedMs =
+    reason === 'auth_sign_in_busy' && since !== null
+      ? Math.max(
+          0,
+          Math.min(864_000_000, Math.floor(nowMs - Date.parse(since))),
+        )
+      : toSafeInt(row.waited_ms, 0);
   const cooldownUntil = toIsoString(row.cooldown_until);
   const availableAt = toIsoString(row.available_at);
   const rawMax =
@@ -233,12 +245,22 @@ export function buildRunWaitingDto(
         : reason === 'auth_sign_in_busy'
           ? RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS
           : null;
-  const deadlineAt = toIsoString(row.deadline_at);
+  const deadlineAt =
+    reason === 'auth_sign_in_busy'
+      ? since === null
+        ? null
+        : new Date(
+            Date.parse(since) + RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS,
+          ).toISOString()
+      : toIsoString(row.deadline_at);
+  const maxWaitMs =
+    reason === 'auth_sign_in_busy' ? RUN_AUTH_SIGN_IN_BUSY_MAX_WAIT_MS : rawMax;
   const { summary, detail } = describeRunWaiting(reason, row.subreason, {
     waitedMs,
+    since,
     cooldownUntil,
     availableAt,
-    maxWaitMs: rawMax,
+    maxWaitMs,
     deadlineAt,
     nowMs,
   });
@@ -250,7 +272,7 @@ export function buildRunWaitingDto(
     waitedMs,
     cooldownUntil,
     availableAt,
-    maxWaitMs: rawMax,
+    maxWaitMs,
     deadlineAt,
   });
 }
@@ -268,7 +290,10 @@ function logRunWaitingUnavailable(error: unknown): void {
 }
 
 /**
- * Batch-query waiting states for up to a page of run IDs in a single SQL statement.
+ * Batch-query waiting states for up to a page of run IDs. The base projection
+ * is one SQL statement; when an old 055 result includes auth_sign_in_busy, a
+ * source query is issued to distinguish newer provider retries from account
+ * contention without exposing jobs or leases directly to the application role.
  * Passing an empty `runIds` list executes zero queries.
  */
 export async function readRunWaitingMap(
@@ -316,6 +341,62 @@ export async function readRunWaitingMap(
     return new Map();
   }
 
+  // A deployed 055 function predates the source field and treats any queued
+  // RATE_LIMITED retry without a current auth session as account contention.
+  // New provider retries are explicitly marked, so disambiguate only runs the
+  // legacy projection called auth_sign_in_busy.
+  const authBusyIds = rows
+    .filter((row) => row.reason === 'auth_sign_in_busy')
+    .map((row) => row.run_id);
+  if (authBusyIds.length > 0) {
+    await client.query('SAVEPOINT run_waiting_source_read');
+    try {
+      const sources = await client.query<{
+        run_id: string;
+        has_contention: boolean;
+        has_provider: boolean;
+        provider_since: Date | string | null;
+        provider_available_at: Date | string | null;
+      }>(
+        `SELECT * FROM public.run_waiting_sign_in_sources($1::uuid,$2::uuid[])`,
+        [projectId, authBusyIds],
+      );
+      await client.query('RELEASE SAVEPOINT run_waiting_source_read');
+      const byRun = new Map(
+        sources.rows.map((source) => [source.run_id, source]),
+      );
+      for (const row of rows) {
+        if (row.reason !== 'auth_sign_in_busy') continue;
+        const source = byRun.get(row.run_id);
+        if (
+          !source ||
+          source.has_contention ||
+          !source.has_provider ||
+          !source.provider_available_at
+        )
+          continue;
+        row.reason = 'retry_backoff';
+        row.subreason = 'transient_retry';
+        row.since = source.provider_since ?? source.provider_available_at;
+        row.waited_ms = Math.max(
+          0,
+          nowMs -
+            (toIsoString(row.since)
+              ? Date.parse(toIsoString(row.since)!)
+              : nowMs),
+        );
+        row.cooldown_until = null;
+        row.available_at = source.provider_available_at;
+        row.max_wait_ms = null;
+        row.deadline_at = null;
+      }
+    } catch (error) {
+      await client.query('ROLLBACK TO SAVEPOINT run_waiting_source_read');
+      await client.query('RELEASE SAVEPOINT run_waiting_source_read');
+      logRunWaitingUnavailable(error);
+    }
+  }
+
   const out = new Map<string, RunWaitingProjection>();
   for (const row of rows) {
     let waiting: RunWaiting | null = null;
@@ -342,9 +423,10 @@ export function isRunWaitingCandidate(
 }
 
 /**
- * Decorate a list/page of runs with `waiting` in O(1) SQL:
+ * Decorate a list/page of runs with `waiting` using one base batch query, plus
+ * a source disambiguation query only for legacy auth_sign_in_busy rows:
  * - 0 queries when every run on the page is terminal, cancelling, or awaiting_input;
- * - 1 batch query across all active (`queued` / `running`) runs on the page.
+ * - 1 base query across active runs, and at most 1 extra source query.
  */
 export async function decorateRunsWithWaiting(
   client: PoolClient,

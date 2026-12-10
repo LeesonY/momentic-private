@@ -157,6 +157,64 @@ test('known-good account: up to 3 sign-ins in flight, the 4th is refused as cont
   assert.equal(fixture.auth.heldSessionId, null);
 });
 
+test('active FIFO honors spare known-good slots instead of blocking behind every earlier ticket', async () => {
+  const { fixture, proofs, allocate } = admission({ tasks: 4 });
+  finished(fixture, 'signed_in', 1);
+  const holder = await allocate(proofs[0]);
+  const firstTicketJob = fixture.state.jobs.get(proofs[1].taskId);
+  firstTicketJob.result.signInRetry = {
+    lastCode: 'RATE_LIMITED',
+    source: 'contention',
+    contentionSince: new Date(Date.now() - 60_000).toISOString(),
+    queuePosition: 1,
+    contentionAvailableAt: new Date().toISOString(),
+    admittedAt: null,
+  };
+
+  fixture.auth.queueAhead = 1;
+  const oneAhead = await allocate(proofs[1]);
+  assert.equal(oneAhead.taskId, proofs[1].taskId);
+  assert.equal(
+    typeof fixture.state.jobs.get(proofs[1].taskId).result.signInRetry
+      .admittedAt,
+    'string',
+  );
+  end(fixture, oneAhead, 'model_transient');
+
+  fixture.state.jobs.get(proofs[2].taskId).result.signInRetry = {
+    lastCode: 'RATE_LIMITED',
+    source: 'contention',
+    contentionSince: new Date(Date.now() - 30_000).toISOString(),
+    queuePosition: 2,
+    contentionAvailableAt: new Date().toISOString(),
+    admittedAt: null,
+  };
+  fixture.auth.queueAhead = 2;
+  await assert.rejects(allocate(proofs[3]), { code: 'RATE_LIMITED' });
+  assert.equal(inFlight(fixture).length, 1);
+  assert.equal(sessionsOf(fixture, proofs[3]), 0);
+  assert.ok(fixture.auth.sessions.has(holder.sessionId));
+});
+
+test('a ticket past its allowance is still refused as contention, never as a rejected account', async () => {
+  const { fixture, proofs, allocate } = admission({ tasks: 4 });
+  finished(fixture, 'signed_in', 1);
+  const holders = await Promise.all(proofs.slice(0, 3).map(allocate));
+  const expiredJob = fixture.state.jobs.get(proofs[3].taskId);
+  expiredJob.result.signInRetry = {
+    lastCode: 'RATE_LIMITED',
+    source: 'contention',
+    contentionSince: new Date(Date.now() - 61 * 60_000).toISOString(),
+    queuePosition: 1,
+    contentionAvailableAt: new Date().toISOString(),
+    admittedAt: null,
+  };
+  await assert.rejects(allocate(proofs[3]), { code: 'RATE_LIMITED' });
+  assert.equal(inFlight(fixture).length, 3);
+  assert.equal(sessionsOf(fixture, proofs[3]), 0);
+  assert.equal(holders.length, 3);
+});
+
 test('after a failed attempt only one sign-in runs, until one succeeds again', async () => {
   const { fixture, proofs, allocate } = admission({ tasks: 3 });
   finished(fixture, 'signed_in', 1);
@@ -282,6 +340,7 @@ test('exclusive_run keeps one sign-in at a time under its run lock, even when kn
   assert.equal(won.length, 1);
   assert.equal(contended(results), 2);
   assert.equal(fixture.auth.heldSessionId, won[0].sessionId);
-  // The exclusive path is unchanged: no shared-account admission lock.
-  assert.deepEqual(fixture.auth.admissionLocks, []);
+  // The account mutex serializes ticket assignment but does not weaken the
+  // exclusive run lock or its single-in-flight admission rule.
+  assert.equal(fixture.auth.admissionLocks.length, proofs.length);
 });
