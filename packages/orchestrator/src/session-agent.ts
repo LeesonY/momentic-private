@@ -609,29 +609,10 @@ async function readSessionCases(
       verdict: unknown;
       outcome: string;
     }>(
-      `SELECT c.document AS definition,v.document AS verdict,COALESCE(v.document->>'status',
-         CASE WHEN EXISTS(SELECT 1 FROM case_attempts a WHERE a.project_id=c.project_id AND a.case_id=c.id AND a.status IN ('running','completed','interrupted','cancelled')) THEN 'inconclusive' ELSE 'not_run' END) AS outcome
-       FROM run_cases c
-       LEFT JOIN LATERAL (
-         SELECT verdict.document
-           FROM (
-             SELECT a.id AS attempt_id
-               FROM case_attempts a
-               JOIN jobs j ON j.project_id=a.project_id AND j.id=a.task_id
-              WHERE a.project_id=c.project_id AND a.run_id=c.run_id
-                AND a.case_id=c.id AND j.role<>'reproducer'
-              ORDER BY a.attempt_number DESC LIMIT 1
-           ) latest
-           JOIN verdicts verdict ON verdict.project_id=c.project_id
-             AND verdict.case_id=c.id AND verdict.attempt_id=latest.attempt_id
-             AND verdict.valid
-          WHERE NOT EXISTS (
-            SELECT 1 FROM verdict_invalidations i
-             WHERE i.project_id=verdict.project_id AND i.verdict_id=verdict.id
-          )
-       ) v ON TRUE
-       WHERE c.project_id=$1 AND c.run_id=$2${ids ? ' AND c.id=ANY($3::uuid[])' : ''} ORDER BY c.id`,
-      [run.projectId, run.id, ...(ids ? [ids] : [])],
+      ids
+        ? 'SELECT definition, verdict, outcome FROM public.run_case_records($1, $2, $3::uuid[])'
+        : 'SELECT definition, verdict, outcome FROM public.run_case_records($1, $2)',
+      ids ? [run.projectId, run.id, ids] : [run.projectId, run.id],
     )
   ).rows;
   return rows.map((row) =>

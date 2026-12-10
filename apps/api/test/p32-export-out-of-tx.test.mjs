@@ -83,11 +83,14 @@ function createExportFixture({
               return { rows: [{ dto: run }] };
             if (sql.includes('SELECT id, document FROM run_cases'))
               return { rows: [] };
-            if (
-              sql.includes('FROM run_cases c') &&
-              sql.includes('JOIN LATERAL')
-            )
+            if (sql.includes('public.run_final_valid_verdicts(')) {
+              assert.equal(
+                sql,
+                'SELECT id, case_id, attempt_id, document FROM public.run_final_valid_verdicts($1, $2)',
+              );
+              assert.deepEqual(values, [run.projectId, run.id]);
               return { rows: [] };
+            }
             if (sql.includes('FROM case_attempts')) return { rows: [] };
             if (sql.includes('FROM findings')) return { rows: [] };
             if (sql.includes('FROM reproductions')) return { rows: [] };
@@ -195,10 +198,10 @@ test('POST /api/v1/runs/{runId}/exports packs ZIP and writes blob strictly outsi
   // Must use exactly 2 short transactions: Phase 1 read + Phase 3 write
   assert.equal(fx.txLogs.length, 2);
   assert.ok(
-    fx.txLogs[0].statements.some(
-      (sql) => sql.includes('FROM run_cases c') && sql.includes('JOIN LATERAL'),
+    fx.txLogs[0].statements.some((sql) =>
+      sql.includes('public.run_final_valid_verdicts($1, $2)'),
     ),
-    'Phase 1 report projection should exercise the scoped LATERAL verdict read',
+    'Phase 1 report projection should exercise the scoped SECURITY DEFINER verdict read',
   );
   assert.equal(
     fx.txLogs[0].statements.some((s) => s.startsWith('INSERT INTO')),

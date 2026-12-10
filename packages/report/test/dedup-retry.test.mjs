@@ -37,7 +37,12 @@ function reportClient(fixture) {
             status: a.verdict ? 'completed' : 'interrupted',
           })),
         };
-      if (sql.includes('JOIN LATERAL'))
+      if (sql.includes('public.run_final_valid_verdicts(')) {
+        assert.equal(
+          sql,
+          'SELECT id, case_id, attempt_id, document FROM public.run_final_valid_verdicts($1, $2)',
+        );
+        assert.deepEqual(params, [fixture.run.projectId, fixture.run.id]);
         return {
           rows: [...fixture.state.cases.values()]
             .map(fixture.currentCase)
@@ -49,6 +54,7 @@ function reportClient(fixture) {
               document: c.verdict,
             })),
         };
+      }
       if (
         sql.includes('SELECT document FROM reproductions') ||
         sql.includes('SELECT document FROM steps') ||

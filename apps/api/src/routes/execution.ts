@@ -161,33 +161,6 @@ type CaseRow = {
   outcome: CaseRecord['outcome'];
 };
 
-const CASE_RECORDS = `SELECT c.document AS definition,
-       c.project_id, c.run_id, v.document AS verdict,
-       COALESCE(v.document->>'status', CASE WHEN EXISTS (
-         SELECT 1 FROM case_attempts ca
-         WHERE ca.project_id=c.project_id AND ca.run_id=c.run_id AND ca.case_id=c.id
-           AND ca.status IN ('running','completed','interrupted','cancelled')
-       ) THEN 'inconclusive' ELSE 'not_run' END) AS outcome
-  FROM run_cases c
-  LEFT JOIN LATERAL (
-    SELECT verdict.document
-      FROM (
-        SELECT a.id AS attempt_id
-          FROM case_attempts a
-          JOIN jobs j ON j.project_id=a.project_id AND j.id=a.task_id
-         WHERE a.project_id=c.project_id AND a.run_id=c.run_id
-           AND a.case_id=c.id AND j.role<>'reproducer'
-         ORDER BY a.attempt_number DESC LIMIT 1
-      ) latest
-      JOIN verdicts verdict ON verdict.project_id=c.project_id
-        AND verdict.case_id=c.id AND verdict.attempt_id=latest.attempt_id
-        AND verdict.valid
-     WHERE NOT EXISTS (
-       SELECT 1 FROM verdict_invalidations i
-        WHERE i.project_id=verdict.project_id AND i.verdict_id=verdict.id
-     )
-  ) v ON TRUE`;
-
 const parseCaseRecord = (row: CaseRow): CaseRecord =>
   parseContract('CaseRecord', {
     definition: row.definition,
@@ -212,7 +185,7 @@ export function registerExecutionRoutes(router: Router): void {
       const projectId = runRow.project_id;
 
       const rows = await client.query<CaseRow>(
-        `${CASE_RECORDS} WHERE c.project_id=$1 AND c.run_id=$2 ORDER BY c.id`,
+        'SELECT project_id, run_id, definition, verdict, outcome FROM public.run_case_records($1, $2)',
         [projectId, runId],
       );
       const run = await runDTO(client, projectId, runId);
@@ -234,8 +207,18 @@ export function registerExecutionRoutes(router: Router): void {
     const caseId = ctx.params.caseId!;
 
     const record = await ctx.api.db.actor(ctx.actor!, async (client) => {
+      const caseRow = (
+        await client.query<{ project_id: string; run_id: string }>(
+          'SELECT project_id, run_id FROM run_cases WHERE id = $1',
+          [caseId],
+        )
+      ).rows[0];
+      if (!caseRow) throw new StorageError('NOT_FOUND');
       const row = (
-        await client.query<CaseRow>(`${CASE_RECORDS} WHERE c.id=$1`, [caseId])
+        await client.query<CaseRow>(
+          'SELECT project_id, run_id, definition, verdict, outcome FROM public.run_case_records($1, $2, ARRAY[$3]::uuid[])',
+          [caseRow.project_id, caseRow.run_id, caseId],
+        )
       ).rows[0];
       if (!row) throw new StorageError('NOT_FOUND');
       const run = await runDTO(client, row.project_id, row.run_id);
@@ -1021,7 +1004,7 @@ export function registerExecutionRoutes(router: Router): void {
 
       // Cases
       const caseRows = await client.query<CaseRow>(
-        `${CASE_RECORDS} WHERE c.project_id=$1 AND c.run_id=$2 ORDER BY c.id`,
+        'SELECT project_id, run_id, definition, verdict, outcome FROM public.run_case_records($1, $2)',
         [projectId, runId],
       );
       const projected = await projectReportCases(

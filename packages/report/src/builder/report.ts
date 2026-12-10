@@ -570,27 +570,7 @@ export class ReportBuilder {
         attempt_id: string;
         document: Verdict;
       }>(
-        `SELECT v.id, v.case_id, v.attempt_id, v.document
-         FROM run_cases c
-         JOIN LATERAL (
-           SELECT verdict.id,verdict.case_id,verdict.attempt_id,verdict.document
-             FROM (
-               SELECT a.id AS attempt_id
-                 FROM case_attempts a
-                 JOIN jobs j ON j.project_id=a.project_id AND j.id=a.task_id
-                WHERE a.project_id=c.project_id AND a.run_id=c.run_id
-                  AND a.case_id=c.id AND j.role<>'reproducer'
-                ORDER BY a.attempt_number DESC LIMIT 1
-             ) latest
-             JOIN verdicts verdict ON verdict.project_id=c.project_id
-               AND verdict.case_id=c.id AND verdict.attempt_id=latest.attempt_id
-               AND verdict.valid
-            WHERE NOT EXISTS (
-              SELECT 1 FROM verdict_invalidations i
-               WHERE i.project_id=verdict.project_id AND i.verdict_id=verdict.id
-            )
-         ) v ON TRUE
-         WHERE c.project_id = $1 AND c.run_id = $2`,
+        'SELECT id, case_id, attempt_id, document FROM public.run_final_valid_verdicts($1, $2)',
         [projectId, runId],
       )
     ).rows;

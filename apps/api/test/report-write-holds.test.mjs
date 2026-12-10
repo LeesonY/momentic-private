@@ -129,21 +129,45 @@ function fixture({
           rows: holds.filter((row) => caseIds.includes(row.subject_id)),
         };
       }
-      if (sql.includes('SELECT c.document AS definition'))
+      if (sql === 'SELECT project_id, run_id FROM run_cases WHERE id = $1') {
+        const match = cases.find((c) => c.definition.id === values[0]);
+        return {
+          rows: match ? [{ project_id: run.projectId, run_id: run.id }] : [],
+        };
+      }
+      if (sql.includes('public.run_case_records(')) {
+        assert.deepEqual(values.slice(0, 2), [run.projectId, run.id]);
+        assert.match(
+          sql,
+          /^SELECT project_id, run_id, definition, verdict, outcome FROM public\.run_case_records\(\$1, \$2(?:, ARRAY\[\$3\]::uuid\[\])?\)$/,
+        );
+        assert.equal(values.length, sql.includes('ARRAY[$3]::uuid[]') ? 3 : 2);
+        const filteredIds = values.length === 3 ? [values[2]] : null;
         return {
           rows: cases
-            .filter((c) => values.length === 2 || c.definition.id === values[0])
+            .filter(
+              (c) => !filteredIds || filteredIds.includes(c.definition.id),
+            )
             .map((c) => ({ ...c, project_id: run.projectId, run_id: run.id })),
         };
-      if (sql.includes('JOIN LATERAL'))
+      }
+      if (sql.includes('public.run_final_valid_verdicts(')) {
+        assert.equal(
+          sql,
+          'SELECT id, case_id, attempt_id, document FROM public.run_final_valid_verdicts($1, $2)',
+        );
+        assert.deepEqual(values, [run.projectId, run.id]);
         return {
           rows: cases
             .filter((c) => c.verdict)
             .map((c) => ({
+              id: c.verdict.id,
               case_id: c.definition.id,
+              attempt_id: c.verdict.attemptId,
               document: c.verdict,
             })),
         };
+      }
       if (sql.includes('FROM case_attempts a')) {
         const verdict = cases.find(
           (c) => c.definition.id === values[0],

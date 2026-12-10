@@ -617,11 +617,14 @@ export function sessionFixture(extra = {}, options = {}) {
           },
         ]);
       if (sql.includes("document->>'summary'='auth'")) return rows();
-      if (sql.includes('c.document AS definition')) {
-        assert.ok(
-          sql.includes('LEFT JOIN LATERAL'),
-          'context must use the run-scoped latest-execution projection',
+      if (sql.includes('public.run_case_records(')) {
+        assert.deepEqual(params.slice(0, 2), [run.projectId, run.id]);
+        assert.match(
+          sql,
+          /^SELECT definition, verdict, outcome FROM public\.run_case_records\(\$1, \$2(?:, \$3::uuid\[\])?\)$/,
+          'context must use the run-scoped SECURITY DEFINER run_case_records projection',
         );
+        assert.equal(params.length, sql.includes('$3::uuid[]') ? 3 : 2);
         return rows(
           scopedCases()
             .filter((c) => !params[2] || params[2].includes(c.id))
