@@ -119,11 +119,11 @@ export class RuntimeClient {
       proof,
       seconds,
     );
-    if (
-      heartbeat.cancelRequested ||
-      heartbeat.contextVersion !== proof.contextVersion
-    )
-      return { ...heartbeat, cancelRequested: true };
+    if (heartbeat.cancelRequested) return heartbeat;
+    // A context change is a lost lease, not a cancel (the contract Phase 2's
+    // validateLease always had). Never renew auth from a stale context fence.
+    if (heartbeat.contextVersion !== proof.contextVersion)
+      throw new StorageError('LEASE_EXPIRED');
 
     // Renew private browser authority independently of run-row validation.
     // Phase 1 has already renewed the fenced job/lease; AuthExecutionManager

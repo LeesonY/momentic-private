@@ -93,7 +93,7 @@ test('Phase 2 prefetch races are deferred after a successful Phase 1/auth renewa
   });
 });
 
-test('Phase 1 context-version change cancels immediately without renewing auth or entering Phase 2', async () => {
+test('Phase 1 context-version change fails with LEASE_EXPIRED without renewing auth or entering Phase 2', async () => {
   let phase2Calls = 0;
   const runtime = makeRuntime({
     leases: {
@@ -115,10 +115,10 @@ test('Phase 1 context-version change cancels immediately without renewing auth o
       return {};
     },
   });
-  const result = await runtime.heartbeat(proof, 45);
-  assert.equal(result.contextVersion, proof.contextVersion + 1);
-  assert.equal(result.cancelRequested, true);
-  assert.equal(result.validationDeferred, undefined);
+  await assert.rejects(
+    runtime.heartbeat(proof, 45),
+    (error) => error instanceof StorageError && error.code === 'LEASE_EXPIRED',
+  );
   assert.equal(phase2Calls, 0);
 });
 
