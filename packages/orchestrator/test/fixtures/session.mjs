@@ -555,8 +555,8 @@ export function sessionFixture(extra = {}, options = {}) {
       if (sql.includes("document->>'summary'='auth'")) return rows();
       if (sql.includes('c.document AS definition')) {
         assert.ok(
-          sql.includes('final_valid_verdicts'),
-          'context must use the authoritative latest-execution projection',
+          sql.includes('LEFT JOIN LATERAL'),
+          'context must use the run-scoped latest-execution projection',
         );
         return rows(
           scopedCases()

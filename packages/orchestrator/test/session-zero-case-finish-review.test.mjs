@@ -131,7 +131,7 @@ function wireExploreFixture(
             );
       return { rows: [{ reached }], rowCount: 1 };
     }
-    if (sql.includes('LEFT JOIN final_valid_verdicts')) {
+    if (sql.includes('LEFT JOIN LATERAL')) {
       return { rows: [], rowCount: 0 };
     }
     if (sql.startsWith('UPDATE auth_profile_run_locks')) {

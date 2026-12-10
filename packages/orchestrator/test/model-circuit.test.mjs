@@ -877,7 +877,7 @@ test('Coordinator.finalize preserves completed status and deterministic summary 
     exploredFixture.client,
   );
   exploredFixture.client.query = async (sql, params = []) => {
-    if (sql.includes('LEFT JOIN final_valid_verdicts')) {
+    if (sql.includes('LEFT JOIN LATERAL')) {
       return { rows: [], rowCount: 0 };
     }
     if (sql.startsWith('UPDATE auth_profile_run_locks')) {
@@ -928,7 +928,7 @@ test('Coordinator.finalize preserves completed status and deterministic summary 
   caseFixture.state.session.summary = '';
   const origCaseQuery = caseFixture.client.query.bind(caseFixture.client);
   caseFixture.client.query = async (sql, params = []) => {
-    if (sql.includes('LEFT JOIN final_valid_verdicts')) {
+    if (sql.includes('LEFT JOIN LATERAL')) {
       return {
         rows: [
           { id: randomUUID(), status: 'passed', started: true },
@@ -983,8 +983,7 @@ test('Coordinator.finalize still fails a model_failure run with no progress, eve
   fixture.state.session.summary = '';
   const baseQuery = fixture.client.query.bind(fixture.client);
   fixture.client.query = async (sql, params = []) => {
-    if (sql.includes('LEFT JOIN final_valid_verdicts'))
-      return { rows: [], rowCount: 0 };
+    if (sql.includes('LEFT JOIN LATERAL')) return { rows: [], rowCount: 0 };
     if (sql.startsWith('UPDATE auth_profile_run_locks'))
       return { rows: [], rowCount: 0 };
     return baseQuery(sql, params);

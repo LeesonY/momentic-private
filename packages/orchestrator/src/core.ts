@@ -5595,17 +5595,33 @@ export class Coordinator {
           source_role: string | null;
           source_stage: string | null;
         }>(
-          `SELECT c.id AS case_id,v.id AS verdict_id,
+          `SELECT c.id AS case_id,v.verdict_id,
                   v.document->>'reasonCode' AS reason_code,
-                  src.role AS source_role,
-                  src.document->>'summary' AS source_stage
+                  v.source_role,
+                  v.source_stage
              FROM run_cases c
-             LEFT JOIN final_valid_verdicts v
-               ON v.project_id=c.project_id AND v.case_id=c.id
-             LEFT JOIN case_attempts a
-               ON a.project_id=v.project_id AND a.id=v.attempt_id
-             LEFT JOIN jobs src
-               ON src.project_id=a.project_id AND src.id=a.task_id
+             LEFT JOIN LATERAL (
+               SELECT verdict.id,verdict.document,
+                      latest.role AS source_role,
+                      latest.source_stage
+                 FROM (
+                   SELECT a.id AS attempt_id,j.role,
+                          j.document->>'summary' AS source_stage
+                     FROM case_attempts a
+                     JOIN jobs j ON j.project_id=a.project_id AND j.id=a.task_id
+                    WHERE a.project_id=c.project_id AND a.run_id=c.run_id
+                      AND a.case_id=c.id AND j.role<>'reproducer'
+                    ORDER BY a.attempt_number DESC LIMIT 1
+                 ) latest
+                 JOIN verdicts verdict ON verdict.project_id=c.project_id
+                   AND verdict.case_id=c.id
+                   AND verdict.attempt_id=latest.attempt_id AND verdict.valid
+                WHERE NOT EXISTS (
+                  SELECT 1 FROM verdict_invalidations i
+                   WHERE i.project_id=verdict.project_id
+                     AND i.verdict_id=verdict.id
+                )
+             ) v ON TRUE
             WHERE c.project_id=$1 AND c.run_id=$2 AND c.id=ANY($3::uuid[])`,
           [run.projectId, run.id, [...interruptedCaseIds]],
         )
@@ -6486,7 +6502,31 @@ export class Coordinator {
       reason = 'normal';
     const rows = (
       await client.query(
-        "SELECT c.id,v.document->>'status' status,EXISTS(SELECT 1 FROM case_attempts a WHERE a.project_id=c.project_id AND a.run_id=c.run_id AND a.case_id=c.id) started FROM run_cases c LEFT JOIN final_valid_verdicts v ON v.project_id=c.project_id AND v.case_id=c.id WHERE c.project_id=$1 AND c.run_id=$2",
+        `SELECT c.id,v.document->>'status' status,
+                EXISTS(SELECT 1 FROM case_attempts a
+                       WHERE a.project_id=c.project_id AND a.run_id=c.run_id
+                         AND a.case_id=c.id) started
+           FROM run_cases c
+           LEFT JOIN LATERAL (
+             SELECT verdict.document
+               FROM (
+                 SELECT a.id AS attempt_id
+                   FROM case_attempts a
+                   JOIN jobs j ON j.project_id=a.project_id AND j.id=a.task_id
+                  WHERE a.project_id=c.project_id AND a.run_id=c.run_id
+                    AND a.case_id=c.id AND j.role<>'reproducer'
+                  ORDER BY a.attempt_number DESC LIMIT 1
+               ) latest
+               JOIN verdicts verdict ON verdict.project_id=c.project_id
+                 AND verdict.case_id=c.id
+                 AND verdict.attempt_id=latest.attempt_id AND verdict.valid
+              WHERE NOT EXISTS (
+                SELECT 1 FROM verdict_invalidations i
+                 WHERE i.project_id=verdict.project_id
+                   AND i.verdict_id=verdict.id
+              )
+           ) v ON TRUE
+          WHERE c.project_id=$1 AND c.run_id=$2`,
         [run.projectId, run.id],
       )
     ).rows;

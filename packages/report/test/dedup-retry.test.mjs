@@ -37,7 +37,7 @@ function reportClient(fixture) {
             status: a.verdict ? 'completed' : 'interrupted',
           })),
         };
-      if (sql.includes('FROM final_valid_verdicts v'))
+      if (sql.includes('JOIN LATERAL'))
         return {
           rows: [...fixture.state.cases.values()]
             .map(fixture.currentCase)

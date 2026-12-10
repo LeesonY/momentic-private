@@ -385,7 +385,7 @@ test('P1.3: Coordinator.finalize fails zero-attempt empty-explore sessions with 
     }
     const baseQuery = f.client.query.bind(f.client);
     f.client.query = async (sql, params = []) => {
-      if (sql.includes('LEFT JOIN final_valid_verdicts')) {
+      if (sql.includes('LEFT JOIN LATERAL')) {
         return { rows: caseRows, rowCount: caseRows.length };
       }
       if (sql.startsWith('UPDATE auth_profile_run_locks')) {
@@ -530,8 +530,7 @@ test('M3: entry pages that only answered 4xx/5xx, permission-question endings an
     const asked = [];
     const baseQuery = f.client.query.bind(f.client);
     f.client.query = async (sql, params = []) => {
-      if (sql.includes('LEFT JOIN final_valid_verdicts'))
-        return { rows: [], rowCount: 0 };
+      if (sql.includes('LEFT JOIN LATERAL')) return { rows: [], rowCount: 0 };
       if (sql.startsWith('UPDATE auth_profile_run_locks'))
         return { rows: [], rowCount: 0 };
       if (sql.includes('AS reached')) {

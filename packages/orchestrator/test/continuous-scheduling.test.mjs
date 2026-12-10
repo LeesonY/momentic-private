@@ -376,7 +376,7 @@ function stopFixture() {
       return rows(
         state.attempts.filter((a) => a.jobId === params[2] && a.verdict),
       );
-    if (sql.includes('LEFT JOIN final_valid_verdicts'))
+    if (sql.includes('LEFT JOIN LATERAL'))
       return rows(
         [...state.cases.keys()].map((id) => ({
           started: state.attempts.some((a) => a.caseId === id),

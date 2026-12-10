@@ -2060,7 +2060,7 @@ export class RunRepository {
     return this.db.actor(actor, async (client) => {
       await runDTO(client, projectId, runId);
       const rows = await client.query<{ status: string | null }>(
-        "SELECT COALESCE(v.document->>'status',CASE WHEN EXISTS(SELECT 1 FROM case_attempts ca WHERE ca.project_id=c.project_id AND ca.run_id=c.run_id AND ca.case_id=c.id AND ca.status IN ('running','completed','interrupted','cancelled')) THEN 'inconclusive' END) AS status FROM run_cases c LEFT JOIN final_valid_verdicts v ON v.project_id=c.project_id AND v.case_id=c.id WHERE c.project_id=$1 AND c.run_id=$2",
+        "SELECT COALESCE(v.document->>'status',CASE WHEN EXISTS(SELECT 1 FROM case_attempts ca WHERE ca.project_id=c.project_id AND ca.run_id=c.run_id AND ca.case_id=c.id AND ca.status IN ('running','completed','interrupted','cancelled')) THEN 'inconclusive' END) AS status FROM run_cases c LEFT JOIN LATERAL (SELECT verdict.document FROM (SELECT a.id AS attempt_id FROM case_attempts a JOIN jobs j ON j.project_id=a.project_id AND j.id=a.task_id WHERE a.project_id=c.project_id AND a.run_id=c.run_id AND a.case_id=c.id AND j.role<>'reproducer' ORDER BY a.attempt_number DESC LIMIT 1) latest JOIN verdicts verdict ON verdict.project_id=c.project_id AND verdict.case_id=c.id AND verdict.attempt_id=latest.attempt_id AND verdict.valid WHERE NOT EXISTS(SELECT 1 FROM verdict_invalidations i WHERE i.project_id=verdict.project_id AND i.verdict_id=verdict.id)) v ON TRUE WHERE c.project_id=$1 AND c.run_id=$2",
         [projectId, runId],
       );
       const counts = {

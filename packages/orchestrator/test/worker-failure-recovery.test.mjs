@@ -465,7 +465,7 @@ function wireStatefulFinalize(f) {
       return { rows, rowCount: rows.length };
     }
     if (
-      sql.includes('LEFT JOIN final_valid_verdicts') &&
+      sql.includes('LEFT JOIN LATERAL') &&
       !sql.includes('c.document AS definition')
     ) {
       const rows = [...f.state.cases.values()].map((def) => {

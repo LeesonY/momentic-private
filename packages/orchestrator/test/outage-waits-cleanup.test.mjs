@@ -262,8 +262,7 @@ test('Coordinator.finalize clears residual run_model_outage_waits on both comple
     const waitUpdates = [];
     const baseQuery = f.client.query.bind(f.client);
     f.client.query = async (sql, params = []) => {
-      if (sql.includes('LEFT JOIN final_valid_verdicts'))
-        return { rows: [], rowCount: 0 };
+      if (sql.includes('LEFT JOIN LATERAL')) return { rows: [], rowCount: 0 };
       if (sql.startsWith('UPDATE auth_profile_run_locks'))
         return { rows: [], rowCount: 0 };
       if (sql.startsWith('UPDATE run_model_outage_waits')) {

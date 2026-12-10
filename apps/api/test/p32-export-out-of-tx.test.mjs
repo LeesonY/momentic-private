@@ -83,8 +83,12 @@ function createExportFixture({
               return { rows: [{ dto: run }] };
             if (sql.includes('SELECT id, document FROM run_cases'))
               return { rows: [] };
+            if (
+              sql.includes('FROM run_cases c') &&
+              sql.includes('JOIN LATERAL')
+            )
+              return { rows: [] };
             if (sql.includes('FROM case_attempts')) return { rows: [] };
-            if (sql.includes('FROM final_valid_verdicts')) return { rows: [] };
             if (sql.includes('FROM findings')) return { rows: [] };
             if (sql.includes('FROM reproductions')) return { rows: [] };
             if (sql.includes('FROM artifacts')) {
@@ -190,6 +194,12 @@ test('POST /api/v1/runs/{runId}/exports packs ZIP and writes blob strictly outsi
 
   // Must use exactly 2 short transactions: Phase 1 read + Phase 3 write
   assert.equal(fx.txLogs.length, 2);
+  assert.ok(
+    fx.txLogs[0].statements.some(
+      (sql) => sql.includes('FROM run_cases c') && sql.includes('JOIN LATERAL'),
+    ),
+    'Phase 1 report projection should exercise the scoped LATERAL verdict read',
+  );
   assert.equal(
     fx.txLogs[0].statements.some((s) => s.startsWith('INSERT INTO')),
     false,

@@ -135,6 +135,15 @@ function fixture({
             .filter((c) => values.length === 2 || c.definition.id === values[0])
             .map((c) => ({ ...c, project_id: run.projectId, run_id: run.id })),
         };
+      if (sql.includes('JOIN LATERAL'))
+        return {
+          rows: cases
+            .filter((c) => c.verdict)
+            .map((c) => ({
+              case_id: c.definition.id,
+              document: c.verdict,
+            })),
+        };
       if (sql.includes('FROM case_attempts a')) {
         const verdict = cases.find(
           (c) => c.definition.id === values[0],
@@ -181,15 +190,6 @@ function fixture({
                   : c.verdict
                     ? 'completed'
                     : 'interrupted',
-            })),
-        };
-      if (sql.includes('FROM final_valid_verdicts'))
-        return {
-          rows: cases
-            .filter((c) => c.verdict)
-            .map((c) => ({
-              case_id: c.definition.id,
-              document: c.verdict,
             })),
         };
       if (sql.includes('FROM findings')) return documents(findings);
