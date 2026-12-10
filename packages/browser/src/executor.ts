@@ -61,6 +61,25 @@ import {
 } from './page-tabs.js';
 import { sanitizeUrl } from './redaction.js';
 
+const preDispatchVersionConflictResults = new WeakSet<ToolResult>();
+
+export function markPreDispatchVersionConflict(result: ToolResult): ToolResult {
+  if (result.reasonCode === STABLE_REASON_CODES.VERSION_CONFLICT) {
+    preDispatchVersionConflictResults.add(result);
+  }
+  return result;
+}
+
+export function isPreDispatchVersionConflict(
+  result: ToolResult | null | undefined,
+): boolean {
+  return Boolean(
+    result &&
+    result.reasonCode === STABLE_REASON_CODES.VERSION_CONFLICT &&
+    preDispatchVersionConflictResults.has(result),
+  );
+}
+
 export interface ExecutorContext {
   page: Page;
   pageId: string;
@@ -1473,7 +1492,7 @@ export class ToolExecutor {
           );
           if (resolved.status === 'rejected') {
             return this.finalizeResult(
-              {
+              markPreDispatchVersionConflict({
                 requestId,
                 actionId,
                 status: 'failed',
@@ -1481,7 +1500,7 @@ export class ToolExecutor {
                 data: ctx.currentSnapshot as unknown as JsonValue,
                 reasonCode: resolved.reasonCode,
                 evidenceRefs: [],
-              },
+              }),
               toolCall,
               ctx.currentSnapshot!,
             );
@@ -1512,6 +1531,11 @@ export class ToolExecutor {
             );
           }
 
+          // Capture pre-click fingerprint before dispatch so loop protection can
+          // distinguish inert repeats from real state transitions.
+          const preClickFingerprint = ctx.currentSnapshot
+            ? ctx.waiter.computeFingerprint(ctx.currentSnapshot)
+            : null;
           // Non-tracked clicks keep their original first-response wait.
           const networkSettle = ctx.onWritePhase
             ? undefined
@@ -1523,11 +1547,11 @@ export class ToolExecutor {
             try {
               // Detect inert repeats before dispatch. Previously the third
               // click happened but was reported failed after the fact.
-              if (ctx.currentSnapshot)
+              if (preClickFingerprint !== null)
                 ctx.waiter.assertActionPermitted(
                   'click',
                   target.nodeId,
-                  ctx.waiter.computeFingerprint(ctx.currentSnapshot),
+                  preClickFingerprint,
                 );
               await dispatchWithDialogAnswer(
                 ctx,
@@ -1705,8 +1729,14 @@ export class ToolExecutor {
                 postCaptureClickOrigin.rawUrl,
               );
             }
-            const fingerprint = ctx.waiter.computeFingerprint(snapshot);
-            ctx.waiter.recordAction('click', target.nodeId, fingerprint);
+            const postClickFingerprint =
+              ctx.waiter.computeFingerprint(snapshot);
+            ctx.waiter.recordActionCompleted(
+              'click',
+              target.nodeId,
+              preClickFingerprint ?? postClickFingerprint,
+              postClickFingerprint,
+            );
           }
 
           return finalizeWriteResult(
@@ -1775,7 +1805,7 @@ export class ToolExecutor {
             : null;
           if (!targetPage || !resolved || resolved.status === 'rejected') {
             return this.finalizeResult(
-              {
+              markPreDispatchVersionConflict({
                 requestId,
                 actionId,
                 status: 'failed',
@@ -1786,29 +1816,28 @@ export class ToolExecutor {
                     ? resolved.reasonCode
                     : STABLE_REASON_CODES.TARGET_NOT_FOUND,
                 evidenceRefs: [],
-              },
+              }),
               toolCall,
               ctx.currentSnapshot!,
             );
           }
-          // Store the fingerprint in the key so recordStateChange can append
-          // the post-hover state without a second (now too late) repeat check.
-          const hoverKey = (snapshot: BrowserSnapshot) =>
-            JSON.stringify([
-              target.pageId,
-              target.frameId ?? 'main',
-              target.nodeId,
-              ctx.waiter.computeFingerprint(snapshot),
-            ]);
+          const hoverTargetKey = JSON.stringify([
+            target.pageId,
+            target.frameId ?? 'main',
+            target.nodeId,
+          ]);
+          const preHoverFingerprint = ctx.currentSnapshot
+            ? ctx.waiter.computeFingerprint(ctx.currentSnapshot)
+            : null;
           const domSettle = await ctx.waiter.beginDomSettle(targetPage);
           let settled: { stable: boolean; waitedMs: number };
           try {
             try {
-              if (ctx.currentSnapshot)
+              if (preHoverFingerprint !== null)
                 ctx.waiter.assertActionPermitted(
                   'hover',
-                  hoverKey(ctx.currentSnapshot),
-                  '',
+                  hoverTargetKey,
+                  preHoverFingerprint,
                 );
               if (ctx.signal?.aborted)
                 throw new Error(STABLE_REASON_CODES.USER_CANCELLED);
@@ -1855,7 +1884,13 @@ export class ToolExecutor {
               postHoverCaptureOrigin.rawUrl,
             );
           }
-          ctx.waiter.recordStateChange('hover', hoverKey(snapshot));
+          const postHoverFingerprint = ctx.waiter.computeFingerprint(snapshot);
+          ctx.waiter.recordActionCompleted(
+            'hover',
+            hoverTargetKey,
+            preHoverFingerprint ?? postHoverFingerprint,
+            postHoverFingerprint,
+          );
           return this.finalizeResult(
             {
               requestId,
@@ -1934,7 +1969,7 @@ export class ToolExecutor {
           );
           if (resolved.status === 'rejected') {
             return this.finalizeResult(
-              {
+              markPreDispatchVersionConflict({
                 requestId,
                 actionId,
                 status: 'failed',
@@ -1942,7 +1977,7 @@ export class ToolExecutor {
                 data: ctx.currentSnapshot as unknown as JsonValue,
                 reasonCode: resolved.reasonCode,
                 evidenceRefs: [],
-              },
+              }),
               toolCall,
               ctx.currentSnapshot!,
             );
@@ -2132,7 +2167,7 @@ export class ToolExecutor {
           );
           if (resolved.status === 'rejected') {
             return this.finalizeResult(
-              {
+              markPreDispatchVersionConflict({
                 requestId,
                 actionId,
                 status: 'failed',
@@ -2140,7 +2175,7 @@ export class ToolExecutor {
                 data: ctx.currentSnapshot as unknown as JsonValue,
                 reasonCode: resolved.reasonCode,
                 evidenceRefs: [],
-              },
+              }),
               toolCall,
               ctx.currentSnapshot!,
             );
@@ -2460,7 +2495,7 @@ export class ToolExecutor {
               );
               if (resolved.status === 'rejected') {
                 return this.finalizeResult(
-                  {
+                  markPreDispatchVersionConflict({
                     requestId,
                     actionId,
                     status: 'failed',
@@ -2468,7 +2503,7 @@ export class ToolExecutor {
                     data: ctx.currentSnapshot as unknown as JsonValue,
                     reasonCode: resolved.reasonCode,
                     evidenceRefs: [],
-                  },
+                  }),
                   toolCall,
                   ctx.currentSnapshot!,
                 );
@@ -2515,14 +2550,14 @@ export class ToolExecutor {
                 if (enter.status === 'rejected') {
                   await resolved.elementHandle.dispose().catch(() => undefined);
                   return this.finalizeResult(
-                    {
+                    markPreDispatchVersionConflict({
                       requestId,
                       actionId,
                       status: 'denied',
                       data: ctx.currentSnapshot as unknown as JsonValue,
                       reasonCode: enter.reasonCode,
                       evidenceRefs: [],
-                    },
+                    }),
                     toolCall,
                     ctx.currentSnapshot!,
                   );
@@ -2953,7 +2988,7 @@ export class ToolExecutor {
                 }
               } else {
                 return this.finalizeResult(
-                  {
+                  markPreDispatchVersionConflict({
                     requestId,
                     actionId,
                     status: 'failed',
@@ -2961,7 +2996,7 @@ export class ToolExecutor {
                     data: ctx.currentSnapshot as unknown as JsonValue,
                     reasonCode: resolved.reasonCode,
                     evidenceRefs: [],
-                  },
+                  }),
                   toolCall,
                   ctx.currentSnapshot!,
                 );

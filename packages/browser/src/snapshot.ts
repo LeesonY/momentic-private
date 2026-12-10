@@ -7,7 +7,7 @@ import type {
   Request,
   Response,
 } from 'playwright';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type {
   BrowserSnapshot,
   OpenPageSummary,
@@ -222,15 +222,29 @@ export function normalizeSameOriginHref(
 
 // Ant's searchable input can have opacity:0; this is the visible click surface.
 // Element Plus renders the visible select surface on .el-select__wrapper (>=2.5),
-// .select-trigger (2.0-2.4), or .el-select > .el-input (Element UI / legacy),
-// and renders cascader triggers on .el-cascader.
+// .el-select-v2__wrapper (virtualized select-v2), .select-trigger (2.0-2.4), or
+// .el-select > .el-input (Element UI / legacy), and renders cascader triggers on .el-cascader.
 // The resolver uses these only to locate the exact element pinned by a snapshot.
 export const ANT_SELECT_TRIGGER =
-  '.ant-select div.ant-select-selector,.ant-select div.ant-select-selection';
+  '.ant-select .ant-select-selector,.ant-select .ant-select-selection';
 export const ELEMENT_PLUS_SELECT_TRIGGER =
-  '.el-select .el-select__wrapper,.el-select .select-trigger,.el-select > .el-input,.el-cascader';
+  '.el-select .el-select__wrapper,.el-select-v2 .el-select-v2__wrapper,.el-select .select-trigger,.el-select > .el-input,.el-cascader';
 export const ELEMENT_PLUS_DROPDOWN_OPTION =
-  '.el-select-dropdown__item,.el-cascader-node';
+  '.el-select-dropdown__item,.el-select-dropdown__option-item,.ant-select-item-option,.ant-select-dropdown-menu-item,.el-cascader-node';
+
+const snapshotStateDigests = new WeakMap<BrowserSnapshot, string>();
+
+/**
+ * Process-local hashed semantic state digest captured alongside a snapshot
+ * (sort indicators, active pagination, head/tail table rows, expanded state,
+ * visible floating poppers). Never serialized into BrowserSnapshot or exposed
+ * outside the process; synthetic test snapshots simply return undefined.
+ */
+export function getSnapshotStateDigest(
+  snapshot: BrowserSnapshot | null | undefined,
+): string | undefined {
+  return snapshot ? snapshotStateDigests.get(snapshot) : undefined;
+}
 
 /**
  * Normalizes an HTTP(S) document URL for same-document status inheritance,
@@ -1315,16 +1329,105 @@ async function enterButtonNodeIds(
 
 async function newDomWitness(frame: Frame): Promise<DomWitness> {
   const handle = await frame.evaluateHandle(() => {
-    const MAX_RECORDS = 2000;
-    const records: MutationRecord[] = [];
-    let saturated = false;
+    const SEMANTIC_ATTRIBUTES = new Set([
+      'disabled',
+      'aria-disabled',
+      'readonly',
+      'hidden',
+      'aria-hidden',
+      'inert',
+      'type',
+      'name',
+      'role',
+      'aria-label',
+      'aria-labelledby',
+      'title',
+      'href',
+      'action',
+      'formaction',
+      'method',
+      'formmethod',
+      'target',
+      'download',
+      'value',
+      'src',
+      'onclick',
+      'onsubmit',
+      // State a click flips: a stale read here would invert the intent.
+      'checked',
+      'selected',
+      'aria-checked',
+      'aria-pressed',
+      'aria-selected',
+      'contenteditable',
+    ]);
+    const ANCESTOR_SEMANTIC_ATTRIBUTES = new Set([
+      'disabled',
+      'aria-disabled',
+      'hidden',
+      'aria-hidden',
+      'inert',
+      'href',
+      'action',
+      'formaction',
+      'method',
+      'formmethod',
+      'target',
+      'download',
+      'onclick',
+      'onsubmit',
+    ]);
+    const removedRoots = new WeakSet<Node>();
+    const addedRoots = new WeakSet<Node>();
+    const contentMutated = new WeakSet<Node>();
+    const semanticAttrMutated = new WeakSet<Node>();
+    const ancestorSemanticAttrMutated = new WeakSet<Node>();
+    let hasChanges = false;
+
+    const parentOf = (node: Node): Node | null =>
+      node.parentNode ??
+      (typeof ShadowRoot !== 'undefined' && node instanceof ShadowRoot
+        ? node.host
+        : null);
+
+    const markAncestors = (start: Node | null, set: WeakSet<Node>) => {
+      for (let cur = start; cur; cur = parentOf(cur)) {
+        if (set.has(cur)) break;
+        set.add(cur);
+      }
+    };
+
     const retain = (mutations: MutationRecord[]) => {
-      for (const record of mutations) records.push(record);
-      if (records.length > MAX_RECORDS) {
-        // Older evidence was dropped, so "this element was untouched" can no
-        // longer be proven. Fail closed for the target-scoped check.
-        saturated = true;
-        records.splice(0, records.length - MAX_RECORDS);
+      if (mutations.length === 0) return;
+      hasChanges = true;
+      for (const record of mutations) {
+        if (record.type === 'childList') {
+          if (record.target) {
+            markAncestors(record.target, contentMutated);
+          }
+          for (const node of record.addedNodes) {
+            addedRoots.add(node);
+          }
+          for (const node of record.removedNodes) {
+            removedRoots.add(node);
+          }
+        } else if (record.type === 'characterData') {
+          if (record.target) {
+            markAncestors(record.target, contentMutated);
+          }
+        } else if (record.type === 'attributes') {
+          const attr = record.attributeName?.toLowerCase() ?? null;
+          if (attr === null || SEMANTIC_ATTRIBUTES.has(attr)) {
+            if (record.target) {
+              markAncestors(record.target, semanticAttrMutated);
+            }
+          }
+          if (attr === null || ANCESTOR_SEMANTIC_ATTRIBUTES.has(attr)) {
+            if (record.target) {
+              ancestorSemanticAttrMutated.add(record.target);
+            }
+          }
+        }
       }
     };
     const observer = new MutationObserver(retain);
@@ -1339,8 +1442,6 @@ async function newDomWitness(frame: Frame): Promise<DomWitness> {
       // both so a delivered record is never dropped.
       retain(observer.takeRecords());
     };
-    const contains = (element: Node, target: Node): boolean =>
-      target === element || element.contains(target);
 
     // ---- the button a plain Enter in a control would activate -----------
     // Rules (keep in sync with docs and the grant's evaluateTargetGrant):
@@ -1426,33 +1527,32 @@ async function newDomWitness(frame: Frame): Promise<DomWitness> {
     return {
       changed: () => {
         drain();
-        return records.length > 0;
+        return hasChanges;
       },
       targetUnchanged: (element: unknown) => {
         drain();
-        if (saturated) return false;
         if (!element || !(element as Node).isConnected) return false;
         const target = element as Node;
-        const parent = target.parentNode;
-        for (const record of records) {
-          if (record.type === 'childList') {
-            // Children of the target, the target's own position among
-            // siblings, or any descendant structure changed.
-            if (
-              record.target === target ||
-              (parent !== null && record.target === parent) ||
-              target.contains(record.target)
-            )
-              return false;
-            // The target itself was inserted or removed as part of a larger
-            // subtree replacement (SPA route change, remount). A locator can
-            // rebind to the new element; it is not the approved one.
-            for (const node of record.addedNodes)
-              if (node === target || node.contains(target)) return false;
-            for (const node of record.removedNodes)
-              if (node === target || node.contains(target)) return false;
-          } else if (contains(target, record.target)) {
-            // The target's own attributes or text content changed.
+        // Reject when the target itself was removed/inserted/moved, or when
+        // its own content or semantic attributes (including descendants) changed.
+        if (
+          removedRoots.has(target) ||
+          addedRoots.has(target) ||
+          contentMutated.has(target) ||
+          semanticAttrMutated.has(target)
+        ) {
+          return false;
+        }
+        // Reject when any ancestor was removed/inserted/replaced or had an
+        // ancestor-scoped semantic/visibility/form-action attribute mutated.
+        // Adding/removing unrelated siblings in parentNode or toggling purely
+        // visual focus/hover classes does not invalidate the pinned target.
+        for (let cur = parentOf(target); cur; cur = parentOf(cur)) {
+          if (
+            removedRoots.has(cur) ||
+            addedRoots.has(cur) ||
+            ancestorSemanticAttrMutated.has(cur)
+          ) {
             return false;
           }
         }
@@ -1526,6 +1626,7 @@ export async function captureBrowserSnapshot(
 
   const frameIds: string[] = ['main'];
   const allNodes: SnapshotNode[] = [];
+  const frameStateDigests: string[] = [];
   const domWitnesses = new Map<string, DomWitness>();
   const assertActive = prepare
     ? () => {
@@ -1611,6 +1712,9 @@ export async function captureBrowserSnapshot(
       if (isMain) {
         capturedMainFrame = true;
         if (frameExtract.modalBlocksSubframes) mainModalBlocksSubframes = true;
+      }
+      if (frameExtract.stateDigest) {
+        frameStateDigests.push(`${frameId}:${frameExtract.stateDigest}`);
       }
       if (frameExtract.truncated) isTruncated = true;
       // Record which button a plain Enter in each text control would activate.
@@ -1785,6 +1889,15 @@ export async function captureBrowserSnapshot(
       `Generated BrowserSnapshot violated contract schema: ${errorDetails}`,
     );
   }
+  if (frameStateDigests.length > 0) {
+    snapshotStateDigests.set(
+      snapshot,
+      createHash('sha256')
+        .update(JSON.stringify(frameStateDigests))
+        .digest('hex')
+        .slice(0, 16),
+    );
+  }
   // Capture attaches a contract-approved iconHint directly to its SnapshotNode.
 
   assertActive?.();
@@ -1876,6 +1989,7 @@ async function extractNodesFromFrame(
   nodes: SnapshotNode[];
   truncated: boolean;
   modalBlocksSubframes: boolean;
+  stateDigest?: string;
   registry: JSHandle<{ byNodeId: Map<string, Element> }>;
 }> {
   const args = {
@@ -1914,12 +2028,12 @@ async function extractNodesFromFrame(
     // nested in one of these would only duplicate the control's text.
     const CONTROL_TEXT_OWNER = `button,a[href],select,textarea,input,option,optgroup,summary,canvas,${ant},${elPlus},${elOpt}`;
     const ELEMENT_DROPDOWN_POPPER =
-      '.el-select__popper,.el-select-dropdown,.el-cascader__dropdown,.el-cascader-panel';
+      '.el-select__popper,.el-select-v2__popper,.el-select-dropdown,.el-cascader__dropdown,.el-cascader-panel';
     // Live regions that already become a control node carrying their text.
     // Element Plus select/cascader poppers reuse role="tooltip"; exclude them
     // so dropdown and cascader options stay individually visible in snapshots.
     const LIVE_REGION =
-      '[role="alert"],[role="status"],[role="log"],[role="tooltip"]:not(.el-select__popper):not(.el-select-dropdown):not(.el-cascader__dropdown):not(.el-cascader-panel)';
+      '[role="alert"],[role="status"],[role="log"],[role="tooltip"]:not(.el-select__popper):not(.el-select-v2__popper):not(.el-select-dropdown):not(.el-cascader__dropdown):not(.el-cascader-panel)';
     // How far above a text run its form item may sit.
     const GROUP_DEPTH = 6;
     // Page-level containers are never "the form item" a text belongs to: their
@@ -2134,6 +2248,7 @@ async function extractNodesFromFrame(
     const MODAL_CANDIDATE_SELECTOR = `dialog[open],[aria-modal="true"],${MODAL_OVERLAY_SELECTOR}`;
     const FLOATING_LAYER_SELECTOR = [
       '.el-select__popper',
+      '.el-select-v2__popper',
       '.el-select-dropdown',
       '.el-cascader__dropdown',
       '.el-picker__popper',
@@ -2449,7 +2564,12 @@ async function extractNodesFromFrame(
     >();
     const visitElement = (el: Element, root: Document | ShadowRoot): void => {
       if (scanned++ >= MAX_SCAN || elements.length >= MAX_CONTROLS) return;
-      if (el.matches(selector) || (el.matches(elOpt) && checkVisibility(el))) {
+      if (
+        el.matches(selector) ||
+        (el.matches(elOpt) &&
+          !el.closest('.ant-select-dropdown-hidden') &&
+          checkVisibility(el))
+      ) {
         elements.push(el);
         const submitter = isNativeSubmitter(el);
         const blocker =
@@ -2525,7 +2645,7 @@ async function extractNodesFromFrame(
         Boolean(
           el.matches('.el-popper') &&
           el.querySelector(
-            ':scope > .el-select-dropdown, :scope > .el-cascader-panel',
+            ':scope > .el-select-dropdown, :scope > .el-select-v2__popper, :scope > .el-cascader-panel',
           ),
         ));
     const isEditableElement = (el: Element): boolean => {
@@ -2543,7 +2663,12 @@ async function extractNodesFromFrame(
     const visitBackgroundTextElement = (el: Element): void => {
       if (isInAllowedModalRoots(el)) return;
       if (bgScanned++ >= MAX_SCAN) return;
-      if (el.matches(selector) || (el.matches(elOpt) && checkVisibility(el))) {
+      if (
+        el.matches(selector) ||
+        (el.matches(elOpt) &&
+          !el.closest('.ant-select-dropdown-hidden') &&
+          checkVisibility(el))
+      ) {
         const explicitRole =
           el.getAttribute('role')?.trim().toLowerCase() ?? '';
         if (
@@ -2656,25 +2781,28 @@ async function extractNodesFromFrame(
           )
         : null;
       const elPlusControl = el.matches(elPlus)
-        ? el.closest('.el-select,.el-cascader')
+        ? el.closest('.el-select,.el-select-v2,.el-cascader')
         : null;
       const elPlusWrapper =
-        elPlusControl && el.matches('.el-select__wrapper') ? el : null;
+        elPlusControl &&
+        el.matches('.el-select__wrapper,.el-select-v2__wrapper')
+          ? el
+          : null;
       const elPlusField = elPlusControl
         ? elPlusWrapper
           ? el.querySelector<HTMLInputElement>(
-              'input[role="combobox"],input.el-select__input',
+              'input[role="combobox"],input.el-select__input,input.el-select-v2__combobox-input',
             )
           : (el.querySelector<HTMLInputElement>('input.el-input__inner') ??
             el.querySelector<HTMLInputElement>(
-              'input[role="combobox"],input.el-select__input',
+              'input[role="combobox"],input.el-select__input,input.el-select-v2__combobox-input',
             ))
         : null;
       const elPlusOptionItem = el.matches(elOpt);
       const elPlusHiddenInput =
         el instanceof HTMLInputElement &&
-        el.matches('.el-select__input') &&
-        Boolean(el.closest('.el-select__wrapper'));
+        el.matches('.el-select__input,.el-select-v2__combobox-input') &&
+        Boolean(el.closest('.el-select__wrapper,.el-select-v2__wrapper'));
       // Creating a synthetic wrapper node must not re-expose the text/value
       // of a private selected label, placeholder, or other child control.
       const isSensitiveAttr =
@@ -2691,6 +2819,7 @@ async function extractNodesFromFrame(
       const style = window.getComputedStyle(el);
       const isVisible =
         !isHiddenInput &&
+        !el.closest('.ant-select-dropdown-hidden') &&
         (!(
           antSelect ||
           elPlusControl ||
@@ -2707,10 +2836,14 @@ async function extractNodesFromFrame(
       const isEnabled =
         !(el as HTMLButtonElement).disabled &&
         el.getAttribute('aria-disabled') !== 'true' &&
-        !el.matches('.is-disabled') &&
+        !el.matches(
+          '.is-disabled,.ant-select-item-option-disabled,.ant-select-dropdown-menu-item-disabled',
+        ) &&
         !antSelect?.matches('.ant-select-disabled,[aria-disabled="true"]') &&
         !antField?.disabled &&
-        !elPlusControl?.matches('.is-disabled,[aria-disabled="true"]') &&
+        !elPlusControl?.matches(
+          '.is-disabled,.el-select-v2--disabled,[aria-disabled="true"]',
+        ) &&
         !elPlusField?.disabled &&
         !elPlusField?.closest('.el-input.is-disabled,[aria-disabled="true"]');
 
@@ -2765,14 +2898,16 @@ async function extractNodesFromFrame(
         (el as HTMLInputElement).placeholder ||
         (antSelect && !isSensitive
           ? el
-              .querySelector('.ant-select-selection-placeholder')
+              .querySelector(
+                '.ant-select-selection-placeholder,.ant-select-selection__placeholder',
+              )
               ?.textContent?.trim()
           : '') ||
         (elPlusControl && !isSensitive
           ? elPlusWrapper
             ? el
                 .querySelector(
-                  '.el-select__selected-item.is-transparent,.el-select__placeholder.is-transparent',
+                  '.el-select__selected-item.is-transparent,.el-select__placeholder.is-transparent,.el-select-v2__placeholder.is-transparent',
                 )
                 ?.textContent?.trim()
             : elPlusField?.placeholder
@@ -2826,15 +2961,17 @@ async function extractNodesFromFrame(
               .slice(0, VALUE_LIMIT);
       } else if (
         elPlusControl &&
-        !elPlusControl.matches('.is-multiple,.el-select--multiple') &&
+        !elPlusControl.matches(
+          '.is-multiple,.el-select--multiple,.el-select-v2--multiple',
+        ) &&
         !elPlusControl.querySelector(
-          '.is-multiple,.el-select__tags,.el-select__tags-text,.el-cascader__tags,.el-tag,[aria-multiselectable="true"]',
+          '.is-multiple,.el-select__tags,.el-select__tags-text,.el-select-v2__tags,.el-cascader__tags,.el-select__selected-item.el-tag,[aria-multiselectable="true"]',
         )
       ) {
         if (elPlusWrapper) {
           const label = Array.from(
             el.querySelectorAll<HTMLElement>(
-              '.el-select__selected-item:not(.el-select__input-wrapper)',
+              '.el-select__selected-item:not(.el-select__input-wrapper),.el-select-v2__placeholder',
             ),
           ).find(
             (item) =>
@@ -3325,6 +3462,151 @@ async function extractNodesFromFrame(
     // matter which cap dropped it.
     const textClipped =
       textCandidateOverflow || keptText.length < totalTextItems;
+    const stateDigestParts: string[] = [];
+    if (typeof document.querySelectorAll === 'function') {
+      try {
+        const safeDigestText = (el: Element, maxLen: number): string => {
+          if (
+            el.matches(PRIVATE_CONTROL) ||
+            el.closest(PRIVATE_CONTROL) ||
+            (typeof el.querySelector === 'function' &&
+              el.querySelector(PRIVATE_CONTROL))
+          ) {
+            return '[private]';
+          }
+          return (el.textContent || '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, maxLen);
+        };
+        const sortTokens = new Set([
+          'ascending',
+          'descending',
+          'active',
+          'ant-table-column-sorter-up',
+          'ant-table-column-sorter-down',
+          'ant-table-column-sort',
+        ]);
+        let sortCount = 0;
+        for (const el of document.querySelectorAll(
+          '[aria-sort],.ascending,.descending,.ant-table-column-sorter-up.active,.ant-table-column-sorter-down.active,.ant-table-column-sort',
+        )) {
+          if (sortCount >= 60) break;
+          if (!checkVisibility(el)) continue;
+          const ariaSort = el.getAttribute('aria-sort') || '';
+          const classes = Array.from(el.classList ?? [])
+            .filter((token) => sortTokens.has(token))
+            .sort()
+            .join('.');
+          if (!ariaSort && !classes) continue;
+          const header = el.closest('th,[role="columnheader"]') ?? el;
+          stateDigestParts.push(
+            `sort:${ariaSort}:${classes}:${safeDigestText(header, 60)}`,
+          );
+          sortCount++;
+        }
+        let activePageCount = 0;
+        for (const el of document.querySelectorAll(
+          '.ant-pagination-item-active,.el-pager .is-active,.el-pager .active,[aria-current="page"]',
+        )) {
+          if (activePageCount >= 20) break;
+          if (!checkVisibility(el)) continue;
+          const label =
+            el.closest(PRIVATE_CONTROL) || el.matches(PRIVATE_CONTROL)
+              ? '[private]'
+              : (
+                  el.getAttribute('title') ||
+                  el.getAttribute('aria-label') ||
+                  ''
+                ).slice(0, 40);
+          stateDigestParts.push(`page:${safeDigestText(el, 40)}:${label}`);
+          activePageCount++;
+        }
+        const tables = Array.from(
+          document.querySelectorAll(
+            'table,[role="table"],[role="grid"],.el-table,.ant-table',
+          ),
+        )
+          .filter(
+            (table, _idx, list) =>
+              !list.some((other) => other !== table && other.contains(table)),
+          )
+          .slice(0, 10);
+        for (let tIdx = 0; tIdx < tables.length; tIdx++) {
+          const table = tables[tIdx]!;
+          if (!checkVisibility(table)) continue;
+          const rawRows = Array.from(
+            table.querySelectorAll(
+              'tbody tr:not(.ant-table-measure-row),[role="rowgroup"] [role="row"],[role="row"]',
+            ),
+          ).filter((row) => {
+            if (!checkVisibility(row)) return false;
+            if (
+              row.tagName.toLowerCase() === 'tr' &&
+              row.closest('thead') !== null
+            ) {
+              return false;
+            }
+            if (
+              row.getAttribute('role') === 'row' &&
+              row.querySelector('[role="columnheader"]') !== null &&
+              row.querySelector('[role="cell"],[role="gridcell"]') === null
+            ) {
+              return false;
+            }
+            return true;
+          });
+          const dedupedRows = Array.from(new Set(rawRows));
+          if (dedupedRows.length === 0) continue;
+          const sampledIndices = new Set<number>();
+          const headEnd = Math.min(5, dedupedRows.length);
+          for (let i = 0; i < headEnd; i++) sampledIndices.add(i);
+          const tailStart = Math.max(0, dedupedRows.length - 5);
+          for (let i = tailStart; i < dedupedRows.length; i++)
+            sampledIndices.add(i);
+          stateDigestParts.push(`table:${tIdx}:count=${dedupedRows.length}`);
+          for (const rIdx of sampledIndices) {
+            const row = dedupedRows[rIdx]!;
+            stateDigestParts.push(
+              `table:${tIdx}:row:${rIdx}:${safeDigestText(row, 160)}`,
+            );
+          }
+        }
+        let expandedCount = 0;
+        for (const el of document.querySelectorAll('[aria-expanded]')) {
+          if (expandedCount >= 100) break;
+          if (!checkVisibility(el)) continue;
+          const expanded = el.getAttribute('aria-expanded') || '';
+          const elRole = el.getAttribute('role') || el.tagName.toLowerCase();
+          const label =
+            el.matches(PRIVATE_CONTROL) || el.closest(PRIVATE_CONTROL)
+              ? '[private]'
+              : (el.getAttribute('aria-label') || safeDigestText(el, 60)).slice(
+                  0,
+                  60,
+                );
+          stateDigestParts.push(`expanded:${elRole}:${expanded}:${label}`);
+          expandedCount++;
+        }
+        let floatingCount = 0;
+        for (const el of document.querySelectorAll(
+          '[role="tooltip"],.ant-tooltip,.el-tooltip__popper,[role="listbox"],[role="menu"],.ant-dropdown,.el-dropdown-menu,.ant-select-dropdown,.el-select-dropdown,.el-select-v2__popper',
+        )) {
+          if (floatingCount >= 40) break;
+          if (el.closest('.ant-select-dropdown-hidden')) continue;
+          if (!checkVisibility(el)) continue;
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          const elRole = el.getAttribute('role') || el.tagName.toLowerCase();
+          stateDigestParts.push(
+            `floating:${elRole}:${safeDigestText(el, 160)}`,
+          );
+          floatingCount++;
+        }
+      } catch {
+        // Minimal/mock DOM without full selector support degrades to node fields.
+      }
+    }
     const baseUri =
       typeof (document as { baseURI?: unknown }).baseURI === 'string'
         ? (document as { baseURI: string }).baseURI
@@ -3337,6 +3619,7 @@ async function extractNodesFromFrame(
         elements.length >= MAX_CONTROLS ||
         textClipped,
       modalBlocksSubframes,
+      stateDigestParts,
       byNodeId,
       baseUri,
     };
@@ -3346,6 +3629,7 @@ async function extractNodesFromFrame(
     results: ExtractedNode[];
     truncated: boolean;
     modalBlocksSubframes?: boolean | undefined;
+    stateDigestParts?: string[] | undefined;
     baseUri?: string | undefined;
   };
   try {
@@ -3354,6 +3638,7 @@ async function extractNodesFromFrame(
       results: value.results,
       truncated: value.truncated,
       modalBlocksSubframes: value.modalBlocksSubframes,
+      stateDigestParts: value.stateDigestParts,
       baseUri: value.baseUri,
     }));
     assertActive?.();
@@ -3372,6 +3657,28 @@ async function extractNodesFromFrame(
         : mainFallbackUrl && /^https?:\/\//iu.test(mainFallbackUrl)
           ? mainFallbackUrl
           : undefined;
+
+  const stateDigest =
+    Array.isArray(rawNodes.stateDigestParts) &&
+    rawNodes.stateDigestParts.length > 0
+      ? createHash('sha256')
+          .update(
+            JSON.stringify(
+              rawNodes.stateDigestParts.map((part) =>
+                createHash('sha256')
+                  .update(
+                    scrubCaptionAssignments(
+                      redact ? redact(String(part)) : String(part),
+                    ),
+                  )
+                  .digest('hex')
+                  .slice(0, 16),
+              ),
+            ),
+          )
+          .digest('hex')
+          .slice(0, 16)
+      : undefined;
 
   // Apply Node.js-side regex sanitization
   return {
@@ -3404,6 +3711,7 @@ async function extractNodesFromFrame(
     }),
     truncated: rawNodes.truncated,
     modalBlocksSubframes: Boolean(rawNodes.modalBlocksSubframes),
+    ...(stateDigest ? { stateDigest } : {}),
     registry: handle,
   };
 }

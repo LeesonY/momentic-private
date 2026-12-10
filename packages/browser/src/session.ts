@@ -42,7 +42,11 @@ import {
 import { ReplayAssetCollector } from './replay-assets.js';
 import { WaitAndRecoveryManager } from './waiter.js';
 import { watchWriteEvidence } from './write-evidence.js';
-import { ToolExecutor } from './executor.js';
+import {
+  ToolExecutor,
+  isPreDispatchVersionConflict,
+  markPreDispatchVersionConflict,
+} from './executor.js';
 import {
   buildOriginSummarySnapshot,
   captureBrowserSnapshot,
@@ -1110,20 +1114,55 @@ export class BrowserSessionImpl implements BrowserSession {
   ): Promise<boolean> {
     if (typeof this.context.exposeBinding !== 'function') return true;
     try {
-      const targets = (): Array<Page | Frame> => {
+      const collectTargets = (): Array<{
+        target: Page | Frame;
+        isChild: boolean;
+      }> => {
         const pages = options.page
           ? [options.page]
           : options.allPages && typeof this.context.pages === 'function'
             ? this.context.pages()
             : [this.page];
-        const frames: Array<Page | Frame> = [];
+        const seen = new Set<Page | Frame>();
+        const entries: Array<{ target: Page | Frame; isChild: boolean }> = [];
         for (const page of pages) {
           const pageFrames =
             typeof page.frames === 'function' ? page.frames() : [];
-          if (pageFrames.length) frames.push(...pageFrames);
-          else frames.push(page);
+          let mainFrame: Page | Frame = page;
+          if (typeof page.mainFrame === 'function') {
+            try {
+              mainFrame = page.mainFrame();
+            } catch {
+              mainFrame = pageFrames[0] ?? page;
+            }
+          } else if (pageFrames.length > 0) {
+            mainFrame = pageFrames[0]!;
+          }
+          const list: Array<Page | Frame> = pageFrames.length
+            ? pageFrames
+            : [page];
+          for (const target of list) {
+            if (seen.has(target)) continue;
+            seen.add(target);
+            let isChild = false;
+            if (target !== page && target !== mainFrame) {
+              if (
+                'parentFrame' in target &&
+                typeof target.parentFrame === 'function'
+              ) {
+                try {
+                  isChild = target.parentFrame() !== null;
+                } catch {
+                  isChild = true;
+                }
+              } else {
+                isChild = true;
+              }
+            }
+            entries.push({ target, isChild });
+          }
         }
-        return [...new Set<Page | Frame>(frames)];
+        return entries;
       };
       const monitorKeys = sessionStorageMonitorKeys(this.context);
       const gone = (target: Page | Frame): boolean => {
@@ -1137,22 +1176,36 @@ export class BrowserSessionImpl implements BrowserSession {
           return true;
         }
       };
+      const originOf = (target: Page | Frame): string => {
+        try {
+          const url = new URL(target.url());
+          if (url.protocol === 'http:' || url.protocol === 'https:') {
+            return url.origin;
+          }
+        } catch {
+          // Opaque origins have no sessionStorage.
+        }
+        return '';
+      };
 
       for (let attempt = 0; attempt < 2; attempt += 1) {
-        const before = targets();
+        const beforeEntries = collectTargets();
+        const beforeTargets = beforeEntries.map((entry) => entry.target);
         const stableByTarget = await Promise.all(
-          before.map(async (target) => {
+          beforeEntries.map(async ({ target, isChild }) => {
             if (gone(target)) return true;
-            let origin = '';
-            try {
-              const url = new URL(target.url());
-              if (url.protocol === 'http:' || url.protocol === 'https:')
-                origin = url.origin;
-            } catch {
-              // Opaque origins have no sessionStorage.
+            const origin = originOf(target);
+            const tracked = origin
+              ? this.sessionStorageKeysByOrigin.get(origin)
+              : undefined;
+            if (
+              !this.privateAuthentication &&
+              isChild &&
+              tracked === undefined
+            ) {
+              return true;
             }
             try {
-              const tracked = this.sessionStorageKeysByOrigin.get(origin);
               const items = await captureSessionStorageFromPage(
                 target,
                 approvedSessionStorageMarkerKeys(this.context),
@@ -1178,11 +1231,26 @@ export class BrowserSessionImpl implements BrowserSession {
             }
           }),
         );
-        const after = targets();
+        const afterEntries = collectTargets();
+        const afterTargets = afterEntries.map((entry) => entry.target);
+        const beforeAccountedFor = beforeEntries.every(
+          ({ target, isChild }) =>
+            afterTargets.includes(target) || (isChild && gone(target)),
+        );
+        const afterAccountedFor = afterEntries.every(({ target, isChild }) => {
+          if (beforeTargets.includes(target)) return true;
+          if (!isChild) return false;
+          if (gone(target)) return true;
+          if (this.privateAuthentication) return false;
+          const origin = originOf(target);
+          return (
+            !origin || this.sessionStorageKeysByOrigin.get(origin) === undefined
+          );
+        });
         if (
           stableByTarget.every(Boolean) &&
-          before.length === after.length &&
-          before.every((target) => after.includes(target))
+          beforeAccountedFor &&
+          afterAccountedFor
         )
           return true;
       }
@@ -1848,33 +1916,40 @@ export class BrowserSessionImpl implements BrowserSession {
       try {
         await this.rememberCurrentSessionStorage();
         const onWritePhase = options?.onWritePhase;
-        const { result, snapshot } = await this.executor.execute(toolCall, {
-          page: this.page,
-          pageId: this.activePageId,
-          getPage: (id: string) => this.tabs.getPageById(id),
-          stateVersion: this.stateVersion,
-          currentSnapshot: this.currentSnapshot,
-          policy: this.policy,
-          recorder: this.recorder,
-          waiter: this.waiter,
-          signal: combinedController.signal,
-          captureScreenshot: async (page) => this.captureScreenshotSafely(page),
-          collectOpenPages: (opts) =>
-            this.tabs.collectOpenPages({
-              ...opts,
-              signal: combinedController.signal,
-            }),
-          switchPage: (pageId, opts) => this.tabs.switchPage(pageId, opts),
-          reconcileActivePage: () => this.tabs.reconcileActivePage(),
-          restoreActivePage: (pageId) => this.tabs.restoreActivePage(pageId),
-          privateAuthentication: this.privateAuthentication,
-          onWritePhase: onWritePhase
-            ? (phase) => {
-                if (phase === 'unconfirmed') writeUnconfirmed = true;
-                onWritePhase(phase);
-              }
-            : undefined,
-        });
+        const { result: rawResult, snapshot } = await this.executor.execute(
+          toolCall,
+          {
+            page: this.page,
+            pageId: this.activePageId,
+            getPage: (id: string) => this.tabs.getPageById(id),
+            stateVersion: this.stateVersion,
+            currentSnapshot: this.currentSnapshot,
+            policy: this.policy,
+            recorder: this.recorder,
+            waiter: this.waiter,
+            signal: combinedController.signal,
+            captureScreenshot: async (page) =>
+              this.captureScreenshotSafely(page),
+            collectOpenPages: (opts) =>
+              this.tabs.collectOpenPages({
+                ...opts,
+                signal: combinedController.signal,
+              }),
+            switchPage: (pageId, opts) => this.tabs.switchPage(pageId, opts),
+            reconcileActivePage: () => this.tabs.reconcileActivePage(),
+            restoreActivePage: (pageId) => this.tabs.restoreActivePage(pageId),
+            privateAuthentication: this.privateAuthentication,
+            onWritePhase: onWritePhase
+              ? (phase) => {
+                  if (phase === 'unconfirmed') writeUnconfirmed = true;
+                  onWritePhase(phase);
+                }
+              : undefined,
+          },
+        );
+        const preDispatchVersionConflict =
+          isPreDispatchVersionConflict(rawResult);
+        const result = rawResult;
         // Authentication may rotate its token during this action. Harvest it
         // before exposing the executor-produced snapshot and diagnostics.
         await this.rememberCurrentSessionStorage();
@@ -1911,6 +1986,9 @@ export class BrowserSessionImpl implements BrowserSession {
           };
         }
         result.data = this.redactRrwebValue(result.data) as ToolResult['data'];
+        if (preDispatchVersionConflict) {
+          markPreDispatchVersionConflict(result);
+        }
         this.stateVersion = snapshot.stateVersion;
         if (mutating)
           await this.writeActionAudit({
@@ -2238,13 +2316,39 @@ export class BrowserSessionImpl implements BrowserSession {
     );
   }
 
+  private logCaptureFailed(details: {
+    stage: 'hide_untrusted_frame' | 'mask_frame' | 'capture';
+    fullPage: boolean;
+    frameCount: number;
+    browserGone: boolean;
+  }): void {
+    console.warn(
+      JSON.stringify({
+        event: 'browser.capture.failed',
+        stage: details.stage,
+        fullPage: details.fullPage,
+        frameCount: details.frameCount,
+        browserGone: details.browserGone,
+      }),
+    );
+  }
+
   private async captureScreenshotBounded(
     page: Page,
-    options?: { fullPage?: boolean; redaction?: 'applied' | 'not_needed' },
+    options?: {
+      fullPage?: boolean;
+      redaction?: 'applied' | 'not_needed';
+      logFailure?: boolean;
+    },
   ): Promise<Artifact> {
     const capture = this.recorder.captureScreenshot(page, {
-      ...options,
-      timeout: SCREENSHOT_CAPTURE_TIMEOUT_MS,
+      ...(options?.fullPage !== undefined
+        ? { fullPage: options.fullPage }
+        : {}),
+      ...(options?.redaction !== undefined
+        ? { redaction: options.redaction }
+        : {}),
+      timeout: Math.max(1, SCREENSHOT_CAPTURE_TIMEOUT_MS - 500),
     });
     try {
       return await withBoundedTimeout(capture, SCREENSHOT_CAPTURE_TIMEOUT_MS);
@@ -2259,6 +2363,22 @@ export class BrowserSessionImpl implements BrowserSession {
       const browserGone = Boolean(browser && !isBrowserLive(browser));
       if (browserGone || isPageClosed(page))
         throw new Error(STABLE_REASON_CODES.BROWSER_UNAVAILABLE);
+      if (options?.logFailure !== false) {
+        let frameCount = 1;
+        try {
+          if (typeof page.frames === 'function') {
+            frameCount = page.frames().length;
+          }
+        } catch {
+          frameCount = 1;
+        }
+        this.logCaptureFailed({
+          stage: 'capture',
+          fullPage: options?.fullPage ?? true,
+          frameCount,
+          browserGone,
+        });
+      }
       // Driver diagnostics may contain page content; callers receive only this code.
       throw new Error(STABLE_REASON_CODES.CAPTURE_FAILED);
     }
@@ -2307,6 +2427,29 @@ export class BrowserSessionImpl implements BrowserSession {
     const restoreKey = `__localqa_screenshot_restore_${randomUUID()}`;
     const allFrames: Array<Page | Frame> =
       typeof page.frames === 'function' ? page.frames() : [page];
+    let mainFrame: Page | Frame = allFrames[0] ?? page;
+    if (typeof page.mainFrame === 'function') {
+      try {
+        mainFrame = page.mainFrame();
+      } catch {
+        mainFrame = allFrames[0] ?? page;
+      }
+    }
+    const isDetachedChildFrame = (frame: Page | Frame): boolean => {
+      if (frame === page || frame === mainFrame) return false;
+      try {
+        return (
+          'isDetached' in frame &&
+          typeof frame.isDetached === 'function' &&
+          frame.isDetached()
+        );
+      } catch {
+        return true;
+      }
+    };
+    const liveFrames = allFrames.filter(
+      (frame) => !isDetachedChildFrame(frame),
+    );
     // Masking runs page-world JS with the plaintext values. Only frames of the
     // session's approved origins (and about: frames they own) receive them; a
     // third-party frame is hidden instead, so its script never sees a value.
@@ -2338,8 +2481,8 @@ export class BrowserSessionImpl implements BrowserSession {
         trustedOrigins.has(url.origin)
       );
     };
-    const screenshotFrames = allFrames.filter((frame) => isTrusted(frame));
-    const untrustedChildFrames = allFrames.filter((frame) => {
+    const screenshotFrames = liveFrames.filter((frame) => isTrusted(frame));
+    const untrustedChildFrames = liveFrames.filter((frame) => {
       if (isTrusted(frame)) return false;
       const parent = parentOf(frame);
       return parent !== null && isTrusted(parent);
@@ -2352,6 +2495,8 @@ export class BrowserSessionImpl implements BrowserSession {
       (_, index) => `${restoreKey}_${index}`,
     );
     let artifact: Artifact;
+    let stage: 'hide_untrusted_frame' | 'mask_frame' | 'capture' =
+      'hide_untrusted_frame';
     try {
       await Promise.all(
         untrustedChildFrames.map(async (frame) => {
@@ -2371,6 +2516,7 @@ export class BrowserSessionImpl implements BrowserSession {
           hiddenFrames.push({ element, visibility });
         }),
       );
+      stage = 'mask_frame';
       let maskedFrameCount = 0;
       await Promise.all(
         screenshotFrames.map(async (frame, index) => {
@@ -2387,10 +2533,12 @@ export class BrowserSessionImpl implements BrowserSession {
           maskedFrameCount += 1;
         }),
       );
+      stage = 'capture';
       const redactionApplied = maskedFrameCount > 0 || hiddenFrames.length > 0;
       artifact = await this.captureScreenshotBounded(page, {
         ...options,
         redaction: redactionApplied ? 'applied' : 'not_needed',
+        logFailure: false,
       });
     } catch {
       const browser =
@@ -2402,6 +2550,14 @@ export class BrowserSessionImpl implements BrowserSession {
         browserGone || isPageClosed(page)
           ? STABLE_REASON_CODES.BROWSER_UNAVAILABLE
           : STABLE_REASON_CODES.CAPTURE_FAILED;
+      if (code === STABLE_REASON_CODES.CAPTURE_FAILED) {
+        this.logCaptureFailed({
+          stage,
+          fullPage: options?.fullPage ?? true,
+          frameCount: liveFrames.length,
+          browserGone,
+        });
+      }
       throw new Error(code);
     } finally {
       await Promise.all(

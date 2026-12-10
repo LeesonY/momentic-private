@@ -47,9 +47,20 @@ class Element {
     this.label = props.label ?? '';
     this.value = props.value ?? '';
     this.onClick = props.onClick;
+    this.onMouseDown = props.onMouseDown;
+    this.onScroll = props.onScroll;
+    if (props.scrollHeight !== undefined)
+      this.scrollHeight = props.scrollHeight;
+    if (props.clientHeight !== undefined)
+      this.clientHeight = props.clientHeight;
+    if (props.scrollTop !== undefined) this.scrollTop = props.scrollTop;
     this.children = [];
     this.parentElement = null;
     for (const child of children) this.append(child);
+  }
+  dispatchEvent(event) {
+    if (event?.type === 'scroll') this.onScroll?.(event);
+    return true;
   }
   get type() {
     return this.attrs.type ?? (this.localName === 'button' ? 'submit' : 'text');
@@ -132,6 +143,7 @@ function dom() {
     return !blocked;
   }
   const doc = {
+    URL: 'https://fixture.test/page',
     querySelectorAll: (selector) => body.querySelectorAll(selector),
     defaultView: {
       Element,
@@ -188,8 +200,11 @@ function dom() {
     async click({ timeout }) {
       assert.ok(timeout > 0 && timeout <= 2000);
       const target = this.value.beforeDispatch?.() ?? this.value;
-      for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup'])
-        fire(type, target);
+      for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+        if (fire(type, target) && type === 'mousedown') {
+          target.onMouseDown?.();
+        }
+      }
       if (fire('click', target)) {
         clicks.push(target);
         target.onClick?.();
@@ -228,7 +243,7 @@ function dom() {
       );
     }
   }
-  return { el, body, select, clicks, grants, fire, presses };
+  return { el, body, doc, select, clicks, grants, fire, presses };
 }
 
 const option = (el, label, props = {}, ...children) =>
@@ -1486,4 +1501,905 @@ test('el-cascader is cleanly refused by select_option with guidance to use click
   assert.match(result.reason, /el-cascader/);
   assert.match(result.reason, /click/);
   assert.deepEqual(clicks, []);
+});
+
+test('expanded standalone options are refused before clicking with explicit click guidance', async () => {
+  const { el, body, select, clicks } = dom();
+  const ariaOpt = el('li', { attrs: { role: 'option' }, label: '200条/页' });
+  const elOpt = option(el, '启用状态');
+  const antOpt = el('div', {
+    classes: 'ant-select-item ant-select-item-option',
+    label: '工作流名称',
+  });
+  body.append(el('ul', { attrs: { role: 'listbox' } }, ariaOpt));
+  body.append(el('div', { classes: 'el-select-dropdown' }, elOpt));
+  body.append(el('div', { classes: 'ant-select-dropdown' }, antOpt));
+
+  for (const target of [ariaOpt, elOpt, antOpt]) {
+    const result = await select(target, target.label);
+    assert.equal(result.status, 'failed');
+    assert.equal(result.reasonCode, 'SELECT_TARGET_UNSUPPORTED');
+    assert.match(result.reason, /选项/);
+    assert.match(result.reason, /click/);
+  }
+  assert.deepEqual(clicks, []);
+});
+
+test('AntD supports .ant-select-arrow binding, selector-less fallback, v3 rendered display, and refuses .ant-select-clear', async () => {
+  // 1. .ant-select-arrow binds to .ant-select-selector while .ant-select-clear is refused pre-click
+  {
+    const { el, body, select, clicks } = dom();
+    const display = el('span', {
+      classes: 'ant-select-selection-item',
+      label: '工作流名称',
+    });
+    const selector = el('div', { classes: 'ant-select-selector' }, display);
+    const arrowIcon = el('span', { label: '▾' });
+    const arrow = el('span', { classes: 'ant-select-arrow' }, arrowIcon);
+    const clear = el('span', { classes: 'ant-select-clear', label: '×' });
+    const root = el('div', { classes: 'ant-select' }, selector, arrow, clear);
+    const targetOption = el(
+      'div',
+      {
+        classes: 'ant-select-item ant-select-item-option',
+        onClick: () => {
+          display.label = '资产IP';
+          popup.classes.add('ant-select-dropdown-hidden');
+        },
+      },
+      el('div', { classes: 'ant-select-item-option-content', label: '资产IP' }),
+    );
+    const popup = el(
+      'div',
+      { classes: 'ant-select-dropdown ant-select-dropdown-hidden' },
+      targetOption,
+    );
+    selector.onClick = () => {
+      popup.classes.delete('ant-select-dropdown-hidden');
+    };
+    body.append(root);
+    body.append(popup);
+
+    // .ant-select-clear is strictly refused before clicking
+    const clearRes = await select(clear, '资产IP');
+    assert.equal(clearRes.reasonCode, 'SELECT_TARGET_UNSUPPORTED');
+    assert.deepEqual(clicks, []);
+
+    // .ant-select-arrow (and its descendant icon) delegates to .ant-select-selector
+    assert.deepEqual(await select(arrowIcon, '资产IP'), {
+      status: 'succeeded',
+    });
+    assert.deepEqual(clicks, [selector, targetOption]);
+  }
+
+  // 2. AntD v3 .ant-select-selection__rendered display fallback (stripping placeholder/search)
+  {
+    const { el, body, select, clicks } = dom();
+    const placeholder = el('div', {
+      classes: 'ant-select-selection__placeholder',
+      label: '请选择',
+    });
+    const valueSpan = el('span', { label: '' });
+    const rendered = el(
+      'div',
+      { classes: 'ant-select-selection__rendered' },
+      placeholder,
+      valueSpan,
+      el('div', { classes: 'ant-select-search', label: 'ignored' }),
+    );
+    const selection = el('div', { classes: 'ant-select-selection' }, rendered);
+    const root = el('div', { classes: 'ant-select' }, selection);
+    const item = el('li', {
+      classes: 'ant-select-dropdown-menu-item',
+      label: '启用状态',
+      onClick: () => {
+        placeholder.style.display = 'none';
+        valueSpan.label = '启用状态';
+        popup.style.display = 'none';
+      },
+    });
+    const popup = el(
+      'div',
+      { classes: 'ant-select-dropdown', style: { display: 'none' } },
+      item,
+    );
+    selection.onClick = () => {
+      delete popup.style.display;
+    };
+    body.append(root);
+    body.append(popup);
+
+    assert.deepEqual(await select(selection, '启用状态'), {
+      status: 'succeeded',
+    });
+    assert.deepEqual(clicks, [selection, item]);
+  }
+
+  // 3. Selector-less .ant-select falls back to [role="combobox"] or owner
+  {
+    const { el, body, select, clicks } = dom();
+    const display = el('span', { label: '旧值' });
+    const combo = el('div', { attrs: { role: 'combobox' } }, display);
+    const root = el('div', { classes: 'ant-select' }, combo);
+    const item = el('div', {
+      classes: 'ant-select-item-option',
+      label: '新值',
+      onClick: () => {
+        display.label = '新值';
+        popup.style.display = 'none';
+      },
+    });
+    const popup = el(
+      'div',
+      { classes: 'ant-select-dropdown', style: { display: 'none' } },
+      item,
+    );
+    combo.onClick = () => {
+      delete popup.style.display;
+    };
+    body.append(root);
+    body.append(popup);
+
+    assert.deepEqual(await select(root, '新值'), { status: 'succeeded' });
+    assert.deepEqual(clicks, [combo, item]);
+  }
+});
+
+test('pagination outer containers unwrap a unique child select while rejecting ambiguous containers or quick-jumper inputs', async () => {
+  // 1. .ant-pagination-options-size-changer unwraps inner .ant-select
+  {
+    const { el, body, select, clicks } = dom();
+    const display = el('span', {
+      classes: 'ant-select-selection-item',
+      label: '10 条/页',
+    });
+    const selector = el('div', { classes: 'ant-select-selector' }, display);
+    const antSelect = el('div', { classes: 'ant-select' }, selector);
+    const sizeChanger = el(
+      'div',
+      { classes: 'ant-pagination-options-size-changer' },
+      antSelect,
+    );
+    const jumper = el(
+      'div',
+      { classes: 'ant-pagination-options-quick-jumper' },
+      el('input', { value: '1' }),
+    );
+    const optionsBox = el(
+      'div',
+      { classes: 'ant-pagination-options' },
+      sizeChanger,
+      jumper,
+    );
+    const opt20 = el(
+      'div',
+      {
+        classes: 'ant-select-item-option',
+        onClick: () => {
+          display.label = '20 条/页';
+          popup.style.display = 'none';
+        },
+      },
+      el('div', {
+        classes: 'ant-select-item-option-content',
+        label: '20 条/页',
+      }),
+    );
+    const popup = el(
+      'div',
+      { classes: 'ant-select-dropdown', style: { display: 'none' } },
+      opt20,
+    );
+    selector.onClick = () => {
+      delete popup.style.display;
+    };
+    body.append(optionsBox);
+    body.append(popup);
+
+    // Quick-jumper input inside .ant-pagination-options must NOT unwrap
+    assert.equal(
+      (await select(jumper.children[0], '20 条/页')).reasonCode,
+      'SELECT_TARGET_UNSUPPORTED',
+    );
+    assert.deepEqual(clicks, []);
+
+    // Outer .ant-pagination-options-size-changer unwraps to inner .ant-select
+    assert.deepEqual(await select(sizeChanger, '20条/页'), {
+      status: 'succeeded',
+    });
+    assert.deepEqual(clicks, [selector, opt20]);
+  }
+
+  // 2. .el-pagination__sizes unwraps unique .el-select, refuses when 2 selects exist
+  {
+    const { el, body, select, clicks } = dom();
+    const input = el('input', {
+      classes: 'el-input__inner',
+      attrs: { readonly: '' },
+      value: '10条/页',
+    });
+    const trigger = el(
+      'div',
+      { classes: 'select-trigger' },
+      el('div', { classes: 'el-input' }, input),
+    );
+    const sizes = el(
+      'span',
+      { classes: 'el-pagination__sizes' },
+      el('div', { classes: 'el-select' }, trigger),
+    );
+    const opt50 = option(el, '50条/页', {
+      onClick: () => {
+        input.value = '50条/页';
+        popup.style.display = 'none';
+      },
+    });
+    const popup = el(
+      'div',
+      { classes: 'el-select-dropdown', style: { display: 'none' } },
+      opt50,
+    );
+    trigger.onClick = () => {
+      delete popup.style.display;
+    };
+    body.append(sizes);
+    body.append(popup);
+
+    assert.deepEqual(await select(sizes, '50条/页'), { status: 'succeeded' });
+    assert.deepEqual(clicks, [trigger, opt50]);
+
+    // Adding a second select makes the container ambiguous -> refused
+    sizes.append(el('div', { classes: 'el-select' }));
+    clicks.length = 0;
+    assert.equal(
+      (await select(sizes, '50条/页')).reasonCode,
+      'SELECT_TARGET_UNSUPPORTED',
+    );
+    assert.deepEqual(clicks, []);
+  }
+});
+
+test('Element Plus <el-select-v2>, single-select .el-tag badge, non-wrapper display fallback, and caret .is-reverse open state all work', async () => {
+  // 1. <el-select-v2> with .el-select-v2__wrapper, .el-select-v2__placeholder, .el-select-dropdown__option-item
+  {
+    const { el, body, select, clicks } = dom();
+    const placeholder = el('span', {
+      classes: 'el-select-v2__placeholder is-transparent',
+      label: '请选择资产分组',
+    });
+    const combo = el('input', {
+      classes: 'el-select-v2__combobox-input',
+      attrs: { role: 'combobox', 'aria-expanded': 'false' },
+      style: { opacity: '0' },
+    });
+    const wrapper = el(
+      'div',
+      { classes: 'el-select-v2__wrapper' },
+      el(
+        'div',
+        { classes: 'el-select-v2__selection' },
+        el(
+          'div',
+          {
+            classes: 'el-select-v2__selected-item el-select-v2__input-wrapper',
+          },
+          combo,
+        ),
+        placeholder,
+      ),
+    );
+    const root = el('div', { classes: 'el-select-v2' }, wrapper);
+    const opt = el('div', {
+      classes: 'el-select-dropdown__option-item',
+      attrs: { role: 'option' },
+      label: '资产分组-05',
+      onClick: () => {
+        placeholder.classes.delete('is-transparent');
+        placeholder.label = '资产分组-05';
+        combo.attrs['aria-expanded'] = 'false';
+        popper.style.display = 'none';
+      },
+    });
+    const popper = el(
+      'div',
+      {
+        classes: 'el-popper el-select__popper el-select-v2__popper',
+        style: { display: 'none' },
+      },
+      el('div', { classes: 'el-select-dropdown' }, opt),
+    );
+    wrapper.onClick = () => {
+      combo.attrs['aria-expanded'] = 'true';
+      delete popper.style.display;
+    };
+    body.append(root);
+    body.append(popper);
+
+    assert.deepEqual(await select(wrapper, '资产分组-05'), {
+      status: 'succeeded',
+    });
+    assert.deepEqual(clicks, [wrapper, opt]);
+  }
+
+  // 2. Single-select .el-select with a plain .el-tag badge is NOT misclassified as multiselect
+  {
+    const { el, body, select, clicks } = dom();
+    const input = el('input', {
+      classes: 'el-input__inner',
+      attrs: { readonly: '' },
+      value: '资产 IP',
+    });
+    const trigger = el(
+      'div',
+      { classes: 'select-trigger' },
+      el(
+        'div',
+        { classes: 'el-input' },
+        el(
+          'div',
+          { classes: 'el-input__wrapper' },
+          el('span', { classes: 'el-tag', label: '单选' }),
+          input,
+        ),
+      ),
+    );
+    const picked = option(el, '工作流名称', {
+      onClick: () => {
+        input.value = '工作流名称';
+        popup.style.display = 'none';
+      },
+    });
+    const popup = el(
+      'div',
+      { classes: 'el-select-dropdown', style: { display: 'none' } },
+      picked,
+    );
+    trigger.onClick = () => {
+      delete popup.style.display;
+    };
+    body.append(el('div', { classes: 'el-select' }, trigger));
+    body.append(popup);
+
+    assert.deepEqual(await select(trigger, '工作流名称'), {
+      status: 'succeeded',
+    });
+    assert.deepEqual(clicks, [trigger, picked]);
+  }
+
+  // 3. Element non-wrapper fallback without input.el-input__inner + caret .is-reverse skips opener
+  {
+    const { el, body, select, clicks } = dom();
+    const labelSpan = el('span', { label: '初始项' });
+    const caret = el('i', { classes: 'el-select__caret is-reverse' });
+    const trigger = el(
+      'div',
+      { classes: 'select-trigger' },
+      labelSpan,
+      el('span', { classes: 'el-input__suffix' }, caret),
+    );
+    const opt = option(el, '目标项', {
+      onClick: () => {
+        labelSpan.label = '目标项';
+        caret.classes.delete('is-reverse');
+        popup.style.display = 'none';
+      },
+    });
+    const popup = el('div', { classes: 'el-select-dropdown' }, opt);
+    body.append(el('div', { classes: 'el-select' }, trigger));
+    body.append(popup);
+
+    assert.deepEqual(await select(trigger, '目标项'), { status: 'succeeded' });
+    assert.deepEqual(
+      clicks,
+      [opt],
+      'caret .is-reverse indicates already-open dropdown',
+    );
+  }
+});
+
+test('AntD and ARIA body portals ignore .ant-select-dropdown-hidden and preexisting decoys, while preserving aria-controls non-fallback and inline listbox stripping', async (t) => {
+  // 1. AntD body portal ignores .ant-select-dropdown-hidden (even with opacity:1) & preexisting visible decoy
+  {
+    const { el, body, select, clicks } = dom();
+    const display = el('span', {
+      classes: 'ant-select-selection-item',
+      label: '工作流名称',
+    });
+    const selector = el('div', { classes: 'ant-select-selector' }, display);
+    const root = el('div', { classes: 'ant-select' }, selector);
+    const hiddenByClassOnly = el(
+      'div',
+      { classes: 'ant-select-dropdown ant-select-dropdown-hidden' },
+      el('div', { classes: 'ant-select-item-option', label: '资产IP' }),
+    );
+    const visibleDecoy = el(
+      'div',
+      { classes: 'ant-select-dropdown' },
+      el('div', { classes: 'ant-select-item-option', label: '资产IP' }),
+    );
+    const realOpt = el(
+      'div',
+      {
+        classes: 'ant-select-item-option',
+        onClick: () => {
+          display.label = '资产IP';
+          realPopup.classes.add('ant-select-dropdown-hidden');
+        },
+      },
+      el('div', { classes: 'ant-select-item-option-content', label: '资产IP' }),
+    );
+    const realPopup = el(
+      'div',
+      { classes: 'ant-select-dropdown ant-select-dropdown-hidden' },
+      realOpt,
+    );
+    selector.onClick = () => {
+      realPopup.classes.delete('ant-select-dropdown-hidden');
+    };
+    body.append(root);
+    body.append(hiddenByClassOnly);
+    body.append(visibleDecoy);
+    body.append(realPopup);
+
+    assert.deepEqual(await select(selector, '资产IP'), { status: 'succeeded' });
+    assert.deepEqual(clicks, [selector, realOpt]);
+  }
+
+  // 2. Declared missing aria-controls NEVER falls back to another newly visible body dropdown
+  {
+    noWait(t);
+    const { el, body, select, clicks } = dom();
+    const display = el('span', {
+      classes: 'ant-select-selection-item',
+      label: '默认',
+    });
+    const selector = el(
+      'div',
+      { classes: 'ant-select-selector' },
+      el('input', {
+        attrs: { role: 'combobox', 'aria-controls': 'missing-id' },
+        style: { opacity: '0' },
+      }),
+      display,
+    );
+    const otherPopup = el(
+      'div',
+      { classes: 'ant-select-dropdown', style: { display: 'none' } },
+      el('div', { classes: 'ant-select-item-option', label: '启用' }),
+    );
+    selector.onClick = () => {
+      delete otherPopup.style.display;
+    };
+    body.append(el('div', { classes: 'ant-select' }, selector));
+    body.append(otherPopup);
+
+    assert.equal(
+      (await select(selector, '启用')).reasonCode,
+      'OPTION_NOT_FOUND',
+    );
+    assert.deepEqual(clicks, [selector]);
+  }
+
+  // 3. Lazy-mounted aria-haspopup="listbox" button (without role="combobox" or aria-controls)
+  {
+    const { el, body, select, clicks } = dom();
+    const trigger = el('button', {
+      attrs: {
+        type: 'button',
+        'aria-haspopup': 'listbox',
+        'aria-expanded': 'false',
+      },
+      label: 'CSV',
+    });
+    let chosenOpt = null;
+    trigger.onClick = () => {
+      chosenOpt = el('li', {
+        attrs: { role: 'option' },
+        label: 'JSON',
+        onClick: () => {
+          trigger.label = 'JSON';
+          trigger.attrs['aria-expanded'] = 'false';
+          listbox.remove();
+        },
+      });
+      const listbox = el('ul', { attrs: { role: 'listbox' } }, chosenOpt);
+      body.append(listbox);
+      trigger.attrs['aria-expanded'] = 'true';
+    };
+    body.append(trigger);
+
+    assert.deepEqual(await select(trigger, 'JSON'), { status: 'succeeded' });
+    assert.deepEqual(clicks, [trigger, chosenOpt]);
+  }
+
+  // 4. Inline [role="listbox"] inside [role="combobox"] strips listbox text from trigger display value
+  {
+    const { el, body, select, clicks } = dom();
+    const currentText = el('span', { label: '草稿' });
+    const published = el('li', {
+      attrs: { role: 'option' },
+      label: '已发布',
+      onClick: () => {
+        currentText.label = '已发布';
+        inlineList.attrs.hidden = '';
+      },
+    });
+    const inlineList = el(
+      'ul',
+      { attrs: { role: 'listbox', hidden: '' } },
+      el('li', { attrs: { role: 'option' }, label: '草稿' }),
+      published,
+    );
+    const combo = el(
+      'div',
+      { attrs: { role: 'combobox', 'aria-expanded': 'false' } },
+      currentText,
+      inlineList,
+    );
+    combo.onClick = () => {
+      delete inlineList.attrs.hidden;
+    };
+    body.append(combo);
+
+    assert.deepEqual(await select(combo, '已发布'), { status: 'succeeded' });
+    assert.deepEqual(clicks, [combo, published]);
+  }
+
+  // 5. Bare input[role="combobox"] with no aria-controls/aria-haspopup/aria-expanded is still refused
+  {
+    const { el, body, select, clicks } = dom();
+    const search = el('input', { attrs: { role: 'combobox' }, value: '' });
+    body.append(search);
+    assert.equal(
+      (await select(search, '启用')).reasonCode,
+      'SELECT_TARGET_UNSUPPORTED',
+    );
+    assert.deepEqual(clicks, []);
+  }
+});
+
+test('two-tier canonicalization matches CJK/alnum and slash spacing without matching prefixes or pure English merges', async (t) => {
+  // 1. "20条/页" matches "20 条/页" and verifies matchedLabel; already-selected rejects before clicking
+  {
+    const { el, body, select, clicks } = dom();
+    const display = el('span', {
+      classes: 'ant-select-selection-item',
+      label: '10 条/页',
+    });
+    const selector = el('div', { classes: 'ant-select-selector' }, display);
+    const opt20 = el(
+      'div',
+      {
+        classes: 'ant-select-item-option',
+        onClick: () => {
+          display.label = '20 条/页';
+          popup.style.display = 'none';
+        },
+      },
+      el('div', {
+        classes: 'ant-select-item-option-content',
+        label: '20 条/页',
+      }),
+    );
+    const optIp = el(
+      'div',
+      {
+        classes: 'ant-select-item-option',
+        onClick: () => {
+          display.label = '资产 IP';
+          popup.style.display = 'none';
+        },
+      },
+      el('div', {
+        classes: 'ant-select-item-option-content',
+        label: '资产 IP',
+      }),
+    );
+    const popup = el(
+      'div',
+      { classes: 'ant-select-dropdown', style: { display: 'none' } },
+      opt20,
+      optIp,
+      el('div', { classes: 'ant-select-item-option', label: 'Foo Bar' }),
+    );
+    selector.onClick = () => {
+      delete popup.style.display;
+    };
+    body.append(el('div', { classes: 'ant-select' }, selector));
+    body.append(popup);
+
+    assert.deepEqual(await select(selector, '20条/页'), {
+      status: 'succeeded',
+    });
+    assert.deepEqual(clicks, [selector, opt20]);
+
+    // Selecting "20条/页" again when display is already "20 条/页" fails with OPTION_NOT_APPLIED before clicking option
+    clicks.length = 0;
+    assert.equal(
+      (await select(selector, '20条/页')).reasonCode,
+      'OPTION_NOT_APPLIED',
+    );
+    assert.deepEqual(clicks, [selector]);
+
+    // "资产IP" matches "资产 IP"
+    clicks.length = 0;
+    popup.style.display = 'none';
+    assert.deepEqual(await select(selector, '资产IP'), { status: 'succeeded' });
+    assert.deepEqual(clicks, [selector, optIp]);
+
+    // Pure English concatenation "FooBar" must NOT match "Foo Bar"
+    noWait(t);
+    clicks.length = 0;
+    popup.style.display = 'none';
+    assert.equal(
+      (await select(selector, 'FooBar')).reasonCode,
+      'OPTION_NOT_FOUND',
+    );
+    assert.deepEqual(clicks, [selector]);
+  }
+
+  // 2. Duplicate Tier 2 canonical matches still return OPTION_AMBIGUOUS
+  {
+    noWait(t);
+    const { el, trigger, popup, select, clicks } = elementFixture();
+    popup.append(option(el, '20 条/页'));
+    popup.append(option(el, '20 条 / 页'));
+    assert.equal(
+      (await select(trigger, '20条/页')).reasonCode,
+      'OPTION_AMBIGUOUS',
+    );
+    assert.deepEqual(clicks, [trigger]);
+  }
+});
+
+test('virtual list scrolling locates deep items, resets from non-zero scrollTop, detects disabled items, and cleans up missing items with Escape', async () => {
+  function buildVirtualAnt(initialScrollTop = 0) {
+    const page = dom();
+    const { el, body } = page;
+    const total = 80;
+    const windowSize = 8;
+    const rowHeight = 32;
+    const items = Array.from({ length: total }, (_, idx) => ({
+      label: `告警规则-${String(idx + 1).padStart(3, '0')}`,
+      disabled: idx + 1 === 60,
+    }));
+    const display = el('span', {
+      classes: 'ant-select-selection-item',
+      label: '未选择',
+    });
+    const input = el('input', {
+      classes: 'ant-select-selection-search-input',
+      attrs: { role: 'combobox', 'aria-expanded': 'false' },
+      style: { opacity: '0' },
+    });
+    const selector = el(
+      'div',
+      { classes: 'ant-select-selector' },
+      input,
+      display,
+    );
+    const root = el('div', { classes: 'ant-select' }, selector);
+    let scrollEvents = 0;
+    const holder = el('div', {
+      classes: 'rc-virtual-list-holder',
+      scrollHeight: total * rowHeight,
+      clientHeight: windowSize * rowHeight,
+      scrollTop: initialScrollTop,
+    });
+    const popup = el(
+      'div',
+      {
+        classes: 'ant-select-dropdown ant-select-dropdown-hidden',
+        style: { display: 'none' },
+      },
+      holder,
+    );
+    const render = () => {
+      holder.children = [];
+      const start = Math.min(
+        total - windowSize,
+        Math.max(0, Math.floor(holder.scrollTop / rowHeight)),
+      );
+      for (let i = start; i < start + windowSize; i++) {
+        const entry = items[i];
+        const row = el(
+          'div',
+          {
+            classes: `ant-select-item-option${entry.disabled ? ' ant-select-item-option-disabled' : ''}`,
+            onClick: () => {
+              if (entry.disabled) return;
+              display.label = entry.label;
+              popup.classes.add('ant-select-dropdown-hidden');
+              popup.style.display = 'none';
+              input.attrs['aria-expanded'] = 'false';
+            },
+          },
+          el('div', {
+            classes: 'ant-select-item-option-content',
+            label: entry.label,
+          }),
+        );
+        holder.append(row);
+      }
+    };
+    holder.onScroll = () => {
+      scrollEvents++;
+      render();
+    };
+    selector.onClick = () => {
+      popup.classes.delete('ant-select-dropdown-hidden');
+      delete popup.style.display;
+      input.attrs['aria-expanded'] = 'true';
+      render();
+    };
+    input.onKey = (key) => {
+      if (key !== 'Escape') return;
+      popup.classes.add('ant-select-dropdown-hidden');
+      popup.style.display = 'none';
+      input.attrs['aria-expanded'] = 'false';
+    };
+    body.append(root);
+    body.append(popup);
+    return {
+      ...page,
+      selector,
+      input,
+      display,
+      holder,
+      popup,
+      getScrollEvents: () => scrollEvents,
+    };
+  }
+
+  // 1. Deep item #55 found via scrolling
+  {
+    const f = buildVirtualAnt(0);
+    assert.deepEqual(await f.select(f.selector, '告警规则-055'), {
+      status: 'succeeded',
+    });
+    assert.equal(f.display.label, '告警规则-055');
+    assert.ok(f.getScrollEvents() >= 5);
+  }
+
+  // 2. Non-zero initial scrollTop resets to 0 first to find item #002
+  {
+    const f = buildVirtualAnt(1800);
+    assert.deepEqual(await f.select(f.selector, '告警规则-002'), {
+      status: 'succeeded',
+    });
+    assert.equal(f.display.label, '告警规则-002');
+  }
+
+  // 3. Disabled item #060 returns TARGET_DISABLED and closes via Escape
+  {
+    const f = buildVirtualAnt(0);
+    const res = await f.select(f.selector, '告警规则-060');
+    assert.equal(res.reasonCode, 'TARGET_DISABLED');
+    assert.deepEqual(f.presses, [[f.input, 'Escape']]);
+    assert.equal(f.popup.style.display, 'none');
+  }
+
+  // 4. Missing item scans to bottom, returns OPTION_NOT_FOUND, and closes via Escape
+  {
+    const f = buildVirtualAnt(0);
+    const res = await f.select(f.selector, '不存在的规则');
+    assert.equal(res.reasonCode, 'OPTION_NOT_FOUND');
+    assert.deepEqual(f.presses, [[f.input, 'Escape']]);
+    assert.equal(f.popup.style.display, 'none');
+  }
+});
+
+test('same-origin query/hash replaceState is allowed during applied() verification while path/origin changes and pre-choose URL drift still fail', async (t) => {
+  // 1. Same-origin query + hash replaceState on option pick succeeds
+  {
+    const { el, doc, trigger, popup, select } = elementFixture();
+    popup.append(
+      option(el, '20条/页', {
+        onClick: () => {
+          trigger.value = '20条/页';
+          doc.URL = 'https://fixture.test/page?pageSize=20#list';
+        },
+      }),
+    );
+    assert.deepEqual(await select(trigger, '20条/页'), { status: 'succeeded' });
+  }
+
+  // 2. Pathname or origin change fails applied() -> OPTION_NOT_APPLIED
+  for (const nextUrl of [
+    'https://fixture.test/other?pageSize=20',
+    'https://evil.test/page?pageSize=20',
+  ]) {
+    noWait(t);
+    const { el, doc, trigger, popup, select } = elementFixture();
+    popup.append(
+      option(el, '20条/页', {
+        onClick: () => {
+          trigger.value = '20条/页';
+          doc.URL = nextUrl;
+        },
+      }),
+    );
+    assert.equal(
+      (await select(trigger, '20条/页')).reasonCode,
+      'OPTION_NOT_APPLIED',
+    );
+  }
+
+  // 3. URL query drift BEFORE choose still fails preflight with VERSION_CONFLICT
+  {
+    const { el, doc, trigger, popup, select } = elementFixture();
+    const origOpen = trigger.onClick;
+    trigger.onClick = () => {
+      origOpen();
+      doc.URL = 'https://fixture.test/page?changed=before-choose';
+    };
+    popup.append(option(el, '启用'));
+    assert.equal(
+      (await select(trigger, '启用')).reasonCode,
+      'VERSION_CONFLICT',
+    );
+  }
+});
+
+test('guardClick allows mousedown-selecting options that update value and close popup before click, while still blocking submit and no-op mousedown', async (t) => {
+  // 1. mousedown immediately picks value and hides popup -> succeeds without false stale/no_change
+  {
+    const { el, trigger, popup, select } = elementFixture();
+    const item = option(el, '钉钉告警', {
+      onMouseDown: () => {
+        trigger.value = '钉钉告警';
+        popup.attrs.hidden = '';
+      },
+    });
+    popup.append(item);
+    assert.deepEqual(await select(trigger, '钉钉告警'), {
+      status: 'succeeded',
+    });
+  }
+
+  // 2. mousedown updates value while popup remains visible until click -> does NOT fail with no_change
+  {
+    const { el, trigger, popup, select } = elementFixture();
+    const item = option(el, '邮件通知', {
+      onMouseDown: () => {
+        trigger.value = '邮件通知';
+      },
+    });
+    popup.append(item);
+    assert.deepEqual(await select(trigger, '邮件通知'), {
+      status: 'succeeded',
+    });
+  }
+
+  // 3. mousedown that triggers native submit is still blocked with POLICY_DENIED
+  {
+    const { el, body, trigger, popup, select, fire } = elementFixture();
+    const form = el('form');
+    body.append(form);
+    let submitted = 0;
+    const item = option(el, '危险项', {
+      onMouseDown: () => {
+        if (fire('submit', form)) submitted++;
+      },
+    });
+    popup.append(item);
+    assert.equal((await select(trigger, '危险项')).reasonCode, 'POLICY_DENIED');
+    assert.equal(submitted, 0);
+  }
+
+  // 4. mousedown that closes popup without changing display value fails with OPTION_NOT_APPLIED
+  {
+    noWait(t);
+    const { el, trigger, popup, select } = elementFixture();
+    const item = option(el, '空响应项', {
+      onMouseDown: () => {
+        popup.attrs.hidden = '';
+      },
+    });
+    popup.append(item);
+    assert.equal(
+      (await select(trigger, '空响应项')).reasonCode,
+      'OPTION_NOT_APPLIED',
+    );
+  }
 });

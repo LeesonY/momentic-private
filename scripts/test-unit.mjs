@@ -233,6 +233,9 @@ const files = [
   'packages/report/test/p32-zip-async.test.mjs',
   'apps/api/test/p32-export-out-of-tx.test.mjs',
   'packages/storage/test/rls-run-deletions-migration.test.mjs',
+  'packages/browser/test/p36-dom-witness.test.mjs',
+  'packages/browser/test/p36-capture-fallback.test.mjs',
+  'apps/worker/test/p36-version-conflict-retry.test.mjs',
 ];
 
 const result = spawnSync(

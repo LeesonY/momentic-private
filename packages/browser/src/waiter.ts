@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import type { BrowserSnapshot, NodeTarget } from '@localqa/contracts';
 import { STABLE_REASON_CODES } from './types.js';
 import {
+  getSnapshotStateDigest,
   getTrackedMainDocumentGeneration,
   hasPendingMainDocumentNavigation,
   waitForMainDocumentState,
@@ -92,6 +93,14 @@ export interface NetworkWatch {
   stop(): void;
 }
 
+interface ActionHistoryEntry {
+  actionKey: string;
+  preFingerprint: string;
+  postFingerprint: string;
+  stateChanged: boolean;
+  isBarrier?: boolean;
+}
+
 export class WaitAndRecoveryManager {
   private readonly defaultActionTimeoutMs: number;
   private readonly navigationTimeoutMs: number;
@@ -99,7 +108,7 @@ export class WaitAndRecoveryManager {
   private readonly maxRepeatedActions: number;
 
   private recoveryCount = 0;
-  private actionHistory: Array<{ actionKey: string; fingerprint: string }> = [];
+  private actionHistory: ActionHistoryEntry[] = [];
 
   constructor(
     options: {
@@ -527,7 +536,10 @@ export class WaitAndRecoveryManager {
   public recordStateChange(actionName: string, targetKey: string): void {
     this.actionHistory.push({
       actionKey: `${actionName}:${targetKey}`,
-      fingerprint: '',
+      preFingerprint: '',
+      postFingerprint: '',
+      stateChanged: true,
+      isBarrier: true,
     });
     if (this.actionHistory.length > 50) this.actionHistory.shift();
   }
@@ -539,8 +551,9 @@ export class WaitAndRecoveryManager {
     // The previous URL/title/node-count fingerprint treated a wizard's
     // successive buttons as identical whenever each DOM replacement kept
     // the same number of nodes. Node IDs can also be reused across fresh
-    // snapshots. Hash stable *semantic structure* instead of ephemeral IDs,
-    // timestamps or screenshot bytes; no raw labels leave this process.
+    // snapshots. Hash stable *semantic structure* in DOM document order
+    // (never nodeId, focused, bounds, or capturedAt); no raw labels leave
+    // this process.
     const controls = snapshot.nodes
       .filter(
         (node) =>
@@ -549,22 +562,57 @@ export class WaitAndRecoveryManager {
           node.role !== 'generic' &&
           node.name.length > 0,
       )
-      .map((node) =>
-        JSON.stringify([
+      .map((node) => {
+        const name = node.name.slice(0, 160);
+        const text =
+          typeof node.text === 'string' && node.text.length > 0
+            ? node.text.slice(0, 160)
+            : '';
+        const value =
+          typeof node.value === 'string' ? node.value.slice(0, 120) : '';
+        return JSON.stringify([
           node.frameId,
           node.role,
-          node.name.slice(0, 160),
+          name,
           node.enabled,
-        ]),
-      )
-      .sort();
+          Boolean(node.selected),
+          Boolean(node.invalid),
+          node.ariaPageNumber ?? '',
+          value,
+          text !== name ? text : '',
+        ]);
+      });
+    const stateDigest = getSnapshotStateDigest(snapshot) ?? '';
     const raw = JSON.stringify([
       snapshot.displayUrl,
       snapshot.title,
       snapshot.nodes.length,
       controls,
+      stateDigest,
     ]);
     return createHash('sha256').update(raw).digest('hex').slice(0, 16);
+  }
+
+  /**
+   * Records a completed action with its pre- and post-action fingerprints.
+   * Never throws post-dispatch: loop refusal belongs in assertActionPermitted.
+   */
+  public recordActionCompleted(
+    actionName: string,
+    targetKey: string,
+    preFingerprint: string,
+    postFingerprint: string,
+  ): void {
+    const actionKey = `${actionName}:${targetKey}`;
+    this.actionHistory.push({
+      actionKey,
+      preFingerprint,
+      postFingerprint,
+      stateChanged: preFingerprint !== postFingerprint,
+    });
+    if (this.actionHistory.length > 50) {
+      this.actionHistory.shift();
+    }
   }
 
   /**
@@ -576,11 +624,7 @@ export class WaitAndRecoveryManager {
     fingerprint: string,
   ): void {
     this.assertActionPermitted(actionName, targetKey, fingerprint);
-    const actionKey = `${actionName}:${targetKey}`;
-    this.actionHistory.push({ actionKey, fingerprint });
-    if (this.actionHistory.length > 50) {
-      this.actionHistory.shift();
-    }
+    this.recordActionCompleted(actionName, targetKey, fingerprint, fingerprint);
   }
 
   /** Reject loops before potentially mutating browser actions are dispatched.
@@ -592,17 +636,6 @@ export class WaitAndRecoveryManager {
   ): void {
     const actionKey = `${actionName}:${targetKey}`;
 
-    // Count identical consecutive actions with identical fingerprint
-    let consecutiveCount = 1;
-    for (let i = this.actionHistory.length - 1; i >= 0; i--) {
-      const prev = this.actionHistory[i]!;
-      if (prev.actionKey === actionKey && prev.fingerprint === fingerprint) {
-        consecutiveCount++;
-      } else {
-        break;
-      }
-    }
-
     // Navigating to the current URL reloads the document. Repeated reloads
     // are a valid stability test: allow the initial load plus three refreshes
     // (and a few recovery attempts), without weakening inert-click protection.
@@ -611,10 +644,79 @@ export class WaitAndRecoveryManager {
       actionName === 'navigate'
         ? Math.max(10, this.maxRepeatedActions)
         : this.maxRepeatedActions;
-    if (consecutiveCount >= repeatLimit) {
+
+    // Rule A: consecutive inert repetitions on the same actionKey and resulting
+    // fingerprint. Real state transitions (stateChanged === true) never count
+    // as inert repeats, while a tail returning to the same postFingerprint
+    // keeps earlier inert counts so stable->stable x2 + temp->stable + stable
+    // still refuses the 4th attempt before dispatch.
+    let inertCount = 0;
+    for (let i = this.actionHistory.length - 1; i >= 0; i--) {
+      const prev = this.actionHistory[i]!;
+      if (
+        prev.isBarrier ||
+        prev.actionKey !== actionKey ||
+        prev.postFingerprint !== fingerprint
+      ) {
+        break;
+      }
+      if (!prev.stateChanged) {
+        inertCount++;
+      }
+    }
+    if (inertCount >= repeatLimit - 1) {
       throw new Error(
-        `${STABLE_REASON_CODES.REPEATED_ACTION_LIMIT}: Action '${actionName}' on target '${targetKey}' repeated ${consecutiveCount} times on identical page state.`,
+        `${STABLE_REASON_CODES.REPEATED_ACTION_LIMIT}: Action '${actionName}' on target '${targetKey}' repeated ${inertCount + 1} times on identical page state.`,
       );
+    }
+
+    // Rule B: bounded cyclic loop detection (period p in {2, 3, 4}) without an
+    // intervening recordStateChange barrier. Permits two complete rounds (e.g.
+    // 3-state sort or pagination 1->2->1 plus re-verify) and stops before
+    // dispatching the 3rd round at the same (actionKey, preFingerprint) entry.
+    if (actionName !== 'navigate') {
+      const allowedRounds = Math.max(2, this.maxRepeatedActions - 1);
+      const historyLen = this.actionHistory.length;
+      for (const period of [2, 3, 4] as const) {
+        const windowSize = period * allowedRounds;
+        if (historyLen < windowSize) continue;
+        const start = historyLen - windowSize;
+        let isClosedCycle = true;
+        for (let offset = 0; offset < windowSize; offset++) {
+          const entry = this.actionHistory[start + offset]!;
+          if (entry.isBarrier) {
+            isClosedCycle = false;
+            break;
+          }
+          const roundEntry = this.actionHistory[start + (offset % period)]!;
+          if (
+            entry.actionKey !== roundEntry.actionKey ||
+            entry.preFingerprint !== roundEntry.preFingerprint ||
+            entry.postFingerprint !== roundEntry.postFingerprint
+          ) {
+            isClosedCycle = false;
+            break;
+          }
+          const nextPre =
+            offset + 1 < windowSize
+              ? this.actionHistory[start + offset + 1]!.preFingerprint
+              : fingerprint;
+          if (entry.postFingerprint !== nextPre) {
+            isClosedCycle = false;
+            break;
+          }
+        }
+        if (!isClosedCycle) continue;
+        const cycleEntry = this.actionHistory[start]!;
+        if (
+          cycleEntry.actionKey === actionKey &&
+          cycleEntry.preFingerprint === fingerprint
+        ) {
+          throw new Error(
+            `${STABLE_REASON_CODES.REPEATED_ACTION_LIMIT}: Action '${actionName}' on target '${targetKey}' entered round ${allowedRounds + 1} of a ${period}-step state cycle.`,
+          );
+        }
+      }
     }
   }
 

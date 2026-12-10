@@ -94,9 +94,48 @@ interface TrackedDownload {
 const MAX_DIALOG_RECORDS = 10;
 const MAX_DOWNLOAD_RECORDS = 10;
 const DOWNLOAD_SETTLE_WAIT_MS = 150;
-const MAX_FULL_PAGE_SCREENSHOT_HEIGHT_PX = 12_000;
-const MAX_FULL_PAGE_SCREENSHOT_PIXELS = 32_000_000;
-const FULL_PAGE_SCREENSHOT_BUDGET_RATIO = 0.65;
+const DIMENSION_PROBE_TIMEOUT_MS = 1_000;
+const MAX_FULL_PAGE_SCREENSHOT_HEIGHT_PX = 8_000;
+const MAX_FULL_PAGE_SCREENSHOT_PIXELS = 16_000_000;
+const FULL_PAGE_SCREENSHOT_BUDGET_RATIO = 0.45;
+const CDP_SCREENSHOT_MIN_REMAINING_MS = 200;
+const CDP_SCREENSHOT_RESERVE_RATIO = 0.35;
+const CDP_SCREENSHOT_RESERVE_MAX_MS = 2_000;
+const CDP_SCREENSHOT_DEFAULT_TIMEOUT_MS = 5_000;
+
+async function withLocalTimeout<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+  errorMessage: string,
+): Promise<T> {
+  void operation.catch(() => {});
+  const boundedMs = Math.max(1, Math.floor(timeoutMs));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(errorMessage)), boundedMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function getCdpSessionContext(
+  page: Page,
+): Pick<BrowserContext, 'newCDPSession'> | null {
+  try {
+    const context = typeof page.context === 'function' ? page.context() : null;
+    if (context && typeof context.newCDPSession === 'function') {
+      return context;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 function isPageOrBrowserGone(page: Page): boolean {
   try {
@@ -1219,6 +1258,64 @@ export class SessionRecorder {
     }
   }
 
+  private async captureViewportViaCdp(
+    page: Page,
+    cdpContext: Pick<BrowserContext, 'newCDPSession'>,
+    timeoutMs: number,
+  ): Promise<Buffer | null> {
+    const deadline = Date.now() + Math.max(1, Math.floor(timeoutMs));
+    let cdpSession: Awaited<
+      ReturnType<BrowserContext['newCDPSession']>
+    > | null = null;
+    let aborted = false;
+    const sessionPromise = cdpContext.newCDPSession(page);
+    void sessionPromise
+      .then((created) => {
+        if (aborted && !cdpSession) {
+          return created.detach().catch(() => {});
+        }
+        return undefined;
+      })
+      .catch(() => {});
+    try {
+      const createRemaining = deadline - Date.now();
+      if (createRemaining <= 0) {
+        aborted = true;
+        return null;
+      }
+      cdpSession = await withLocalTimeout(
+        sessionPromise,
+        createRemaining,
+        'CDP session creation timed out',
+      );
+      const sendRemaining = deadline - Date.now();
+      if (sendRemaining <= 0) {
+        return null;
+      }
+      const response = (await withLocalTimeout(
+        cdpSession.send('Page.captureScreenshot', {
+          format: 'png',
+          fromSurface: true,
+        }),
+        sendRemaining,
+        'CDP Page.captureScreenshot timed out',
+      )) as { data?: unknown };
+      if (typeof response?.data !== 'string' || response.data.length === 0) {
+        return null;
+      }
+      const decoded = Buffer.from(response.data, 'base64');
+      return decoded.length > 0 ? decoded : null;
+    } catch {
+      aborted = true;
+      return null;
+    } finally {
+      aborted = true;
+      if (cdpSession) {
+        await cdpSession.detach().catch(() => {});
+      }
+    }
+  }
+
   /**
    * Takes screenshot, computes SHA-256 and writes to artifact dir if configured.
    */
@@ -1243,22 +1340,33 @@ export class SessionRecorder {
       try {
         if (typeof page.evaluate !== 'function')
           throw new Error('Screenshot dimension probe unavailable');
-        const dimensions = await page.evaluate(() => {
-          const root = document.documentElement;
-          const body = document.body;
-          return {
-            width: Math.max(
-              root?.scrollWidth ?? 0,
-              body?.scrollWidth ?? 0,
-              window.innerWidth,
-            ),
-            height: Math.max(
-              root?.scrollHeight ?? 0,
-              body?.scrollHeight ?? 0,
-              window.innerHeight,
-            ),
-          };
-        });
+        const probeTimeoutMs =
+          totalTimeout !== undefined
+            ? Math.min(
+                DIMENSION_PROBE_TIMEOUT_MS,
+                Math.max(1, totalTimeout - (Date.now() - startedAt)),
+              )
+            : DIMENSION_PROBE_TIMEOUT_MS;
+        const dimensions = await withLocalTimeout(
+          page.evaluate(() => {
+            const root = document.documentElement;
+            const body = document.body;
+            return {
+              width: Math.max(
+                root?.scrollWidth ?? 0,
+                body?.scrollWidth ?? 0,
+                window.innerWidth,
+              ),
+              height: Math.max(
+                root?.scrollHeight ?? 0,
+                body?.scrollHeight ?? 0,
+                window.innerHeight,
+              ),
+            };
+          }),
+          probeTimeoutMs,
+          'Screenshot dimension probe timed out',
+        );
         if (
           !dimensions ||
           !Number.isFinite(dimensions.width) ||
@@ -1273,9 +1381,72 @@ export class SessionRecorder {
       } catch {
         fullPage = false;
         downgradeReason =
-          'FULL_PAGE_SCREENSHOT_DOWNGRADED: page dimensions were unavailable; captured viewport only.';
+          'FULL_PAGE_SCREENSHOT_DOWNGRADED: page dimensions were unavailable or timed out; captured viewport only.';
       }
     }
+    const captureViewportWithCdpFallback = async (): Promise<Buffer> => {
+      const remainingBeforeViewport =
+        totalTimeout !== undefined
+          ? totalTimeout - (Date.now() - startedAt)
+          : undefined;
+      if (
+        remainingBeforeViewport !== undefined &&
+        remainingBeforeViewport <= 0
+      ) {
+        throw new Error('Viewport screenshot budget exhausted');
+      }
+      const cdpContext = getCdpSessionContext(page);
+      let viewportTimeout =
+        remainingBeforeViewport !== undefined
+          ? Math.max(1, remainingBeforeViewport)
+          : undefined;
+      if (
+        cdpContext &&
+        remainingBeforeViewport !== undefined &&
+        remainingBeforeViewport > CDP_SCREENSHOT_MIN_REMAINING_MS + 400
+      ) {
+        const cdpReserveMs = Math.min(
+          CDP_SCREENSHOT_RESERVE_MAX_MS,
+          Math.max(
+            CDP_SCREENSHOT_MIN_REMAINING_MS + 200,
+            Math.floor(remainingBeforeViewport * CDP_SCREENSHOT_RESERVE_RATIO),
+          ),
+        );
+        viewportTimeout = Math.max(1, remainingBeforeViewport - cdpReserveMs);
+      }
+      try {
+        return await page.screenshot({
+          fullPage: false,
+          caret: 'initial',
+          animations: 'disabled',
+          ...(viewportTimeout !== undefined
+            ? { timeout: viewportTimeout }
+            : {}),
+        });
+      } catch (viewportError) {
+        if (isPageOrBrowserGone(page)) {
+          throw viewportError;
+        }
+        const remainingForCdp =
+          totalTimeout !== undefined
+            ? totalTimeout - (Date.now() - startedAt)
+            : CDP_SCREENSHOT_DEFAULT_TIMEOUT_MS;
+        if (!cdpContext || remainingForCdp <= CDP_SCREENSHOT_MIN_REMAINING_MS) {
+          throw viewportError;
+        }
+        const cdpBuffer = await this.captureViewportViaCdp(
+          page,
+          cdpContext,
+          remainingForCdp,
+        );
+        if (!cdpBuffer) {
+          throw viewportError;
+        }
+        downgradeReason =
+          'FULL_PAGE_SCREENSHOT_DOWNGRADED: viewport screenshot timed out or failed; captured via CDP fallback.';
+        return cdpBuffer;
+      }
+    };
     // Evidence screenshots keep the caret instead.
     let buffer: Buffer;
     if (fullPage) {
@@ -1311,28 +1482,12 @@ export class SessionRecorder {
         if (remainingTimeout !== undefined && remainingTimeout <= 0) {
           throw firstError;
         }
-        buffer = await page.screenshot({
-          fullPage: false,
-          caret: 'initial',
-          ...(remainingTimeout !== undefined
-            ? { timeout: Math.max(1, remainingTimeout) }
-            : {}),
-        });
-        downgradeReason =
+        buffer = await captureViewportWithCdpFallback();
+        downgradeReason ??=
           'FULL_PAGE_SCREENSHOT_DOWNGRADED: full-page screenshot timed out or failed; captured viewport only.';
       }
     } else {
-      const remainingTimeout =
-        totalTimeout !== undefined
-          ? Math.max(1, totalTimeout - (Date.now() - startedAt))
-          : undefined;
-      buffer = await page.screenshot({
-        fullPage: false,
-        caret: 'initial',
-        ...(remainingTimeout !== undefined
-          ? { timeout: remainingTimeout }
-          : {}),
-      });
+      buffer = await captureViewportWithCdpFallback();
     }
     const sha256 = createHash('sha256').update(buffer).digest('hex');
 

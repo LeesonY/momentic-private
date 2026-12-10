@@ -399,10 +399,10 @@ async function pinnedLocatorFor(
     const count = await locator.count().catch(() => 0);
     return count === 1 ? locator : locator.nth(index);
   }
-  // The visible Ant surface inherits combobox semantics in the snapshot,
+  // The visible Ant/Element surface inherits combobox semantics in the snapshot,
   // while its actual DOM role/label is on an often transparent child input.
-  // Only admit this class locator when it contains the registry-pinned
-  // object; it is deliberately not a uniqueness fallback in bindUniqueTarget.
+  // Only admit these class locators when they contain the registry-pinned
+  // object; they are deliberately not a uniqueness fallback in bindUniqueTarget.
   if (node.role === 'combobox') {
     const locator = frame.locator(
       `${ANT_SELECT_TRIGGER},${ELEMENT_PLUS_SELECT_TRIGGER}`,
@@ -410,7 +410,11 @@ async function pinnedLocatorFor(
     const index = await indexIn(locator);
     if (index >= 0) return locator.nth(index);
   }
-  if (node.role === 'option' || node.role === 'menuitem') {
+  if (
+    node.role === 'option' ||
+    node.role === 'menuitem' ||
+    node.role === 'listitem'
+  ) {
     const locator = frame.locator(ELEMENT_PLUS_DROPDOWN_OPTION);
     const index = await indexIn(locator);
     if (index >= 0) return locator.nth(index);

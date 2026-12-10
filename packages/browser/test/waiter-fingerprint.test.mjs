@@ -419,3 +419,342 @@ test('isTrackedMainDocumentResponseCurrent detects a superseded goto response af
     true,
   );
 });
+
+function multiNodeSnapshot(nodes, overrides = {}) {
+  return {
+    displayUrl: 'https://fixture.test/table',
+    title: 'Data Table',
+    capturedAt: '2026-12-10T00:00:00.000Z',
+    nodes,
+    ...overrides,
+  };
+}
+
+test('computeFingerprint preserves DOM order so row reordering produces a different fingerprint while ignoring focused/bounds/capturedAt', () => {
+  const waiter = new WaitAndRecoveryManager();
+  const rowA = {
+    frameId: 'main',
+    nodeId: 'main_text_0',
+    role: 'cell',
+    name: 'Alpha',
+    text: 'Alpha',
+    visible: true,
+    enabled: true,
+    bounds: { left: 0, top: 10, width: 100, height: 20 },
+  };
+  const rowB = {
+    frameId: 'main',
+    nodeId: 'main_text_1',
+    role: 'cell',
+    name: 'Beta',
+    text: 'Beta',
+    visible: true,
+    enabled: true,
+    bounds: { left: 0, top: 40, width: 100, height: 20 },
+  };
+  const asc = waiter.computeFingerprint(multiNodeSnapshot([rowA, rowB]));
+  const desc = waiter.computeFingerprint(multiNodeSnapshot([rowB, rowA]));
+  assert.notEqual(
+    asc,
+    desc,
+    'row reordering must produce a distinct fingerprint',
+  );
+
+  // Ephemeral metadata (nodeId, focused, bounds, capturedAt) must NOT change fingerprint.
+  const withNoise = waiter.computeFingerprint(
+    multiNodeSnapshot(
+      [
+        {
+          ...rowA,
+          nodeId: 'main_text_99',
+          focused: true,
+          bounds: { left: 15, top: 25, width: 120, height: 30 },
+        },
+        {
+          ...rowB,
+          nodeId: 'main_text_100',
+          focused: false,
+        },
+      ],
+      { capturedAt: '2026-12-10T09:59:59.000Z' },
+    ),
+  );
+  assert.equal(asc, withNoise);
+});
+
+test('computeFingerprint distinguishes selected, invalid, ariaPageNumber, value, and text differing from name while excluding sensitive nodes', () => {
+  const waiter = new WaitAndRecoveryManager();
+  const page1 = waiter.computeFingerprint(
+    multiNodeSnapshot([
+      {
+        frameId: 'main',
+        nodeId: 'p1',
+        role: 'listitem',
+        name: '1',
+        text: '1',
+        ariaPageNumber: '1',
+        selected: true,
+        visible: true,
+        enabled: true,
+      },
+      {
+        frameId: 'main',
+        nodeId: 'p2',
+        role: 'listitem',
+        name: '2',
+        text: '2',
+        ariaPageNumber: '2',
+        selected: false,
+        visible: true,
+        enabled: true,
+      },
+    ]),
+  );
+  const page2 = waiter.computeFingerprint(
+    multiNodeSnapshot([
+      {
+        frameId: 'main',
+        nodeId: 'p1',
+        role: 'listitem',
+        name: '1',
+        text: '1',
+        ariaPageNumber: '1',
+        selected: false,
+        visible: true,
+        enabled: true,
+      },
+      {
+        frameId: 'main',
+        nodeId: 'p2',
+        role: 'listitem',
+        name: '2',
+        text: '2',
+        ariaPageNumber: '2',
+        selected: true,
+        visible: true,
+        enabled: true,
+      },
+    ]),
+  );
+  assert.notEqual(page1, page2);
+
+  const valA = waiter.computeFingerprint(
+    multiNodeSnapshot([
+      {
+        frameId: 'main',
+        nodeId: 'sel',
+        role: 'combobox',
+        name: '状态',
+        text: '启用',
+        value: '启用',
+        visible: true,
+        enabled: true,
+      },
+    ]),
+  );
+  const valB = waiter.computeFingerprint(
+    multiNodeSnapshot([
+      {
+        frameId: 'main',
+        nodeId: 'sel',
+        role: 'combobox',
+        name: '状态',
+        text: '停用',
+        value: '停用',
+        visible: true,
+        enabled: true,
+      },
+    ]),
+  );
+  assert.notEqual(valA, valB);
+
+  const validField = waiter.computeFingerprint(
+    multiNodeSnapshot([
+      {
+        frameId: 'main',
+        nodeId: 'field',
+        role: 'textbox',
+        name: '名称',
+        text: '',
+        value: '',
+        invalid: false,
+        visible: true,
+        enabled: true,
+      },
+    ]),
+  );
+  const invalidField = waiter.computeFingerprint(
+    multiNodeSnapshot([
+      {
+        frameId: 'main',
+        nodeId: 'field',
+        role: 'textbox',
+        name: '名称',
+        text: '',
+        value: '',
+        invalid: true,
+        visible: true,
+        enabled: true,
+      },
+    ]),
+  );
+  assert.notEqual(validField, invalidField);
+
+  // Sensitive nodes must be excluded from fingerprint hashing.
+  const secret1 = waiter.computeFingerprint(
+    multiNodeSnapshot([
+      {
+        frameId: 'main',
+        nodeId: 'pwd',
+        role: 'password',
+        name: '密码',
+        text: 'secret-one',
+        value: 'secret-one',
+        sensitive: true,
+        visible: true,
+        enabled: true,
+      },
+    ]),
+  );
+  const secret2 = waiter.computeFingerprint(
+    multiNodeSnapshot([
+      {
+        frameId: 'main',
+        nodeId: 'pwd',
+        role: 'password',
+        name: '密码',
+        text: 'secret-two',
+        value: 'secret-two',
+        sensitive: true,
+        visible: true,
+        enabled: true,
+      },
+    ]),
+  );
+  assert.equal(secret1, secret2);
+});
+
+test('3-state sort cycle allows 2 full rounds and blocks round 3 before dispatch', () => {
+  const waiter = new WaitAndRecoveryManager();
+  const fpDefault = waiter.computeFingerprint(snapshot('Default'));
+  const fpAsc = waiter.computeFingerprint(snapshot('Asc'));
+  const fpDesc = waiter.computeFingerprint(snapshot('Desc'));
+
+  const transitions = [
+    [fpDefault, fpAsc],
+    [fpAsc, fpDesc],
+    [fpDesc, fpDefault],
+    [fpDefault, fpAsc],
+    [fpAsc, fpDesc],
+    [fpDesc, fpDefault],
+  ];
+  for (const [pre, post] of transitions) {
+    assert.doesNotThrow(() =>
+      waiter.assertActionPermitted('click', 'sort_col', pre),
+    );
+    waiter.recordActionCompleted('click', 'sort_col', pre, post);
+  }
+
+  assert.throws(
+    () => waiter.assertActionPermitted('click', 'sort_col', fpDefault),
+    /REPEATED_ACTION_LIMIT/,
+  );
+});
+
+test('pagination 1->2->1 round-trip is permitted, forward pagination is unbounded, and round 3 oscillation is blocked', () => {
+  const waiter = new WaitAndRecoveryManager();
+  const fp1 = waiter.computeFingerprint(snapshot('Page 1'));
+  const fp2 = waiter.computeFingerprint(snapshot('Page 2'));
+  const fp3 = waiter.computeFingerprint(snapshot('Page 3'));
+
+  // Round 1: 1 -> 2 -> 1
+  assert.doesNotThrow(() =>
+    waiter.assertActionPermitted('click', 'page_2', fp1),
+  );
+  waiter.recordActionCompleted('click', 'page_2', fp1, fp2);
+  assert.doesNotThrow(() =>
+    waiter.assertActionPermitted('click', 'page_1', fp2),
+  );
+  waiter.recordActionCompleted('click', 'page_1', fp2, fp1);
+
+  // Round 2 (re-verify): 1 -> 2 -> 1
+  assert.doesNotThrow(() =>
+    waiter.assertActionPermitted('click', 'page_2', fp1),
+  );
+  waiter.recordActionCompleted('click', 'page_2', fp1, fp2);
+  assert.doesNotThrow(() =>
+    waiter.assertActionPermitted('click', 'page_1', fp2),
+  );
+  waiter.recordActionCompleted('click', 'page_1', fp2, fp1);
+
+  // Branching to Page 3 is still allowed!
+  assert.doesNotThrow(() =>
+    waiter.assertActionPermitted('click', 'page_3', fp1),
+  );
+  // Entering Round 3 back into Page 2 is blocked before dispatch.
+  assert.throws(
+    () => waiter.assertActionPermitted('click', 'page_2', fp1),
+    /REPEATED_ACTION_LIMIT/,
+  );
+  // Stepping forward to Page 3 breaks the cycle.
+  waiter.recordActionCompleted('click', 'page_3', fp1, fp3);
+  assert.doesNotThrow(() =>
+    waiter.assertActionPermitted('click', 'page_2', fp3),
+  );
+});
+
+test('hover followed by click is permitted, progress click does not count as inert, and inert 3rd click is blocked', () => {
+  const waiter = new WaitAndRecoveryManager();
+  const fp0 = waiter.computeFingerprint(snapshot('Initial'));
+  const fp1 = waiter.computeFingerprint(snapshot('Updated'));
+
+  // Hover (inert) followed by click on same target is permitted.
+  waiter.assertActionPermitted('hover', 'target_1', fp0);
+  waiter.recordActionCompleted('hover', 'target_1', fp0, fp0);
+  assert.doesNotThrow(() =>
+    waiter.assertActionPermitted('click', 'target_1', fp0),
+  );
+  waiter.recordActionCompleted('click', 'target_1', fp0, fp1);
+
+  // First click made progress (fp0 -> fp1); next 2 clicks at fp1 are inert
+  // attempts #1 and #2, and the 3rd inert attempt at fp1 is blocked.
+  assert.doesNotThrow(() =>
+    waiter.assertActionPermitted('click', 'target_1', fp1),
+  );
+  waiter.recordActionCompleted('click', 'target_1', fp1, fp1);
+  assert.doesNotThrow(() =>
+    waiter.assertActionPermitted('click', 'target_1', fp1),
+  );
+  waiter.recordActionCompleted('click', 'target_1', fp1, fp1);
+  assert.throws(
+    () => waiter.assertActionPermitted('click', 'target_1', fp1),
+    /REPEATED_ACTION_LIMIT/,
+  );
+});
+
+test('true A<->B loop on a toggle button blocks round 3 and recordStateChange resets cycle guard', () => {
+  const waiter = new WaitAndRecoveryManager();
+  const fpA = waiter.computeFingerprint(snapshot('State A'));
+  const fpB = waiter.computeFingerprint(snapshot('State B'));
+
+  for (let round = 0; round < 2; round++) {
+    assert.doesNotThrow(() =>
+      waiter.assertActionPermitted('click', 'toggle', fpA),
+    );
+    waiter.recordActionCompleted('click', 'toggle', fpA, fpB);
+    assert.doesNotThrow(() =>
+      waiter.assertActionPermitted('click', 'toggle', fpB),
+    );
+    waiter.recordActionCompleted('click', 'toggle', fpB, fpA);
+  }
+  assert.throws(
+    () => waiter.assertActionPermitted('click', 'toggle', fpA),
+    /REPEATED_ACTION_LIMIT/,
+  );
+
+  // A real state change barrier resets the cyclic guard.
+  waiter.recordStateChange('type_text', 'filter_input');
+  assert.doesNotThrow(() =>
+    waiter.assertActionPermitted('click', 'toggle', fpA),
+  );
+});

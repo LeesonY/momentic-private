@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   BrowserManager,
   BrowserSessionImpl,
+  isPreDispatchVersionConflict,
   type BrowserPort,
   type BrowserSession,
   type BrowserWriteEvidence,
@@ -17,6 +18,8 @@ import {
   parseContract,
   type BrowserSnapshot,
   type DownloadNote,
+  type NodeTarget,
+  type SnapshotNode,
   type ToolCall,
   type ToolResult,
   type ModelMessage,
@@ -50,6 +53,8 @@ import {
   readExplorerWriteRefusal,
   redactWriteControlLabel,
   SIGN_IN_RETRY_CODES,
+  classifyBusinessWriteTarget,
+  mutationIntent,
   type ExplorerWriteRefusal,
   type ActionGrant,
   type AgentReport,
@@ -145,9 +150,237 @@ class ScopedBrowserActionFailure extends Error {
   constructor(
     readonly reasonCode: string,
     readonly refreshedSnapshot: BrowserSnapshot | null = null,
+    readonly preDispatchVersionConflict = false,
+    readonly grantWasWrite = false,
   ) {
     super('BROWSER_ACTION_FAILED');
   }
+}
+
+const AUTO_REBIND_READONLY_TOOLS: ReadonlySet<ToolCall['name']> = new Set([
+  'click',
+  'hover',
+  'press',
+  'type_text',
+  'wait_for',
+  'select_option',
+]);
+
+type TargetedRebindableToolCall = Extract<
+  ToolCall,
+  {
+    name:
+      'click' | 'hover' | 'press' | 'type_text' | 'wait_for' | 'select_option';
+  }
+> & { args: { target: NodeTarget } };
+
+function urlOriginAndPathname(rawUrl: string): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+function findUniqueSnapshotNode(
+  snapshot: BrowserSnapshot,
+  frameId: string,
+  nodeId: string,
+): SnapshotNode | null {
+  let matched: SnapshotNode | null = null;
+  for (const node of snapshot.nodes) {
+    if (node.nodeId === nodeId && node.frameId === frameId) {
+      if (matched) return null;
+      matched = node;
+    }
+  }
+  return matched;
+}
+
+function isStrictlyNonWriteNode(node: SnapshotNode): boolean {
+  if (node.isDangerousMutation === true) return false;
+  if (node.formActionEvidence != null) return false;
+  if (node.nativeFormAction != null) return false;
+  if (node.inputType === 'submit') return false;
+  if (mutationIntent(node)) return false;
+  return true;
+}
+
+function isStrictlyNonWriteCall(
+  call: TargetedRebindableToolCall,
+  sourceSnapshot: BrowserSnapshot,
+  node: SnapshotNode,
+): boolean {
+  if (!AUTO_REBIND_READONLY_TOOLS.has(call.name)) return false;
+  if (!isStrictlyNonWriteNode(node)) return false;
+  if (classifyBusinessWriteTarget(call, sourceSnapshot) !== null) {
+    return false;
+  }
+  if (
+    call.name === 'press' &&
+    /(?:^|\+)(?:enter|numpadenter)$/i.test(String(call.args.key ?? ''))
+  ) {
+    if (node.enterButtonNodeId) {
+      const enterButton = findUniqueSnapshotNode(
+        sourceSnapshot,
+        node.frameId,
+        node.enterButtonNodeId,
+      );
+      if (!enterButton || !isStrictlyNonWriteNode(enterButton)) return false;
+      const syntheticClick: ToolCall = {
+        name: 'click',
+        args: {
+          target: {
+            snapshotId: sourceSnapshot.snapshotId,
+            pageId: sourceSnapshot.pageId,
+            frameId: enterButton.frameId,
+            nodeId: enterButton.nodeId,
+          },
+        },
+      };
+      if (
+        classifyBusinessWriteTarget(syntheticClick, sourceSnapshot) !== null
+      ) {
+        return false;
+      }
+    }
+    if (node.nativeImplicitSubmitNodeId) {
+      const implicitSubmit = findUniqueSnapshotNode(
+        sourceSnapshot,
+        node.frameId,
+        node.nativeImplicitSubmitNodeId,
+      );
+      if (!implicitSubmit || !isStrictlyNonWriteNode(implicitSubmit)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function parseTargetedRebindableToolCall(
+  rawCall: unknown,
+): TargetedRebindableToolCall | null {
+  let call: ToolCall;
+  try {
+    call = parseContract('ToolCall', rawCall);
+  } catch {
+    return null;
+  }
+  if (!AUTO_REBIND_READONLY_TOOLS.has(call.name)) return null;
+  if (
+    !('target' in call.args) ||
+    !call.args.target ||
+    typeof call.args.target !== 'object'
+  ) {
+    return null;
+  }
+  return call as TargetedRebindableToolCall;
+}
+
+function resolveStrictlyNonWriteOriginalNode(
+  call: TargetedRebindableToolCall,
+  sourceSnapshot: BrowserSnapshot | null,
+): SnapshotNode | null {
+  if (!sourceSnapshot) return null;
+  const { target } = call.args;
+  if (
+    target.snapshotId !== sourceSnapshot.snapshotId ||
+    target.pageId !== sourceSnapshot.pageId
+  ) {
+    return null;
+  }
+  const frameId = target.frameId ?? 'main';
+  const originalNode = findUniqueSnapshotNode(
+    sourceSnapshot,
+    frameId,
+    target.nodeId,
+  );
+  if (!originalNode) return null;
+  if (!isStrictlyNonWriteCall(call, sourceSnapshot, originalNode)) {
+    return null;
+  }
+  return originalNode;
+}
+
+function matchUniqueEquivalentNode(
+  originalNode: SnapshotNode,
+  nextSnapshot: BrowserSnapshot,
+): SnapshotNode | null {
+  if (originalNode.nodeId.startsWith('testid_')) {
+    const matches = nextSnapshot.nodes.filter(
+      (candidate) =>
+        candidate.frameId === originalNode.frameId &&
+        candidate.nodeId === originalNode.nodeId,
+    );
+    if (matches.length !== 1) return null;
+    const matched = matches[0]!;
+    if (Boolean(matched.sensitive) !== Boolean(originalNode.sensitive)) {
+      return null;
+    }
+    return matched;
+  }
+  const matches = nextSnapshot.nodes.filter(
+    (candidate) =>
+      candidate.frameId === originalNode.frameId &&
+      candidate.role === originalNode.role &&
+      candidate.name === originalNode.name &&
+      candidate.text === originalNode.text &&
+      (candidate.placeholder ?? undefined) ===
+        (originalNode.placeholder ?? undefined) &&
+      (candidate.inputType ?? undefined) ===
+        (originalNode.inputType ?? undefined) &&
+      (candidate.ariaPageNumber ?? undefined) ===
+        (originalNode.ariaPageNumber ?? undefined) &&
+      (candidate.href ?? undefined) === (originalNode.href ?? undefined) &&
+      Boolean(candidate.sensitive) === Boolean(originalNode.sensitive) &&
+      Boolean(candidate.isDangerousMutation) ===
+        Boolean(originalNode.isDangerousMutation) &&
+      (candidate.formActionEvidence ?? undefined) ===
+        (originalNode.formActionEvidence ?? undefined),
+  );
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+function rebindNonWriteToolCall(
+  call: TargetedRebindableToolCall,
+  sourceSnapshot: BrowserSnapshot,
+  nextSnapshot: BrowserSnapshot,
+): TargetedRebindableToolCall | null {
+  if (sourceSnapshot.pageId !== nextSnapshot.pageId) return null;
+  const sourcePath = urlOriginAndPathname(sourceSnapshot.displayUrl);
+  const nextPath = urlOriginAndPathname(nextSnapshot.displayUrl);
+  if (sourcePath === null || sourcePath !== nextPath) return null;
+  const originalNode = resolveStrictlyNonWriteOriginalNode(
+    call,
+    sourceSnapshot,
+  );
+  if (!originalNode) return null;
+  const nextNode = matchUniqueEquivalentNode(originalNode, nextSnapshot);
+  if (!nextNode) return null;
+  if (!nextNode.visible || !nextNode.enabled) return null;
+  if (!isStrictlyNonWriteNode(nextNode)) return null;
+  const rebound = {
+    ...call,
+    args: {
+      ...call.args,
+      target: {
+        snapshotId: nextSnapshot.snapshotId,
+        pageId: nextSnapshot.pageId,
+        frameId: nextNode.frameId,
+        nodeId: nextNode.nodeId,
+      },
+    },
+  } as TargetedRebindableToolCall;
+  if (!isStrictlyNonWriteCall(rebound, nextSnapshot, nextNode)) {
+    return null;
+  }
+  return rebound;
 }
 
 function extractResultSnapshot(data: unknown): BrowserSnapshot | null {
@@ -452,6 +685,8 @@ export function denialGuidance(
     return '同一动作在同一页面状态上重复次数过多，已停止。点击仍受严格重复保护；刷新请用 navigate 到当前地址（重新加载文档），它有单独较宽的重复上限，仍计入动作预算。若刷新也达到上限，不要换工具绕过，请用已有证据结束并说明未覆盖部分。';
   if (reasonCode === 'ACTION_TIMEOUT')
     return '动作超时，没有确认执行结果。不要假定成功；先 observe 再判断。';
+  if (reasonCode === 'CAPTURE_FAILED')
+    return '页面截图失败，未生成截图证据。不要反复空试 capture；请基于已有页面观察和动作记录继续核验，若需要视觉证据但无法截图，在最终报告的 gaps 中如实说明。';
   if (reasonCode === 'VALIDATION_ERROR')
     return '动作参数不符合工具契约，没有执行。请按工具定义修正参数。';
   return '这个动作没有执行。看 reasonCode 换一个可行的操作，或如实结束并说明。';
@@ -3002,7 +3237,19 @@ export class Worker {
               );
               snapshot = refreshedSnapshot;
             }
-            throw new ScopedBrowserActionFailure(code, refreshedSnapshot);
+            const preDispatchVersionConflict =
+              !write &&
+              !cancelled &&
+              dispatch.phase !== 'unconfirmed' &&
+              (result.status === 'failed' || result.status === 'denied') &&
+              code === 'VERSION_CONFLICT' &&
+              isPreDispatchVersionConflict(result);
+            throw new ScopedBrowserActionFailure(
+              code,
+              refreshedSnapshot,
+              preDispatchVersionConflict,
+              write,
+            );
           }
           try {
             if (signal.aborted) throw new DomainError('CANCELLED');
@@ -3815,7 +4062,23 @@ export class Worker {
           };
           if (data.done || !data.toolCalls.length) break;
           pendingDecisionNote = data.note;
-          for (const call of data.toolCalls) {
+          const roundSnapshotsById = new Map<string, BrowserSnapshot>();
+          const initialRoundSnapshot = snapshot as BrowserSnapshot | null;
+          if (initialRoundSnapshot) {
+            roundSnapshotsById.set(
+              initialRoundSnapshot.snapshotId,
+              initialRoundSnapshot,
+            );
+          }
+          const roundInitialSnapshotId =
+            initialRoundSnapshot?.snapshotId ?? null;
+          let advancedInThisRound = false;
+          for (
+            let callIndex = 0;
+            callIndex < data.toolCalls.length;
+            callIndex += 1
+          ) {
+            const rawCall = data.toolCalls[callIndex];
             // Keep the report's reserved action: stop before the case
             // allowance is spent, then report from the evidence gathered.
             // A model that already finished (done / no calls) is not limited.
@@ -3823,14 +4086,45 @@ export class Worker {
               caseLimitReached = true;
               break;
             }
-            const before = snapshot as BrowserSnapshot | null;
+            let effectiveCall: unknown = rawCall;
+            const currentSnapshotBeforeCall =
+              snapshot as BrowserSnapshot | null;
+            if (
+              callIndex > 0 &&
+              advancedInThisRound &&
+              currentSnapshotBeforeCall
+            ) {
+              const parsedInRound = parseTargetedRebindableToolCall(rawCall);
+              if (
+                parsedInRound &&
+                parsedInRound.args.target.snapshotId !==
+                  currentSnapshotBeforeCall.snapshotId
+              ) {
+                const sourceSnapshot = roundSnapshotsById.get(
+                  parsedInRound.args.target.snapshotId,
+                );
+                if (sourceSnapshot) {
+                  const rebound = rebindNonWriteToolCall(
+                    parsedInRound,
+                    sourceSnapshot,
+                    currentSnapshotBeforeCall,
+                  );
+                  if (rebound) {
+                    effectiveCall = rebound;
+                  }
+                }
+              }
+            }
+            let before = currentSnapshotBeforeCall;
             lastActionSeq = undefined;
             let dispatch: Pick<ToolResult, 'status' | 'reasonCode'>;
             let failedSnapshot: BrowserSnapshot | null = null;
+            let preDispatchVersionConflict = false;
+            let grantWasWrite = false;
             try {
               dispatch = await dispatcher.dispatch({
                 role,
-                call,
+                call: effectiveCall,
                 knownEvidenceIds: Array.from(knownEvidenceIds),
               });
             } catch (error) {
@@ -3839,6 +4133,8 @@ export class Worker {
               if (!(error instanceof ScopedBrowserActionFailure)) throw error;
               dispatch = { status: 'failed', reasonCode: error.reasonCode };
               failedSnapshot = error.refreshedSnapshot;
+              preDispatchVersionConflict = error.preDispatchVersionConflict;
+              grantWasWrite = error.grantWasWrite;
             }
             if (authResponseDenied) throw new DomainError('AUTH_FAILED');
             if (work.authStateId && dispatch.reasonCode === 'AUTH_FAILED')
@@ -3848,6 +4144,110 @@ export class Worker {
               taskBrowserGone(session)
             )
               throw new DomainError('BROWSER_UNAVAILABLE');
+            let preFetchedRecoveryObservation: BrowserSnapshot | null = null;
+            let recoveryObserveAttempted = false;
+            const parsedRecoverable =
+              dispatch.status === 'failed' &&
+              dispatch.reasonCode === 'VERSION_CONFLICT' &&
+              preDispatchVersionConflict &&
+              !grantWasWrite &&
+              !caseLimitReached &&
+              actionsUsed < modelActionAllowance &&
+              !signal.aborted &&
+              !authResponseDenied &&
+              !taskBrowserGone(session)
+                ? parseTargetedRebindableToolCall(effectiveCall)
+                : null;
+            if (
+              parsedRecoverable &&
+              before &&
+              resolveStrictlyNonWriteOriginalNode(parsedRecoverable, before)
+            ) {
+              // Do not attach the prior decision note to the recovery observe.
+              pendingDecisionNote = undefined;
+              recoveryObserveAttempted = true;
+              let refreshedObservation: BrowserSnapshot | null = null;
+              try {
+                refreshedObservation = await observeForPlatform(
+                  { name: 'observe', args: {} },
+                  'recovery_observation',
+                );
+              } catch (error) {
+                const code = (error as { code?: unknown } | null)?.code;
+                if (
+                  error instanceof ScopedBrowserActionFailure
+                    ? taskBrowserGone(session)
+                    : !(error instanceof StorageError) &&
+                      !(error instanceof DomainError) &&
+                      code !== 'BUDGET_EXCEEDED' &&
+                      code !== 'CASE_ACTION_LIMIT' &&
+                      code !== 'EXPLORE_PAGE_LIMIT'
+                )
+                  throw new DomainError('BROWSER_UNAVAILABLE');
+                if (
+                  !(error instanceof ScopedBrowserActionFailure) &&
+                  code !== 'BUDGET_EXCEEDED' &&
+                  code !== 'CASE_ACTION_LIMIT' &&
+                  code !== 'EXPLORE_PAGE_LIMIT'
+                )
+                  throw error;
+                if (code === 'CASE_ACTION_LIMIT') caseLimitReached = true;
+              }
+              if (refreshedObservation) {
+                roundSnapshotsById.set(
+                  refreshedObservation.snapshotId,
+                  refreshedObservation,
+                );
+                preFetchedRecoveryObservation = refreshedObservation;
+                const retryLimit = work.definition
+                  ? modelActionAllowance
+                  : maxCaseActions;
+                const retryBudgetAvailable =
+                  !caseLimitReached &&
+                  actionsUsed < retryLimit &&
+                  !signal.aborted &&
+                  !authResponseDenied &&
+                  !taskBrowserGone(session);
+                const rebound = retryBudgetAvailable
+                  ? rebindNonWriteToolCall(
+                      parsedRecoverable,
+                      before,
+                      refreshedObservation,
+                    )
+                  : null;
+                if (rebound) {
+                  effectiveCall = rebound;
+                  before = refreshedObservation;
+                  failedSnapshot = null;
+                  preFetchedRecoveryObservation = null;
+                  recoveryObserveAttempted = false;
+                  lastActionSeq = undefined;
+                  try {
+                    dispatch = await dispatcher.dispatch({
+                      role,
+                      call: effectiveCall,
+                      knownEvidenceIds: Array.from(knownEvidenceIds),
+                    });
+                  } catch (error) {
+                    if (!(error instanceof ScopedBrowserActionFailure))
+                      throw error;
+                    dispatch = {
+                      status: 'failed',
+                      reasonCode: error.reasonCode,
+                    };
+                    failedSnapshot = error.refreshedSnapshot;
+                  }
+                  if (authResponseDenied) throw new DomainError('AUTH_FAILED');
+                  if (work.authStateId && dispatch.reasonCode === 'AUTH_FAILED')
+                    throw new DomainError('AUTH_FAILED');
+                  if (
+                    dispatch.reasonCode === 'BROWSER_UNAVAILABLE' &&
+                    taskBrowserGone(session)
+                  )
+                    throw new DomainError('BROWSER_UNAVAILABLE');
+                }
+              }
+            }
             const executed = dispatch.status === 'succeeded';
             // `snapshot` may be reassigned by the dispatcher callback. Capture
             // returns an artifact and leaves that snapshot (and its IDs) intact.
@@ -3856,6 +4256,16 @@ export class Worker {
               executed &&
               after !== null &&
               after.snapshotId !== before?.snapshotId;
+            if (executed && after) {
+              roundSnapshotsById.set(after.snapshotId, after);
+              if (
+                fresh ||
+                (roundInitialSnapshotId !== null &&
+                  after.snapshotId !== roundInitialSnapshotId)
+              ) {
+                advancedInThisRound = true;
+              }
+            }
             // Derive events only from a new, redacted observation. The step's
             // own line stays short; the milestone keeps the longer list.
             const changes = fresh ? textChanges(before, after) : null;
@@ -3868,7 +4278,7 @@ export class Worker {
             const downloads = fresh ? after.downloads : undefined;
             const recordedEntry: AgentTrailEntry = {
               ...trailEntry(
-                call,
+                effectiveCall,
                 before,
                 executed,
                 dispatch.reasonCode,
@@ -3917,11 +4327,11 @@ export class Worker {
                 {
                   type: 'text',
                   text: [
-                    denialGuidance(reasonCode, call),
+                    denialGuidance(reasonCode, effectiveCall),
                     writeRefusals > 1
                       ? '页面状态未变；已拒绝的同一业务写控件不会再次申请授权。请改走只读路径或结束探索。'
                       : writeRefusals === 0
-                        ? countActionDenial(call, before, reasonCode)
+                        ? countActionDenial(effectiveCall, before, reasonCode)
                         : '',
                   ]
                     .filter(Boolean)
@@ -3932,14 +4342,15 @@ export class Worker {
               // mistake: refresh it once so the next decision starts from a
               // snapshot whose ids the action ledger will accept.
               const isObserveCall =
-                !!call &&
-                typeof call === 'object' &&
-                (call as { name?: unknown }).name === 'observe';
+                !!effectiveCall &&
+                typeof effectiveCall === 'object' &&
+                (effectiveCall as { name?: unknown }).name === 'observe';
               const observePageId =
                 isObserveCall &&
-                (call as { args?: unknown }).args &&
-                typeof (call as { args?: unknown }).args === 'object'
-                  ? (call as { args: { pageId?: unknown } }).args.pageId
+                (effectiveCall as { args?: unknown }).args &&
+                typeof (effectiveCall as { args?: unknown }).args === 'object'
+                  ? (effectiveCall as { args: { pageId?: unknown } }).args
+                      .pageId
                   : undefined;
               const isActiveOrDefaultObserve =
                 isObserveCall &&
@@ -3962,8 +4373,9 @@ export class Worker {
                     failedSnapshot,
                     work.run.effectiveConfig.allowedOrigins,
                   );
-                let refreshedObservation: BrowserSnapshot | null = null;
-                if (!skipRecoveryObserve) {
+                let refreshedObservation: BrowserSnapshot | null =
+                  preFetchedRecoveryObservation;
+                if (!skipRecoveryObserve && !recoveryObserveAttempted) {
                   try {
                     refreshedObservation = await observeForPlatform(
                       { name: 'observe', args: {} },
@@ -4025,7 +4437,7 @@ export class Worker {
                 content: [
                   {
                     type: 'text',
-                    text: `DISPATCHED ${JSON.stringify({ executed: true, action: (call as ToolCall).name })}`,
+                    text: `DISPATCHED ${JSON.stringify({ executed: true, action: (effectiveCall as ToolCall).name })}`,
                   },
                   {
                     type: 'text',

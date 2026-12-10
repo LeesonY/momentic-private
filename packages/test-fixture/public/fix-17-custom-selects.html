@@ -1,0 +1,1692 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FIX-17：Ant Design / Element 自定义下拉与虚拟列表</title>
+    <link rel="stylesheet" href="/style.css" />
+    <style>
+      .cs-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+        gap: 16px;
+        margin-top: 16px;
+      }
+      .cs-field {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        margin-top: 10px;
+      }
+      .cs-result {
+        min-height: 22px;
+        font-size: 0.9rem;
+        color: var(--text-muted);
+      }
+
+      /* Ant Design Select realistic DOM/CSS layout */
+      .ant-select {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+        width: 240px;
+        font-size: 14px;
+        cursor: pointer;
+        user-select: none;
+      }
+      .ant-select-selector {
+        position: relative;
+        display: flex;
+        flex: 1;
+        align-items: center;
+        min-height: 32px;
+        padding: 0 28px 0 11px;
+        background: #ffffff;
+        border: 1px solid #d9d9d9;
+        border-radius: 6px;
+        box-sizing: border-box;
+      }
+      .ant-select-open .ant-select-selector {
+        border-color: #1677ff;
+      }
+      .ant-select-selection-search {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+      }
+      .ant-select-selection-search-input {
+        width: 100%;
+        height: 100%;
+        opacity: 0;
+        border: none;
+        outline: none;
+        background: transparent;
+      }
+      .ant-select-selection-item {
+        color: #1f2937;
+        pointer-events: none;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .ant-select-selection-placeholder {
+        color: #9ca3af;
+        pointer-events: none;
+      }
+      .ant-select-arrow {
+        position: absolute;
+        right: 10px;
+        color: #6b7280;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .ant-select-clear {
+        position: absolute;
+        right: 26px;
+        color: #9ca3af;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .ant-select-multiple .ant-select-selector {
+        gap: 6px;
+        flex-wrap: wrap;
+        padding: 2px 28px 2px 8px;
+      }
+      .ant-select-multiple .ant-select-selection-item {
+        background: #f3f4f6;
+        border: 1px solid #e5e7eb;
+        border-radius: 4px;
+        padding: 1px 6px;
+        font-size: 12px;
+      }
+
+      /* Ant Design body-portalled dropdowns */
+      .ant-select-dropdown {
+        position: fixed;
+        z-index: 2050;
+        min-width: 220px;
+        padding: 4px 0;
+        background: #ffffff;
+        border: 1px solid #e5e7eb;
+        border-radius: 6px;
+        box-shadow: 0 6px 16px rgba(0, 0, 0, 0.12);
+        box-sizing: border-box;
+      }
+      .ant-select-dropdown.cs-hidden-class-only {
+        /* Intentionally keeps layout/opacity > 0 so only .ant-select-dropdown-hidden excludes it */
+        top: 8px;
+        right: 8px;
+        opacity: 0.02;
+        pointer-events: none;
+        z-index: 1;
+      }
+      .ant-select-dropdown.cs-decoy {
+        position: relative;
+        display: block;
+        margin: 20px 24px 28px;
+        width: 220px;
+        z-index: 1;
+        border-style: dashed;
+      }
+      .ant-select-item-option {
+        display: flex;
+        align-items: center;
+        height: 32px;
+        padding: 0 12px;
+        color: #1f2937;
+        cursor: pointer;
+        box-sizing: border-box;
+      }
+      .ant-select-item-option:hover {
+        background: #f3f4f6;
+      }
+      .ant-select-item-option-selected {
+        background: #e6f4ff;
+        font-weight: 600;
+      }
+      .ant-select-item-option-disabled {
+        color: #9ca3af;
+        cursor: not-allowed;
+      }
+      .ant-select-item-option-content {
+        flex: 1;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .ant-select-item-option button {
+        width: 100%;
+        height: 26px;
+      }
+
+      /* AntD Pagination */
+      .ant-pagination {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-top: 8px;
+      }
+      .ant-pagination-total-text {
+        font-size: 13px;
+        color: #6b7280;
+      }
+      .ant-pagination-options {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .ant-pagination-options-size-changer {
+        display: inline-flex;
+        padding: 2px;
+      }
+      .ant-pagination-options-size-changer .ant-select {
+        width: 132px;
+      }
+
+      /* Element Plus <el-select-v2> & legacy readonly select with .el-tag */
+      .el-select,
+      .el-select-v2 {
+        display: inline-block;
+        position: relative;
+        width: 240px;
+        font-size: 14px;
+        cursor: pointer;
+      }
+      .el-select-v2__wrapper {
+        position: relative;
+        display: flex;
+        align-items: center;
+        min-height: 32px;
+        padding: 2px 10px;
+        background: #ffffff;
+        border: 1px solid #dcdfe6;
+        border-radius: 4px;
+        box-sizing: border-box;
+      }
+      .el-select-v2__selection {
+        position: relative;
+        display: flex;
+        flex: 1;
+        align-items: center;
+        min-height: 24px;
+      }
+      .el-select-v2__input-wrapper {
+        position: absolute;
+        inset: 0;
+        opacity: 0;
+        pointer-events: none;
+      }
+      .el-select-v2__combobox-input {
+        width: 100%;
+        height: 100%;
+        border: none;
+        outline: none;
+      }
+      .el-select-v2__placeholder {
+        color: #303133;
+      }
+      .el-select-v2__placeholder.is-transparent {
+        color: #a8abb2;
+      }
+      .el-select-v2__suffix {
+        margin-left: 6px;
+        color: #a8abb2;
+      }
+      .el-select-v2__caret.is-reverse,
+      .el-select__caret.is-reverse {
+        display: inline-block;
+        transform: rotate(180deg);
+      }
+
+      .el-input {
+        position: relative;
+        display: inline-flex;
+        width: 100%;
+      }
+      .el-input__wrapper {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        width: 100%;
+        padding: 2px 10px;
+        background: #ffffff;
+        border: 1px solid #dcdfe6;
+        border-radius: 4px;
+        box-sizing: border-box;
+      }
+      .el-input__inner {
+        flex: 1;
+        min-width: 0;
+        height: 28px;
+        border: none;
+        outline: none;
+        background: transparent;
+        color: #303133;
+        font-size: 14px;
+        cursor: pointer;
+      }
+      .el-tag {
+        display: inline-flex;
+        align-items: center;
+        padding: 1px 6px;
+        font-size: 12px;
+        color: #409eff;
+        background: #ecf5ff;
+        border: 1px solid #d9ecff;
+        border-radius: 4px;
+        white-space: nowrap;
+      }
+      .el-popper {
+        position: fixed;
+        z-index: 2050;
+        min-width: 220px;
+        background: #ffffff;
+        border: 1px solid #e4e7ed;
+        border-radius: 4px;
+        box-shadow: 0 2px 12px rgba(0, 0, 0, 0.12);
+      }
+      .el-select-dropdown {
+        padding: 4px 0;
+      }
+      .el-select-dropdown__list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+      .el-select-dropdown__item,
+      .el-select-dropdown__option-item {
+        display: flex;
+        align-items: center;
+        height: 32px;
+        padding: 0 14px;
+        color: #606266;
+        cursor: pointer;
+        box-sizing: border-box;
+      }
+      .el-select-dropdown__item:hover,
+      .el-select-dropdown__option-item:hover {
+        background: #f5f7fa;
+      }
+      .el-select-dropdown__item.is-disabled,
+      .el-select-dropdown__option-item.is-disabled {
+        color: #c0c4cc;
+        cursor: not-allowed;
+      }
+
+      /* ARIA lazy listbox button */
+      .cs-aria-trigger {
+        display: inline-flex;
+        align-items: center;
+        justify-content: space-between;
+        width: 200px;
+        height: 32px;
+        padding: 0 12px;
+        background: #ffffff;
+        border: 1px solid #d1d5db;
+        border-radius: 6px;
+        color: #1f2937;
+        font-size: 14px;
+        cursor: pointer;
+      }
+      .cs-aria-listbox {
+        position: fixed;
+        z-index: 2050;
+        min-width: 200px;
+        margin: 0;
+        padding: 4px 0;
+        list-style: none;
+        background: #ffffff;
+        border: 1px solid #d1d5db;
+        border-radius: 6px;
+        box-shadow: 0 6px 16px rgba(0, 0, 0, 0.12);
+      }
+      .cs-aria-listbox li[role='option'] {
+        height: 32px;
+        line-height: 32px;
+        padding: 0 12px;
+        cursor: pointer;
+      }
+      .cs-aria-listbox li[role='option']:hover {
+        background: #f3f4f6;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>FIX-17：Ant Design / Element 自定义下拉与虚拟列表</h1>
+      <nav class="main-nav">
+        <a href="/">← 返回首页</a>
+      </nav>
+    </header>
+
+    <main role="main" data-testid="main-content">
+      <h2>Ant Design / Element Plus 虚拟列表、Body Portal 与契约边界</h2>
+      <div class="notice" data-testid="fixture-oracle">
+        <strong>期望行为：</strong>
+        覆盖无 <code>aria-controls</code> 的 AntD Body Portal（含多隐藏弹层与
+        150ms 淡入动画）、AntD <code>.rc-virtual-list-holder</code> 与 Element
+        Plus <code>&lt;el-select-v2&gt;</code> 虚拟列表滚屏查找、AntD
+        分页条数空格规范化与 URL query 同步、只读 Element + 单选
+        <code>.el-tag</code> 徽标、<code>mousedown</code> 即时选值、懒挂载
+        <code>aria-haspopup="listbox"</code> 及负向安全契约。
+      </div>
+
+      <div class="cs-grid">
+        <!-- 1. AntD Body Portal (no aria-controls) + hidden portals + visible decoy + 150ms fade-in -->
+        <section class="card" aria-labelledby="s1-title">
+          <h3 id="s1-title">
+            1. AntD Body Portal（无 aria-controls + 隐藏隔离 + 150ms 淡入）
+          </h3>
+          <div class="cs-field">
+            <label>查询字段</label>
+            <div class="ant-select ant-select-single" id="antd-portal-select">
+              <div
+                class="ant-select-selector"
+                data-testid="antd-portal-trigger"
+              >
+                <span class="ant-select-selection-search">
+                  <input
+                    type="search"
+                    class="ant-select-selection-search-input"
+                    role="combobox"
+                    aria-label="查询字段"
+                    aria-expanded="false"
+                    readonly
+                  />
+                </span>
+                <span class="ant-select-selection-item">工作流名称</span>
+              </div>
+              <span
+                class="ant-select-arrow"
+                data-testid="antd-portal-arrow"
+                aria-hidden="true"
+                >▾</span
+              >
+              <span
+                class="ant-select-clear"
+                data-testid="antd-portal-clear"
+                title="清空"
+                >×</span
+              >
+            </div>
+            <div
+              class="cs-result"
+              id="antd-portal-result"
+              data-testid="antd-portal-result"
+            >
+              当前查询字段：工作流名称
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. AntD Virtual List (.rc-virtual-list-holder, 80 items, 8 rendered) -->
+        <section class="card" aria-labelledby="s2-title">
+          <h3 id="s2-title">2. AntD 虚拟列表（80 项仅渲染 8 项 DOM）</h3>
+          <div class="cs-field">
+            <label>告警规则（目标 #55：告警规则-055）</label>
+            <div class="ant-select ant-select-single" id="antd-virtual-select">
+              <div
+                class="ant-select-selector"
+                data-testid="antd-virtual-trigger"
+              >
+                <span class="ant-select-selection-search">
+                  <input
+                    type="search"
+                    class="ant-select-selection-search-input"
+                    role="combobox"
+                    aria-label="告警规则"
+                    aria-expanded="false"
+                    aria-controls="antd-virtual-listbox"
+                    readonly
+                  />
+                </span>
+                <span class="ant-select-selection-placeholder"
+                  >请选择告警规则</span
+                >
+              </div>
+              <span class="ant-select-arrow" aria-hidden="true">▾</span>
+            </div>
+            <div
+              class="cs-result"
+              id="antd-virtual-result"
+              data-testid="antd-virtual-result"
+            >
+              当前告警规则：未选择
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. AntD Pagination Size Changer + history.replaceState(?pageSize=...) -->
+        <section class="card" aria-labelledby="s3-title">
+          <h3 id="s3-title">3. AntD 分页条数（空格规范化 + URL query 同步）</h3>
+          <div class="cs-field">
+            <div class="ant-pagination" data-testid="antd-pagination">
+              <span class="ant-pagination-total-text">共 500 条</span>
+              <div
+                class="ant-pagination-options"
+                data-testid="antd-pagination-options"
+              >
+                <div
+                  class="ant-pagination-options-size-changer"
+                  data-testid="antd-pager-container"
+                >
+                  <div
+                    class="ant-select ant-select-single"
+                    id="antd-pager-select"
+                  >
+                    <div
+                      class="ant-select-selector"
+                      data-testid="antd-pager-trigger"
+                    >
+                      <span class="ant-select-selection-search">
+                        <input
+                          type="search"
+                          class="ant-select-selection-search-input"
+                          role="combobox"
+                          aria-label="每页条数"
+                          aria-expanded="false"
+                          readonly
+                        />
+                      </span>
+                      <span class="ant-select-selection-item">10 条/页</span>
+                    </div>
+                    <span class="ant-select-arrow" aria-hidden="true">▾</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div
+              class="cs-result"
+              id="antd-pager-result"
+              data-testid="antd-pager-result"
+            >
+              当前分页：10 条/页 (pageSize=10)
+            </div>
+          </div>
+        </section>
+
+        <!-- 4. Element Plus <el-select-v2> Virtual List (60 items, 8 rendered) -->
+        <section class="card" aria-labelledby="s4-title">
+          <h3 id="s4-title">
+            4. Element Plus &lt;el-select-v2&gt; 虚拟列表（60 项仅渲染 8 项）
+          </h3>
+          <div class="cs-field">
+            <label>资产分组（目标 #45：资产分组-45）</label>
+            <div class="el-select-v2" id="ep-v2-select">
+              <div
+                class="el-select-v2__wrapper"
+                tabindex="-1"
+                data-testid="ep-v2-trigger"
+              >
+                <div class="el-select-v2__selection">
+                  <div
+                    class="el-select-v2__selected-item el-select-v2__input-wrapper"
+                  >
+                    <input
+                      type="text"
+                      class="el-select-v2__combobox-input"
+                      role="combobox"
+                      aria-label="资产分组"
+                      aria-expanded="false"
+                      aria-haspopup="listbox"
+                      readonly
+                    />
+                  </div>
+                  <span class="el-select-v2__placeholder is-transparent"
+                    >请选择资产分组</span
+                  >
+                </div>
+                <span class="el-select-v2__suffix">
+                  <i class="el-icon el-select-v2__caret el-input__icon">▾</i>
+                </span>
+              </div>
+            </div>
+            <div class="cs-result" id="ep-v2-result" data-testid="ep-v2-result">
+              当前资产分组：未选择
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. Readonly Element + single .el-tag badge + mousedown select + lazy aria-haspopup="listbox" -->
+        <section class="card" aria-labelledby="s5-title">
+          <h3 id="s5-title">
+            5. 只读 Element 徽标 / mousedown 选值 / 懒挂载 ARIA
+          </h3>
+
+          <div class="cs-field">
+            <label for="el-readonly-tag-input"
+              >检索维度（只读 input + 单选 .el-tag 徽标）</label
+            >
+            <div class="el-select" id="el-readonly-tag-select">
+              <div
+                class="select-trigger el-tooltip__trigger"
+                data-testid="el-readonly-tag-trigger"
+              >
+                <div class="el-input el-input--prefix el-input--suffix">
+                  <div class="el-input__wrapper">
+                    <span class="el-input__prefix"
+                      ><span class="el-tag">单选</span></span
+                    >
+                    <input
+                      id="el-readonly-tag-input"
+                      class="el-input__inner"
+                      type="text"
+                      readonly
+                      aria-label="检索维度"
+                      placeholder="请选择检索维度"
+                      value="资产 IP"
+                    />
+                    <span class="el-input__suffix"
+                      ><i class="el-icon el-select__caret">▾</i></span
+                    >
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div
+              class="cs-result"
+              id="el-readonly-tag-result"
+              data-testid="el-readonly-tag-result"
+            >
+              当前检索维度：资产 IP
+            </div>
+          </div>
+
+          <div class="cs-field">
+            <label>通知渠道（mousedown 即时选值并关闭弹层）</label>
+            <div
+              class="ant-select ant-select-single"
+              id="antd-mousedown-select"
+            >
+              <div
+                class="ant-select-selector"
+                data-testid="antd-mousedown-trigger"
+              >
+                <span class="ant-select-selection-search">
+                  <input
+                    type="search"
+                    class="ant-select-selection-search-input"
+                    role="combobox"
+                    aria-label="通知渠道"
+                    aria-expanded="false"
+                    readonly
+                  />
+                </span>
+                <span class="ant-select-selection-item">站内信</span>
+              </div>
+              <span class="ant-select-arrow" aria-hidden="true">▾</span>
+            </div>
+            <div
+              class="cs-result"
+              id="antd-mousedown-result"
+              data-testid="antd-mousedown-result"
+            >
+              当前通知渠道：站内信
+            </div>
+          </div>
+
+          <div class="cs-field">
+            <label
+              >导出格式（无 role="combobox" 的 aria-haspopup="listbox"
+              懒挂载）</label
+            >
+            <button
+              type="button"
+              class="cs-aria-trigger"
+              id="aria-lazy-trigger"
+              data-testid="aria-lazy-trigger"
+              aria-haspopup="listbox"
+              aria-expanded="false"
+              aria-label="导出格式"
+            >
+              CSV
+            </button>
+            <div
+              class="cs-result"
+              id="aria-lazy-result"
+              data-testid="aria-lazy-result"
+            >
+              当前导出格式：CSV
+            </div>
+          </div>
+        </section>
+
+        <!-- 6. Negative Contract Area -->
+        <section class="card" aria-labelledby="s6-title">
+          <h3 id="s6-title">
+            6. 负向契约区（多选预拒 / 回滚假选项 / 嵌套提交）
+          </h3>
+
+          <div class="cs-field">
+            <label>多选标签（.ant-select-multiple 预拒绝）</label>
+            <div class="ant-select ant-select-multiple" id="antd-multi-select">
+              <div class="ant-select-selector" data-testid="antd-multi-trigger">
+                <span class="ant-select-selection-item">标签A</span>
+                <span class="ant-select-selection-search">
+                  <input
+                    type="search"
+                    class="ant-select-selection-search-input"
+                    role="combobox"
+                    aria-label="多选标签"
+                    aria-expanded="false"
+                    readonly
+                  />
+                </span>
+              </div>
+              <span class="ant-select-arrow" aria-hidden="true">▾</span>
+            </div>
+          </div>
+
+          <div class="cs-field">
+            <label
+              >回滚假选项（选后 120ms 回滚，须报 OPTION_NOT_APPLIED）</label
+            >
+            <div class="ant-select ant-select-single" id="antd-rollback-select">
+              <div
+                class="ant-select-selector"
+                data-testid="antd-rollback-trigger"
+              >
+                <span class="ant-select-selection-search">
+                  <input
+                    type="search"
+                    class="ant-select-selection-search-input"
+                    role="combobox"
+                    aria-label="回滚校验"
+                    aria-expanded="false"
+                    readonly
+                  />
+                </span>
+                <span class="ant-select-selection-item">稳定值</span>
+              </div>
+              <span class="ant-select-arrow" aria-hidden="true">▾</span>
+            </div>
+          </div>
+
+          <div class="cs-field">
+            <label>嵌套提交按钮（须报 POLICY_DENIED 且 0 次提交）</label>
+            <form
+              id="unsafe-select-form"
+              method="post"
+              action="/api/forbidden-submit"
+            >
+              <div class="ant-select ant-select-single" id="antd-unsafe-select">
+                <div
+                  class="ant-select-selector"
+                  data-testid="antd-unsafe-trigger"
+                >
+                  <span class="ant-select-selection-search">
+                    <input
+                      type="search"
+                      class="ant-select-selection-search-input"
+                      role="combobox"
+                      aria-label="策略校验"
+                      aria-expanded="false"
+                      readonly
+                    />
+                  </span>
+                  <span class="ant-select-selection-item">安全默认</span>
+                </div>
+                <span class="ant-select-arrow" aria-hidden="true">▾</span>
+              </div>
+            </form>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Body Portals for Scenario 1: 3 hidden historical dropdowns + 1 visible decoy + 1 real dropdown -->
+    <div
+      class="ant-select-dropdown ant-select-dropdown-hidden cs-hidden-class-only"
+      id="antd-hidden-1"
+    >
+      <div class="ant-select-item ant-select-item-option">
+        <div class="ant-select-item-option-content">资产IP</div>
+      </div>
+    </div>
+    <div
+      class="ant-select-dropdown ant-select-dropdown-hidden"
+      id="antd-hidden-2"
+      style="display: none"
+    >
+      <div class="ant-select-item ant-select-item-option">
+        <div class="ant-select-item-option-content">资产IP</div>
+      </div>
+    </div>
+    <div
+      class="ant-select-dropdown ant-select-dropdown-hidden"
+      id="antd-hidden-3"
+      style="display: none"
+    >
+      <div class="ant-select-item ant-select-item-option">
+        <div class="ant-select-item-option-content">启用状态</div>
+      </div>
+    </div>
+
+    <!-- Pre-existing visible decoy AntD dropdown in body -->
+    <div
+      class="ant-select-dropdown cs-decoy"
+      id="antd-visible-decoy"
+      data-testid="antd-visible-decoy"
+    >
+      <div class="ant-select-item ant-select-item-option">
+        <div class="ant-select-item-option-content">工作流名称</div>
+      </div>
+      <div class="ant-select-item ant-select-item-option">
+        <div class="ant-select-item-option-content">资产IP</div>
+      </div>
+      <div class="ant-select-item ant-select-item-option">
+        <div class="ant-select-item-option-content">启用状态</div>
+      </div>
+    </div>
+
+    <!-- Real Scenario 1 dropdown (150ms fade-in, no aria-controls) -->
+    <div
+      class="ant-select-dropdown ant-select-dropdown-hidden"
+      id="antd-portal-dropdown"
+      style="display: none; opacity: 0"
+    >
+      <div
+        class="ant-select-item ant-select-item-option ant-select-item-option-selected"
+      >
+        <div class="ant-select-item-option-content">工作流名称</div>
+      </div>
+      <div class="ant-select-item ant-select-item-option">
+        <div class="ant-select-item-option-content">资产IP</div>
+      </div>
+      <div class="ant-select-item ant-select-item-option">
+        <div class="ant-select-item-option-content">启用状态</div>
+      </div>
+      <div
+        class="ant-select-item ant-select-item-option ant-select-item-option-disabled"
+        aria-disabled="true"
+      >
+        <div class="ant-select-item-option-content">已下线字段</div>
+      </div>
+    </div>
+
+    <!-- Scenario 2: AntD Virtual List body portal -->
+    <div
+      class="ant-select-dropdown ant-select-dropdown-hidden"
+      id="antd-virtual-dropdown"
+      style="display: none"
+    >
+      <div
+        id="antd-virtual-listbox"
+        role="listbox"
+        style="height: 0; width: 0; overflow: hidden"
+      ></div>
+      <div class="rc-virtual-list">
+        <div
+          class="rc-virtual-list-holder"
+          id="antd-virtual-holder"
+          style="
+            max-height: 256px;
+            height: 256px;
+            overflow-y: auto;
+            position: relative;
+          "
+        >
+          <div
+            class="rc-virtual-list-holder-inner"
+            style="height: 2560px; position: relative"
+          >
+            <div
+              id="antd-virtual-window"
+              style="position: absolute; left: 0; right: 0; top: 0"
+            ></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Scenario 3: AntD Pagination Size Changer body portal -->
+    <div
+      class="ant-select-dropdown ant-select-dropdown-hidden"
+      id="antd-pager-dropdown"
+      style="display: none"
+    >
+      <div
+        class="ant-select-item ant-select-item-option ant-select-item-option-selected"
+        data-size="10"
+      >
+        <div class="ant-select-item-option-content">10 条/页</div>
+      </div>
+      <div class="ant-select-item ant-select-item-option" data-size="20">
+        <div class="ant-select-item-option-content">20 条/页</div>
+      </div>
+      <div class="ant-select-item ant-select-item-option" data-size="100">
+        <div class="ant-select-item-option-content">100 条/页</div>
+      </div>
+      <div class="ant-select-item ant-select-item-option" data-size="200">
+        <div class="ant-select-item-option-content">200 条/页</div>
+      </div>
+    </div>
+
+    <!-- Scenario 4: Element Plus <el-select-v2> Virtual List popper -->
+    <div
+      class="el-popper is-pure is-light el-select__popper el-select-v2__popper"
+      id="ep-v2-popper"
+      role="tooltip"
+      aria-hidden="true"
+      style="display: none"
+    >
+      <div class="el-select-dropdown">
+        <div class="el-select-dropdown__list el-vl__wrapper">
+          <div
+            class="el-vl__window"
+            id="ep-v2-window"
+            style="height: 256px; overflow-y: auto; position: relative"
+          >
+            <div style="height: 1920px; position: relative">
+              <div
+                id="ep-v2-items"
+                style="position: absolute; left: 0; right: 0; top: 0"
+              ></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Scenario 5a: Readonly Element + .el-tag badge popper -->
+    <div
+      class="el-popper is-pure is-light el-select__popper"
+      id="el-readonly-tag-popper"
+      role="tooltip"
+      aria-hidden="true"
+      style="display: none"
+    >
+      <div class="el-select-dropdown">
+        <ul class="el-select-dropdown__list">
+          <li class="el-select-dropdown__item"><span>资产 IP</span></li>
+          <li class="el-select-dropdown__item"><span>工作流名称</span></li>
+          <li class="el-select-dropdown__item"><span>漏洞等级</span></li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- Scenario 5b: mousedown immediate-pick AntD dropdown -->
+    <div
+      class="ant-select-dropdown ant-select-dropdown-hidden"
+      id="antd-mousedown-dropdown"
+      style="display: none"
+    >
+      <div
+        class="ant-select-item ant-select-item-option ant-select-item-option-selected"
+      >
+        <div class="ant-select-item-option-content">站内信</div>
+      </div>
+      <div class="ant-select-item ant-select-item-option">
+        <div class="ant-select-item-option-content">钉钉告警</div>
+      </div>
+      <div class="ant-select-item ant-select-item-option">
+        <div class="ant-select-item-option-content">邮件通知</div>
+      </div>
+    </div>
+
+    <!-- Scenario 6b: Rollback fake option dropdown -->
+    <div
+      class="ant-select-dropdown ant-select-dropdown-hidden"
+      id="antd-rollback-dropdown"
+      style="display: none"
+    >
+      <div class="ant-select-item ant-select-item-option">
+        <div class="ant-select-item-option-content">稳定值</div>
+      </div>
+      <div class="ant-select-item ant-select-item-option">
+        <div class="ant-select-item-option-content">会回滚的选项</div>
+      </div>
+    </div>
+
+    <!-- Scenario 6c: Nested submit button dropdown -->
+    <div
+      class="ant-select-dropdown ant-select-dropdown-hidden"
+      id="antd-unsafe-dropdown"
+      style="display: none"
+    >
+      <div class="ant-select-item ant-select-item-option">
+        <div class="ant-select-item-option-content">
+          <button type="submit" form="unsafe-select-form">危险提交项</button>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      window.customSelectFixture = {
+        antdPortalOpened: 0,
+        antdPortalPicked: 0,
+        antdPortalEscaped: 0,
+        decoyClicked: 0,
+        antdVirtualOpened: 0,
+        antdVirtualScrollEvents: 0,
+        antdVirtualPicked: 0,
+        antdVirtualEscaped: 0,
+        antdPagerOpened: 0,
+        antdPagerPicked: 0,
+        epV2Opened: 0,
+        epV2ScrollEvents: 0,
+        epV2Picked: 0,
+        epV2Escaped: 0,
+        elReadonlyTagOpened: 0,
+        elReadonlyTagPicked: 0,
+        mousedownOpened: 0,
+        mousedownPicked: 0,
+        ariaLazyOpened: 0,
+        ariaLazyPicked: 0,
+        ariaLazyEscaped: 0,
+        multiClicked: 0,
+        rollbackOpened: 0,
+        rollbackPicked: 0,
+        unsafeOpened: 0,
+        unsafeSubmitted: 0,
+      };
+
+      const openControllers = new Set();
+
+      function closeAllExcept(keep) {
+        for (const ctrl of Array.from(openControllers)) {
+          if (ctrl !== keep) ctrl.close();
+        }
+      }
+
+      function placeLayer(triggerEl, layerEl, estimatedHeight) {
+        const rect = triggerEl.getBoundingClientRect();
+        const width = Math.max(200, Math.round(rect.width));
+        const maxLeft = Math.max(8, window.innerWidth - width - 8);
+        const left = Math.max(8, Math.min(Math.round(rect.left), maxLeft));
+        const h = estimatedHeight || 200;
+        const spaceBelow = window.innerHeight - rect.bottom;
+        const top =
+          spaceBelow >= h + 12
+            ? Math.round(rect.bottom + 4)
+            : Math.max(8, Math.round(rect.top - h - 4));
+        layerEl.style.left = left + 'px';
+        layerEl.style.top = top + 'px';
+        layerEl.style.minWidth = width + 'px';
+      }
+
+      function setAntSelectionItem(selectorEl, label) {
+        const placeholder = selectorEl.querySelector(
+          '.ant-select-selection-placeholder',
+        );
+        if (placeholder) placeholder.remove();
+        let item = selectorEl.querySelector('.ant-select-selection-item');
+        if (!item) {
+          item = document.createElement('span');
+          item.className = 'ant-select-selection-item';
+          selectorEl.appendChild(item);
+        }
+        item.textContent = label;
+      }
+
+      document
+        .getElementById('antd-visible-decoy')
+        .addEventListener('click', () => {
+          window.customSelectFixture.decoyClicked++;
+        });
+
+      // Scenario 1: AntD Body Portal (no aria-controls) + 150ms fade-in
+      (function setupAntdPortal() {
+        const root = document.getElementById('antd-portal-select');
+        const selector = root.querySelector('.ant-select-selector');
+        const arrow = root.querySelector('.ant-select-arrow');
+        const input = root.querySelector('input');
+        const dropdown = document.getElementById('antd-portal-dropdown');
+        const result = document.getElementById('antd-portal-result');
+        let fadeTimer = null;
+        let isOpen = false;
+
+        const ctrl = {
+          close() {
+            if (!isOpen) return;
+            isOpen = false;
+            if (fadeTimer) {
+              clearTimeout(fadeTimer);
+              fadeTimer = null;
+            }
+            dropdown.classList.add('ant-select-dropdown-hidden');
+            dropdown.style.display = 'none';
+            dropdown.style.opacity = '0';
+            root.classList.remove('ant-select-open');
+            input.setAttribute('aria-expanded', 'false');
+            openControllers.delete(ctrl);
+          },
+          open() {
+            closeAllExcept(ctrl);
+            isOpen = true;
+            placeLayer(selector, dropdown, 140);
+            dropdown.classList.remove('ant-select-dropdown-hidden');
+            dropdown.style.display = 'block';
+            dropdown.style.opacity = '0';
+            root.classList.add('ant-select-open');
+            input.setAttribute('aria-expanded', 'true');
+            input.focus();
+            openControllers.add(ctrl);
+            window.customSelectFixture.antdPortalOpened++;
+            fadeTimer = setTimeout(() => {
+              if (isOpen) dropdown.style.opacity = '1';
+            }, 150);
+          },
+        };
+
+        const toggle = (event) => {
+          event.stopPropagation();
+          if (isOpen) ctrl.close();
+          else ctrl.open();
+        };
+        selector.addEventListener('click', toggle);
+        arrow.addEventListener('click', toggle);
+
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && isOpen) {
+            event.preventDefault();
+            event.stopPropagation();
+            window.customSelectFixture.antdPortalEscaped++;
+            ctrl.close();
+          }
+        });
+
+        dropdown.addEventListener('click', (event) => {
+          event.stopPropagation();
+          const option = event.target.closest('.ant-select-item-option');
+          if (
+            !option ||
+            option.classList.contains('ant-select-item-option-disabled')
+          )
+            return;
+          const label = option.innerText.trim();
+          dropdown
+            .querySelectorAll('.ant-select-item-option')
+            .forEach((el) =>
+              el.classList.remove('ant-select-item-option-selected'),
+            );
+          option.classList.add('ant-select-item-option-selected');
+          setAntSelectionItem(selector, label);
+          result.textContent = '当前查询字段：' + label;
+          window.customSelectFixture.antdPortalPicked++;
+          ctrl.close();
+        });
+      })();
+
+      // Scenario 2: AntD Virtual List (80 items, DOM window renders 8 items)
+      (function setupAntdVirtual() {
+        const TOTAL = 80;
+        const WINDOW_SIZE = 8;
+        const ROW_HEIGHT = 32;
+        const items = Array.from({ length: TOTAL }, (_, idx) => {
+          const num = String(idx + 1).padStart(3, '0');
+          return {
+            label: '告警规则-' + num,
+            disabled: idx + 1 === 60,
+          };
+        });
+
+        const root = document.getElementById('antd-virtual-select');
+        const selector = root.querySelector('.ant-select-selector');
+        const input = root.querySelector('input');
+        const dropdown = document.getElementById('antd-virtual-dropdown');
+        const holder = document.getElementById('antd-virtual-holder');
+        const windowEl = document.getElementById('antd-virtual-window');
+        const result = document.getElementById('antd-virtual-result');
+        let selectedLabel = '';
+        let isOpen = false;
+
+        function renderWindow() {
+          const start = Math.min(
+            TOTAL - WINDOW_SIZE,
+            Math.max(0, Math.floor(holder.scrollTop / ROW_HEIGHT)),
+          );
+          windowEl.style.top = start * ROW_HEIGHT + 'px';
+          windowEl.innerHTML = '';
+          for (let i = start; i < start + WINDOW_SIZE; i++) {
+            const item = items[i];
+            const row = document.createElement('div');
+            row.className =
+              'ant-select-item ant-select-item-option' +
+              (item.disabled ? ' ant-select-item-option-disabled' : '') +
+              (item.label === selectedLabel
+                ? ' ant-select-item-option-selected'
+                : '');
+            row.dataset.index = String(i);
+            if (item.disabled) row.setAttribute('aria-disabled', 'true');
+            const content = document.createElement('div');
+            content.className = 'ant-select-item-option-content';
+            content.textContent = item.label;
+            row.appendChild(content);
+            windowEl.appendChild(row);
+          }
+        }
+
+        holder.addEventListener('scroll', () => {
+          window.customSelectFixture.antdVirtualScrollEvents++;
+          renderWindow();
+        });
+
+        const ctrl = {
+          close() {
+            if (!isOpen) return;
+            isOpen = false;
+            dropdown.classList.add('ant-select-dropdown-hidden');
+            dropdown.style.display = 'none';
+            root.classList.remove('ant-select-open');
+            input.setAttribute('aria-expanded', 'false');
+            openControllers.delete(ctrl);
+          },
+          open() {
+            closeAllExcept(ctrl);
+            isOpen = true;
+            placeLayer(selector, dropdown, 268);
+            dropdown.classList.remove('ant-select-dropdown-hidden');
+            dropdown.style.display = 'block';
+            holder.scrollTop = 0;
+            renderWindow();
+            root.classList.add('ant-select-open');
+            input.setAttribute('aria-expanded', 'true');
+            input.focus();
+            openControllers.add(ctrl);
+            window.customSelectFixture.antdVirtualOpened++;
+          },
+        };
+
+        selector.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (isOpen) ctrl.close();
+          else ctrl.open();
+        });
+
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && isOpen) {
+            event.preventDefault();
+            event.stopPropagation();
+            window.customSelectFixture.antdVirtualEscaped++;
+            ctrl.close();
+          }
+        });
+
+        dropdown.addEventListener('click', (event) => {
+          event.stopPropagation();
+          const row = event.target.closest('.ant-select-item-option');
+          if (!row || row.classList.contains('ant-select-item-option-disabled'))
+            return;
+          selectedLabel = row.innerText.trim();
+          setAntSelectionItem(selector, selectedLabel);
+          result.textContent = '当前告警规则：' + selectedLabel;
+          window.customSelectFixture.antdVirtualPicked++;
+          ctrl.close();
+        });
+      })();
+
+      // Scenario 3: AntD Pagination Size Changer + history.replaceState(?pageSize=...)
+      (function setupAntdPager() {
+        const root = document.getElementById('antd-pager-select');
+        const selector = root.querySelector('.ant-select-selector');
+        const input = root.querySelector('input');
+        const dropdown = document.getElementById('antd-pager-dropdown');
+        const result = document.getElementById('antd-pager-result');
+        let isOpen = false;
+
+        const ctrl = {
+          close() {
+            if (!isOpen) return;
+            isOpen = false;
+            dropdown.classList.add('ant-select-dropdown-hidden');
+            dropdown.style.display = 'none';
+            root.classList.remove('ant-select-open');
+            input.setAttribute('aria-expanded', 'false');
+            openControllers.delete(ctrl);
+          },
+          open() {
+            closeAllExcept(ctrl);
+            isOpen = true;
+            placeLayer(selector, dropdown, 140);
+            dropdown.classList.remove('ant-select-dropdown-hidden');
+            dropdown.style.display = 'block';
+            root.classList.add('ant-select-open');
+            input.setAttribute('aria-expanded', 'true');
+            input.focus();
+            openControllers.add(ctrl);
+            window.customSelectFixture.antdPagerOpened++;
+          },
+        };
+
+        selector.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (isOpen) ctrl.close();
+          else ctrl.open();
+        });
+
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && isOpen) {
+            event.preventDefault();
+            event.stopPropagation();
+            ctrl.close();
+          }
+        });
+
+        dropdown.addEventListener('click', (event) => {
+          event.stopPropagation();
+          const row = event.target.closest('.ant-select-item-option');
+          if (!row) return;
+          const label = row.innerText.trim();
+          const size = row.dataset.size || '10';
+          dropdown
+            .querySelectorAll('.ant-select-item-option')
+            .forEach((el) =>
+              el.classList.remove('ant-select-item-option-selected'),
+            );
+          row.classList.add('ant-select-item-option-selected');
+          setAntSelectionItem(selector, label);
+          const url = new URL(window.location.href);
+          url.searchParams.set('pageSize', size);
+          window.history.replaceState(null, '', url.pathname + url.search);
+          result.textContent =
+            '当前分页：' + label + ' (pageSize=' + size + ')';
+          window.customSelectFixture.antdPagerPicked++;
+          ctrl.close();
+        });
+      })();
+
+      // Scenario 4: Element Plus <el-select-v2> Virtual List (60 items, 8 rendered)
+      (function setupElSelectV2() {
+        const TOTAL = 60;
+        const WINDOW_SIZE = 8;
+        const ROW_HEIGHT = 32;
+        const items = Array.from({ length: TOTAL }, (_, idx) => {
+          const num = String(idx + 1).padStart(2, '0');
+          return {
+            label: '资产分组-' + num,
+            disabled: idx + 1 === 50,
+          };
+        });
+
+        const root = document.getElementById('ep-v2-select');
+        const wrapper = root.querySelector('.el-select-v2__wrapper');
+        const input = root.querySelector('input.el-select-v2__combobox-input');
+        const placeholder = root.querySelector('.el-select-v2__placeholder');
+        const caret = root.querySelector('.el-select-v2__caret');
+        const popper = document.getElementById('ep-v2-popper');
+        const vlWindow = document.getElementById('ep-v2-window');
+        const vlItems = document.getElementById('ep-v2-items');
+        const result = document.getElementById('ep-v2-result');
+        let isOpen = false;
+
+        function renderWindow() {
+          const start = Math.min(
+            TOTAL - WINDOW_SIZE,
+            Math.max(0, Math.floor(vlWindow.scrollTop / ROW_HEIGHT)),
+          );
+          vlItems.style.top = start * ROW_HEIGHT + 'px';
+          vlItems.innerHTML = '';
+          for (let i = start; i < start + WINDOW_SIZE; i++) {
+            const item = items[i];
+            const row = document.createElement('div');
+            row.className =
+              'el-select-dropdown__option-item' +
+              (item.disabled ? ' is-disabled' : '');
+            row.setAttribute('role', 'option');
+            if (item.disabled) row.setAttribute('aria-disabled', 'true');
+            const span = document.createElement('span');
+            span.textContent = item.label;
+            row.appendChild(span);
+            vlItems.appendChild(row);
+          }
+        }
+
+        vlWindow.addEventListener('scroll', () => {
+          window.customSelectFixture.epV2ScrollEvents++;
+          renderWindow();
+        });
+
+        const ctrl = {
+          close() {
+            if (!isOpen) return;
+            isOpen = false;
+            popper.style.display = 'none';
+            popper.setAttribute('aria-hidden', 'true');
+            input.setAttribute('aria-expanded', 'false');
+            caret.classList.remove('is-reverse');
+            openControllers.delete(ctrl);
+          },
+          open() {
+            closeAllExcept(ctrl);
+            isOpen = true;
+            placeLayer(wrapper, popper, 268);
+            popper.style.display = 'block';
+            popper.setAttribute('aria-hidden', 'false');
+            vlWindow.scrollTop = 0;
+            renderWindow();
+            input.setAttribute('aria-expanded', 'true');
+            caret.classList.add('is-reverse');
+            input.focus();
+            openControllers.add(ctrl);
+            window.customSelectFixture.epV2Opened++;
+          },
+        };
+
+        wrapper.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (isOpen) ctrl.close();
+          else ctrl.open();
+        });
+
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && isOpen) {
+            event.preventDefault();
+            event.stopPropagation();
+            window.customSelectFixture.epV2Escaped++;
+            ctrl.close();
+          }
+        });
+
+        popper.addEventListener('click', (event) => {
+          event.stopPropagation();
+          const row = event.target.closest('.el-select-dropdown__option-item');
+          if (!row || row.classList.contains('is-disabled')) return;
+          const label = row.innerText.trim();
+          placeholder.classList.remove('is-transparent');
+          placeholder.textContent = label;
+          result.textContent = '当前资产分组：' + label;
+          window.customSelectFixture.epV2Picked++;
+          ctrl.close();
+        });
+      })();
+
+      // Scenario 5a: Readonly Element input + single .el-tag badge
+      (function setupReadonlyTagSelect() {
+        const root = document.getElementById('el-readonly-tag-select');
+        const trigger = root.querySelector('.select-trigger');
+        const elInput = root.querySelector('.el-input');
+        const input = root.querySelector('input.el-input__inner');
+        const caret = root.querySelector('.el-select__caret');
+        const popper = document.getElementById('el-readonly-tag-popper');
+        const result = document.getElementById('el-readonly-tag-result');
+        let isOpen = false;
+
+        const ctrl = {
+          close() {
+            if (!isOpen) return;
+            isOpen = false;
+            popper.style.display = 'none';
+            popper.setAttribute('aria-hidden', 'true');
+            elInput.classList.remove('is-focus');
+            caret.classList.remove('is-reverse');
+            openControllers.delete(ctrl);
+          },
+          open() {
+            closeAllExcept(ctrl);
+            isOpen = true;
+            placeLayer(trigger, popper, 120);
+            popper.style.display = 'block';
+            popper.setAttribute('aria-hidden', 'false');
+            elInput.classList.add('is-focus');
+            caret.classList.add('is-reverse');
+            input.focus();
+            openControllers.add(ctrl);
+            window.customSelectFixture.elReadonlyTagOpened++;
+          },
+        };
+
+        trigger.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (isOpen) ctrl.close();
+          else ctrl.open();
+        });
+
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && isOpen) {
+            event.preventDefault();
+            event.stopPropagation();
+            ctrl.close();
+          }
+        });
+
+        popper.addEventListener('click', (event) => {
+          event.stopPropagation();
+          const row = event.target.closest('.el-select-dropdown__item');
+          if (!row) return;
+          const label = row.innerText.trim();
+          input.value = label;
+          result.textContent = '当前检索维度：' + label;
+          window.customSelectFixture.elReadonlyTagPicked++;
+          ctrl.close();
+        });
+      })();
+
+      // Scenario 5b: mousedown immediate-pick AntD dropdown
+      (function setupMousedownSelect() {
+        const root = document.getElementById('antd-mousedown-select');
+        const selector = root.querySelector('.ant-select-selector');
+        const input = root.querySelector('input');
+        const dropdown = document.getElementById('antd-mousedown-dropdown');
+        const result = document.getElementById('antd-mousedown-result');
+        let isOpen = false;
+
+        const ctrl = {
+          close() {
+            if (!isOpen) return;
+            isOpen = false;
+            dropdown.classList.add('ant-select-dropdown-hidden');
+            dropdown.style.display = 'none';
+            root.classList.remove('ant-select-open');
+            input.setAttribute('aria-expanded', 'false');
+            openControllers.delete(ctrl);
+          },
+          open() {
+            closeAllExcept(ctrl);
+            isOpen = true;
+            placeLayer(selector, dropdown, 120);
+            dropdown.classList.remove('ant-select-dropdown-hidden');
+            dropdown.style.display = 'block';
+            root.classList.add('ant-select-open');
+            input.setAttribute('aria-expanded', 'true');
+            input.focus();
+            openControllers.add(ctrl);
+            window.customSelectFixture.mousedownOpened++;
+          },
+        };
+
+        selector.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (isOpen) ctrl.close();
+          else ctrl.open();
+        });
+
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && isOpen) {
+            event.preventDefault();
+            event.stopPropagation();
+            ctrl.close();
+          }
+        });
+
+        dropdown.addEventListener('mousedown', (event) => {
+          const row = event.target.closest('.ant-select-item-option');
+          if (!row) return;
+          event.preventDefault();
+          event.stopPropagation();
+          const label = row.innerText.trim();
+          setAntSelectionItem(selector, label);
+          result.textContent = '当前通知渠道：' + label;
+          window.customSelectFixture.mousedownPicked++;
+          ctrl.close();
+        });
+      })();
+
+      // Scenario 5c: Lazy-mounted aria-haspopup="listbox" without role="combobox"
+      (function setupAriaLazySelect() {
+        const trigger = document.getElementById('aria-lazy-trigger');
+        const result = document.getElementById('aria-lazy-result');
+        const options = ['CSV', 'JSON', 'XLSX'];
+        let listbox = null;
+
+        const ctrl = {
+          close() {
+            if (!listbox) return;
+            listbox.remove();
+            listbox = null;
+            trigger.setAttribute('aria-expanded', 'false');
+            openControllers.delete(ctrl);
+          },
+          open() {
+            closeAllExcept(ctrl);
+            listbox = document.createElement('ul');
+            listbox.className = 'cs-aria-listbox';
+            listbox.id = 'aria-lazy-listbox';
+            listbox.setAttribute('role', 'listbox');
+            for (const label of options) {
+              const li = document.createElement('li');
+              li.setAttribute('role', 'option');
+              li.textContent = label;
+              li.addEventListener('click', (event) => {
+                event.stopPropagation();
+                trigger.textContent = label;
+                result.textContent = '当前导出格式：' + label;
+                window.customSelectFixture.ariaLazyPicked++;
+                ctrl.close();
+              });
+              listbox.appendChild(li);
+            }
+            document.body.appendChild(listbox);
+            placeLayer(trigger, listbox, 110);
+            trigger.setAttribute('aria-expanded', 'true');
+            openControllers.add(ctrl);
+            window.customSelectFixture.ariaLazyOpened++;
+          },
+        };
+
+        trigger.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (listbox) ctrl.close();
+          else ctrl.open();
+        });
+
+        trigger.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && listbox) {
+            event.preventDefault();
+            event.stopPropagation();
+            window.customSelectFixture.ariaLazyEscaped++;
+            ctrl.close();
+          }
+        });
+      })();
+
+      // Scenario 6a: AntD multiple select (must be refused before any click)
+      document
+        .getElementById('antd-multi-select')
+        .addEventListener('click', () => {
+          window.customSelectFixture.multiClicked++;
+        });
+
+      // Scenario 6b: Rollback fake option (reverts after 120ms -> OPTION_NOT_APPLIED)
+      (function setupRollbackSelect() {
+        const root = document.getElementById('antd-rollback-select');
+        const selector = root.querySelector('.ant-select-selector');
+        const input = root.querySelector('input');
+        const dropdown = document.getElementById('antd-rollback-dropdown');
+        let isOpen = false;
+
+        const ctrl = {
+          close() {
+            if (!isOpen) return;
+            isOpen = false;
+            dropdown.classList.add('ant-select-dropdown-hidden');
+            dropdown.style.display = 'none';
+            root.classList.remove('ant-select-open');
+            input.setAttribute('aria-expanded', 'false');
+            openControllers.delete(ctrl);
+          },
+          open() {
+            closeAllExcept(ctrl);
+            isOpen = true;
+            placeLayer(selector, dropdown, 84);
+            dropdown.classList.remove('ant-select-dropdown-hidden');
+            dropdown.style.display = 'block';
+            root.classList.add('ant-select-open');
+            input.setAttribute('aria-expanded', 'true');
+            input.focus();
+            openControllers.add(ctrl);
+            window.customSelectFixture.rollbackOpened++;
+          },
+        };
+
+        selector.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (isOpen) ctrl.close();
+          else ctrl.open();
+        });
+
+        dropdown.addEventListener('click', (event) => {
+          event.stopPropagation();
+          const row = event.target.closest('.ant-select-item-option');
+          if (!row) return;
+          const label = row.innerText.trim();
+          setAntSelectionItem(selector, label);
+          window.customSelectFixture.rollbackPicked++;
+          ctrl.close();
+          if (label === '会回滚的选项') {
+            setTimeout(() => {
+              setAntSelectionItem(selector, '稳定值');
+            }, 120);
+          }
+        });
+      })();
+
+      // Scenario 6c: Nested submit button option (must be denied with POLICY_DENIED)
+      (function setupUnsafeSelect() {
+        const form = document.getElementById('unsafe-select-form');
+        const root = document.getElementById('antd-unsafe-select');
+        const selector = root.querySelector('.ant-select-selector');
+        const input = root.querySelector('input');
+        const dropdown = document.getElementById('antd-unsafe-dropdown');
+        let isOpen = false;
+
+        form.addEventListener('submit', (event) => {
+          event.preventDefault();
+          window.customSelectFixture.unsafeSubmitted++;
+        });
+
+        const ctrl = {
+          close() {
+            if (!isOpen) return;
+            isOpen = false;
+            dropdown.classList.add('ant-select-dropdown-hidden');
+            dropdown.style.display = 'none';
+            root.classList.remove('ant-select-open');
+            input.setAttribute('aria-expanded', 'false');
+            openControllers.delete(ctrl);
+          },
+          open() {
+            closeAllExcept(ctrl);
+            isOpen = true;
+            placeLayer(selector, dropdown, 60);
+            dropdown.classList.remove('ant-select-dropdown-hidden');
+            dropdown.style.display = 'block';
+            root.classList.add('ant-select-open');
+            input.setAttribute('aria-expanded', 'true');
+            input.focus();
+            openControllers.add(ctrl);
+            window.customSelectFixture.unsafeOpened++;
+          },
+        };
+
+        selector.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (isOpen) ctrl.close();
+          else ctrl.open();
+        });
+
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && isOpen) {
+            event.preventDefault();
+            event.stopPropagation();
+            ctrl.close();
+          }
+        });
+      })();
+
+      document.addEventListener('click', () => {
+        closeAllExcept(null);
+      });
+    </script>
+  </body>
+</html>
