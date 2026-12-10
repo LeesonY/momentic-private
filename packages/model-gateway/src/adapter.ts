@@ -47,8 +47,12 @@ export interface ProviderResponse {
   reportedModelId: string | null;
   usage: ProviderUsage | null;
   errorCode: ProviderErrorCode;
-  /** A streamed provider response had already begun delivering content. */
+  /** A streamed provider response began returning generated content. */
   receivedContent?: boolean;
+  /** HTTP status embedded in a provider error envelope, distinct from wire HTTP. */
+  providerStatus?: number;
+  /** Explicit upstream error frame/envelope vs HTTP refusal or malformed stream. */
+  failureSource?: 'http' | 'upstream_error' | 'invalid_stream';
 }
 
 export type StructuredOutputMode =

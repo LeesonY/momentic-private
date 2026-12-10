@@ -747,9 +747,9 @@ test('isRetryableTransientModelRecord truth table and real OpenAI SSE gateway co
       ),
   );
   assert.equal(sseNoStatus.errorCode, 'SERVICE_UNAVAILABLE');
-  assert.equal(sseNoStatus.providerCalls, 1);
+  assert.equal(sseNoStatus.providerCalls, 3);
   assert.equal(sseNoStatus.providerStatus, undefined);
-  assert.equal(isRetryableTransientModelRecord(sseNoStatus), true);
+  assert.equal(isRetryableTransientModelRecord(sseNoStatus), false);
 
   // B: SSE HTTP 200 embedded SERVICE_UNAVAILABLE with status 503
   const sse503 = await runGateway(
@@ -762,9 +762,9 @@ test('isRetryableTransientModelRecord truth table and real OpenAI SSE gateway co
       ),
   );
   assert.equal(sse503.errorCode, 'SERVICE_UNAVAILABLE');
-  assert.equal(sse503.providerCalls, 1);
+  assert.equal(sse503.providerCalls, 3);
   assert.equal(sse503.providerStatus, 503);
-  assert.equal(isRetryableTransientModelRecord(sse503), true);
+  assert.equal(isRetryableTransientModelRecord(sse503), false);
 
   // C: SSE HTTP 200 embedded RATE_LIMITED with status 429
   const sse429 = await runGateway(
@@ -777,9 +777,9 @@ test('isRetryableTransientModelRecord truth table and real OpenAI SSE gateway co
       ),
   );
   assert.equal(sse429.errorCode, 'RATE_LIMITED');
-  assert.equal(sse429.providerCalls, 1);
+  assert.equal(sse429.providerCalls, 3);
   assert.equal(sse429.providerStatus, 429);
-  assert.equal(isRetryableTransientModelRecord(sse429), true);
+  assert.equal(isRetryableTransientModelRecord(sse429), false);
 
   // D: True HTTP 503 and HTTP 429 are retried by gateway -> NOT retried by worker
   for (const status of [503, 429]) {

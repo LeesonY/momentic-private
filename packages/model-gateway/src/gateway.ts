@@ -300,6 +300,9 @@ export interface CallRecord {
    * instead of "the model output was malformed".
    */
   providerStatus?: number;
+  /** Safe source classification for explicit upstream error envelopes. */
+  providerFailureSource?:
+    'http' | 'upstream_error' | 'invalid_stream' | 'transport';
   /** Allowlisted classification only. No schema field/value or response text. */
   validationFailureKind?:
     'invalid_json' | 'schema_mismatch' | 'tool_contract_mismatch';
@@ -1267,9 +1270,16 @@ export function createGateway(options: {
         null,
         null,
       );
-      return response.httpStatus >= 400
-        ? { ...record, providerStatus: response.httpStatus }
-        : record;
+      const providerStatus =
+        response.providerStatus ??
+        (response.httpStatus >= 400 ? response.httpStatus : undefined);
+      return {
+        ...record,
+        ...(providerStatus === undefined ? {} : { providerStatus }),
+        ...(response.failureSource
+          ? { providerFailureSource: response.failureSource }
+          : {}),
+      };
     };
 
     const present = (response: ProviderResponse): ProviderResponse =>
@@ -1303,12 +1313,18 @@ export function createGateway(options: {
           };
         }
       };
-      const retryableResponse = (response: ProviderResponse) =>
-        response.receivedContent !== true &&
-        ((response.httpStatus === 429 &&
-          response.errorCode === 'RATE_LIMITED') ||
-          ([502, 503, 504].includes(response.httpStatus) &&
-            response.errorCode === 'SERVICE_UNAVAILABLE'));
+      const retryableResponse = (response: ProviderResponse) => {
+        if (response.receivedContent === true) return false;
+        const status = response.providerStatus ?? response.httpStatus;
+        return (
+          (status === 429 && response.errorCode === 'RATE_LIMITED') ||
+          ([502, 503, 504].includes(status) &&
+            response.errorCode === 'SERVICE_UNAVAILABLE') ||
+          (response.failureSource === 'upstream_error' &&
+            response.providerStatus === undefined &&
+            response.errorCode === 'SERVICE_UNAVAILABLE')
+        );
+      };
       let outcome = await attempt();
       while (rateLimitRetries < delays.length) {
         if ('transportError' in outcome) {

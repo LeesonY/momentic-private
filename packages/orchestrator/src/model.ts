@@ -640,6 +640,8 @@ export class BoundModel {
                   configuredModelId: input.model,
                   reportedModelId: response.reportedModelId,
                   httpStatus: response.httpStatus,
+                  providerStatus: response.providerStatus ?? null,
+                  providerFailureSource: response.failureSource ?? null,
                   errorCode: response.errorCode,
                   latencyMs,
                 }),
@@ -671,6 +673,9 @@ export class BoundModel {
                   reservation.requestId,
                   JSON.stringify({
                     errorCode,
+                    providerFailureSource: 'transport',
+                    retryableTransport:
+                      isRetryableProviderTransportError(error),
                     timeoutMs,
                     latencyMs: Date.now() - started,
                     usageSource: 'unknown',

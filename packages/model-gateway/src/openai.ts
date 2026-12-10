@@ -286,6 +286,48 @@ export function httpStatusError(status: number): ProviderResponse['errorCode'] {
   return 'SERVICE_UNAVAILABLE';
 }
 
+type UpstreamErrorEnvelope = {
+  errorCode: Exclude<ProviderResponse['errorCode'], null>;
+  providerStatus?: number;
+};
+function upstreamErrorEnvelope(text: string): UpstreamErrorEnvelope | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+    return null;
+  const outer = parsed as Record<string, unknown>;
+  const candidate = outer['error'];
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate))
+    return null;
+  const error = candidate as Record<string, unknown>;
+  const rawStatus = error['status'] ?? error['http_status'];
+  const providerStatus =
+    typeof rawStatus === 'number' &&
+    Number.isInteger(rawStatus) &&
+    rawStatus >= 400 &&
+    rawStatus < 600
+      ? rawStatus
+      : undefined;
+  if (providerStatus !== undefined)
+    return {
+      errorCode: httpStatusError(providerStatus) ?? 'SERVICE_UNAVAILABLE',
+      providerStatus,
+    };
+  const code =
+    typeof error['code'] === 'string' ? error['code'].toLowerCase() : '';
+  if (
+    ['rate_limit_exceeded', 'rate_limited', 'too_many_requests'].includes(code)
+  )
+    return { errorCode: 'RATE_LIMITED' };
+  if (['timeout', 'model_timeout', 'request_timeout'].includes(code))
+    return { errorCode: 'MODEL_TIMEOUT' };
+  return { errorCode: 'SERVICE_UNAVAILABLE' };
+}
+
 export {
   OPENAI_STREAM_ENV,
   resolveOpenAIStreamEnabled,
@@ -413,14 +455,20 @@ export function createOpenAIAdapter(
               input.apiKey,
               streamRead.rawSampleTruncated,
             ),
-            httpStatus: streamRead.providerStatus ?? response.status,
+            httpStatus: response.status,
+            ...(streamRead.providerStatus === undefined
+              ? {}
+              : { providerStatus: streamRead.providerStatus }),
             reportedModelId:
               streamRead.reportedModelId === null
                 ? null
                 : redactText(streamRead.reportedModelId, [input.apiKey]),
             usage: streamRead.usage,
             errorCode: streamRead.errorCode,
-            receivedContent: true,
+            receivedContent: streamRead.receivedContent,
+            failureSource: streamRead.providerError
+              ? 'upstream_error'
+              : 'invalid_stream',
           };
         }
         bounded =
@@ -442,6 +490,7 @@ export function createOpenAIAdapter(
           reportedModelId: null,
           usage: null,
           errorCode: statusError ?? 'MODEL_OUTPUT_TRUNCATED',
+          ...(statusError ? { failureSource: 'http' as const } : {}),
         };
       }
       if (statusError) {
@@ -452,6 +501,23 @@ export function createOpenAIAdapter(
           reportedModelId: null,
           usage: null,
           errorCode: statusError,
+          failureSource: 'http',
+        };
+      }
+      const embedded = upstreamErrorEnvelope(resolvedBounded.text);
+      if (embedded) {
+        return {
+          raw: '',
+          logSample,
+          httpStatus: response.status,
+          ...(embedded.providerStatus === undefined
+            ? {}
+            : { providerStatus: embedded.providerStatus }),
+          reportedModelId: null,
+          usage: null,
+          errorCode: embedded.errorCode,
+          receivedContent: false,
+          failureSource: 'upstream_error',
         };
       }
       let reportedModelId: string | null = null;

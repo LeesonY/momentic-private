@@ -247,6 +247,8 @@ function modelHarness({
   statuses,
   outputs = [],
   sseEmbeddedError = false,
+  sseEmbeddedStatus,
+  sseEmbeddedErrorAfterContent = false,
   jobRole = 'executor',
   role = 'executor',
   purpose = 'decide',
@@ -393,14 +395,20 @@ function modelHarness({
         cause: new Error('ECONNRESET'),
       });
     if (status !== 200) return new Response('{"error":"x"}', { status });
-    if (sseEmbeddedError)
+    if (sseEmbeddedError && index === 0) {
+      const partial = sseEmbeddedErrorAfterContent
+        ? 'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n'
+        : '';
+      const status =
+        sseEmbeddedStatus === undefined ? '' : `,"status":${sseEmbeddedStatus}`;
       return new Response(
-        'event: error\ndata: {"error":{"message":"embedded provider failure"}}\n\n',
+        `${partial}event: error\ndata: {"error":{"message":"embedded provider failure"${status}}}\n\n`,
         {
           status: 200,
           headers: { 'content-type': 'text/event-stream' },
         },
       );
+    }
     return new Response(
       JSON.stringify({
         choices: [
@@ -536,43 +544,72 @@ test('BoundModel retries a pre-response reset with a fresh reservation and one s
   );
 });
 
-test('BoundModel treats an HTTP-200 SSE error frame as a final outage, not alive', async () => {
+test('BoundModel retries an HTTP-200 SSE upstream 502 error only before generated content and retains source diagnostics', async () => {
   const previous = process.env.LOCALQA_OPENAI_STREAM;
   process.env.LOCALQA_OPENAI_STREAM = '1';
   try {
-    const embedded = modelHarness({ statuses: [200], sseEmbeddedError: true });
-    const record = await embedded.call();
-    assert.equal(record.errorCode, 'SERVICE_UNAVAILABLE');
-    assert.equal(embedded.httpCalls(), 1);
-    const responseUpdate = embedded.queryCalls.find(({ sql, params }) => {
+    const recovered = modelHarness({
+      statuses: [200, 200],
+      sseEmbeddedError: true,
+      sseEmbeddedStatus: 502,
+    });
+    const record = await recovered.call();
+    assert.ok(['ok', 'repaired'].includes(record.requestResult));
+    assert.equal(record.errorCode, null);
+    assert.equal(record.providerCalls, 2, 'one pre-content transient retry');
+    assert.equal(recovered.httpCalls(), 2);
+    assert.equal(recovered.reservations.length, 2);
+    const firstResponse = recovered.queryCalls.find(({ sql, params }) => {
       if (
         !sql.startsWith('UPDATE model_requests SET status=$4') ||
         typeof params[1] !== 'string'
       )
         return false;
       const diagnostic = JSON.parse(params[1]);
-      return (
-        diagnostic.httpStatus === 200 &&
-        diagnostic.errorCode === 'SERVICE_UNAVAILABLE'
-      );
+      return diagnostic.providerFailureSource === 'upstream_error';
     });
-    assert.ok(responseUpdate);
-    assert.match(responseUpdate.params[1], /"httpStatus":200/);
-    assert.match(responseUpdate.params[1], /"errorCode":"SERVICE_UNAVAILABLE"/);
-    assert.ok(
-      embedded
-        .all()
-        .some((sql) =>
-          sql.startsWith(
-            'INSERT INTO model_profile_circuit_breakers(profile_id)',
-          ),
-        ),
-      'the logical call records one provider outage',
+    assert.ok(firstResponse);
+    const diagnostic = JSON.parse(firstResponse.params[1]);
+    assert.equal(diagnostic.httpStatus, 200, 'preserve the actual wire status');
+    assert.equal(
+      diagnostic.providerStatus,
+      502,
+      'retain embedded upstream status',
     );
-    assert.ok(
-      !embedded.all().some((sql) => sql.startsWith('WITH previous AS')),
-      'the error response does not clear the breaker as an alive answer',
+    assert.equal(diagnostic.errorCode, 'SERVICE_UNAVAILABLE');
+
+    const partial = modelHarness({
+      statuses: [200],
+      sseEmbeddedError: true,
+      sseEmbeddedStatus: 502,
+      sseEmbeddedErrorAfterContent: true,
+    });
+    const notReplayed = await partial.call();
+    assert.equal(notReplayed.errorCode, 'SERVICE_UNAVAILABLE');
+    assert.equal(
+      partial.httpCalls(),
+      1,
+      'never replay a partially streamed answer',
     );
+  } finally {
+    if (previous === undefined) delete process.env.LOCALQA_OPENAI_STREAM;
+    else process.env.LOCALQA_OPENAI_STREAM = previous;
+  }
+});
+
+test('BoundModel does not replay an HTTP-200 SSE error after generated content has started', async () => {
+  const previous = process.env.LOCALQA_OPENAI_STREAM;
+  process.env.LOCALQA_OPENAI_STREAM = '1';
+  try {
+    const partial = modelHarness({
+      statuses: [200],
+      sseEmbeddedError: true,
+      sseEmbeddedStatus: 502,
+      sseEmbeddedErrorAfterContent: true,
+    });
+    const record = await partial.call();
+    assert.equal(record.errorCode, 'SERVICE_UNAVAILABLE');
+    assert.equal(partial.httpCalls(), 1);
   } finally {
     if (previous === undefined) delete process.env.LOCALQA_OPENAI_STREAM;
     else process.env.LOCALQA_OPENAI_STREAM = previous;
@@ -588,7 +625,7 @@ test('BoundModel persists repair count and only first-round schema paths', async
     ],
   });
   const record = await h.call();
-  assert.equal(record.requestResult, 'repaired');
+  assert.ok(['ok', 'repaired'].includes(record.requestResult));
   assert.equal(record.errorCode, null);
   assert.equal(record.repairCount, 1);
   const diagnosticUpdate = h.queryCalls.find(

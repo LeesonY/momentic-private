@@ -55,6 +55,8 @@ export type OpenAIResponseReadResult =
       readonly errorCode: Exclude<ProviderErrorCode, null>;
       readonly rawSample: string;
       readonly rawSampleTruncated: boolean;
+      readonly providerError: boolean;
+      readonly receivedContent: boolean;
     } & StreamMetadata);
 
 interface ToolCallAccumulator {
@@ -123,6 +125,17 @@ function mapEmbeddedErrorCode(
   if (status !== undefined) {
     const mapped = statusMapper(status);
     if (mapped) return mapped;
+  }
+  if (isPlainObject(errorValue) && typeof errorValue['code'] === 'string') {
+    const code = errorValue['code'].toLowerCase();
+    if (
+      ['rate_limit_exceeded', 'rate_limited', 'too_many_requests'].includes(
+        code,
+      )
+    )
+      return 'RATE_LIMITED';
+    if (['timeout', 'model_timeout', 'request_timeout'].includes(code))
+      return 'MODEL_TIMEOUT';
   }
   return 'SERVICE_UNAVAILABLE';
 }
@@ -307,6 +320,8 @@ async function consumeSseStream(params: {
   let overLimit = false;
   let failure: Exclude<ProviderErrorCode, null> | null = null;
   let failureProviderStatus: number | undefined;
+  let providerErrorFrame = false;
+  let receivedContent = false;
 
   let id: string | null = null;
   let created: number | null = null;
@@ -391,6 +406,7 @@ async function consumeSseStream(params: {
       return;
     }
     if (parsed['error'] !== undefined && parsed['error'] !== null) {
+      providerErrorFrame = true;
       failureProviderStatus = embeddedStatus(parsed['error']);
       failure = mapEmbeddedErrorCode(parsed['error'], statusMapper);
       stopped = true;
@@ -495,6 +511,7 @@ async function consumeSseStream(params: {
 
           const content = delta['content'];
           if (typeof content === 'string') {
+            if (content.length) receivedContent = true;
             if (!addOutput(escapedLength(content))) return;
             choiceAcc.content = (choiceAcc.content ?? '') + content;
           } else if (content !== undefined && content !== null) {
@@ -505,6 +522,7 @@ async function consumeSseStream(params: {
 
           const refusal = delta['refusal'];
           if (typeof refusal === 'string') {
+            if (refusal.length) receivedContent = true;
             if (!addOutput(escapedLength(refusal))) return;
             choiceAcc.refusal = (choiceAcc.refusal ?? '') + refusal;
           } else if (refusal !== undefined && refusal !== null) {
@@ -515,6 +533,7 @@ async function consumeSseStream(params: {
 
           const reasoning = delta['reasoning_content'];
           if (typeof reasoning === 'string') {
+            if (reasoning.length) receivedContent = true;
             if (!addOutput(escapedLength(reasoning))) return;
             choiceAcc.reasoning += reasoning;
           } else if (reasoning !== undefined && reasoning !== null) {
@@ -577,6 +596,7 @@ async function consumeSseStream(params: {
 
               const tcId = rawTc['id'];
               if (typeof tcId === 'string' && tcId.length > 0) {
+                receivedContent = true;
                 if (tcAcc.id !== tcId) {
                   if (!addOutput(escapedLength(tcId))) return;
                   tcAcc.id += tcId;
@@ -596,6 +616,7 @@ async function consumeSseStream(params: {
                 }
                 const fnName = fn['name'];
                 if (typeof fnName === 'string' && fnName.length > 0) {
+                  receivedContent = true;
                   if (!addOutput(escapedLength(fnName))) return;
                   tcAcc.name += fnName;
                 } else if (
@@ -610,6 +631,7 @@ async function consumeSseStream(params: {
 
                 const fnArgs = fn['arguments'];
                 if (typeof fnArgs === 'string') {
+                  if (fnArgs.length) receivedContent = true;
                   if (!addOutput(escapedLength(fnArgs))) return;
                   tcAcc.arguments += fnArgs;
                 } else if (fnArgs !== undefined && fnArgs !== null) {
@@ -643,6 +665,7 @@ async function consumeSseStream(params: {
     }
     // Event fields apply to the whole frame regardless of line order.
     if (currentEvent === 'error') {
+      providerErrorFrame = true;
       const inner = isPlainObject(parsed)
         ? (parsed['error'] ?? parsed)
         : parsed;
@@ -800,6 +823,8 @@ async function consumeSseStream(params: {
       errorCode: failure ?? 'VALIDATION_ERROR',
       rawSample: sample.slice(0, charLimit),
       rawSampleTruncated: rawSampleTruncated || sample.length > charLimit,
+      providerError: providerErrorFrame,
+      receivedContent,
       ...metadata,
       ...(failureProviderStatus === undefined
         ? {}

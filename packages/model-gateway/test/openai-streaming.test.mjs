@@ -715,6 +715,142 @@ test('5. malformed SSE lines, embedded upstream error frames, empty streams, and
   }
 });
 
+test('2xx upstream error envelopes preserve wire status and retry only before generated content', async () => {
+  const errorFrame = `event: error\ndata: ${JSON.stringify({
+    error: { message: 'upstream failed', status: 502 },
+  })}\n\n`;
+  const okContent = JSON.stringify({ done: true, note: null, toolCalls: [] });
+  const okFrame = [
+    `data: ${JSON.stringify({
+      choices: [{ index: 0, delta: { role: 'assistant' } }],
+    })}\n\n`,
+    `data: ${JSON.stringify({
+      choices: [
+        {
+          index: 0,
+          delta: { content: okContent },
+          finish_reason: 'stop',
+        },
+      ],
+    })}\n\n`,
+    'data: [DONE]\n\n',
+  ].join('');
+  let directResponse;
+  const directAdapter = createOpenAIAdapter(async () => {
+    directResponse ??= sseResponseFromStrings([errorFrame]);
+    return directResponse;
+  });
+  const direct = await directAdapter.send(
+    {
+      model: 'kimi-for-coding',
+      endpoint: 'https://aigw.fixture.test/v1/chat/completions',
+      body: { model: 'kimi-for-coding' },
+      apiKey: API_KEY,
+    },
+    new AbortController().signal,
+  );
+  assert.equal(direct.httpStatus, 200, 'wire status stays distinct');
+  assert.equal(
+    direct.providerStatus,
+    502,
+    'embedded upstream status is retained',
+  );
+  assert.equal(direct.errorCode, 'SERVICE_UNAVAILABLE');
+  assert.equal(direct.failureSource, 'upstream_error');
+  assert.equal(direct.receivedContent, false);
+
+  const statuslessRateAdapter = createOpenAIAdapter(async () =>
+    sseResponseFromStrings([
+      `event: error\ndata: ${JSON.stringify({
+        error: { code: 'rate_limit_exceeded', message: 'busy' },
+      })}\n\n`,
+    ]),
+  );
+  const statuslessRate = await statuslessRateAdapter.send(
+    {
+      model: 'kimi-for-coding',
+      endpoint: 'https://aigw.fixture.test/v1/chat/completions',
+      body: { model: 'kimi-for-coding' },
+      apiKey: API_KEY,
+    },
+    new AbortController().signal,
+  );
+  assert.equal(statuslessRate.errorCode, 'RATE_LIMITED');
+  assert.equal(statuslessRate.httpStatus, 200);
+  assert.equal(statuslessRate.providerStatus, undefined);
+
+  let calls = 0;
+  const retryGateway = createGateway({
+    profiles: [makeProfile()],
+    decryptKey: () => API_KEY,
+    rateLimitRetry: { delaysMs: [0] },
+    adapter: createOpenAIAdapter(async () =>
+      sseResponseFromStrings([calls++ === 0 ? errorFrame : okFrame]),
+    ),
+  });
+  const retried = await retryGateway.generateDecision({
+    ...makeDecisionInput(),
+    timeoutMs: 30_000,
+  });
+  assert.equal(calls, 2);
+  assert.equal(retried.requestResult, 'ok');
+  assert.deepEqual(retried.data, { done: true, note: null, toolCalls: [] });
+
+  let partialCalls = 0;
+  const partialGateway = createGateway({
+    profiles: [makeProfile()],
+    decryptKey: () => API_KEY,
+    rateLimitRetry: { delaysMs: [0] },
+    adapter: createOpenAIAdapter(async () => {
+      partialCalls += 1;
+      return sseResponseFromStrings([
+        `data: ${JSON.stringify({
+          choices: [{ index: 0, delta: { content: 'partial' } }],
+        })}\n\n`,
+        errorFrame,
+      ]);
+    }),
+  });
+  const partial = await partialGateway.generateDecision({
+    ...makeDecisionInput(),
+    timeoutMs: 30_000,
+  });
+  assert.equal(partialCalls, 1, 'a started generated answer is never replayed');
+  assert.equal(partial.errorCode, 'SERVICE_UNAVAILABLE');
+
+  let jsonCalls = 0;
+  const jsonAdapter = createOpenAIAdapter(
+    async () => {
+      jsonCalls += 1;
+      return jsonCalls === 1
+        ? Response.json({ error: { message: 'overloaded', status: 502 } })
+        : Response.json({
+            choices: [
+              {
+                message: {
+                  content: '{"done":true,"note":null,"toolCalls":[]}',
+                },
+                finish_reason: 'stop',
+              },
+            ],
+          });
+    },
+    { stream: false },
+  );
+  const jsonGateway = createGateway({
+    profiles: [makeProfile()],
+    decryptKey: () => API_KEY,
+    rateLimitRetry: { delaysMs: [0] },
+    adapter: jsonAdapter,
+  });
+  const jsonRetry = await jsonGateway.generateDecision({
+    ...makeDecisionInput(),
+    timeoutMs: 30_000,
+  });
+  assert.equal(jsonCalls, 2);
+  assert.equal(jsonRetry.requestResult, 'ok');
+});
+
 test('6. OPENAI_RESPONSE_CHAR_LIMIT enforces semantic & raw SSE caps early, redacts trailing secret prefixes, and allows high-chunk valid streams', async () => {
   const secretPrefix = API_KEY.slice(0, 18);
 
