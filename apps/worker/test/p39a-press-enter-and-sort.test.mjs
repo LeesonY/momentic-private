@@ -358,7 +358,7 @@ test('Worker delivers press(Enter) no-effect hint in content[1] JSON with search
   assert.equal('actionNotice' in clickPayload, false);
   assert.equal(
     clickPayload.instruction,
-    '这是操作后的最新观察。下一轮只提出一条动作，目标必须来自此观察；步骤完成或被阻止时停止。',
+    '这是操作后的最新观察。下一轮只提出一条动作，目标必须来自此观察；某一步受阻时换下一条未尝试的步骤，全部步骤做完或剩下的都无法尝试时才 done=true。',
   );
 });
 

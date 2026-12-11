@@ -532,6 +532,57 @@ test('a reproducer can use the same bounded continuation path', async () => {
   assert.equal(result.finishes[0].result.agentReport.summary, final.summary);
 });
 
+test('finishing a continuation without trying a step is questioned exactly once', async () => {
+  const reminder = /续做后还没有执行任何动作/;
+  const reminders = (result) =>
+    result.modelPayloads
+      .filter((payload) => !isReportSchema(payload.outputSchema))
+      .map(
+        (payload) =>
+          payload.messages.filter((message) =>
+            message.content?.some((part) => reminder.test(part.text ?? '')),
+          ).length,
+      );
+  const done = { done: true, toolCalls: [] };
+  const logged = [];
+  const info = console.info;
+  console.info = (line) => logged.push(String(line));
+  let resumed;
+  let refused;
+  try {
+    resumed = await runCase({
+      allowedActions: 8,
+      maxActionsPerCase: 8,
+      decisions: [done, done, typeText(), done],
+      reports: [continuationReport(), continuationReport()],
+    });
+    refused = await runCase({
+      allowedActions: 8,
+      maxActionsPerCase: 8,
+      decisions: [done, done, done, done],
+      reports: [continuationReport(), continuationReport()],
+    });
+  } finally {
+    console.info = info;
+  }
+  assert.deepEqual(reminders(resumed), [0, 0, 1, 1]);
+  assert.deepEqual(reminders(refused), [0, 0, 1], 'no second reminder');
+  for (const result of [resumed, refused])
+    assert.equal(
+      result.modelPayloads.filter((payload) =>
+        isReportSchema(payload.outputSchema),
+      ).length,
+      2,
+      'the reminder itself never costs a report',
+    );
+  assert.deepEqual(
+    logged
+      .filter((line) => line.includes('worker.case.continuation_result'))
+      .map((line) => JSON.parse(line).stepsTaken),
+    [1, 0],
+  );
+});
+
 test('a continuation attempt cannot recursively request a second continuation', async () => {
   const stillBlocked = continuationReport({
     summary: '续做后仍未完成菜单检查。',
@@ -562,6 +613,8 @@ test('a continuation is skipped when active time or run action budget is exhaust
   for (const options of [
     { activeTimeLimitSeconds: 0.001 },
     { runActionsRemaining: 1 },
+    // Entry, screenshot and closing observation are spent; two are left.
+    { runActionsRemaining: 5 },
   ]) {
     const result = await runCase({
       allowedActions: 8,

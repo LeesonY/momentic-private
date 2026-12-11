@@ -2670,6 +2670,8 @@ export class Worker {
       let agentContinuationAttempts = 0;
       let agentContinuationReasonCode: string | null = null;
       let agentContinuationResultLogged = false;
+      /** Steps the agent took after being asked to continue. */
+      let agentContinuationSteps = 0;
       const recordAgentContinuationResult = (
         outcome: string,
         resultCode: string | null = null,
@@ -2688,6 +2690,7 @@ export class Worker {
             role: work.task.role,
             attempts: agentContinuationAttempts,
             reasonCode: agentContinuationReasonCode,
+            stepsTaken: agentContinuationSteps,
             outcome,
             resultCode,
           }),
@@ -3325,6 +3328,9 @@ export class Worker {
           maxCaseActions - REPORT_ACTION_RESERVE,
         );
         let actionsUsed = 0;
+        // The run-wide budget charges every granted action, captures included;
+        // the case allowance leaves captures out.
+        let runActionsReserved = 0;
         let caseLimitReached = false;
         let malformedDecisionRetries = 0;
         let exploreLimitReached = false;
@@ -3472,6 +3478,7 @@ export class Worker {
             }
             throw error;
           }
+          runActionsReserved += 1;
           if (this.options.onActionIntent)
             await this.options.onActionIntent(grant);
           // Mirrors the ledger's per-case count: every non-capture intent,
@@ -4556,6 +4563,8 @@ export class Worker {
           };
         };
         let finalReportPass: AgentCaseReportPass | null = null;
+        let continuationTrailLength: number | null = null;
+        let continuationReminded = false;
         const requestAgentContinuation = (
           reportPass: AgentCaseReportPass,
           remainingDecisionRounds: number,
@@ -4571,7 +4580,7 @@ export class Worker {
             0,
             work.run.effectiveConfig.budget.maxActions -
               (work.run.budgetUsed?.actions ?? 0) -
-              actionsUsed,
+              runActionsReserved,
           );
           const continuationActiveTimeMs = runActiveTimeRemainingMs(
             work.run,
@@ -4643,6 +4652,7 @@ export class Worker {
               remainingActiveTimeMs: continuationActiveTimeMs,
             }),
           );
+          continuationTrailLength = trail.length;
           messages = [
             ...messages,
             {
@@ -4663,7 +4673,7 @@ export class Worker {
                       actionPolicy: work.run.effectiveConfig.actionPolicy,
                       writeScope: work.run.effectiveConfig.writeScope ?? [],
                       instruction:
-                        '仅在当前浏览器会话继续执行这里列出的、原样来自冻结用例的未尝试步骤，核验列出的未判定标准。不得新增/改写范围、步骤、验收标准、数据授权或 writeScope；遵守原 actionPolicy 与 writeScope。不要重复已尝试动作或已有充分证据的观察/capture；遇到登录、环境、数据、平台、浏览器或预算硬停止就停止，随后按证据结束。',
+                        '仅在当前浏览器会话继续执行这里列出的、原样来自冻结用例的未尝试步骤，核验列出的未判定标准。下一轮就给出第一条能做的未尝试步骤的动作；之前某一步失败或页面上有一条报错提示，不等于后面的步骤不能做，某个入口打不开时改用步骤里写明的地址或其他入口。逐条试完，或剩下的步骤都试过仍做不了，才 done=true。不得新增/改写范围、步骤、验收标准、数据授权或 writeScope；遵守原 actionPolicy 与 writeScope。不要重复已尝试动作或已有充分证据的观察/capture。',
                     },
                   }),
                 },
@@ -4730,6 +4740,28 @@ export class Worker {
           };
           if (data.done || !data.toolCalls.length) {
             if (work.stage === 'explore') break;
+            // Finishing again without trying a single listed step would only
+            // repeat the report that asked for the continuation. Say so once.
+            if (
+              continuationTrailLength === trail.length &&
+              !continuationReminded &&
+              !signal.aborted
+            ) {
+              continuationReminded = true;
+              messages = [
+                ...messages,
+                {
+                  role: 'user',
+                  content: [
+                    {
+                      type: 'text',
+                      text: '续做后还没有执行任何动作。请现在给出第一条未尝试步骤的动作（done=false）；只有所有未尝试步骤都无法在原授权内执行时才 done=true，并在 note 里说明原因。',
+                    },
+                  ],
+                },
+              ];
+              continue;
+            }
             const reportPass = await prepareAgentReport();
             if (
               requestAgentContinuation(reportPass, maxCaseActions - round - 1)
@@ -5193,9 +5225,11 @@ export class Worker {
                       ...(work.definition
                         ? { caseBudget: caseActionBudget() }
                         : {}),
-                      instruction: pressFeedback
-                        ? `这是操作后的最新观察。下一轮只提出一条动作，目标必须来自此观察；步骤完成或被阻止时停止。${pressFeedback.instructionSuffix}`
-                        : '这是操作后的最新观察。下一轮只提出一条动作，目标必须来自此观察；步骤完成或被阻止时停止。',
+                      instruction: `这是操作后的最新观察。下一轮只提出一条动作，目标必须来自此观察；${
+                        work.definition
+                          ? '某一步受阻时换下一条未尝试的步骤，全部步骤做完或剩下的都无法尝试时才 done=true。'
+                          : '步骤完成或被阻止时停止。'
+                      }${pressFeedback ? pressFeedback.instructionSuffix : ''}`,
                     }),
                   },
                 ],
@@ -5209,6 +5243,10 @@ export class Worker {
           )
             break;
         }
+        if (continuationTrailLength !== null)
+          agentContinuationSteps = trail
+            .slice(continuationTrailLength)
+            .filter((entry) => !entry.phase).length;
         if (!snapshot) throw new DomainError('NO_OBSERVATION');
         if (work.stage === 'explore') {
           const taskRecording = await recordingForFinish();
