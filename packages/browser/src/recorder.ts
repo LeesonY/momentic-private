@@ -95,7 +95,9 @@ interface TrackedDownload {
 
 const MAX_DIALOG_RECORDS = 10;
 const MAX_DOWNLOAD_RECORDS = 10;
-const DOWNLOAD_SETTLE_WAIT_MS = 150;
+// Only paid while a download is still in flight; it covers reading the
+// finished file so its summary reaches the same observation.
+const DOWNLOAD_SETTLE_WAIT_MS = 1_500;
 const DIMENSION_PROBE_TIMEOUT_MS = 1_000;
 const MAX_FULL_PAGE_SCREENSHOT_HEIGHT_PX = 8_000;
 const MAX_FULL_PAGE_SCREENSHOT_PIXELS = 16_000_000;
