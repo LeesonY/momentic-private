@@ -4854,10 +4854,23 @@ async function extractNodesFromFrame(
             const size = pager.querySelector<HTMLInputElement>(
               '.el-pagination__sizes input',
             )?.value;
+            const stateOf = (selector: string) => {
+              const button = pager.querySelector(selector);
+              if (!button) return undefined;
+              return button.matches(
+                ':disabled,[aria-disabled="true"],.ant-pagination-disabled,.is-disabled',
+              ) || button.querySelector(':disabled,[aria-disabled="true"]')
+                ? '不可点'
+                : '可点';
+            };
+            const previous = stateOf('.btn-prev,.ant-pagination-prev');
+            const next = stateOf('.btn-next,.ant-pagination-next');
             return [
               textOf(pager).slice(0, 300),
               current ? `当前页=${textOf(current).slice(0, 20)}` : '',
               size ? `每页=${size.slice(0, 40)}` : '',
+              previous ? `上一页=${previous}` : '',
+              next ? `下一页=${next}` : '',
             ]
               .filter(Boolean)
               .join('；');

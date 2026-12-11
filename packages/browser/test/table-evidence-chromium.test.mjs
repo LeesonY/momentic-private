@@ -126,7 +126,7 @@ test('grouped headers, merged cells, switches, link columns and an outer pager s
       <tr><td><a href="#a">LQA-<em>TEST</em>-A</a></td><td rowspan="2">研发</td><td><div>2026-01-01</div><div>10:00</div></td><td><div class="el-switch is-checked"><input role="switch" type="checkbox" style="opacity:0;width:0;height:0"><span style="display:inline-block;width:40px;height:20px"></span></div></td><td><button>详情</button></td></tr>
       <tr><td><button>名称按钮</button></td><td>2026-01-02</td><td><div class="el-switch"><input role="switch" type="checkbox" style="opacity:0;width:0;height:0"><span style="display:inline-block;width:40px;height:20px"></span></div></td><td><button>详情</button></td></tr>
     </tbody></table></div></div></div>
-    <div><div class="el-pagination"><span>共 209 条</span><ul class="el-pager"><li class="number is-active">2</li></ul></div></div></section>`);
+    <div><div class="el-pagination"><span>共 209 条</span><button class="btn-prev">‹</button><ul class="el-pager"><li class="number is-active">2</li></ul><button class="btn-next" disabled>›</button></div></div></section>`);
   const [table] = snapshot.tables;
   assert.deepEqual(table.headers, [
     '名称',
@@ -147,6 +147,8 @@ test('grouped headers, merged cells, switches, link columns and an outer pager s
   );
   assert.match(table.pagination, /共 209 条/);
   assert.match(table.pagination, /当前页=2/);
+  assert.match(table.pagination, /上一页=可点/);
+  assert.match(table.pagination, /下一页=不可点/);
 });
 
 test('an operation-log column named 操作 keeps its text; calendars are not tables; two tables do not share a pager', async () => {

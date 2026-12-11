@@ -24,6 +24,7 @@ import {
   agentReportMessages,
   buildMilestoneObservation,
   compactObservation,
+  controlInventory,
   denialGuidance,
   normalizeDocumentStatusOrigin,
   normalizeDocumentStatusUrl,
@@ -3851,4 +3852,24 @@ test('a detail opened from a row menu names the row whose menu was opened', () =
     cells: ['Agent-B', '停用'],
     fromSeq: 4,
   });
+});
+
+test('the report lists every visible control so a missing entry can be stated', () => {
+  const nodes = Array.from({ length: 180 }, (_, index) =>
+    node(`text-${index}`, {
+      role: 'statictext',
+      name: `说明${index}`,
+      text: `说明${index}`,
+    }),
+  );
+  const page = snapshot([
+    ...nodes,
+    node('search', { role: 'button', name: '搜索' }),
+    node('create', { role: 'button', name: '新建任务' }),
+    node('create-again', { role: 'button', name: '新建任务' }),
+    node('hidden-export', { role: 'button', name: '导出', visible: false }),
+  ]);
+  assert.deepEqual(controlInventory(page), { controls: ['搜索', '新建任务'] });
+  assert.equal(compactObservation(page).truncated, true);
+  assert.match(reportPrompt(false), /以 controls 为准/);
 });
