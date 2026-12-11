@@ -3697,7 +3697,7 @@ test('report input preserves every ascending-page timestamp through descending s
   delete baselinePayload.finalPageTables;
   baselinePayload.milestoneObservations =
     baselinePayload.milestoneObservations.map(
-      ({ tableEvidence, ...item }) => item,
+      ({ tableEvidence: _tableEvidence, ...item }) => item,
     );
   baseline.at(-1).content[0].text = JSON.stringify(baselinePayload);
   const beforeChars = JSON.stringify(baseline).length;
