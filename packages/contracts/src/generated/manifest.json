@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "sourceHashes": {
-    "domain.schema.json": "c29dbc9e5160ce9f8b5db92b6bd1af21d28ba510bdab959713a98e7068e54f76",
+    "domain.schema.json": "09c0976605e1ed827e0852046a43c4d23e2044d1754cdc9328364f3c0d612f17",
     "events.schema.json": "1b529f33aa564c38be63f5c7e79e4a0ceb7c123a83d18a7228e211e45f62d93b",
-    "openapi.json": "a0b7fd84c701ab9c1686d761d531c249b4d697d3a71e413d318b91a67bcc01c4",
+    "openapi.json": "189ebc203ff6b3cc9bf00306922dc3c80d1d3ce5e55b88fcbc6d6292007dd1c5",
     "regression.schema.json": "3311ab392986b0253fc833e5eb97eecefd6f612b767ed308fd8edd75a086b39f",
     "report.schema.json": "0f6c5616327c101d843f86dc0425c6ced066edfa6285246a3f725d897b760536",
-    "tools.schema.json": "b911a258333b3221e9906c27d52f18fcaed96150e9d4147db01e7deb1dce8e57"
+    "tools.schema.json": "22e082746ec62bdb9a68329b3e0c54b2a560fe6af547b236ce4aa237242f539b"
   },
   "definitions": [
     "ActionPermit",
@@ -176,6 +176,9 @@
     "SessionRetest",
     "SessionRound",
     "SnapshotNode",
+    "SnapshotTable",
+    "SnapshotTableRow",
+    "SnapshotTableSort",
     "Step",
     "StepPage",
     "Summary",

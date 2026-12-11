@@ -348,6 +348,11 @@ D["SnapshotNode"]["properties"]["selected"] = BOOL
 D["SnapshotNode"]["properties"]["iconHint"] = obj({"text": text(120, minLength=1), "source": enum("aria", "component", "icon-token")})
 # Normalized, redacted same-origin HTTP(S) destination for visible anchor links.
 D["SnapshotNode"]["properties"]["href"] = text(2048, minLength=1, pattern="^https?://")
+# Compact, opt-in table evidence captured directly from the page DOM. Rows are
+# limited to the current DOM table; this is not the server-side total count.
+D["SnapshotTableRow"] = obj({"cells": arr(text(300), 64), "controlNodeIds": arr(text(120, minLength=1), 100)})
+D["SnapshotTableSort"] = obj({"column": text(200), "direction": enum("ascending", "descending", "default")})
+D["SnapshotTable"] = obj({"headers": arr(text(200), 64), "pagination": text(400), "sort": arr(ref("SnapshotTableSort"), 16), "rows": arr(ref("SnapshotTableRow"), 100), "totalRows": integer(), "rowsOmitted": integer(), "cellsTruncated": integer(), "cellsOmitted": integer()}, ["headers", "sort", "rows", "totalRows", "rowsOmitted", "cellsTruncated", "cellsOmitted"])
 D["ConsoleEntry"] = obj({"at": DATE, "level": enum("log", "info", "warn", "error"), "source": enum("console", "pageerror"), "text": text(500)})
 D["NetworkEntry"] = obj({"at": DATE, "method": text(20), "url": text(2000), "resourceType": text(40), "status": nullable(integer()), "failed": BOOL, "durationMs": nullable(integer())})
 D["NetworkEntry"]["properties"]["summary"] = text(1000)
@@ -378,13 +383,17 @@ D["BrowserSnapshot"]["properties"]["settled"] = BOOL
 D["BrowserSnapshot"]["properties"]["dialogs"] = arr(obj({"type": enum("alert", "confirm", "prompt", "beforeunload"), "message": text(500), "outcome": enum("accepted", "dismissed"), "reason": text(200)}), 10)
 # Optional browser download events since the prior observation. Files are never
 # copied into LocalQA artifacts; status describes the browser transfer itself.
-D["DownloadNote"] = obj({"suggestedFilename": text(260), "url": text(8192), "status": enum("started", "completed", "failed"), "failureReason": nullable(text(300))})
+D["DownloadNote"] = obj({"suggestedFilename": text(260), "url": text(8192), "status": enum("started", "completed", "failed"), "failureReason": nullable(text(300)), "contentSummary": text(6000)}, ["suggestedFilename", "url", "status", "failureReason"])
 D["BrowserSnapshot"]["properties"]["downloads"] = arr(ref("DownloadNote"), 10)
 # Optional open-tab summaries when the session has more than one live page.
 # Non-switchable (cross-origin / non-HTTP / restricted) pages expose only a
 # redacted summary (origin-only displayUrl and empty title).
 D["OpenPageSummary"] = obj({"pageId": UUID, "displayUrl": text(8192), "title": text(500), "active": BOOL, "openedByAction": BOOL, "sameOrigin": BOOL, "switchable": BOOL})
 D["BrowserSnapshot"]["properties"]["openPages"] = arr(ref("OpenPageSummary"), 20)
+# Optional direct DOM table summaries for report-stage evidence. Older snapshots
+# remain valid; executor/explorer model projections intentionally omit these.
+D["BrowserSnapshot"]["properties"]["tables"] = arr(ref("SnapshotTable"), 20)
+D["BrowserSnapshot"]["properties"]["tablesOmitted"] = integer()
 D["ToolResult"] = obj({"requestId": UUID, "actionId": nullable(UUID), "status": enum("succeeded", "failed", "denied", "blocked", "cancelled"), "data": ref("JsonValue"), "reasonCode": nullable(text(80)), "evidenceRefs": arr(UUID, 30)})
 D["Criterion"]["allOf"] = [
     {"if": {"properties": {"kind": {"enum": ["element_visible", "text_equals"]}}, "required": ["kind"]}, "then": {"required": ["locator"]}},

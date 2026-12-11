@@ -168,6 +168,9 @@ export type Contract =
   | SessionRetest
   | SessionRound
   | SnapshotNode
+  | SnapshotTable
+  | SnapshotTableRow
+  | SnapshotTableSort
   | Step
   | StepPage
   | Summary
@@ -774,6 +777,12 @@ export interface BrowserSnapshot {
    * @maxItems 20
    */
   openPages?: OpenPageSummary[];
+  /**
+   * @minItems 0
+   * @maxItems 20
+   */
+  tables?: SnapshotTable[];
+  tablesOmitted?: number;
 }
 export interface SnapshotNode {
   nodeId: string;
@@ -826,6 +835,7 @@ export interface DownloadNote {
   url: string;
   status: "started" | "completed" | "failed";
   failureReason: string | null;
+  contentSummary?: string;
 }
 export interface OpenPageSummary {
   pageId: string;
@@ -835,6 +845,44 @@ export interface OpenPageSummary {
   openedByAction: boolean;
   sameOrigin: boolean;
   switchable: boolean;
+}
+export interface SnapshotTable {
+  /**
+   * @minItems 0
+   * @maxItems 64
+   */
+  headers: string[];
+  pagination?: string;
+  /**
+   * @minItems 0
+   * @maxItems 16
+   */
+  sort: SnapshotTableSort[];
+  /**
+   * @minItems 0
+   * @maxItems 100
+   */
+  rows: SnapshotTableRow[];
+  totalRows: number;
+  rowsOmitted: number;
+  cellsTruncated: number;
+  cellsOmitted: number;
+}
+export interface SnapshotTableSort {
+  column: string;
+  direction: "ascending" | "descending" | "default";
+}
+export interface SnapshotTableRow {
+  /**
+   * @minItems 0
+   * @maxItems 64
+   */
+  cells: string[];
+  /**
+   * @minItems 0
+   * @maxItems 100
+   */
+  controlNodeIds: string[];
 }
 export interface BudgetLimits {
   maxCases: number;
@@ -2627,6 +2675,9 @@ export interface ContractTypes {
   SessionRetest: SessionRetest;
   SessionRound: SessionRound;
   SnapshotNode: SnapshotNode;
+  SnapshotTable: SnapshotTable;
+  SnapshotTableRow: SnapshotTableRow;
+  SnapshotTableSort: SnapshotTableSort;
   Step: Step;
   StepPage: StepPage;
   Summary: Summary;

@@ -12,6 +12,7 @@ import type {
   BrowserSnapshot,
   OpenPageSummary,
   SnapshotNode,
+  SnapshotTable,
 } from '@localqa/contracts';
 import { validateContract } from '@localqa/contracts';
 import { sanitizeUrl, sanitizeText } from './redaction.js';
@@ -36,7 +37,7 @@ const CAPTION_QUOTES: Readonly<Record<string, string>> = {
   '＇': '＇',
 };
 
-function scrubCaptionAssignments(value: string): string {
+export function scrubCaptionAssignments(value: string): string {
   const labels = new RegExp(CAPTION_CREDENTIAL);
   const marker = '[redacted]';
   let from = 0;
@@ -1667,6 +1668,8 @@ export async function captureBrowserSnapshot(
 
   const frameIds: string[] = ['main'];
   const allNodes: SnapshotNode[] = [];
+  const allTables: SnapshotTable[] = [];
+  let tablesOmitted = 0;
   const frameStateDigests: string[] = [];
   const pinnedIconNodeKeys = new Set<string>();
   const domWitnesses = new Map<string, DomWitness>();
@@ -1773,6 +1776,19 @@ export async function captureBrowserSnapshot(
             return enterButtonNodeId ? { ...node, enterButtonNodeId } : node;
           })
         : frameExtract.nodes;
+      for (const table of frameExtract.tables) {
+        if (allTables.length >= MAX_SNAPSHOT_TABLES) {
+          tablesOmitted += 1;
+          continue;
+        }
+        allTables.push(
+          cleanSnapshotTable(
+            table,
+            options.recorder?.redactAuthenticationText?.bind(options.recorder),
+          ),
+        );
+      }
+      tablesOmitted += frameExtract.tablesOmitted;
       const remaining = Math.max(0, 1000 - allNodes.length);
       if (frameNodes.length > remaining) isTruncated = true;
       const admittedNodes = frameNodes.slice(0, remaining);
@@ -1915,6 +1931,8 @@ export async function captureBrowserSnapshot(
       height: Math.max(100, Math.min(10000, viewportSize.height)),
     },
     nodes: allNodes.slice(0, 1000),
+    ...(allTables.length ? { tables: allTables } : {}),
+    ...(tablesOmitted ? { tablesOmitted } : {}),
     screenshotRef: options.screenshotRef || null,
     networkSummary: summaries.networkSummary.slice(0, 100),
     consoleSummary: summaries.consoleSummary.slice(0, 50),
@@ -2026,6 +2044,52 @@ type ExtractedNode = Omit<SnapshotNode, 'sensitive' | 'href'> & {
   rawHref?: string;
 };
 
+const MAX_SNAPSHOT_TABLES = 20;
+const MAX_SNAPSHOT_TABLE_CELL_TEXT = 300;
+
+/** Table text leaves the page through the same redaction as node captions. */
+function cleanSnapshotTable(
+  table: SnapshotTable,
+  redact: (value: string) => string = (value) => value,
+): SnapshotTable {
+  let cellsTruncated = table.cellsTruncated;
+  const clean = (value: string, limit: number) => {
+    const text = sanitizeText(
+      scrubCaptionAssignments(redact(value))
+        .replaceAll('\0', '\uFFFD')
+        .replace(/[\uD800-\uDFFF]/gu, '\uFFFD'),
+    )
+      .replace(/https?:\/\/[^\s"'<>]+/gi, sanitizeUrl)
+      .replace(/\s+/g, ' ')
+      .trim();
+    const chars = Array.from(text);
+    return chars.length > limit
+      ? { text: chars.slice(0, limit).join(''), cut: 1 }
+      : { text, cut: 0 };
+  };
+  const rows = table.rows.map((row) => ({
+    ...row,
+    cells: row.cells.map((value) => {
+      const cell = clean(value, MAX_SNAPSHOT_TABLE_CELL_TEXT);
+      cellsTruncated += cell.cut;
+      return cell.text;
+    }),
+  }));
+  return {
+    ...table,
+    headers: table.headers.map((value) => clean(value, 200).text),
+    ...(table.pagination
+      ? { pagination: clean(table.pagination, 400).text }
+      : {}),
+    sort: table.sort.map((item) => ({
+      ...item,
+      column: clean(item.column, 200).text,
+    })),
+    rows,
+    cellsTruncated,
+  };
+}
+
 /**
  * Extracts interactive and content nodes from a Playwright Frame.
  * Strictly redacts passwords, hidden inputs, storage, and sensitive queries.
@@ -2049,6 +2113,8 @@ async function extractNodesFromFrame(
   modalBlocksSubframes: boolean;
   stateDigest?: string;
   pinnedIconNodeIds?: string[];
+  tables: SnapshotTable[];
+  tablesOmitted: number;
   registry: JSHandle<{ byNodeId: Map<string, Element> }>;
 }> {
   const args = {
@@ -4686,6 +4752,240 @@ async function extractNodesFromFrame(
       });
     }
 
+    // Table content is read straight from the DOM: one logical table may be
+    // drawn as separate header and body tables plus fixed-column copies.
+    const collectDomTables = (): {
+      tables: SnapshotTable[];
+      tablesOmitted: number;
+    } => {
+      const ROW_LIMIT = 100;
+      const COLUMN_LIMIT = 64;
+      const ROOT = '.el-table,.ant-table,[role="grid"],[role="table"],table';
+      const GRID = 'table,[role="grid"],[role="table"]';
+      const CALENDAR =
+        '.el-date-table,.el-month-table,.el-year-table,.el-calendar-table,.ant-picker-content';
+      const FIXED_COPY =
+        '.el-table__fixed,.el-table__fixed-right,.ant-table-fixed-left,.ant-table-fixed-right';
+      const PLACEHOLDER_ROW = '.ant-table-placeholder,.ant-table-measure-row';
+      const PAGER =
+        '.el-pagination,.ant-pagination,[aria-label*="pagination" i]';
+      const CONTROL = 'button,a,[role="button"],[role="link"]';
+      const visible = (el: Element) =>
+        checkVisibility(el) && el.getClientRects().length > 0;
+
+      const rawText = (el: Element, skip?: string): string => {
+        if (el.matches(PRIVATE_CONTROL) || !visible(el)) return '';
+        if (el.matches('.el-switch,.ant-switch,[role="switch"]')) {
+          const on =
+            el.matches(
+              '.is-checked,.ant-switch-checked,[aria-checked="true"]',
+            ) || el.querySelector('[aria-checked="true"]') !== null;
+          return on ? ' 开 ' : ' 关 ';
+        }
+        if (el.matches('input,select,textarea,svg,script,style')) return '';
+        if (skip && el.matches(skip)) return '';
+        if (el.tagName === 'BR') return ' ';
+        const inner = Array.from(el.childNodes)
+          .map((child) =>
+            child.nodeType === 3
+              ? (child.nodeValue ?? '')
+              : child.nodeType === 1
+                ? rawText(child as Element, skip)
+                : '',
+          )
+          .join('');
+        // Inline runs (a highlighted keyword) are one word; blocks are not.
+        return getComputedStyle(el).display === 'inline' ? inner : ` ${inner} `;
+      };
+      const textOf = (el: Element, skip?: string) =>
+        rawText(el, skip).replace(/\s+/g, ' ').trim().slice(0, 10000);
+
+      const cellsOf = (row: Element) =>
+        Array.from(row.children).filter(
+          (cell) =>
+            /^(TD|TH)$/.test(cell.tagName) ||
+            /^(cell|gridcell|rowheader|columnheader)$/.test(
+              cell.getAttribute('role') ?? '',
+            ),
+        );
+      const isHeaderRow = (row: Element) =>
+        row.closest('thead') !== null ||
+        cellsOf(row).every(
+          (cell) =>
+            cell.tagName === 'TH' ||
+            cell.getAttribute('role') === 'columnheader',
+        );
+      /** Cells by visual column; a merged cell fills every slot it covers. */
+      const layout = (rows: Element[]): Element[][] => {
+        const grid: Element[][] = rows.map(() => []);
+        rows.forEach((row, y) => {
+          let x = 0;
+          for (const cell of cellsOf(row)) {
+            while (grid[y]![x]) x++;
+            const { colSpan = 1, rowSpan = 1 } = cell as HTMLTableCellElement;
+            const right = x + Math.min(Math.max(1, colSpan), COLUMN_LIMIT);
+            const bottom = Math.min(rows.length, y + Math.max(1, rowSpan));
+            for (let row = y; row < bottom; row++)
+              for (let col = x; col < right; col++) grid[row]![col] ??= cell;
+            x = right;
+          }
+        });
+        return grid;
+      };
+
+      const roots = Array.from(document.querySelectorAll(ROOT)).filter(
+        (el) =>
+          !el.matches(CALENDAR) &&
+          !closestSafe(el.parentElement, ROOT) &&
+          visible(el),
+      );
+      const paginationOf = (root: Element): string | undefined => {
+        let scope: Element | null = root;
+        for (let depth = 0; scope && depth < 6; depth++) {
+          const area: Element = scope;
+          // A wider area holding another table no longer says whose pager it is.
+          if (roots.some((other) => other !== root && area.contains(other)))
+            return undefined;
+          const pager = Array.from(area.querySelectorAll(PAGER)).find(visible);
+          if (pager) {
+            const current = pager.querySelector(
+              '.number.is-active,.ant-pagination-item-active,[aria-current="page"],[aria-current="true"]',
+            );
+            const size = pager.querySelector<HTMLInputElement>(
+              '.el-pagination__sizes input',
+            )?.value;
+            return [
+              textOf(pager).slice(0, 300),
+              current ? `当前页=${textOf(current).slice(0, 20)}` : '',
+              size ? `每页=${size.slice(0, 40)}` : '',
+            ]
+              .filter(Boolean)
+              .join('；');
+          }
+          scope = area.parentElement;
+        }
+        return undefined;
+      };
+
+      const readTable = (root: Element): SnapshotTable | null => {
+        const grids = (
+          root.matches(GRID)
+            ? [root]
+            : Array.from(root.querySelectorAll(GRID)).filter(
+                (table) =>
+                  !closestSafe(table.parentElement, 'td,th') &&
+                  !closestSafe(table, FIXED_COPY),
+              )
+        ).filter(visible);
+        const headerRows: Element[] = [];
+        const bodyRows: Element[] = [];
+        for (const table of grids)
+          for (const row of Array.from(
+            table.querySelectorAll('thead tr,tbody tr,[role="row"]'),
+          )) {
+            if (
+              row.closest(GRID) !== table ||
+              row.matches(PLACEHOLDER_ROW) ||
+              !cellsOf(row).length ||
+              !visible(row)
+            )
+              continue;
+            if (!bodyRows.length && isHeaderRow(row)) headerRows.push(row);
+            else bodyRows.push(row);
+          }
+        if (!headerRows.length && !bodyRows.length) return null;
+
+        const headerGrid = layout(headerRows);
+        const kept = bodyRows.slice(0, ROW_LIMIT);
+        const bodyGrid = layout(kept);
+        const width = Math.max(
+          0,
+          ...[...headerGrid, ...bodyGrid].map((row) => row.length),
+        );
+        const labels = Array.from({ length: width }, (_, col) =>
+          Array.from(
+            new Set(
+              headerGrid.map((row) => (row[col] ? textOf(row[col]!) : '')),
+            ),
+          )
+            .filter(Boolean)
+            .join(' / '),
+        );
+        // A cell merged across columns is written once, in its first column.
+        const texts = bodyGrid.map((row) =>
+          labels.map((_, col) =>
+            row[col] && row[col] !== row[col - 1] ? textOf(row[col]!) : '',
+          ),
+        );
+        const onlyControls = (col: number) =>
+          bodyGrid.some((row) => row[col]?.querySelector(CONTROL)) &&
+          bodyGrid.every((row) => !row[col] || !textOf(row[col]!, CONTROL));
+        const columns = labels
+          .map((_, col) => col)
+          .filter((col) =>
+            /^(?:操作|actions?|operations?)?$/i.test(labels[col]!)
+              ? texts.some((row) => row[col]) && !onlyControls(col)
+              : true,
+          );
+        const shown = columns.slice(0, COLUMN_LIMIT);
+        const name = (col: number) =>
+          (labels[col] || `列 ${col + 1}`).slice(0, 200);
+        let cellsTruncated = 0;
+        const pagination = paginationOf(root);
+        return {
+          headers: shown.map(name),
+          ...(pagination ? { pagination } : {}),
+          sort: shown
+            .flatMap((col) => {
+              const state = extractColumnSortState(
+                headerGrid.at(-1)?.[col] ?? null,
+              );
+              return state
+                ? [
+                    {
+                      column: name(col),
+                      direction:
+                        state === '排序：升序'
+                          ? ('ascending' as const)
+                          : state === '排序：降序'
+                            ? ('descending' as const)
+                            : ('default' as const),
+                    },
+                  ]
+                : [];
+            })
+            .slice(0, 16),
+          rows: texts.map((row, index) => ({
+            cells: shown.map((col) => {
+              const chars = Array.from(row[col]!);
+              if (chars.length <= 300) return row[col]!;
+              cellsTruncated++;
+              return chars.slice(0, 300).join('');
+            }),
+            // Every captured node of the row, so a click on any of them can
+            // be traced back to the record it belongs to.
+            controlNodeIds: [
+              kept[index]!,
+              ...Array.from(kept[index]!.querySelectorAll('*')),
+            ]
+              .flatMap((el) => nodeIdByElement.get(el) ?? [])
+              .slice(0, 100),
+          })),
+          totalRows: bodyRows.length,
+          rowsOmitted: bodyRows.length - kept.length,
+          cellsTruncated,
+          cellsOmitted: (columns.length - shown.length) * kept.length,
+        };
+      };
+      return {
+        tables: roots
+          .slice(0, 20)
+          .map(readTable)
+          .filter((table): table is SnapshotTable => table !== null),
+        tablesOmitted: Math.max(0, roots.length - 20),
+      };
+    };
+
     // Any visible text that did not make it in is a clipped observation, no
     // matter which cap dropped it.
     const textClipped =
@@ -4960,6 +5260,12 @@ async function extractNodesFromFrame(
       typeof (document as { baseURI?: unknown }).baseURI === 'string'
         ? (document as { baseURI: string }).baseURI
         : undefined;
+    let domTables: ReturnType<typeof collectDomTables> | undefined;
+    try {
+      domTables = collectDomTables();
+    } catch {
+      // Supplementary evidence: an odd DOM must not fail the snapshot.
+    }
     return {
       results,
       truncated:
@@ -4970,6 +5276,8 @@ async function extractNodesFromFrame(
       modalBlocksSubframes,
       stateDigestParts,
       pinnedIconNodeIds,
+      tables: domTables?.tables,
+      tablesOmitted: domTables?.tablesOmitted,
       byNodeId,
       baseUri,
     };
@@ -4981,6 +5289,8 @@ async function extractNodesFromFrame(
     modalBlocksSubframes?: boolean | undefined;
     stateDigestParts?: string[] | undefined;
     pinnedIconNodeIds?: string[] | undefined;
+    tables?: SnapshotTable[] | undefined;
+    tablesOmitted?: number | undefined;
     baseUri?: string | undefined;
   };
   try {
@@ -4991,6 +5301,8 @@ async function extractNodesFromFrame(
       modalBlocksSubframes: value.modalBlocksSubframes,
       stateDigestParts: value.stateDigestParts,
       pinnedIconNodeIds: value.pinnedIconNodeIds,
+      tables: value.tables,
+      tablesOmitted: value.tablesOmitted,
       baseUri: value.baseUri,
     }));
     assertActive?.();
@@ -5064,6 +5376,8 @@ async function extractNodesFromFrame(
     truncated: rawNodes.truncated,
     modalBlocksSubframes: Boolean(rawNodes.modalBlocksSubframes),
     ...(stateDigest ? { stateDigest } : {}),
+    tables: rawNodes.tables ?? [],
+    tablesOmitted: rawNodes.tablesOmitted ?? 0,
     ...(Array.isArray(rawNodes.pinnedIconNodeIds) &&
     rawNodes.pinnedIconNodeIds.length > 0
       ? { pinnedIconNodeIds: rawNodes.pinnedIconNodeIds }

@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { SessionRecorder } from '../dist/recorder.js';
 
 const identity = () => ({
@@ -52,22 +55,64 @@ function fakeDownload({
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-test('records a completed download with redacted display URL and deletes its temporary file', async () => {
+test('records a sanitized content summary before deleting the temporary download', async () => {
   const recorder = new SessionRecorder(identity());
   const source = page();
   recorder.attachToPage(source);
+  recorder.rememberAuthenticationValue('Secret_Abc');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'localqa-download-test-'));
+  const filePath = path.join(dir, 'report.csv');
+  await writeFile(filePath, 'name,status\nAlice,active\nnote,Secret_Abc\n');
   const download = fakeDownload();
+  download.path = async () => filePath;
+  const remove = download.delete;
+  download.delete = async () => {
+    await rm(filePath, { force: true });
+    await remove();
+  };
   source.emit('download', download);
+  try {
+    const [note] = await recorder.takeDownloads(source);
+    assert.equal(note.status, 'completed');
+    assert.match(note.contentSummary, /report\.csv/u);
+    assert.match(note.contentSummary, /识别格式：csv（扩展名匹配）/u);
+    assert.match(
+      note.contentSummary,
+      /行数（含表头）：3；数据行数：2；列数：2/u,
+    );
+    assert.match(note.contentSummary, /Alice/u);
+    assert.equal(note.contentSummary.includes('Secret_Abc'), false);
+    assert.equal(download.wasDeleted(), true);
+    await assert.rejects(readFile(filePath));
+    assert.deepEqual(await recorder.takeDownloads(source), []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
-  const [note] = await recorder.takeDownloads(source);
-  assert.deepEqual(note, {
-    suggestedFilename: 'report.csv',
-    url: 'https://download.fixture.test/report.csv?token=[redacted]&view=summary',
-    status: 'completed',
-    failureReason: null,
-  });
-  assert.equal(download.wasDeleted(), true);
-  assert.deepEqual(await recorder.takeDownloads(source), []);
+test('credential assignments inside downloaded JSON are redacted with page-caption rules', async () => {
+  const recorder = new SessionRecorder(identity());
+  const source = page();
+  recorder.attachToPage(source);
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'localqa-download-json-'));
+  const filePath = path.join(dir, 'users.json');
+  await writeFile(filePath, '{"password":"Local_Secret_123","ok":true}');
+  const download = fakeDownload({ filename: 'users.json' });
+  download.path = async () => filePath;
+  const remove = download.delete;
+  download.delete = async () => {
+    await rm(filePath, { force: true });
+    await remove();
+  };
+  source.emit('download', download);
+  try {
+    const [note] = await recorder.takeDownloads(source);
+    assert.equal(note.status, 'completed');
+    assert.equal(note.contentSummary.includes('Local_Secret_123'), false);
+    assert.match(note.contentSummary, /\[redacted\]/u);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('reports a started download once and emits its terminal completion on a later observation', async () => {
@@ -109,6 +154,26 @@ test('reports a failed download with a sanitized reason and never exposes privat
   assert.equal(note.url.includes('#private'), false);
   assert.equal(note.url.includes('secret'), false);
   assert.equal(download.wasDeleted(), true);
+});
+
+test('a cleared task skips a late read and still deletes the temporary download', async () => {
+  const recorder = new SessionRecorder(identity());
+  const source = page();
+  recorder.attachToPage(source);
+  const transfer = deferred();
+  const download = fakeDownload({ failure: transfer.promise });
+  let pathReads = 0;
+  download.path = async () => {
+    pathReads++;
+    return '/must-not-be-read';
+  };
+  source.emit('download', download);
+  recorder.clearTaskData();
+  transfer.resolve(null);
+  await flush();
+  assert.equal(pathReads, 0);
+  assert.equal(download.wasDeleted(), true);
+  assert.deepEqual(await recorder.takeDownloads(source), []);
 });
 
 test('private authentication discards and cleans download events without exposing evidence', async () => {

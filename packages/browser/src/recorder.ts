@@ -24,6 +24,8 @@ import {
   type AuthTextRedactor,
 } from './auth-redactor.js';
 import { sanitizeUrl, sanitizeText } from './redaction.js';
+import { summarizeDownloadedFile } from './download-summary-worker.js';
+import { scrubCaptionAssignments } from './snapshot.js';
 import type { RecorderOptions } from './types.js';
 
 export interface ActionAuditEntry {
@@ -608,6 +610,23 @@ export class SessionRecorder {
             this.redactAuthenticationText(failure),
           ).slice(0, 300);
         } else {
+          if (!this.taskDataCleared) {
+            try {
+              const filePath = await download.path();
+              record.note.contentSummary = this.redactAuthenticationText(
+                sanitizeText(
+                  scrubCaptionAssignments(
+                    await summarizeDownloadedFile(filePath, filename),
+                  ),
+                ),
+              );
+            } catch {
+              record.note.contentSummary =
+                '内容未解析：下载文件路径不可用或读取失败';
+            }
+          }
+          // Set last: an observation must not report a finished download
+          // before its content can be read.
           record.note.status = 'completed';
           record.note.failureReason = null;
         }
@@ -615,8 +634,8 @@ export class SessionRecorder {
         record.note.status = 'failed';
         record.note.failureReason = '浏览器未能确认下载结果';
       }
-      // Playwright's temporary download is removed; file bytes never enter
-      // the artifact store or the observation payload.
+      // Playwright's temporary download is removed after the bounded content
+      // summary has been attempted; file bytes never enter the artifact store.
       try {
         await download.delete();
       } catch {

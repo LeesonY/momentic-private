@@ -383,6 +383,24 @@ test('every declared event type validates its matching payload and rejects misma
   // Equality id=seq is a domain invariant, not expressed in the JSON Schema.
   assert(getValidator('RunEvent')({ ...event, id: '2', seq: 1 }));
 });
+test('DownloadNote accepts an optional bounded content summary while old notes remain valid', () => {
+  const base = {
+    suggestedFilename: 'users.csv',
+    url: 'https://fixture.test/download',
+    status: 'completed',
+    failureReason: null,
+  };
+  assert.equal(getValidator('DownloadNote')(base), true);
+  assert.equal(
+    getValidator('DownloadNote')({ ...base, contentSummary: 'csv; 3 rows' }),
+    true,
+  );
+  assert.equal(
+    getValidator('DownloadNote')({ ...base, contentSummary: 'x'.repeat(6001) }),
+    false,
+  );
+});
+
 test('all tools and result metadata resolve; unknown/shell/eval tools reject', () => {
   assert.equal(Object.keys(toolMetadata).length, 18);
   assert.deepEqual(toolMetadata.switch_page, {

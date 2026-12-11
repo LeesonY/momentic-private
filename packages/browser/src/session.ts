@@ -2349,6 +2349,14 @@ export class BrowserSessionImpl implements BrowserSession {
               ...(download.failureReason !== null
                 ? { failureReason: dialogText(download.failureReason) }
                 : {}),
+              ...(download.contentSummary !== undefined
+                ? {
+                    contentSummary: dialogText(download.contentSummary).slice(
+                      0,
+                      6000,
+                    ),
+                  }
+                : {}),
             })),
           }
         : {}),

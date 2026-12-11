@@ -6662,6 +6662,117 @@
       ],
       "additionalProperties": false
     },
+    "SnapshotTableRow": {
+      "type": "object",
+      "properties": {
+        "cells": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "maxItems": 64,
+          "minItems": 0
+        },
+        "controlNodeIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 120,
+            "minLength": 1
+          },
+          "maxItems": 100,
+          "minItems": 0
+        }
+      },
+      "required": [
+        "cells",
+        "controlNodeIds"
+      ],
+      "additionalProperties": false
+    },
+    "SnapshotTableSort": {
+      "type": "object",
+      "properties": {
+        "column": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "ascending",
+            "descending",
+            "default"
+          ]
+        }
+      },
+      "required": [
+        "column",
+        "direction"
+      ],
+      "additionalProperties": false
+    },
+    "SnapshotTable": {
+      "type": "object",
+      "properties": {
+        "headers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "maxItems": 64,
+          "minItems": 0
+        },
+        "pagination": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "sort": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SnapshotTableSort"
+          },
+          "maxItems": 16,
+          "minItems": 0
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SnapshotTableRow"
+          },
+          "maxItems": 100,
+          "minItems": 0
+        },
+        "totalRows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rowsOmitted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cellsTruncated": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cellsOmitted": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "headers",
+        "sort",
+        "rows",
+        "totalRows",
+        "rowsOmitted",
+        "cellsTruncated",
+        "cellsOmitted"
+      ],
+      "additionalProperties": false
+    },
     "ConsoleEntry": {
       "type": "object",
       "properties": {
@@ -7102,6 +7213,18 @@
           },
           "maxItems": 20,
           "minItems": 0
+        },
+        "tables": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SnapshotTable"
+          },
+          "maxItems": 20,
+          "minItems": 0
+        },
+        "tablesOmitted": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "required": [
@@ -7152,6 +7275,10 @@
               "type": "null"
             }
           ]
+        },
+        "contentSummary": {
+          "type": "string",
+          "maxLength": 6000
         }
       },
       "required": [
