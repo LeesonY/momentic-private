@@ -2940,20 +2940,21 @@ export class Coordinator {
             // A task's own sign-in steps are private and bounded on their own;
             // they do not use up the case's action allowance. Evidence
             // captures do not either: they are read-only screenshots, and the
-            // report phase needs one after the last test step.
-            "SELECT count(*)::integer n FROM action_intents WHERE project_id=$1 AND run_id=$2 AND task_id=$3 AND tool_call->>'name' <> 'capture' AND ($4::boolean OR auth_session_id IS NULL)",
+            // report phase needs one after the last test step. A task claimed
+            // again starts over in a new browser, so only the actions of this
+            // lease count; the run's own limits bound repeated claims.
+            "SELECT count(*)::integer n FROM action_intents WHERE project_id=$1 AND run_id=$2 AND task_id=$3 AND fencing_token=$5 AND tool_call->>'name' <> 'capture' AND ($4::boolean OR auth_session_id IS NULL)",
             [
               scope.projectId,
               run.id,
               job.id,
               (await signInKind(this, client, job, run)) !== 'self',
+              proof.fencingToken,
             ],
           )
         ).rows[0].n;
         // A spent case allowance is the agent's to handle (report from the
         // evidence it has); it must not look like a run-wide budget stop.
-        // A task resumed after an interruption starts with the earlier steps
-        // already counted, so it can stand exactly at the limit when it reports.
         if (
           call.name !== 'capture' &&
           caseActions >= run.effectiveConfig.budget.maxActionsPerCase

@@ -1106,6 +1106,84 @@ export function trailEntry(
   };
 }
 
+/** Bound of the list of past actions sent with every decision. */
+export const ACTION_LEDGER_CHAR_LIMIT = 9_000;
+
+/**
+ * Everything the agent did so far, one line per action, oldest first. Page
+ * observations are large: the gateway drops the oldest to fit the input
+ * allowance, and on a 200-node page only the last few stay. Without this list
+ * an agent cannot tell a finished step from an untried one, so it repeats the
+ * first and leaves the rest undone. Over the limit, the oldest lines lose
+ * their details first and are dropped last.
+ */
+export function actionLedger(
+  trail: readonly AgentTrailEntry[],
+  notes: ReadonlyMap<AgentTrailEntry, string> = new Map(),
+): string[] {
+  const line = (entry: AgentTrailEntry, index: number, detailed: boolean) => {
+    const note = notes.get(entry);
+    const seen = [
+      entry.textChanges,
+      entry.selectionChanges,
+      entry.sortChanges?.join('；'),
+      ...(entry.downloads ?? []).map(downloadLine),
+    ].filter((item): item is string => !!item);
+    return [
+      `${index + 1}. ${entry.action}${entry.target ? ` ${clip(entry.target, 60)}` : ''}${
+        entry.value !== undefined ? `「${clip(entry.value, 60)}」` : ''
+      }`,
+      entry.executed ? '已执行' : `未执行（${entry.reasonCode}）`,
+      ...(note ? [`说明：${clip(note, 90)}`] : []),
+      ...(detailed ? seen.map((item) => clip(item, 140)) : []),
+    ].join('；');
+  };
+  const lines = trail.map((entry, index) => line(entry, index, true));
+  let size = lines.reduce((sum, item) => sum + item.length, 0);
+  for (let i = 0; i < lines.length && size > ACTION_LEDGER_CHAR_LIMIT; i++) {
+    const short = line(trail[i]!, i, false);
+    size -= lines[i]!.length - short.length;
+    lines[i] = short;
+  }
+  let dropped = 0;
+  while (size > ACTION_LEDGER_CHAR_LIMIT && dropped < lines.length - 1)
+    size -= lines[dropped++]!.length;
+  return dropped
+    ? [`（更早的 ${dropped} 步已省略）`, ...lines.slice(dropped)]
+    : lines;
+}
+
+/** Adds the ledger to the newest message, the one the gateway never drops. */
+function withActionLedger(
+  messages: readonly ModelMessage[],
+  trail: readonly AgentTrailEntry[],
+  notes: ReadonlyMap<AgentTrailEntry, string>,
+  assigned: boolean,
+): ModelMessage[] {
+  const last = messages.at(-1);
+  if (!last || !trail.length) return [...messages];
+  return [
+    ...messages.slice(0, -1),
+    {
+      ...last,
+      content: [
+        ...last.content,
+        {
+          type: 'text',
+          text: JSON.stringify({
+            actionsSoFar: actionLedger(trail, notes),
+            instruction: `actionsSoFar 是你从开始到现在的全部动作，按先后排列；较早的页面观察可能已不在上文，做过什么以它为准。${
+              assigned
+                ? '对照 assignedCase 的步骤：已经做完并看到结果的不要重做，直接做下一条还没做的；全部做完就 done=true。'
+                : '已经看过的页面和控件不要重复打开，去看还没看过的；都看过就 done=true。'
+            }`,
+          }),
+        },
+      ],
+    },
+  ];
+}
+
 function summarizeOpenPages(
   openPages: BrowserSnapshot['openPages'],
   preserveOpenedByAction = true,
@@ -4288,6 +4366,8 @@ export class Worker {
           return true;
         }
         const trail: AgentTrailEntry[] = [];
+        /** The agent's own words for an action, for its ledger. */
+        const actionNotes = new Map<AgentTrailEntry, string>();
         const milestones: MilestoneObservation[] = [];
         const observeForPlatform = async (
           call: Extract<ToolCall, { name: 'navigate' | 'observe' }>,
@@ -4689,7 +4769,12 @@ export class Worker {
               decision = await this.decide(
                 proof,
                 role,
-                messages,
+                withActionLedger(
+                  messages,
+                  trail,
+                  actionNotes,
+                  !!work.definition,
+                ),
                 signal,
                 false,
                 undefined,
@@ -5023,6 +5108,8 @@ export class Worker {
               ...(lastActionSeq === undefined ? {} : { seq: lastActionSeq }),
             };
             trail.push(recordedEntry);
+            if (callIndex === 0 && typeof data.note === 'string' && data.note)
+              actionNotes.set(recordedEntry, data.note);
             if (fresh && work.definition) {
               const milestone = buildMilestoneObservation(
                 recordedEntry,

@@ -906,7 +906,8 @@ test('a stale target refresh keeps its own dialog evidence and projects an uncer
     ({ role }) => role === 'tool',
   );
   assert.deepEqual(
-    JSON.parse(toolMessage.content.at(-1).text).observation.dialogs,
+    // The last part is the list of past actions.
+    JSON.parse(toolMessage.content.at(-2).text).observation.dialogs,
     [{ ...uncertain, outcome: 'unknown' }],
   );
   const [failed, observed] = reportInput(result).actions;

@@ -16,7 +16,12 @@ import { BrowserManager } from '@localqa/browser';
 import { parseContract } from '@localqa/contracts';
 import { DomainError, TRANSIENT_REPRODUCTION_FAILURES } from '@localqa/domain';
 import { DatabaseUnavailableError } from '@localqa/storage';
-import { Worker, taskStopReason } from '../dist/index.js';
+import {
+  ACTION_LEDGER_CHAR_LIMIT,
+  Worker,
+  actionLedger,
+  taskStopReason,
+} from '../dist/index.js';
 import {
   checkPersistentBrowserHealth,
   probePersistentBrowserHealth,
@@ -98,6 +103,7 @@ async function runScriptedExecutor({
   const records = [];
   const finishes = [];
   const stops = [];
+  const decisionPayloads = [];
   let modelCalls = 0;
   let seq = 0;
 
@@ -133,8 +139,9 @@ async function runScriptedExecutor({
     async requireAnonymousOrInput() {
       return true;
     },
-    async model() {
+    async model(_proof, _role, payload) {
       modelCalls += 1;
+      decisionPayloads.push(payload);
       const decision = decisions[modelCalls - 1] ?? {
         done: true,
         toolCalls: [],
@@ -204,7 +211,15 @@ async function runScriptedExecutor({
       heartbeatMs: 10000,
     });
     assert.equal(await worker.once(signal), true);
-    return { entry, toolCalls, records, finishes, stops, modelCalls };
+    return {
+      entry,
+      toolCalls,
+      records,
+      finishes,
+      stops,
+      modelCalls,
+      decisionPayloads,
+    };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -239,6 +254,75 @@ test('taskStopReason maps BROWSER_UNAVAILABLE and WORKER_FAILURE to worker_failu
     code: 'CAPTURE_FAILED',
     reason: 'worker_failure',
   });
+});
+
+test('every decision lists all actions so far in its newest message only', async () => {
+  const observe = (note) => ({
+    done: false,
+    note,
+    toolCalls: [{ name: 'observe', args: {} }],
+  });
+  const { decisionPayloads } = await runScriptedExecutor({
+    decisions: [observe('先看列表'), observe('已翻到第 2 页，回到第 1 页')],
+    executeTool: (_call, { entry }) => ({
+      status: 'succeeded',
+      reasonCode: null,
+      data: entry,
+    }),
+  });
+  const ledgers = decisionPayloads.slice(0, 3).map(({ messages }) =>
+    messages.map(
+      ({ content }) =>
+        content
+          .map((part) => part.text)
+          .filter((text) => text.startsWith('{"actionsSoFar"'))
+          .map((text) => JSON.parse(text).actionsSoFar)[0] ?? null,
+    ),
+  );
+  assert.ok(ledgers[0].every((ledger) => ledger === null));
+  assert.deepEqual(ledgers[1].filter(Boolean), [
+    ['1. observe；已执行；说明：先看列表'],
+  ]);
+  assert.deepEqual(ledgers[2].filter(Boolean), [
+    [
+      '1. observe；已执行；说明：先看列表',
+      '2. observe；已执行；说明：已翻到第 2 页，回到第 1 页',
+    ],
+  ]);
+  // The gateway trims history but keeps the newest message.
+  assert.ok(ledgers[2].at(-1));
+});
+
+test('the action list keeps every step readable within its limit', () => {
+  const trail = Array.from({ length: 60 }, (_, index) => ({
+    seq: index,
+    action: index === 59 ? 'type_text' : 'click',
+    target: `button 第 ${index} 个按钮`,
+    ...(index === 59 ? { value: 'LQA-TEST-1' } : {}),
+    executed: index !== 58,
+    ...(index === 58 ? { reasonCode: 'VERSION_CONFLICT' } : {}),
+    textChanges: `点击后新出现：${'很长的变化'.repeat(60)}`,
+  }));
+  const lines = actionLedger(trail);
+  assert.equal(lines.length, 60, 'no step is dropped');
+  assert.ok(lines.join('').length <= ACTION_LEDGER_CHAR_LIMIT);
+  assert.equal(lines[0], '1. click button 第 0 个按钮；已执行');
+  assert.match(lines[58], /^59\. click .*；未执行（VERSION_CONFLICT）；/);
+  assert.match(
+    lines[59],
+    /^60\. type_text .*「LQA-TEST-1」；已执行；点击后新出现/,
+  );
+
+  const huge = actionLedger(
+    Array.from({ length: 400 }, () => ({
+      action: 'click',
+      target: '按'.repeat(60),
+      executed: true,
+    })),
+  );
+  assert.match(huge[0], /^（更早的 \d+ 步已省略）$/);
+  assert.match(huge.at(-1), /^400\. /);
+  assert.ok(huge.join('').length <= ACTION_LEDGER_CHAR_LIMIT + 40);
 });
 
 test('a busy platform database never stops an agent task as a model failure', async () => {
