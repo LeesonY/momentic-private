@@ -26,6 +26,7 @@ import {
   type BrowserSessionOptions,
   type SessionRecording,
 } from './types.js';
+import { CHROMIUM_LAUNCH_ARGS } from './chromium-launch.js';
 import { getRrwebScript } from './rrweb-script.js';
 import { PolicyInterceptor } from './policy.js';
 import {
@@ -2809,7 +2810,7 @@ export class BrowserManager implements BrowserPort {
           headless: true,
           chromiumSandbox: true,
           ignoreDefaultArgs: ['--disable-dev-shm-usage'],
-          args: [], // DO NOT pass --no-sandbox
+          args: [...CHROMIUM_LAUNCH_ARGS], // DO NOT pass --no-sandbox
         }));
   }
 

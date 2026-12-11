@@ -16,6 +16,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const files = [
+  'packages/browser/test/chromium-launch.test.mjs',
   'packages/model-gateway/test/context-window.test.mjs',
   'packages/model-gateway/test/reasoning-effort.test.mjs',
   'packages/model-gateway/test/probe-image.test.mjs',
