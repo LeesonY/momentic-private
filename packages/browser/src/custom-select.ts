@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ElementHandle } from 'playwright';
+import { fieldClickPosition } from './click-point.js';
 import { STABLE_REASON_CODES as CODE, type StableReasonCode } from './types.js';
 
 type DomElement = HTMLElement | SVGElement;
@@ -274,27 +275,9 @@ export function createCustomSelectProbe(approved: DomElement, value: string) {
     : null;
   if (hasAntSelector && !antSelector) return null;
 
-  const cascaderSearchClickable = (() => {
-    if (family !== 'cascader-search') return null;
-    if (typeof doc.elementFromPoint === 'function') {
-      const rect = owner.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        const top = doc.elementFromPoint(
-          rect.left + rect.width / 2,
-          rect.top + rect.height / 2,
-        );
-        if (top?.closest('.el-tag__close, .el-input__clear')) {
-          const suffix = one(owner, '.el-input__suffix');
-          if (suffix && visible(suffix)) return suffix;
-        }
-      }
-    }
-    return owner as DomElement;
-  })();
-
   const clickable =
     family === 'cascader-search'
-      ? cascaderSearchClickable
+      ? (owner as DomElement)
       : family === 'element'
         ? (elementPlusWrapper ?? elementPlusTrigger ?? legacyElementClickable)
         : family === 'ant'
@@ -1860,12 +1843,16 @@ export async function selectCustomOption(
         { phase, element, expected: before.target },
       );
       try {
+        const position =
+          phase === 'open' ? await fieldClickPosition(element) : null;
         checkCancelled();
         options.onWriteDispatch?.();
-        const clickError = await element.click({ timeout }).then(
-          () => null,
-          (error: unknown) => ({ error }),
-        );
+        const clickError = await element
+          .click({ timeout, ...(position ? { position } : {}) })
+          .then(
+            () => null,
+            (error: unknown) => ({ error }),
+          );
         checkCancelled();
         const refused = await guard
           .evaluate(

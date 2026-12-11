@@ -28,6 +28,7 @@ import {
 } from './types.js';
 import { PolicyInterceptor, isButtonLikeNode } from './policy.js';
 import { resolveTarget } from './resolver.js';
+import { fieldClickPosition } from './click-point.js';
 import { selectCustomOption } from './custom-select.js';
 import {
   buildOriginSummarySnapshot,
@@ -1974,6 +1975,9 @@ export class ToolExecutor {
               }
               const clickHandle =
                 cascaderCheckboxHandle ?? resolved.elementHandle;
+              const position = ['combobox', 'text'].includes(resolved.node.role)
+                ? await fieldClickPosition(clickHandle)
+                : null;
               await dispatchWithDialogAnswer(
                 ctx,
                 targetPage,
@@ -1985,7 +1989,10 @@ export class ToolExecutor {
                 ),
                 () => {
                   beginWriteDispatch(targetPage);
-                  return clickHandle.click({ timeout: 15000 });
+                  return clickHandle.click({
+                    timeout: 15000,
+                    ...(position ? { position } : {}),
+                  });
                 },
               );
             } catch (clickErr) {
