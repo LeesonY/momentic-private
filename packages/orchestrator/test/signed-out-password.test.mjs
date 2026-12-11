@@ -124,14 +124,23 @@ const credentialRead = (fixture) =>
 test('real grant persists only bounded credential-free decision annotations', async () => {
   for (const [note, expected] of [
     ['先检查登录表单的必填提示。', '先检查登录表单的必填提示。'],
-    [undefined, null], ['字'.repeat(600), '字'.repeat(300)],
-    [`检查 ${savedPassword}`, null], ['字'.repeat(600) + savedPassword, null],
+    [undefined, null],
+    ['字'.repeat(600), '字'.repeat(300)],
+    [`检查 ${savedPassword}`, null],
+    ['字'.repeat(600) + savedPassword, null],
   ]) {
     const fixture = signedOutFixture();
-    const grant = await fixture.coordinator.grantAction(fixture.scope, fixture.proof,
-      { name: 'observe', args: {} }, undefined, note);
+    const grant = await fixture.coordinator.grantAction(
+      fixture.scope,
+      fixture.proof,
+      { name: 'observe', args: {} },
+      undefined,
+      note,
+    );
     assert.equal(grant.step.thought, expected);
-    const inserted = fixture.auth.queries.find(({ sql }) => sql.includes('INSERT INTO steps'));
+    const inserted = fixture.auth.queries.find(({ sql }) =>
+      sql.includes('INSERT INTO steps'),
+    );
     assert.equal(inserted.params[7].thought, expected);
     assert.ok(!JSON.stringify(inserted.params).includes(savedPassword));
   }
@@ -344,8 +353,10 @@ test('signed-in cases and regression refuse input; a signed-out explorer accepts
   const fictional = await typed(explorer, explorerSnapshot, 'WrongPwd_123');
   assert.equal(fictional.call.name, 'type_text');
   assert.equal(credentialRead(explorer), true);
-  await assert.rejects(typed(explorer, explorerSnapshot, savedPassword),
-    (error) => error.code === 'SAVED_CREDENTIAL_INPUT');
+  await assert.rejects(
+    typed(explorer, explorerSnapshot, savedPassword),
+    (error) => error.code === 'SAVED_CREDENTIAL_INPUT',
+  );
 
   // Regression run: session-managed smoke runs are the only released lane.
   const regression = signedOutFixture({ executionMode: 'regression' });
@@ -770,37 +781,54 @@ test('a signed-out explorer Enter uses the same equivalent-button rule', async (
 
 test('signed-in explorer can focus/navigate password fields but cannot inject text', async () => {
   const fixture = savedFixture();
-  fixture.bindTask(fixture.addJob(null, {
-    role: 'explorer', stage: 'explore', status: 'running',
-  }));
+  fixture.bindTask(
+    fixture.addJob(null, {
+      role: 'explorer',
+      stage: 'explore',
+      status: 'running',
+    }),
+  );
   signedInAuth(fixture);
   const snapshot = addSnapshot(fixture, [snapshotNode()]);
   const target = targetFor(snapshot, 'password-field');
-  await fixture.coordinator.grantAction(fixture.scope, fixture.proof,
-    { name: 'click', args: { target } });
+  await fixture.coordinator.grantAction(fixture.scope, fixture.proof, {
+    name: 'click',
+    args: { target },
+  });
   for (const key of ['Tab', 'Shift+Tab', 'Escape', 'ArrowUp', 'ArrowDown'])
     assert.equal((await press(fixture, snapshot, key)).call.name, 'press');
-  await assert.rejects(typed(fixture, snapshot, 'WrongPwd_123'),
-    (error) => error.code === 'SENSITIVE_INPUT_FORBIDDEN');
+  await assert.rejects(
+    typed(fixture, snapshot, 'WrongPwd_123'),
+    (error) => error.code === 'SENSITIVE_INPUT_FORBIDDEN',
+  );
   // Character/paste combinations are not even legal ToolCall keys in the
   // current contract; they fail before any reservation or browser dispatch.
   for (const key of ['a', 'Space', 'Control+V', 'Shift+A'])
     await assert.rejects(press(fixture, snapshot, key));
-  await assert.rejects(press(fixture, snapshot, 'Enter'),
-    (error) => error.code === 'OUT_OF_SCOPE_MUTATION');
+  await assert.rejects(
+    press(fixture, snapshot, 'Enter'),
+    (error) => error.code === 'OUT_OF_SCOPE_MUTATION',
+  );
   assert.equal(credentialRead(fixture), false);
 });
 
 test('signed-out explorer marker must be a trusted boolean, not a request argument', async () => {
   for (const marker of [undefined, false, 'true']) {
     const fixture = savedFixture();
-    fixture.bindTask(fixture.addJob(null, {
-      role: 'explorer', stage: 'explore', status: 'running', result: { signedOut: marker },
-    }));
+    fixture.bindTask(
+      fixture.addJob(null, {
+        role: 'explorer',
+        stage: 'explore',
+        status: 'running',
+        result: { signedOut: marker },
+      }),
+    );
     signedInAuth(fixture);
     const snapshot = addSnapshot(fixture, [snapshotNode()]);
-    await assert.rejects(typed(fixture, snapshot, 'WrongPwd_123'),
-      (error) => error.code === 'SENSITIVE_INPUT_FORBIDDEN');
+    await assert.rejects(
+      typed(fixture, snapshot, 'WrongPwd_123'),
+      (error) => error.code === 'SENSITIVE_INPUT_FORBIDDEN',
+    );
   }
 });
 
@@ -828,4 +856,26 @@ test('a spent case action allowance is a case limit, not a run budget stop', asy
   fixture.auth.caseActionCount = max - 1;
   const grant = await press(fixture, snapshot);
   assert.equal(grant.call.name, 'press');
+});
+
+test('a spent case action allowance still grants the evidence capture of the report', async () => {
+  const fixture = signedOutFixture();
+  const { pageId } = addSnapshot(fixture, [snapshotNode()]);
+  const max = fixture.run.effectiveConfig.budget.maxActionsPerCase;
+  for (const spent of [max, max + 1]) {
+    fixture.auth.caseActionCount = spent;
+    const grant = await fixture.coordinator.grantAction(
+      fixture.scope,
+      fixture.proof,
+      { name: 'capture', args: { pageId, reason: 'Case evidence' } },
+    );
+    assert.equal(grant.call.name, 'capture');
+    await assert.rejects(
+      fixture.coordinator.grantAction(fixture.scope, fixture.proof, {
+        name: 'observe',
+        args: {},
+      }),
+      (error) => error.code === 'CASE_ACTION_LIMIT',
+    );
+  }
 });

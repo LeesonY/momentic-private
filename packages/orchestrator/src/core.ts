@@ -2942,7 +2942,12 @@ export class Coordinator {
         ).rows[0].n;
         // A spent case allowance is the agent's to handle (report from the
         // evidence it has); it must not look like a run-wide budget stop.
-        if (caseActions >= run.effectiveConfig.budget.maxActionsPerCase)
+        // A task resumed after an interruption starts with the earlier steps
+        // already counted, so it can stand exactly at the limit when it reports.
+        if (
+          call.name !== 'capture' &&
+          caseActions >= run.effectiveConfig.budget.maxActionsPerCase
+        )
           throw actionDenied('CASE_ACTION_LIMIT');
       }
       // Already queued or leased work must recheck before a business write.
