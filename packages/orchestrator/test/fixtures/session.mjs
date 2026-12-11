@@ -820,6 +820,11 @@ export function sessionFixture(extra = {}, options = {}) {
         state.budget.reserved = params[1];
         return rows();
       }
+      if (
+        sql.includes('SELECT r.id FROM runs r') &&
+        sql.includes('run_visible(r.project_id,r.id)')
+      )
+        return rows();
       if (sql.includes("SELECT j.result->>'entryUrl'"))
         return rows([{ url: run.targetUrl }]);
       if (sql.includes('SELECT is_admin() AS allowed'))

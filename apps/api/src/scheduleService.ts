@@ -445,6 +445,20 @@ export async function dispatchOccurrence(
     );
     if (expectedTemplate.projectId !== schedule.project_id)
       throw new StorageError('VALIDATION_ERROR');
+    const previousRunId =
+      kind === 'smoke'
+        ? (
+            await api.db.actor(api.adminActor, async (client) =>
+              client.query<{ run_id: string }>(
+                `SELECT run_id FROM schedule_occurrences
+                 WHERE project_id=$1 AND schedule_id=$2 AND scheduled_at<$3
+                   AND status='started' AND run_id IS NOT NULL
+                 ORDER BY scheduled_at DESC,id DESC LIMIT 1`,
+                [schedule.project_id, schedule.id, occurrence.scheduled_at],
+              ),
+            )
+          ).rows[0]?.run_id
+        : undefined;
     const context = {
       actor: { userId: schedule.created_by! },
       api,
@@ -455,7 +469,7 @@ export async function dispatchOccurrence(
     run = parseContract(
       'Run',
       kind === 'smoke'
-        ? await startTrustedSmokeRun(context)
+        ? await startTrustedSmokeRun(context, previousRunId)
         : await startTrustedRegressionRun(context),
     );
     await api.db.actor(api.adminActor, async (client) => {

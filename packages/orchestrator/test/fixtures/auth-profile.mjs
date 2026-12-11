@@ -190,7 +190,6 @@ export function authProfileFixture({
         },
       ]);
     if (sql.includes('AS queue_position')) {
-      const session = auth.sessions.get(params[1]);
       return rows([
         {
           contention_since: new Date().toISOString(),
@@ -565,10 +564,21 @@ export function authProfileFixture({
           })),
       );
     }
-    if (sql.includes('SELECT document FROM page_snapshots')) {
+    if (
+      sql.includes(
+        'SELECT document FROM page_snapshots WHERE project_id=$1 AND run_id=$2 AND task_id=$3 AND id=$4',
+      )
+    ) {
       const snapshot = auth.snapshots.get(params[3]) ?? null;
       auth.lastSnapshot = snapshot;
       return rows(snapshot ? [{ document: snapshot }] : []);
+    }
+    if (sql.includes('SELECT document,auth_session_id FROM page_snapshots')) {
+      const snapshot = auth.snapshots.get(params[3]) ?? null;
+      auth.lastSnapshot = snapshot;
+      return rows(
+        snapshot ? [{ document: snapshot, auth_session_id: null }] : [],
+      );
     }
     if (sql.includes('FROM action_intents i JOIN steps s')) {
       // The last granted action's snapshot must be the one the caller now

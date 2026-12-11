@@ -145,6 +145,14 @@ test('a pending address is reserved but is not mislabeled as explored', () => {
 function mockPageSnapshots(fixture, snapshots) {
   const query = fixture.client.query.bind(fixture.client);
   fixture.client.query = async (sql, params = []) => {
+    if (sql.includes('SELECT document,auth_session_id FROM page_snapshots')) {
+      return {
+        rows: snapshots.map(({ document, auth_session_id }) => ({
+          document,
+          auth_session_id: auth_session_id ?? null,
+        })),
+      };
+    }
     if (sql.startsWith('SELECT id,task_id,document FROM page_snapshots')) {
       assert.deepEqual(params.slice(0, 2), [
         fixture.run.projectId,
@@ -700,7 +708,12 @@ test('owner-checked cross-page refusal references survive compaction and reach t
   );
   const view = sessionModelContext(await f.agent.context(f.client, f.run));
   assert.equal(view.remainingCases, 6);
-  assert.deepEqual(view.observations, []);
+  assert.ok(view.observations.length <= 4);
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(view.knownPageFacts ?? []), 'utf8') <=
+      2_200,
+  );
+  assert.ok(view.knownPageFacts?.length <= 8);
   assert.equal(view.sessionState.coverageGaps, undefined);
   const projection = refs
     .map(({ snapshotId, ...ref }) => ({

@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { taskKey } from '@localqa/domain';
 import { reviewSessionProposal } from '../dist/session-planning.js';
+import { buildKnownPageFacts } from '../dist/session-agent.js';
 import { retrySessionCases } from '../dist/session-retries.js';
 import { sessionModelContext } from '../dist/session-schemas.js';
 import { candidate, proposal, sessionFixture } from './fixtures/session.mjs';
@@ -29,6 +30,411 @@ const scoped = (page, title, ...actions) => ({
       description: `${page}：${title}后展示对应的可见结果`,
     },
   ],
+});
+
+const snapshot = (displayUrl, nodes = [], overrides = {}) => ({
+  snapshotId: randomUUID(),
+  pageId: randomUUID(),
+  frameIds: ['main'],
+  displayUrl,
+  title: '测试列表',
+  responseStatus: 200,
+  capturedAt: new Date().toISOString(),
+  stateVersion: 1,
+  viewport: { width: 1280, height: 720 },
+  nodes: nodes.map((node, index) => ({
+    nodeId: `n${index}`,
+    frameId: 'main',
+    role: 'statictext',
+    name: '',
+    text: '',
+    visible: true,
+    enabled: true,
+    bounds: { left: 0, top: 0, width: 10, height: 10 },
+    ...node,
+  })),
+  screenshotRef: null,
+  networkSummary: [],
+  consoleSummary: [],
+  truncated: false,
+  redacted: true,
+  ...overrides,
+});
+
+const pageFact = (overrides = {}) => ({
+  pageKey: entry,
+  title: '测试列表',
+  observedAt: new Date().toISOString(),
+  stateVersion: 2,
+  stale: false,
+  entryPointsObserved: [],
+  observationTruncated: false,
+  ...overrides,
+});
+
+const userSpecCandidate = (title, sourceQuote = '用户明确要求新增功能') => ({
+  ...candidate(title, entry),
+  criteria: [
+    {
+      ...candidate().criteria[0],
+      sourceKind: 'user_spec',
+      sourceRef: 'brief:explicit',
+      sourceQuote,
+      description: sourceQuote,
+    },
+  ],
+});
+
+test('platform page facts derive bounded counts, current visible entries, and ignore stale entry observations', () => {
+  const old = snapshot(
+    entry,
+    [{ role: 'button', name: '新增', text: '新增' }],
+    {
+      capturedAt: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+    },
+  );
+  const current = snapshot(entry, [{ role: 'paragraph', text: '共 0 条' }]);
+  const truncated = snapshot('https://fixture.test/overview', [
+    { role: 'paragraph', text: '暂无数据' },
+    { role: 'paragraph', text: '共 25 条' },
+  ]);
+  const longBase = `https://fixture.test/${'a'.repeat(210)}`;
+  const longPathFacts = buildKnownPageFacts(
+    [snapshot(`${longBase}x`, [{ role: 'paragraph', text: '共 0 条' }])],
+    [],
+    ['https://fixture.test'],
+  );
+  assert.equal(
+    longPathFacts.length,
+    0,
+    'overlong paths are not used as identities',
+  );
+  const facts = buildKnownPageFacts(
+    [
+      old,
+      current,
+      truncated,
+      snapshot('https://fixture.test/users', [
+        { role: 'paragraph', text: '共 5 条' },
+        { role: 'paragraph', text: '每页 10 条' },
+        { role: 'button', name: '新增', text: '新增' },
+      ]),
+      snapshot('https://fixture.test/addresses', [
+        { role: 'button', name: 'Address', text: 'Address' },
+      ]),
+    ],
+    [],
+    ['https://fixture.test'],
+  );
+  assert.equal(facts.length, 4);
+  const empty = facts.find((fact) => fact.pageKey === entry);
+  assert.equal(empty.listTotal, 0);
+  assert.deepEqual(empty.entryPointsObserved, []);
+  const users = facts.find((fact) => fact.pageKey.endsWith('/users'));
+  assert.equal(users.listTotal, 5);
+  assert.equal(users.pageSize, 10);
+  assert.equal(users.pageCount, 1);
+  assert.deepEqual(users.entryPointsObserved, ['create']);
+  const dashboard = facts.find((fact) => fact.pageKey.endsWith('/overview'));
+  assert.equal(
+    dashboard.listTotal,
+    25,
+    'an empty widget cannot override an explicit list count',
+  );
+  const address = facts.find((fact) => fact.pageKey.endsWith('/addresses'));
+  assert.deepEqual(
+    address.entryPointsObserved,
+    [],
+    'Address is not an Add action',
+  );
+  const history = sessionFixture();
+  const blocked = history.addCase('blocked', {
+    title: '新增编辑删除测试数据',
+    outline: [`Navigate ${entry}`, '创建并删除测试记录'],
+  });
+  blocked.verdict.createdAt = new Date(
+    Date.now() - 7 * 60 * 60 * 1000,
+  ).toISOString();
+  const freshPageFacts = buildKnownPageFacts(
+    [current],
+    [blocked],
+    ['https://fixture.test'],
+    entry,
+  );
+  assert.equal(
+    freshPageFacts[0].lastBlocked,
+    undefined,
+    'blocked history also expires',
+  );
+});
+
+test('known empty or single-page facts suppress sample, detail, and pagination work but allow an empty-state check', () => {
+  const emptyFact = pageFact({ listTotal: 0, pageCount: 0 });
+  for (const title of ['列表翻页与返回', '按样本查询漏洞详情']) {
+    const reviewed = reviewSessionProposal(
+      proposal({ cases: [candidate(title, entry, `验证${title}`)] }),
+      { ...context, knownPageFacts: [emptyFact] },
+    );
+    assert.equal(reviewed.cases.length, 0);
+    assert.match(reviewed.platformNotes.join('\n'), /0 条记录/u);
+    assert.match(reviewed.coverageGaps.join('\n'), /未安排/u);
+  }
+  const emptyCheck = reviewSessionProposal(
+    proposal({
+      cases: [
+        candidate(
+          '空列表展示正常且查询控件可用',
+          entry,
+          '查看空态并核对查询控件',
+        ),
+      ],
+    }),
+    { ...context, knownPageFacts: [emptyFact] },
+  );
+  assert.equal(emptyCheck.cases.length, 1);
+
+  const onePage = reviewSessionProposal(
+    proposal({
+      cases: [candidate('用户列表分页往返', entry, '翻到下一页并返回')],
+    }),
+    {
+      ...context,
+      knownPageFacts: [pageFact({ listTotal: 5, pageSize: 10, pageCount: 1 })],
+    },
+  );
+  assert.equal(onePage.cases.length, 0);
+  assert.match(onePage.coverageGaps.join('\n'), /只有 1 页/u);
+  // One page of records still has records to open.
+  const onePageDetail = reviewSessionProposal(
+    proposal({
+      cases: [candidate('用户详情核对', entry, '打开详情并核对字段')],
+    }),
+    {
+      ...context,
+      knownPageFacts: [pageFact({ listTotal: 5, pageSize: 10, pageCount: 1 })],
+    },
+  );
+  assert.equal(onePageDetail.cases.length, 1);
+  const explicitSource = {
+    kind: 'user_spec',
+    ref: 'brief:pagination',
+    text: '用户明确要求分页测试',
+  };
+  const requestedPagination = candidate(
+    '明确要求的分页测试',
+    entry,
+    '验证下一页',
+  );
+  requestedPagination.criteria[0] = {
+    ...requestedPagination.criteria[0],
+    sourceKind: 'user_spec',
+    sourceRef: explicitSource.ref,
+    sourceQuote: explicitSource.text,
+  };
+  const explicitPageCheck = reviewSessionProposal(
+    proposal({ cases: [requestedPagination] }),
+    { ...context, sources: [explicitSource], knownPageFacts: [emptyFact] },
+  );
+  assert.equal(explicitPageCheck.cases.length, 1);
+});
+
+test('unseen create/export entries permit one existence check, preserve user-requested work, and honor expiry', () => {
+  const fact = pageFact({ listTotal: 12 });
+  const fullCrud = candidate(
+    '新增编辑删除测试数据',
+    entry,
+    '创建、编辑并删除测试记录',
+  );
+  const confirm = {
+    ...candidate('确认新增入口是否存在', entry, '检查新增入口'),
+    criteria: [
+      {
+        ...candidate().criteria[0],
+        description: '核对新增入口是否存在',
+      },
+    ],
+  };
+  const allowed = reviewSessionProposal(proposal({ cases: [confirm] }), {
+    ...context,
+    knownPageFacts: [fact],
+  });
+  assert.equal(allowed.cases.length, 1);
+  const duplicated = reviewSessionProposal(
+    proposal({ cases: [confirm, confirm] }),
+    { ...context, knownPageFacts: [fact] },
+  );
+  assert.equal(duplicated.cases.length, 1);
+  assert.match(duplicated.coverageGaps.join('\n'), /已安排过入口确认/u);
+  const crossRound = reviewSessionProposal(
+    proposal({
+      cases: [candidate('再次确认新增入口', entry, '核对新增入口是否存在')],
+    }),
+    {
+      ...context,
+      existingCases: [{ ...confirm, entryUrl: entry }],
+      knownPageFacts: [fact],
+    },
+  );
+  assert.equal(
+    crossRound.cases.length,
+    0,
+    'a prior round already used the page-level confirmation',
+  );
+  const deceptiveConfirmation = {
+    ...confirm,
+    outline: ['确认新增入口', '填写名称并点击保存'],
+  };
+  const unsafeCheck = reviewSessionProposal(
+    proposal({ cases: [deceptiveConfirmation] }),
+    { ...context, knownPageFacts: [fact] },
+  );
+  assert.equal(
+    unsafeCheck.cases.length,
+    0,
+    'existence checks must not submit data',
+  );
+
+  const createAndExport = candidate(
+    '新增后导出记录',
+    entry,
+    '创建测试记录后导出文件',
+  );
+  const oneEntryObserved = reviewSessionProposal(
+    proposal({ cases: [createAndExport] }),
+    {
+      ...context,
+      knownPageFacts: [pageFact({ entryPointsObserved: ['create'] })],
+    },
+  );
+  assert.equal(
+    oneEntryObserved.cases.length,
+    0,
+    'every required entry type needs positive observation',
+  );
+
+  const blocked = reviewSessionProposal(proposal({ cases: [fullCrud] }), {
+    ...context,
+    knownPageFacts: [fact],
+  });
+  assert.equal(blocked.cases.length, 0);
+  assert.match(blocked.platformNotes.join('\n'), /未发现该类入口/u);
+  assert.equal(
+    reviewSessionProposal(proposal({ cases: [fullCrud] }), context).cases
+      .length,
+    1,
+    'absence of known facts preserves current behavior',
+  );
+  const blockedExport = reviewSessionProposal(
+    proposal({
+      cases: [candidate('导出当前列表', entry, '点击导出并下载文件')],
+    }),
+    { ...context, knownPageFacts: [fact] },
+  );
+  assert.equal(blockedExport.cases.length, 0);
+  assert.match(blockedExport.coverageGaps.join('\n'), /导出/u);
+  const observedAfterBlock = reviewSessionProposal(
+    proposal({ cases: [fullCrud] }),
+    {
+      ...context,
+      knownPageFacts: [
+        pageFact({
+          listTotal: 12,
+          entryPointsObserved: ['create'],
+          lastBlocked: {
+            title: fullCrud.title,
+            reasonCode: 'DATA_INSUFFICIENT',
+            at: new Date().toISOString(),
+            entryPoint: 'create',
+          },
+        }),
+      ],
+    },
+  );
+  assert.equal(observedAfterBlock.cases.length, 1);
+  const explicitSource = {
+    kind: 'user_spec',
+    ref: 'brief:explicit',
+    text: '用户明确要求新增功能',
+  };
+  const explicit = reviewSessionProposal(
+    proposal({ cases: [userSpecCandidate('指定页面新增功能测试')] }),
+    { ...context, sources: [explicitSource], knownPageFacts: [fact] },
+  );
+  assert.equal(explicit.cases.length, 1);
+  const genericSource = {
+    kind: 'user_spec',
+    ref: 'brief:generic',
+    text: '用户希望测试该页面',
+  };
+  const genericTitleDoesNotOverride = reviewSessionProposal(
+    proposal({
+      cases: [userSpecCandidate('指定页面新增功能测试', '用户希望测试该页面')],
+    }),
+    { ...context, sources: [genericSource], knownPageFacts: [fact] },
+  );
+  assert.equal(genericTitleDoesNotOverride.cases.length, 0);
+  const forgedExplicit = reviewSessionProposal(
+    proposal({
+      cases: [userSpecCandidate('指定页面新增功能测试', '用户要求导出功能')],
+    }),
+    { ...context, sources: [explicitSource], knownPageFacts: [fact] },
+  );
+  assert.equal(forgedExplicit.cases.length, 0);
+  const truncated = reviewSessionProposal(proposal({ cases: [fullCrud] }), {
+    ...context,
+    knownPageFacts: [pageFact({ observationTruncated: true })],
+  });
+  assert.equal(truncated.cases.length, 0);
+  const stale = reviewSessionProposal(proposal({ cases: [fullCrud] }), {
+    ...context,
+    knownPageFacts: [pageFact({ stale: true })],
+  });
+  assert.equal(stale.cases.length, 1);
+  const noHistory = reviewSessionProposal(
+    proposal({ cases: [fullCrud] }),
+    context,
+  );
+  assert.equal(noHistory.cases.length, 1);
+});
+
+test('known facts are absent when the platform has no history and preserved through planner projection when present', () => {
+  const fixture = sessionFixture();
+  const base = sessionModelContext({
+    ...context,
+    session: fixture.state.session,
+    observations: [],
+    signIn: {
+      configured: false,
+      profileName: null,
+      sharingPolicy: null,
+      succeeded: 0,
+      failed: 0,
+      lastFailure: null,
+      blockedNonCredential: 0,
+      breakerOpen: false,
+      lastNonCredentialFailure: null,
+    },
+    assertionCapabilities: {
+      structuredOutput: true,
+      nativeTools: false,
+      imageInput: false,
+    },
+    concurrency: 1,
+    actionPolicy: 'non_submitting',
+    taskIntent: 'flow',
+    writeScope: [],
+    activeTasks: [],
+    pendingExploreTargets: [],
+    caseRetries: {},
+    findings: [],
+    cases: [],
+    knownPageFacts: [pageFact({ listTotal: 0 })],
+  });
+  assert.equal(base.knownPageFacts[0].listTotal, 0);
+  assert.equal(base.knownPageFacts.length, 1);
+  const withoutHistory = { ...base };
+  delete withoutHistory.knownPageFacts;
+  assert.equal('knownPageFacts' in withoutHistory, false);
 });
 
 test('a combined multi-module proposal is rejected independently; split siblings retain their exact steps and criteria', async () => {

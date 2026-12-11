@@ -95,8 +95,8 @@ test('P1.1a: planner observations project path-scoped same-origin link href and 
         ],
       };
     }
-    if (sql.includes('SELECT document FROM page_snapshots')) {
-      return { rows: [{ document: snap }] };
+    if (sql.includes('SELECT document,auth_session_id FROM page_snapshots')) {
+      return { rows: [{ document: snap, auth_session_id: null }] };
     }
     return baseQuery(sql, params);
   };
@@ -323,8 +323,8 @@ test('P1.2: EMPTY_DISPATCH from duplicate exploredUrls explicitly warns against 
         ],
       };
     }
-    if (sql.includes('SELECT document FROM page_snapshots')) {
-      return { rows: [{ document: snap }] };
+    if (sql.includes('SELECT document,auth_session_id FROM page_snapshots')) {
+      return { rows: [{ document: snap, auth_session_id: null }] };
     }
     return baseQuery(sql, params);
   };

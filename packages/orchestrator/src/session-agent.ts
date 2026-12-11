@@ -16,10 +16,14 @@ import type { Coordinator, JobRow } from './core.js';
 import { AUTH_PROFILE_BREAKER_MESSAGE } from './auth-execution.js';
 import {
   exploreStopLossFinishGap,
+  KNOWN_PAGE_FACTS_MAX,
+  KNOWN_PAGE_FACTS_MAX_BYTES,
+  KNOWN_PAGE_FACTS_TTL_MS,
   parseSessionDecision,
   reviewSessionProposal,
   sessionEntryUrl,
   type ExploreStopLoss,
+  type PlannerPageFact,
   type SessionSource,
 } from './session-planning.js';
 import {
@@ -623,6 +627,48 @@ async function readSessionCases(
 /** v4 did not store a verdict ID. A copied-forward session.updated cannot
  * publish a later execution's verdict: its first matching publication must
  * postdate that verdict. Compare immutable event sequence numbers. */
+async function readPreviousPageHistory(
+  client: PoolClient,
+  run: Run,
+): Promise<{ snapshots: BrowserSnapshot[]; cases: CaseRecord[] }> {
+  const previousRunId = run.effectiveConfig.previousRunId;
+  if (!previousRunId || previousRunId === run.id)
+    return { snapshots: [], cases: [] };
+  const prior = (
+    await client.query<{ id: string }>(
+      `SELECT r.id FROM runs r
+       WHERE r.project_id=$1 AND r.id=$2 AND run_visible(r.project_id,r.id)
+         AND r.status IN ('completed','failed','cancelled')`,
+      [run.projectId, previousRunId],
+    )
+  ).rows[0];
+  if (!prior) return { snapshots: [], cases: [] };
+  const snapshots = (
+    await client.query<{ document: BrowserSnapshot }>(
+      `SELECT document FROM page_snapshots
+       WHERE project_id=$1 AND run_id=$2 AND auth_session_id IS NULL
+         AND document->>'redacted'='true'
+       ORDER BY document->>'capturedAt' DESC,id DESC LIMIT 40`,
+      [run.projectId, prior.id],
+    )
+  ).rows.map(({ document }) => document);
+  const cases = (
+    await client.query<{
+      definition: unknown;
+      verdict: unknown;
+      outcome: string;
+    }>(
+      `SELECT definition,verdict,outcome FROM public.run_case_records($1,$2)
+       WHERE outcome IN ('blocked','inconclusive')
+       ORDER BY verdict->>'createdAt' DESC NULLS LAST LIMIT 100`,
+      [run.projectId, prior.id],
+    )
+  ).rows.map((row) =>
+    parseContract('CaseRecord', { ...row, verdict: row.verdict ?? null }),
+  );
+  return { snapshots, cases };
+}
+
 async function bindLegacyRetestVerdicts(
   client: PoolClient,
   run: Run,
@@ -1267,6 +1313,199 @@ function observationUrlsInPlanContext(context: SessionContext): string[] {
   return [...urls];
 }
 
+function plannerPageKey(raw: string): string {
+  const shown = plannerDisplayUrl(raw);
+  if (!shown) return '';
+  try {
+    const url = new URL(shown);
+    const path = url.pathname
+      .split('/')
+      .map((segment) =>
+        isTokenLikePathSegment(segment) ? '[redacted]' : segment,
+      )
+      .join('/');
+    const full = `${url.origin}${path}`;
+    return full.length <= PLANNER_HREF_LIMIT ? full : '';
+  } catch {
+    return '';
+  }
+}
+
+export function buildKnownPageFacts(
+  snapshots: readonly BrowserSnapshot[],
+  cases: readonly CaseRecord[],
+  allowedOrigins: readonly string[],
+  fallbackUrl: string,
+  now = Date.now(),
+): PlannerPageFact[] {
+  const origins = new Set(allowedOrigins.map((origin) => origin.toLowerCase()));
+  const keyFor = (raw: string): string => {
+    const shown = plannerDisplayUrl(raw);
+    if (!shown) return '';
+    try {
+      const parsed = new URL(shown);
+      if (!origins.has(parsed.origin.toLowerCase())) return '';
+      return plannerPageKey(shown);
+    } catch {
+      return '';
+    }
+  };
+  const pageFacts = new Map<string, PlannerPageFact & { at: number }>();
+  const numberSet = (text: string, pattern: RegExp): number | undefined => {
+    const values = new Set<number>();
+    for (const [, raw] of text.matchAll(pattern)) {
+      const value = Number(raw!.replace(/,/g, ''));
+      if (Number.isSafeInteger(value) && value >= 0) values.add(value);
+    }
+    return values.size === 1 ? [...values][0] : undefined;
+  };
+  for (const snapshot of snapshots.slice(0, 92)) {
+    if (
+      snapshot.redacted !== true ||
+      !Array.isArray(snapshot.nodes) ||
+      (typeof snapshot.responseStatus === 'number' &&
+        snapshot.responseStatus >= 400)
+    )
+      continue;
+    const key = keyFor(snapshot.displayUrl);
+    const at = Date.parse(snapshot.capturedAt);
+    if (!key || !Number.isFinite(at)) continue;
+    const nodes = snapshot.nodes.slice(0, 1_000);
+    const observationTruncated =
+      snapshot.truncated || nodes.length < snapshot.nodes.length;
+    let body = '';
+    for (const node of nodes) {
+      if (!node || node.visible !== true || node.sensitive === true) continue;
+      for (const value of [node.name, node.text]) {
+        if (typeof value !== 'string' || body.length >= 12_000) continue;
+        body += `${value.slice(0, 12_000 - body.length)}\n`;
+      }
+    }
+    const entryPointsObserved = new Set<
+      PlannerPageFact['entryPointsObserved'][number]
+    >();
+    for (const node of nodes) {
+      if (
+        !node ||
+        node.visible !== true ||
+        node.enabled !== true ||
+        node.sensitive === true ||
+        typeof node.role !== 'string'
+      )
+        continue;
+      const role = node.role.trim().toLowerCase();
+      if (!['button', 'link', 'menuitem'].includes(role)) continue;
+      const label = safeWriteText(
+        `${typeof node.name === 'string' ? node.name.slice(0, 200) : ''} ${typeof node.text === 'string' ? node.text.slice(0, 200) : ''}`,
+        200,
+      ).toLowerCase();
+      if (
+        ['button', 'link', 'menuitem'].includes(role) &&
+        /(?:^|\b)(?:create|new|add)(?:\b|$)|新增|新建|创建|添加/iu.test(label)
+      )
+        entryPointsObserved.add('create');
+      if (/(导出|下载|export|download)/iu.test(label))
+        entryPointsObserved.add('export');
+      if (/(导入|上传|import|upload)/iu.test(label))
+        entryPointsObserved.add('import');
+      if (/(详情|查看|预览|detail|view|preview)/iu.test(label))
+        entryPointsObserved.add('detail');
+    }
+    const previous = pageFacts.get(key);
+    if (previous && previous.at >= at) {
+      if (now - at <= KNOWN_PAGE_FACTS_TTL_MS)
+        previous.entryPointsObserved = [
+          ...new Set([...previous.entryPointsObserved, ...entryPointsObserved]),
+        ].sort();
+      continue;
+    }
+    const listTotal = numberSet(
+      body,
+      /(?:共|总计|合计)\s*([\d,]+)\s*(?:条(?:记录|数据)?|项|个)/gu,
+    );
+    const pageSize =
+      numberSet(body, /每页\s*([\d,]+)\s*(?:条|项)/gu) ??
+      numberSet(body, /([\d,]+)\s*(?:条|项)\s*\/\s*页/gu);
+    const pageCount =
+      numberSet(body, /(?:共|总计)\s*([\d,]+)\s*页/gu) ??
+      numberSet(body, /\b\d+\s*\/\s*([\d,]+)\s*(?:页|pages?)\b/giu) ??
+      (listTotal !== undefined && pageSize
+        ? Math.ceil(listTotal / pageSize)
+        : undefined);
+    pageFacts.set(key, {
+      pageKey: key,
+      title: safeWriteText(snapshot.title, 80),
+      observedAt: snapshot.capturedAt,
+      stateVersion: snapshot.stateVersion,
+      stale: now - at > KNOWN_PAGE_FACTS_TTL_MS || at > now + 60_000,
+      ...(listTotal === undefined ? {} : { listTotal }),
+      ...(pageCount === undefined ? {} : { pageCount }),
+      ...(pageSize === undefined ? {} : { pageSize }),
+      entryPointsObserved:
+        now - at <= KNOWN_PAGE_FACTS_TTL_MS
+          ? [...entryPointsObserved].sort()
+          : [],
+      observationTruncated,
+      at,
+    });
+  }
+  const facts = [...pageFacts.values()]
+    .sort((a, b) => b.at - a.at)
+    .slice(0, KNOWN_PAGE_FACTS_MAX);
+  const blocked = cases
+    .filter(
+      (item) =>
+        item.verdict &&
+        Number.isFinite(Date.parse(item.verdict.createdAt)) &&
+        now - Date.parse(item.verdict.createdAt) <= KNOWN_PAGE_FACTS_TTL_MS &&
+        Date.parse(item.verdict.createdAt) <= now + 60_000 &&
+        (item.outcome === 'blocked' || item.outcome === 'inconclusive'),
+    )
+    .sort(
+      (a, b) =>
+        Date.parse(b.verdict!.createdAt) - Date.parse(a.verdict!.createdAt),
+    );
+  const latestBlocked = new Map<string, CaseRecord>();
+  for (const item of blocked) {
+    const step = item.definition.outline[0] ?? '';
+    const url = step.startsWith('Navigate ')
+      ? step.slice('Navigate '.length)
+      : fallbackUrl;
+    const key = keyFor(url);
+    if (
+      facts.some((fact) => fact.pageKey === key && !fact.stale) &&
+      !latestBlocked.has(key)
+    )
+      latestBlocked.set(key, item);
+  }
+  for (const fact of facts) {
+    const item = latestBlocked.get(fact.pageKey);
+    if (item?.verdict)
+      fact.lastBlocked = {
+        title: safeWriteText(item.definition.title, 80),
+        reasonCode: item.verdict.reasonCode,
+        at: item.verdict.createdAt,
+        ...(/(导出|下载|export|download)/iu.test(item.definition.title)
+          ? { entryPoint: 'export' as const }
+          : /(导入|上传|import|upload)/iu.test(item.definition.title)
+            ? { entryPoint: 'import' as const }
+            : /(新增|新建|创建|添加|crud|create|new)/iu.test(
+                  item.definition.title,
+                )
+              ? { entryPoint: 'create' as const }
+              : {}),
+      };
+  }
+  const output = facts.map(({ at: _at, ...fact }) => fact);
+  while (
+    output.length &&
+    Buffer.byteLength(JSON.stringify(output), 'utf8') >
+      KNOWN_PAGE_FACTS_MAX_BYTES
+  )
+    output.pop();
+  return output;
+}
+
 export interface SessionContext {
   session: SessionWithTransientReview;
   targetUrl: string;
@@ -1296,6 +1535,8 @@ export interface SessionContext {
       >;
     }
   >;
+  /** Bounded, advisory facts from recent same-project page snapshots. */
+  knownPageFacts?: readonly PlannerPageFact[];
   /** Small, owner-checked advisory lane, never an authorization or a write result. */
   explorerWriteRefusals?: readonly ExplorerWriteRefusal[];
   cases: CaseRecord[];
@@ -2095,8 +2336,11 @@ export class SessionAgent {
           text: safeWriteText(row.document.text, 4000),
         });
     const snapshots = (
-      await client.query<{ document: BrowserSnapshot }>(
-        `SELECT document FROM page_snapshots WHERE project_id=$1 AND run_id=$2 ORDER BY document->>'capturedAt' DESC,id LIMIT 12`,
+      await client.query<{
+        document: BrowserSnapshot;
+        auth_session_id: string | null;
+      }>(
+        `SELECT document,auth_session_id FROM page_snapshots WHERE project_id=$1 AND run_id=$2 ORDER BY document->>'capturedAt' DESC,id LIMIT 12`,
         [run.projectId, run.id],
       )
     ).rows;
@@ -2125,6 +2369,18 @@ export class SessionAgent {
       });
     }
     const cases = await readSessionCases(client, run);
+    const previousPageHistory = await readPreviousPageHistory(client, run);
+    const knownPageFacts = buildKnownPageFacts(
+      [
+        ...snapshots
+          .filter((row) => row.auth_session_id == null)
+          .map(({ document }) => document),
+        ...previousPageHistory.snapshots,
+      ],
+      [...cases, ...previousPageHistory.cases],
+      run.effectiveConfig.allowedOrigins,
+      run.targetUrl,
+    );
     session = await bindLegacyRetestVerdicts(client, run, session, cases);
     const findings = await readSessionFindings(client, run);
     // Earlier runs' unique problems, so a finding seen again is linked instead
@@ -2357,6 +2613,7 @@ export class SessionAgent {
       observations,
       ...(explorerWriteRefusals.length ? { explorerWriteRefusals } : {}),
       cases,
+      ...(knownPageFacts.length ? { knownPageFacts } : {}),
       caseRetries: await readCaseRetries(client, run),
       ...(caseWriteHolds.size
         ? { caseWriteHolds: Object.fromEntries(caseWriteHolds) }

@@ -114,8 +114,11 @@ function wireExploreFixture(
       }));
       return { rows, rowCount: rows.length };
     }
-    if (sql.includes('SELECT document FROM page_snapshots')) {
-      const rows = snapshots.map((entry) => ({ document: entry.snapshot }));
+    if (sql.includes('SELECT document,auth_session_id FROM page_snapshots')) {
+      const rows = snapshots.map((entry) => ({
+        document: entry.snapshot,
+        auth_session_id: entry.signIn ? 'auth-session' : null,
+      }));
       return { rows, rowCount: rows.length };
     }
     if (sql.includes('AS reached')) {

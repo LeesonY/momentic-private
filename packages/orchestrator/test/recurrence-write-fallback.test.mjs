@@ -347,6 +347,8 @@ function saveGrants({ coordinator, client, run, state, addJob, addCase }) {
       return rows([{ document: state.cases.get(params[0]) }]);
     if (sql.includes('SELECT document FROM page_snapshots'))
       return rows([{ document: snapshot }]);
+    if (sql.includes('SELECT document,auth_session_id FROM page_snapshots'))
+      return rows([{ document: snapshot, auth_session_id: null }]);
     if (sql.includes('SELECT i.result_hash FROM action_intents'))
       return rows([{ result_hash: resultHash }]);
     if (sql.includes('SELECT count(*)::integer n FROM action_intents'))

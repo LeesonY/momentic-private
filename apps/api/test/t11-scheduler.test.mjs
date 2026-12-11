@@ -220,7 +220,36 @@ test(
       );
       assert.equal(editedTemplate.code, 200);
       await tickSchedules(api, now);
-      await tickSchedules(api, now); // Same wall minute must not duplicate.
+      const firstOccurrence = await send(
+        'GET',
+        `/api/v1/schedules/${schedule.id}/occurrences`,
+        null,
+        cookie,
+      );
+      const firstRunId = firstOccurrence.json.items[0].runId;
+      assert.ok(firstRunId);
+      const firstRun = await send(
+        'GET',
+        `/api/v1/runs/${firstRunId}`,
+        null,
+        cookie,
+      );
+      assert.equal(firstRun.code, 200);
+      assert.equal(firstRun.json.targetUrl, 'http://127.0.0.1:18383/');
+      const secondNow = new Date(now.getTime() + 120_000);
+      await db.actor(actor, async (client) => {
+        await client.query(
+          "UPDATE runs SET status='completed',phase='finalize',completion='complete' WHERE id=$1",
+          [firstRunId],
+        );
+        await client.query(
+          'UPDATE schedules SET last_checked_at=$2 WHERE id=$1',
+          [schedule.id, new Date(secondNow.getTime() - 66_000)],
+        );
+      });
+      await enqueueDueSchedules(api, secondNow);
+      await tickSchedules(api, secondNow);
+      await tickSchedules(api, secondNow); // Same wall minute must not duplicate.
       const occurrences = await send(
         'GET',
         `/api/v1/schedules/${schedule.id}/occurrences`,
@@ -228,17 +257,20 @@ test(
         cookie,
       );
       assert.equal(occurrences.code, 200, JSON.stringify(occurrences.json));
-      assert.equal(occurrences.json.items.length, 1);
-      assert.equal(occurrences.json.items[0].status, 'started');
-      assert.ok(occurrences.json.items[0].runId);
-      const executed = await send(
+      assert.equal(occurrences.json.items.length, 2);
+      assert.ok(
+        occurrences.json.items.every(
+          (item) => item.status === 'started' && item.runId,
+        ),
+      );
+      const secondRun = await send(
         'GET',
         `/api/v1/runs/${occurrences.json.items[0].runId}`,
         null,
         cookie,
       );
-      assert.equal(executed.code, 200);
-      assert.equal(executed.json.targetUrl, 'http://127.0.0.1:18383/');
+      assert.equal(secondRun.code, 200);
+      assert.equal(secondRun.json.effectiveConfig.previousRunId, firstRunId);
       const busy = await send(
         'POST',
         `/api/v1/schedules/${schedule.id}/run-now`,

@@ -19,6 +19,30 @@ export type PlannedSessionCase = CandidateCase & {
   /** The earlier finding (marked fixed) this case re-checks. */
   retestOf?: string;
 };
+export type PlannerEntryPoint = 'create' | 'export' | 'import' | 'detail';
+export const KNOWN_PAGE_FACTS_MAX = 8;
+// Reserve 20 bytes for the Planner JSON property name and separator.
+export const KNOWN_PAGE_FACTS_MAX_BYTES = 2_180;
+export const KNOWN_PAGE_FACTS_TTL_MS = 6 * 60 * 60 * 1000;
+export interface PlannerPageFact {
+  pageKey: string;
+  title: string;
+  observedAt: string;
+  stateVersion: number;
+  stale: boolean;
+  listTotal?: number;
+  pageCount?: number;
+  pageSize?: number;
+  entryPointsObserved: PlannerEntryPoint[];
+  observationTruncated: boolean;
+  lastBlocked?: {
+    title: string;
+    reasonCode: string;
+    at: string;
+    entryPoint?: PlannerEntryPoint;
+  };
+}
+
 export interface PlanningContext {
   targetUrl: string;
   allowedOrigins: readonly string[];
@@ -36,7 +60,8 @@ export interface PlanningContext {
   /** Running/queued explores reserve budget but are not yet explored. */
   pendingExploreTargets?: readonly { url: string; signedOut: boolean }[];
   imageInput?: boolean;
-  /** Earlier problems marked fixed that a case may re-check (retestOf). */
+  /** Short-lived page facts from platform snapshots, advisory only. */
+  knownPageFacts?: readonly PlannerPageFact[];
   retestFindings?: readonly RetestTarget[];
   /** Earlier findings this session already has a retest case for. */
   claimedRetests?: readonly string[];
@@ -86,6 +111,210 @@ export function exploreStopLossFinishGap(
 }
 const normalize = (text: string) =>
   text.trim().replace(/\s+/g, ' ').toLowerCase();
+
+function plannerTokenPathSegment(segment: string): boolean {
+  let value = segment;
+  try {
+    value = decodeURIComponent(segment);
+  } catch {
+    // Keep malformed encoded path segments as displayed.
+  }
+  if (
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(
+      value,
+    ) ||
+    /^[0-9a-f]{32,}$/iu.test(value) ||
+    /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/u.test(value)
+  )
+    return true;
+  return value
+    .split(/[-_.~]/)
+    .some(
+      (part) =>
+        part.length >= 20 &&
+        /^[A-Za-z0-9+/=]+$/u.test(part) &&
+        /[0-9]/u.test(part) &&
+        /[A-Za-z]/u.test(part),
+    );
+}
+
+function knownPageFor(
+  value: string,
+  facts: readonly PlannerPageFact[] = [],
+): PlannerPageFact | undefined {
+  try {
+    const parsed = new URL(displayUrl(value));
+    const full = `${parsed.origin}${parsed.pathname
+      .split('/')
+      .map((segment) =>
+        plannerTokenPathSegment(segment) ? '[redacted]' : segment,
+      )
+      .join('/')}`;
+    if (full.length > 200) return undefined;
+    return facts.find((fact) => fact.pageKey === full && !fact.stale);
+  } catch {
+    return undefined;
+  }
+}
+
+type PageFactCandidate = {
+  title: string;
+  summary: string;
+  outline: readonly string[];
+  criteria: readonly {
+    description: string;
+    sourceKind?: Criterion['sourceKind'];
+    sourceRef?: string;
+    sourceQuote?: string;
+  }[];
+};
+
+function candidateText(candidate: PageFactCandidate): string {
+  return [
+    candidate.title,
+    candidate.summary,
+    ...candidate.outline,
+    ...candidate.criteria.map((item) => item.description),
+  ]
+    .join('\n')
+    .toLowerCase();
+}
+
+const ENTRY_EXISTENCE_CRITERION =
+  /(入口|控件).*(是否存在|有无|是否可见|能否看到|未观察到)/iu;
+const ENTRY_CHECK_SIDE_EFFECT =
+  /(?:创建|新增|添加|保存|删除|编辑|提交).{0,12}(?:记录|数据|用户|条目|成功|完成)|(?:导出|下载|导入|上传).{0,12}(?:文件|数据|成功|完成)|(?:填写|输入).{0,12}(?:名称|标题|内容|记录|数据|文件)|(?:点击|选择|click|press).{0,12}(?:新增|新建|创建|添加|导出|下载|导入|上传)|\b(?:fill|submit|save|delete|download|upload)\b/iu;
+
+function isEntryExistenceCheck(candidate: PageFactCandidate): boolean {
+  return (
+    candidate.criteria.length > 0 &&
+    candidate.criteria.every((criterion) =>
+      ENTRY_EXISTENCE_CRITERION.test(criterion.description),
+    ) &&
+    !ENTRY_CHECK_SIDE_EFFECT.test(candidateText(candidate))
+  );
+}
+
+function userRequested(
+  candidate: PageFactCandidate,
+  pattern: RegExp,
+  sources: readonly SessionSource[],
+): boolean {
+  return candidate.criteria.some((criterion) => {
+    if (criterion.sourceKind !== 'user_spec' || !criterion.sourceRef)
+      return false;
+    const source = sources.find(
+      (item) => item.kind === 'user_spec' && item.ref === criterion.sourceRef,
+    );
+    const quote = criterion.sourceQuote?.trim();
+    return Boolean(
+      quote && source?.text.includes(quote) && pattern.test(quote),
+    );
+  });
+}
+
+function knownFactRejection(
+  candidate: PageFactCandidate,
+  fact: PlannerPageFact | undefined,
+  confirmationAlreadyPlanned: Set<string>,
+  sources: readonly SessionSource[],
+  existingCases: PlanningContext['existingCases'],
+  facts: readonly PlannerPageFact[],
+): string | null {
+  if (!fact) return null;
+  const text = candidateText(candidate);
+  const title = normalize(candidate.title);
+  const pagination =
+    /分页|翻页|上一页|下一页|第\s*\d+\s*页|pagination|next page|previous page/iu;
+  const sample =
+    /按样本|现有记录|查看详情|打开详情|记录详情|详情核对|详情检查|详情页|组合查询|样本查询|查询结果|筛选结果|查询匹配|详情一致|detail/iu;
+  const emptyCheck =
+    /空列表|空态|暂无数据|零条|查询控件.*可用|列表.*正常显示/iu;
+  const entryTypes: PlannerEntryPoint[] = [];
+  if (/(新增|新建|创建|添加|crud|\b(?:create|new|add)\b)/iu.test(text))
+    entryTypes.push('create');
+  if (/(导出|下载|\b(?:export|download)\b)/iu.test(text))
+    entryTypes.push('export');
+  if (/(导入|上传|\b(?:import|upload)\b)/iu.test(text))
+    entryTypes.push('import');
+  const missingEntries = entryTypes.filter(
+    (entryType) => !fact.entryPointsObserved.includes(entryType),
+  );
+  const entryPattern =
+    /(新增|新建|创建|添加|crud|\b(?:create|new|add)\b|编辑.*删除|导出|下载|\b(?:export|download)\b|导入|上传|\b(?:import|upload)\b)/iu;
+  const requiresEntry = entryTypes.length > 0;
+  const entryType = missingEntries[0];
+  const entryObserved = requiresEntry && missingEntries.length === 0;
+  const dataNowAvailable =
+    (sample.test(text) && (fact.listTotal ?? 0) > 0) ||
+    (pagination.test(text) && (fact.pageCount ?? 0) > 1);
+  if (
+    fact.lastBlocked &&
+    normalize(fact.lastBlocked.title) === title &&
+    !userRequested(candidate, /./u, sources) &&
+    !entryObserved &&
+    !dataNowAvailable
+  )
+    return `最近一次在 ${fact.lastBlocked.at} 因 ${fact.lastBlocked.reasonCode} 受阻，未安排重复用例。`;
+  // One page still has records to open or search; only an empty list
+  // lacks samples, and only paging needs a second page.
+  if (
+    (fact.listTotal === 0 || fact.pageCount === 1) &&
+    pagination.test(text) &&
+    !userRequested(candidate, pagination, sources)
+  )
+    return `最近观察到该页${fact.listTotal === 0 ? '为 0 条记录' : '只有 1 页'}，无法翻页；本轮未安排，缺口已记录。`;
+  if (
+    fact.listTotal === 0 &&
+    sample.test(text) &&
+    !emptyCheck.test(text) &&
+    !userRequested(candidate, sample, sources)
+  )
+    return '最近观察到该页为 0 条记录，没有样本可供查询或核对详情；本轮未安排，缺口已记录。';
+
+  if (!requiresEntry || !entryType) return null;
+  if (
+    fact.lastBlocked &&
+    missingEntries.some((entry) => fact.lastBlocked!.entryPoint === entry) &&
+    !userRequested(candidate, entryPattern, sources)
+  )
+    return `最近一次同页${entryType}流程在 ${fact.lastBlocked.at} 因 ${fact.lastBlocked.reasonCode} 受阻，本轮不重复安排；未覆盖项已记录。`;
+  if (entryObserved) return null;
+  if (userRequested(candidate, entryPattern, sources)) return null;
+  const entryLabel = (entry: PlannerEntryPoint) =>
+    entry === 'create'
+      ? /(新增|新建|创建|添加|crud|\b(?:create|new|add)\b)/iu
+      : entry === 'export'
+        ? /(导出|下载|export|download)/iu
+        : /(导入|上传|import|upload)/iu;
+  const confirmsEntry =
+    missingEntries.length > 0 &&
+    missingEntries.every((entry) => entryLabel(entry).test(text)) &&
+    /(确认|核对|检查|查看).{0,12}(入口|控件)|入口.{0,12}(是否存在|有无|是否可见)/iu.test(
+      text,
+    );
+  const confirmationOnly = isEntryExistenceCheck(candidate);
+  const priorConfirmation = existingCases.some((existing) => {
+    const existingText = `${existing.title} ${existing.summary} ${existing.outline.join(' ')} ${existing.criteria.map((criterion) => criterion.description).join(' ')}`;
+    const priorPage = knownPageFor(existing.entryUrl ?? '', facts);
+    return (
+      priorPage?.pageKey === fact.pageKey &&
+      missingEntries.some((entry) => entryLabel(entry).test(existingText)) &&
+      /(?:入口|控件)/.test(existingText) &&
+      isEntryExistenceCheck(existing)
+    );
+  });
+  const confirmationKey = fact.pageKey;
+  if (
+    !confirmsEntry ||
+    !confirmationOnly ||
+    priorConfirmation ||
+    confirmationAlreadyPlanned.has(confirmationKey)
+  )
+    return `最近可见观察未发现该类入口；${confirmsEntry ? '本轮已安排过入口确认' : '仅允许安排一次入口存在性确认，不安排完整流程'}。未覆盖项已记录。`;
+  confirmationAlreadyPlanned.add(confirmationKey);
+  return null;
+}
 
 const CASE_SCOPE_LINE = /^【范围[：:]([^【】]*)】$/u;
 const STACKED_CASE_SCOPE_LINE =
@@ -451,6 +680,7 @@ export function reviewSessionProposal(
     context.retestFindingAliases?.[id.toLowerCase()] ?? id.toLowerCase();
   const claimed = new Set((context.claimedRetests ?? []).map(canonical));
   const pendingRetestIds = new Set<string>();
+  const claimedEntryChecks = new Set<string>();
   for (const candidate of proposal.cases) {
     const entryUrl = displayUrl(
       validateTarget(
@@ -459,6 +689,20 @@ export function reviewSessionProposal(
         context.protectedOrigins,
       ).toString(),
     );
+    const knownRejection = knownFactRejection(
+      candidate,
+      knownPageFor(entryUrl, context.knownPageFacts),
+      claimedEntryChecks,
+      context.sources,
+      context.existingCases,
+      context.knownPageFacts ?? [],
+    );
+    if (knownRejection) {
+      coverageGaps.push(
+        `基于平台最近观察未安排「${candidate.title.slice(0, 80)}」：${knownRejection}`,
+      );
+      continue;
+    }
     const outlineReview = reviewCaseOutline(
       candidate.outline,
       context.maxActionsPerCase,
