@@ -1890,7 +1890,11 @@ test('milestoneObservations preserve detail drawer fields and pagination 1 -> 2 
       modelPayloads.at(-1).messages.at(-1).content[0].text,
     );
     assert.ok(Array.isArray(payload.milestoneObservations));
-    assert.equal(payload.milestoneObservations.length, 4);
+    assert.equal(payload.milestoneObservations.length, 5);
+    // The list before the first action is the baseline for later pages.
+    const initial = payload.milestoneObservations.shift();
+    assert.equal(initial.step, '第一次操作之前的页面');
+    assert.deepEqual(initial.tableEvidence, [{ sameAsFinalPage: true }]);
 
     // Milestone 0: opened detail drawer — retains modal name, readonly input value, and all 14 detail fields!
     const drawerMilestone = payload.milestoneObservations[0];
@@ -3697,7 +3701,7 @@ test('report input preserves every ascending-page timestamp through descending s
   delete baselinePayload.finalPageTables;
   baselinePayload.milestoneObservations =
     baselinePayload.milestoneObservations.map(
-      ({ tableEvidence: _tableEvidence, ...item }) => item,
+      ({ tableEvidence, ...item }) => item,
     );
   baseline.at(-1).content[0].text = JSON.stringify(baselinePayload);
   const beforeChars = JSON.stringify(baseline).length;
@@ -3795,4 +3799,56 @@ test('report table budget drops low-relevance rows first and retains milestone s
     ['R-2'],
   ]);
   assert.equal(payload.milestoneObservations[0].step, 'click · button 设置');
+});
+
+test('a detail opened from a row menu names the row whose menu was opened', () => {
+  const table = {
+    headers: ['名称', '状态'],
+    sort: [],
+    rows: [
+      { cells: ['Agent-A', '启用'], controlNodeIds: ['more-a'] },
+      { cells: ['Agent-B', '停用'], controlNodeIds: ['more-b'] },
+    ],
+    totalRows: 2,
+    rowsOmitted: 0,
+    cellsTruncated: 0,
+    cellsOmitted: 0,
+  };
+  const list = snapshot(
+    [node('menu-view', { role: 'menuitem', name: '查看', text: '查看' })],
+    undefined,
+    undefined,
+    [table],
+  );
+  const detail = snapshot(
+    [
+      node('dialog', {
+        role: 'dialog',
+        name: 'Agent 详情',
+        text: 'Agent 详情',
+      }),
+    ],
+    undefined,
+    undefined,
+    [table],
+  );
+  const recentRow = {
+    seq: 4,
+    headers: ['名称', '状态'],
+    cells: ['Agent-B', '停用'],
+  };
+  const opened = buildMilestoneObservation(
+    { seq: 5, action: 'click', target: 'menuitem 查看', executed: true },
+    list,
+    detail,
+    null,
+    null,
+    'menu-view',
+    recentRow,
+  );
+  assert.deepEqual(opened.sourceRow, {
+    headers: ['名称', '状态'],
+    cells: ['Agent-B', '停用'],
+    fromSeq: 4,
+  });
 });
