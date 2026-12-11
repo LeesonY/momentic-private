@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { networkInterfaces } from 'node:os';
 import { test } from 'node:test';
+import { chromium } from 'playwright';
 import {
   BrowserManager,
+  chromiumLaunchOptions,
   createTrustedBrowserAuthPrimitives,
 } from '../dist/index.js';
 
@@ -30,7 +31,7 @@ globalThis.openMenu = async () => {
 };
 </script>`;
 
-test('an intranet application keeps working in the page that private sign-in loaded', async (t) => {
+async function openMenuAfterSignIn(t, launchOptions) {
   const bodies = {
     '/login': ['text/html; charset=utf-8', LOGIN_HTML],
     '/chunk.js': ['text/javascript', "export const name = 'assets';"],
@@ -43,15 +44,14 @@ test('an intranet application keeps working in the page that private sign-in loa
     res.setHeader('Content-Type', type);
     res.end(body);
   });
-  // The check applies to private addresses; loopback would not exercise it.
-  const host = Object.values(networkInterfaces())
-    .flat()
-    .find((entry) => entry.family === 'IPv4' && !entry.internal)?.address;
-  if (!host) return t.skip('no private IPv4 address on this machine');
-  server.listen(0, host);
+  server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  const origin = `http://${host}:${server.address().port}`;
-  const manager = new BrowserManager();
+  // 0.0.0.0 reaches loopback but, unlike 127.0.0.1, is not a secure context.
+  // That is what an intranet address looks like, and it needs no network.
+  const origin = `http://0.0.0.0:${server.address().port}`;
+  const manager = new BrowserManager({
+    launchBrowser: () => chromium.launch(launchOptions),
+  });
   t.after(async () => {
     await manager.close();
     server.close();
@@ -69,13 +69,22 @@ test('an intranet application keeps working in the page that private sign-in loa
   await auth.navigate(`${origin}/login`);
   await auth.close();
   session.endPrivateAuthentication();
+  return session.getPage().evaluate(() => globalThis.openMenu());
+}
 
-  assert.deepEqual(
-    await session.getPage().evaluate(() => globalThis.openMenu()),
-    {
-      chunk: 'assets',
-      api: { total: 209 },
-      style: 'loaded',
-    },
-  );
+test('an intranet application keeps working in the page that private sign-in loaded', async (t) => {
+  assert.deepEqual(await openMenuAfterSignIn(t, chromiumLaunchOptions()), {
+    chunk: 'assets',
+    api: { total: 209 },
+    style: 'loaded',
+  });
+});
+
+test('without our launch arguments Chromium blocks that page (control)', async (t) => {
+  const result = await openMenuAfterSignIn(t, {
+    ...chromiumLaunchOptions(),
+    args: [],
+  });
+  assert.match(String(result.api), /Failed to fetch/);
+  assert.equal(result.style, 'failed');
 });

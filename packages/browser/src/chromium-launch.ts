@@ -1,3 +1,5 @@
+import type { LaunchOptions } from 'playwright';
+
 /**
  * Features Playwright 1.63 turns off by default. Chromium honours only the last
  * `--disable-features` switch, so adding one of ours must repeat this list.
@@ -35,3 +37,13 @@ export const CHROMIUM_LAUNCH_ARGS: readonly string[] = [
     'LocalNetworkAccessChecks',
   ].join(',')}`,
 ];
+
+/** Options of every Chromium the Worker starts. */
+export function chromiumLaunchOptions(): LaunchOptions {
+  return {
+    headless: true,
+    chromiumSandbox: true,
+    ignoreDefaultArgs: ['--disable-dev-shm-usage'],
+    args: [...CHROMIUM_LAUNCH_ARGS], // DO NOT pass --no-sandbox
+  };
+}
