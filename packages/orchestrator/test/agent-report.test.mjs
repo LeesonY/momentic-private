@@ -212,6 +212,7 @@ const blocked = {
   blockerType: 'agent',
   blockedStep: 'detail_ok',
   blockerEvidence: '页面明确提示无权限，详情入口不可用。',
+  unattemptedSteps: ['打开商品详情'],
   summary: '页面提示：用户名或密码错误，没能进入商品详情。',
   verified: [],
   gaps: ['账号 B 被拒绝，商品名称和价格未验证。'],
@@ -234,6 +235,7 @@ test('new agent report schema requires versioned output and explicit blocker evi
     'gaps',
     'criteria',
     'bug',
+    'unattemptedSteps',
   ]);
   assert.equal(AGENT_REPORT_SCHEMA.properties.criteria.minItems, 1);
   assert.deepEqual(AGENT_REPORT_SCHEMA.properties.blockerType.enum, [
@@ -475,6 +477,66 @@ test('incomplete environment, data, and platform reports retain non-agent classi
     blockerEvidence: '',
   });
   assert.equal(verdictFromReport(agentReport).reasonCode, 'AGENT_INCONCLUSIVE');
+});
+
+test('parser only retains unattempted steps verbatim from the frozen outline', () => {
+  const outline = ['打开首页', '点击搜索', '查看结果'];
+  const report = parseAgentReport(
+    { ...blocked, unattemptedSteps: ['查看结果', '伪造的下一步', '查看结果'] },
+    {
+      outline,
+      criteria: [
+        { id: 'login_ok', description: '登录成功' },
+        { id: 'detail_ok', description: '商品价格可见' },
+      ],
+    },
+  );
+  assert.deepEqual(report.unattemptedSteps, ['查看结果']);
+  assert.deepEqual(
+    parseAgentReport({ ...blocked, unattemptedSteps: [] }).unattemptedSteps,
+    [],
+  );
+});
+
+test('schema accepts a non-defect inconclusive report for an inapplicable inferred feature', () => {
+  const validate = new Ajv({ strict: false }).compile(AGENT_REPORT_SCHEMA);
+  const nonApplicable = {
+    ...blocked,
+    status: 'inconclusive',
+    blockerType: null,
+    blockedStep: null,
+    blockerEvidence: null,
+    unattemptedSteps: [],
+    summary: '推测的导出入口未在已观察页面出现，用户未明确要求。',
+    verified: ['不适用：该入口只是规划假设。'],
+    gaps: ['未观察到导出入口；用户没有明确要求导出功能。'],
+    bug: null,
+  };
+  assert.equal(validate(nonApplicable), true);
+  const report = parseAgentReport(nonApplicable);
+  assert.equal(report.status, 'inconclusive');
+  assert.equal(verdictFromReport(report).status, 'inconclusive');
+});
+
+test('inconclusive reports support non-required inferred controls without creating a defect', () => {
+  const validate = new Ajv({ strict: false }).compile(AGENT_REPORT_SCHEMA);
+  const report = {
+    ...blocked,
+    status: 'inconclusive',
+    blockerType: null,
+    blockedStep: null,
+    blockerEvidence: null,
+    summary: '推测的导出入口未在已观察页面出现，用户未明确要求。',
+    verified: ['不适用：该入口只是规划假设。'],
+    gaps: ['未观察到导出入口；用户没有明确要求导出功能。'],
+    unattemptedSteps: [],
+    bug: null,
+  };
+  assert.equal(validate(report), true);
+  const parsed = parseAgentReport(report);
+  assert.equal(parsed.status, 'inconclusive');
+  assert.equal(verdictFromReport(parsed).status, 'inconclusive');
+  assert.equal(parsed.bug, null);
 });
 
 test('an issue report carries the bug the agent saw', () => {

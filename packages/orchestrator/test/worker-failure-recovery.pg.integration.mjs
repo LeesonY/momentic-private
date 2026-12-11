@@ -242,6 +242,7 @@ async function createIsolatedSessionRun({
           summary: summaryText,
           verified: [summaryText],
           gaps: [],
+          unattemptedSteps: [],
           criteria: work.definition.criteria.map((c) => ({
             criterionId: c.id,
             result: 'passed',

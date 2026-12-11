@@ -226,6 +226,30 @@ function okReportRecord(status = 'passed') {
   };
 }
 
+function malformedRecord() {
+  return {
+    requestResult: 'malformed',
+    errorCode: 'VALIDATION_ERROR',
+    providerCalls: 3,
+    repairCount: 2,
+    providerStatus: undefined,
+    validationFailureKind: 'invalid_json',
+    outputShapeDiagnostics: [
+      {
+        lengthBucket: '1-64',
+        containsCodeFence: false,
+        hasOpeningBrace: false,
+        hasClosingBrace: false,
+        finishReason: 'stop',
+        contentChannel: 'nonempty',
+        toolCallCount: 'none',
+      },
+    ],
+    rawOutput: 'redacted-safe-sample',
+    data: null,
+  };
+}
+
 function okDecisionRecord(done = true, toolCalls = []) {
   return {
     requestResult: 'ok',
@@ -549,6 +573,272 @@ function createTaskHarness(t, config = {}) {
 
   return { worker, runtime, browser, events, scratch, pageId, taskId, run };
 }
+
+test('malformed executor decisions retry from the same snapshot before dispatch and never replay an earlier click', async (t) => {
+  const payloads = [];
+  const h = createTaskHarness(t, {
+    role: 'executor',
+    onModel({ isReport, decideCall, payload, currentSnapshot }) {
+      if (isReport) return okReportRecord('passed');
+      payloads.push(structuredClone(payload.messages));
+      if (decideCall === 1) {
+        const snap = currentSnapshot();
+        return okDecisionRecord(false, [
+          {
+            name: 'click',
+            args: {
+              target: {
+                nodeId: 'main_btn_1',
+                frameId: 'main',
+                pageId: snap.pageId,
+                snapshotId: snap.snapshotId,
+              },
+            },
+          },
+        ]);
+      }
+      if (decideCall === 2) return malformedRecord();
+      return okDecisionRecord(true, []);
+    },
+  });
+  assert.equal(await h.worker.once(), true);
+  assert.equal(h.events.decideCalls, 3);
+  assert.equal(h.events.reportCalls, 1);
+  assert.equal(
+    h.events.toolCalls.filter((call) => call.name === 'click').length,
+    1,
+  );
+  assert.deepEqual(payloads[1], payloads[2], 'retry uses same turn/snapshot');
+  assert.equal(h.events.reservations.length, h.events.totalModelCalls);
+  assert.equal(h.events.finishes[0]?.result.agentReport.status, 'passed');
+});
+
+test('malformed decision exhaustion after a completed action preserves its evidence without replay', async (t) => {
+  const h = createTaskHarness(t, {
+    onModel({ isReport, decideCall, currentSnapshot }) {
+      if (isReport) return okReportRecord('passed');
+      if (decideCall === 1) {
+        const snap = currentSnapshot();
+        return okDecisionRecord(false, [
+          {
+            name: 'click',
+            args: {
+              target: {
+                nodeId: 'main_btn_1',
+                frameId: 'main',
+                pageId: snap.pageId,
+                snapshotId: snap.snapshotId,
+              },
+            },
+          },
+          {
+            name: 'capture',
+            args: { pageId: snap.pageId, reason: 'preserve evidence' },
+          },
+        ]);
+      }
+      return malformedRecord();
+    },
+  });
+  assert.equal(await h.worker.once(), true);
+  assert.equal(h.events.decideCalls, 4);
+  assert.equal(h.events.reportCalls, 0);
+  assert.equal(
+    h.events.toolCalls.filter((call) => call.name === 'click').length,
+    1,
+  );
+  assert.equal(
+    h.events.toolCalls.filter((call) => call.name === 'capture').length,
+    1,
+  );
+  const results = h.events.finishes[0]?.results ?? [];
+  assert.ok(results.length > 0);
+  assert.ok(
+    results.every((result) => result.evidenceRefs.length === 1),
+    'artifact evidence from completed actions is retained on final MODEL_FAILURE',
+  );
+  assert.equal(h.events.finishes[0]?.reasonCode, 'MODEL_FAILURE');
+});
+
+test('malformed decisions are bounded to two retries per case and run-stop semantics win', async (t) => {
+  const exhausted = createTaskHarness(t, {
+    onModel({ isReport }) {
+      return isReport ? okReportRecord() : malformedRecord();
+    },
+  });
+  assert.equal(await exhausted.worker.once(), true);
+  assert.equal(exhausted.events.decideCalls, 3);
+  assert.equal(
+    exhausted.events.toolCalls.some((call) => call.name === 'click'),
+    false,
+  );
+  assert.equal(exhausted.events.reportCalls, 0);
+  assert.equal(
+    exhausted.events.finishes[0]?.result.failure?.code,
+    'MODEL_FAILURE',
+  );
+  assert.ok(
+    exhausted.events.finishes.length + exhausted.events.stops.length > 0,
+  );
+
+  const controller = new AbortController();
+  const cancelled = createTaskHarness(t, {
+    onModel({ isReport }) {
+      if (isReport) return okReportRecord();
+      controller.abort();
+      return malformedRecord();
+    },
+  });
+  assert.equal(await cancelled.worker.once(controller.signal), true);
+  assert.equal(cancelled.events.decideCalls, 1);
+  assert.equal(
+    cancelled.events.toolCalls.some((call) => call.name === 'click'),
+    false,
+  );
+  assert.ok(
+    cancelled.events.finishes.some(
+      (event) => event.reasonCode === 'CANCELLED',
+    ) || cancelled.events.stops.length > 0,
+  );
+  const budgetDenied = createTaskHarness(t, {
+    onModel({ isReport, decideCall }) {
+      if (isReport) return okReportRecord();
+      if (decideCall === 1) return malformedRecord();
+      throw new DomainError('BUDGET_EXCEEDED');
+    },
+  });
+  assert.equal(await budgetDenied.worker.once(), true);
+  assert.equal(budgetDenied.events.decideCalls, 2);
+  assert.equal(
+    budgetDenied.events.toolCalls.some((call) => call.name === 'click'),
+    false,
+  );
+  assert.equal(budgetDenied.events.stops[0]?.reason, 'budget_limit');
+});
+
+test('malformed reports retry exactly once with the same captured evidence and never replay browser work', async (t) => {
+  const reportInputs = [];
+  const h = createTaskHarness(t, {
+    onModel({ isReport, decideCall, reportCall, payload, currentSnapshot }) {
+      if (!isReport) {
+        if (decideCall === 1) {
+          const snap = currentSnapshot();
+          return okDecisionRecord(false, [
+            {
+              name: 'click',
+              args: {
+                target: {
+                  nodeId: 'main_btn_1',
+                  frameId: 'main',
+                  pageId: snap.pageId,
+                  snapshotId: snap.snapshotId,
+                },
+              },
+            },
+          ]);
+        }
+        return okDecisionRecord(true, []);
+      }
+      reportInputs.push(structuredClone(payload.messages));
+      return reportCall === 1 ? malformedRecord() : okReportRecord('passed');
+    },
+  });
+  assert.equal(await h.worker.once(), true);
+  assert.equal(h.events.reportCalls, 2);
+  assert.deepEqual(reportInputs[0], reportInputs[1]);
+  assert.equal(
+    h.events.toolCalls.filter((call) => call.name === 'click').length,
+    1,
+  );
+  assert.equal(
+    h.events.toolCalls.filter((call) => call.name === 'capture').length,
+    1,
+  );
+  assert.equal(h.events.finishes[0]?.result.agentReport.status, 'passed');
+  assert.equal(h.events.reservations.length, h.events.totalModelCalls);
+});
+
+test('truncated executor/reproducer decisions receive the same bounded pre-dispatch retry', async (t) => {
+  const h = createTaskHarness(t, {
+    role: 'reproducer',
+    onModel({ isReport }) {
+      return isReport
+        ? okReportRecord()
+        : {
+            ...malformedRecord(),
+            errorCode: 'MODEL_OUTPUT_TRUNCATED',
+            validationFailureKind: undefined,
+          };
+    },
+  });
+  assert.equal(await h.worker.once(), true);
+  assert.equal(h.events.decideCalls, 3);
+  assert.equal(h.events.reportCalls, 0);
+  assert.equal(
+    h.events.toolCalls.some((call) => call.name === 'click'),
+    false,
+  );
+  assert.equal(h.events.finishes[0]?.result.failure?.code, 'MODEL_FAILURE');
+});
+
+test('malformed reports exhaust exactly one report retry without replaying browser work', async (t) => {
+  const h = createTaskHarness(t, {
+    onModel({ isReport }) {
+      return isReport ? malformedRecord() : okDecisionRecord(true, []);
+    },
+  });
+  assert.equal(await h.worker.once(), true);
+  assert.equal(h.events.decideCalls, 1);
+  assert.equal(h.events.reportCalls, 2);
+  assert.equal(
+    h.events.toolCalls.filter((call) => call.name === 'capture').length,
+    1,
+  );
+  assert.equal(h.events.finishes[0]?.result.failure?.code, 'MODEL_FAILURE');
+  assert.equal(h.events.reservations.length, h.events.totalModelCalls);
+});
+
+test('oversized report output gets one report retry without replaying browser work', async (t) => {
+  const h = createTaskHarness(t, {
+    onModel({ isReport, reportCall }) {
+      if (!isReport) return okDecisionRecord(true, []);
+      return reportCall === 1
+        ? {
+            ...malformedRecord(),
+            errorCode: 'MODEL_OUTPUT_TRUNCATED',
+            validationFailureKind: undefined,
+          }
+        : okReportRecord();
+    },
+  });
+  assert.equal(await h.worker.once(), true);
+  assert.equal(h.events.decideCalls, 1);
+  assert.equal(h.events.reportCalls, 2);
+  assert.equal(
+    h.events.toolCalls.filter((call) => call.name === 'capture').length,
+    1,
+  );
+  assert.equal(h.events.finishes[0]?.result.agentReport.status, 'passed');
+});
+
+test('an ok model response rejected by the report parser gets one report-only retry', async (t) => {
+  const h = createTaskHarness(t, {
+    onModel({ isReport, reportCall }) {
+      if (!isReport) return okDecisionRecord(true, []);
+      if (reportCall === 1)
+        return { ...okReportRecord('passed'), data: { unexpected: true } };
+      return okReportRecord('passed');
+    },
+  });
+  assert.equal(await h.worker.once(), true);
+  assert.equal(h.events.reportCalls, 2);
+  assert.equal(h.events.decideCalls, 1);
+  assert.equal(h.events.finishes[0]?.result.agentReport.status, 'passed');
+  assert.equal(
+    h.events.toolCalls.filter((call) => call.name === 'capture').length,
+    1,
+  );
+});
 
 test('Worker validates transientModelRetryDelaysMs and defaults to [5000, 15000]', (t) => {
   const scratch = mkdtempSync(join(tmpdir(), 'localqa-p24-opts-'));
@@ -1379,7 +1669,7 @@ test('after executing browser actions, subsequent decide and report retries only
     assert.equal(
       h.events.toolCalls.filter((call) => call.name === 'observe').length,
       1,
-      'final observation must execute strictly once',
+      'final observe must execute strictly once before report',
     );
     assert.equal(h.events.finishes.length, 1);
     assert.equal(h.events.finishes[0].result.agentReport.status, 'passed');
@@ -1817,6 +2107,135 @@ test('isolation boundaries: work.signIn, planner, finalizer, regression assertio
     ]);
     assert.equal(h.events.totalModelCalls, 1);
   }
+});
+
+test('regression ai_action malformed decisions retry before the action loop without replay', async (t) => {
+  const criterion = {
+    id: 'c_1',
+    kind: 'semantic',
+    description: '页面有可查询结果',
+    sourceKind: 'inferred',
+    sourceRef: 'regression:ai-action-retry',
+  };
+  const regressionPlan = compileRegression(
+    {
+      schemaVersion: 1,
+      kind: 'localqa/test',
+      id: 'reg-ai-retry',
+      name: 'Malformed AI action retry',
+      criteria: [criterion],
+      steps: [
+        {
+          kind: 'ai_action',
+          goal: '确认当前页面状态',
+          criteriaIds: ['c_1'],
+          maxToolCalls: 1,
+        },
+      ],
+    },
+    {
+      projectId: 'p',
+      env: {},
+      allowedOrigins: ['http://fixture.local'],
+      maxExpandedSteps: 10,
+      resolveModule: () => undefined,
+    },
+  );
+  let aiCalls = 0;
+  const h = createTaskHarness(t, {
+    role: 'executor',
+    executionMode: 'regression',
+    extraWork: {
+      definition: {
+        ...makeCaseDefinition(randomUUID(), randomUUID(), randomUUID()),
+        criteria: [criterion],
+        regression: {
+          sourceVersionId: randomUUID(),
+          sourceDocumentSha256: 'a'.repeat(64),
+        },
+      },
+      regressionPlan: { steps: regressionPlan },
+    },
+    onModel({ role, payload }) {
+      if (
+        role === 'executor' &&
+        payload.toolProfile === 'regression_ai_action'
+      ) {
+        aiCalls++;
+        return aiCalls === 1 ? malformedRecord() : okDecisionRecord(true, []);
+      }
+      return timeoutRecord();
+    },
+  });
+  assert.equal(await h.worker.once(), true);
+  assert.equal(aiCalls, 2);
+  assert.equal(
+    h.events.toolCalls.filter((call) => call.name === 'click').length,
+    0,
+  );
+});
+
+test('regression ai_action exhaustion normalizes malformed output to MODEL_FAILURE', async (t) => {
+  const criterion = {
+    id: 'c_1',
+    kind: 'semantic',
+    description: '页面有可查询结果',
+    sourceKind: 'inferred',
+    sourceRef: 'regression:ai-action-exhaustion',
+  };
+  const regressionPlan = compileRegression(
+    {
+      schemaVersion: 1,
+      kind: 'localqa/test',
+      id: 'reg-ai-exhaustion',
+      name: 'Malformed AI action exhaustion',
+      criteria: [criterion],
+      steps: [
+        {
+          kind: 'ai_action',
+          goal: '确认当前页面状态',
+          criteriaIds: ['c_1'],
+          maxToolCalls: 1,
+        },
+      ],
+    },
+    {
+      projectId: 'p',
+      env: {},
+      allowedOrigins: ['http://fixture.local'],
+      maxExpandedSteps: 10,
+      resolveModule: () => undefined,
+    },
+  );
+  let aiCalls = 0;
+  const h = createTaskHarness(t, {
+    role: 'executor',
+    executionMode: 'regression',
+    extraWork: {
+      definition: {
+        ...makeCaseDefinition(randomUUID(), randomUUID(), randomUUID()),
+        criteria: [criterion],
+        regression: {
+          sourceVersionId: randomUUID(),
+          sourceDocumentSha256: 'a'.repeat(64),
+        },
+      },
+      regressionPlan: { steps: regressionPlan },
+    },
+    onModel({ role, payload }) {
+      if (
+        role === 'executor' &&
+        payload.toolProfile === 'regression_ai_action'
+      ) {
+        aiCalls++;
+        return malformedRecord();
+      }
+      return timeoutRecord();
+    },
+  });
+  assert.equal(await h.worker.once(), true);
+  assert.equal(aiCalls, 3);
+  assert.equal(h.events.finishes[0]?.reasonCode, 'MODEL_FAILURE');
 });
 
 test('D2: MODEL_TIMEOUT is retried at most once while SERVICE_UNAVAILABLE and RATE_LIMITED are retried up to twice', async () => {

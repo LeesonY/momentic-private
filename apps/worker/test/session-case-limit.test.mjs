@@ -8,7 +8,13 @@ import { pathToFileURL } from 'node:url';
 import { parseContract } from '@localqa/contracts';
 import { DomainError } from '@localqa/domain';
 import { StorageError } from '@localqa/storage';
-import { Worker } from '../dist/index.js';
+import {
+  Worker,
+  shouldContinueAgentCase,
+  hasCaseContinuationHardStop,
+  MAX_CASE_CONTINUATIONS_PER_CASE,
+  CASE_CONTINUATION_MIN_ACTIVE_TIME_MS,
+} from '../dist/index.js';
 
 const snapshot = (stateVersion, nodeId = 'main_node_0') =>
   parseContract('BrowserSnapshot', {
@@ -65,6 +71,10 @@ async function runCase({
   recording = null,
   recordingThrows = false,
   recordingUploadFails = false,
+  reports,
+  activeTimeLimitSeconds,
+  runActionsRemaining = 100,
+  role = 'executor',
 }) {
   const ids = {
     project: randomUUID(),
@@ -84,10 +94,11 @@ async function runCase({
   let finishCalls = 0;
   let stopped = false;
   let round = 0;
+  let reportRound = 0;
   const runtime = {
     async claim() {
       return {
-        task: { id: ids.task, role: 'executor' },
+        task: { id: ids.task, role },
         fencingToken: 1,
         leaseToken: 'fake',
         contextVersion: 1,
@@ -95,8 +106,8 @@ async function runCase({
     },
     async work() {
       return {
-        stage: 'execute',
-        task: { id: ids.task, role: 'executor' },
+        stage: role === 'reproducer' ? 'reproduce' : 'execute',
+        task: { id: ids.task, role },
         targetUrl: 'http://fixture.local/home',
         contextId: ids.context,
         definition: parseContract('CaseDefinition', {
@@ -135,10 +146,33 @@ async function runCase({
             allowedOrigins: ['http://fixture.local'],
             budget: {
               maxActionsPerCase,
+              maxActions: runActionsRemaining,
               maxPages: 2,
               maxDepth: 1,
+              ...(activeTimeLimitSeconds === undefined
+                ? {}
+                : { maxActiveSeconds: activeTimeLimitSeconds }),
             },
           },
+          ...(activeTimeLimitSeconds === undefined
+            ? {
+                budgetUsed: {
+                  activeSeconds: 0,
+                  actions: 0,
+                  modelCalls: 0,
+                  reproductions: 0,
+                  totalTokens: 0,
+                },
+              }
+            : {
+                budgetUsed: {
+                  activeSeconds: 0,
+                  actions: 0,
+                  modelCalls: 0,
+                  reproductions: 0,
+                  totalTokens: 0,
+                },
+              }),
         },
       };
     },
@@ -147,8 +181,11 @@ async function runCase({
     },
     async model(_proof, _role, payload) {
       modelPayloads.push(payload);
-      if (isReportSchema(payload.outputSchema))
-        return { requestResult: 'ok', data: report };
+      if (isReportSchema(payload.outputSchema)) {
+        const nextReport = reports?.[reportRound] ?? reports?.at(-1) ?? report;
+        reportRound += 1;
+        return { requestResult: 'ok', data: nextReport };
+      }
       const decision = decisions[round] ?? { done: true, toolCalls: [] };
       round += 1;
       return { requestResult: 'ok', data: decision };
@@ -198,6 +235,12 @@ async function runCase({
         activePageId: '22222222-2222-4222-8222-222222222222',
         getPageById() {
           return undefined;
+        },
+        getContext() {
+          return {
+            browser: () => ({ isConnected: () => true }),
+            pages: () => [{ isClosed: () => false }],
+          };
         },
         getRecording() {
           if (recordingThrows) throw new Error('recording unavailable');
@@ -266,6 +309,276 @@ const typeText = () => ({
   ],
 });
 
+const continuationReport = (overrides = {}) => ({
+  reportVersion: 2,
+  status: 'blocked',
+  blockerType: 'agent',
+  blockedStep: 'menus_checked',
+  blockerEvidence: '菜单验收未完成',
+  unattemptedSteps: ['检查菜单'],
+  summary: '菜单步骤未尝试。',
+  verified: ['首页可见'],
+  gaps: ['菜单未检查'],
+  criteria: [
+    { criterionId: 'home_visible', result: 'passed', reason: '首页可见' },
+    { criterionId: 'menus_checked', result: 'unknown', reason: '尚未尝试' },
+  ],
+  bug: null,
+  ...overrides,
+});
+
+test('continuation gate requires an explicit unattempted frozen step and has one bounded attempt', () => {
+  const eligible = {
+    report: continuationReport(),
+    role: 'executor',
+    continuationCount: 0,
+    remainingActions: 2,
+    remainingRunActions: 3,
+    remainingActiveTimeMs: CASE_CONTINUATION_MIN_ACTIVE_TIME_MS,
+    hardStop: false,
+  };
+  assert.equal(shouldContinueAgentCase(eligible), true);
+  assert.equal(
+    shouldContinueAgentCase({ ...eligible, role: 'reproducer' }),
+    true,
+  );
+  assert.equal(MAX_CASE_CONTINUATIONS_PER_CASE, 1);
+  const safe = {
+    caseLimitReached: false,
+    repeatedActionStalled: false,
+    exploreWriteNoProgress: false,
+    cancelled: false,
+    authDenied: false,
+    browserGone: false,
+    environmentBlocked: false,
+    hardStopReasonCode: null,
+    actionReasonCodes: [],
+  };
+  for (const [name, change] of [
+    ['case action cap', { caseLimitReached: true }],
+    ['repeated-action circuit breaker', { repeatedActionStalled: true }],
+    ['write-denial no-progress stop', { exploreWriteNoProgress: true }],
+    ['cancellation', { cancelled: true }],
+    ['login failure', { authDenied: true }],
+    ['browser unavailable', { browserGone: true }],
+    ['HTTP authorization/server failure', { environmentBlocked: true }],
+    ['capture failure', { hardStopReasonCode: 'CAPTURE_FAILED' }],
+    [
+      'run-wide action budget spent during final observation',
+      { hardStopReasonCode: 'BUDGET_EXCEEDED' },
+    ],
+    [
+      'unsettled business write',
+      { actionReasonCodes: ['ACTION_OUTCOME_UNKNOWN'] },
+    ],
+    ['run budget stop', { actionReasonCodes: ['BUDGET_EXCEEDED'] }],
+  ])
+    assert.equal(
+      hasCaseContinuationHardStop({ ...safe, ...change }),
+      true,
+      name,
+    );
+  assert.equal(hasCaseContinuationHardStop(safe), false);
+  for (const [name, change] of [
+    ['no report', { report: null }],
+    [
+      'no unattempted steps',
+      { report: continuationReport({ unattemptedSteps: [] }) },
+    ],
+    [
+      'environment stop',
+      { report: continuationReport({ blockerType: 'environment' }) },
+    ],
+    ['data stop', { report: continuationReport({ blockerType: 'data' }) }],
+    [
+      'platform stop',
+      { report: continuationReport({ blockerType: 'platform' }) },
+    ],
+    ['case action budget exhausted', { remainingActions: 0 }],
+    [
+      'run action budget lacks a step plus the closing screenshot and observation',
+      { remainingRunActions: 2 },
+    ],
+    ['active time insufficient', { remainingActiveTimeMs: 1 }],
+    ['hard stop', { hardStop: true }],
+    ['already continued once', { continuationCount: 1 }],
+    [
+      'no unknown criteria and not agent-blocked',
+      {
+        report: continuationReport({
+          status: 'passed',
+          blockerType: null,
+          criteria: [
+            { criterionId: 'home_visible', result: 'passed', reason: 'ok' },
+            { criterionId: 'menus_checked', result: 'passed', reason: 'ok' },
+          ],
+        }),
+      },
+    ],
+  ])
+    assert.equal(
+      shouldContinueAgentCase({ ...eligible, ...change }),
+      false,
+      name,
+    );
+});
+
+test('one continuation reuses the case session and only the final report is committed', async () => {
+  const first = continuationReport();
+  const final = continuationReport({
+    status: 'passed',
+    blockerType: null,
+    blockedStep: null,
+    blockerEvidence: null,
+    unattemptedSteps: [],
+    summary: '首页与菜单均已核验。',
+    verified: ['首页可见', '菜单可打开'],
+    gaps: [],
+    criteria: [
+      { criterionId: 'home_visible', result: 'passed', reason: '首页可见' },
+      {
+        criterionId: 'menus_checked',
+        result: 'passed',
+        reason: '菜单已逐项检查',
+      },
+    ],
+  });
+  const result = await runCase({
+    allowedActions: 8,
+    maxActionsPerCase: 8,
+    decisions: [
+      { done: true, toolCalls: [] },
+      typeText(),
+      { done: true, toolCalls: [] },
+    ],
+    reports: [first, final],
+  });
+  const reports = result.modelPayloads.filter((payload) =>
+    isReportSchema(payload.outputSchema),
+  );
+  assert.equal(reports.length, 2, 'first report is only an eligibility signal');
+  assert.equal(result.finishes.length, 1, 'the task is settled once');
+  assert.equal(
+    result.uploads.filter((artifact) => artifact.kind === 'screenshot').length,
+    2,
+    'each report is written from its own screenshot and fresh observation',
+  );
+  assert.equal(result.finishes[0].result.agentReport.summary, final.summary);
+  assert.deepEqual(
+    result.finishes[0].results.map((item) => [item.criterionId, item.result]),
+    [
+      ['home_visible', 'passed'],
+      ['menus_checked', 'passed'],
+    ],
+  );
+  const continuationRequest = result.modelPayloads.find((payload) =>
+    payload.messages.some((message) =>
+      message.content?.some((part) =>
+        part.text?.includes('仅在当前浏览器会话继续执行这里列出的'),
+      ),
+    ),
+  );
+  assert.ok(
+    continuationRequest,
+    'the same worker receives a scoped continuation',
+  );
+  const serialized = JSON.stringify(continuationRequest.messages);
+  assert.match(serialized, /检查菜单/);
+  assert.match(serialized, /remainingActions/);
+  assert.match(serialized, /writeScope/);
+});
+
+test('a reproducer can use the same bounded continuation path', async () => {
+  const final = continuationReport({
+    status: 'issue_found',
+    blockerType: null,
+    blockedStep: null,
+    blockerEvidence: null,
+    unattemptedSteps: [],
+    summary: '问题按冻结步骤再次出现。',
+    verified: [],
+    gaps: [],
+    criteria: [
+      { criterionId: 'home_visible', result: 'passed', reason: '首页可见' },
+      {
+        criterionId: 'menus_checked',
+        result: 'failed',
+        reason: '问题再次出现',
+      },
+    ],
+    bug: {
+      title: '菜单无法打开',
+      expected: '展开菜单',
+      actual: '点击后没有展开',
+      steps: ['打开首页', '点击菜单'],
+    },
+  });
+  const result = await runCase({
+    role: 'reproducer',
+    allowedActions: 8,
+    maxActionsPerCase: 8,
+    decisions: [
+      { done: true, toolCalls: [] },
+      typeText(),
+      { done: true, toolCalls: [] },
+    ],
+    reports: [continuationReport(), final],
+  });
+  const reportCalls = result.modelPayloads.filter((payload) =>
+    isReportSchema(payload.outputSchema),
+  );
+  assert.equal(reportCalls.length, 2);
+  assert.equal(result.finishes[0].result.stage, 'reproduce');
+  assert.equal(result.finishes[0].result.agentReport.summary, final.summary);
+});
+
+test('a continuation attempt cannot recursively request a second continuation', async () => {
+  const stillBlocked = continuationReport({
+    summary: '续做后仍未完成菜单检查。',
+  });
+  const result = await runCase({
+    allowedActions: 8,
+    maxActionsPerCase: 8,
+    decisions: [
+      { done: true, toolCalls: [] },
+      { done: true, toolCalls: [] },
+      { done: true, toolCalls: [] },
+    ],
+    reports: [continuationReport(), stillBlocked],
+  });
+  assert.equal(
+    result.modelPayloads.filter((payload) =>
+      isReportSchema(payload.outputSchema),
+    ).length,
+    2,
+  );
+  assert.equal(
+    result.finishes[0].result.agentReport.summary,
+    stillBlocked.summary,
+  );
+});
+
+test('a continuation is skipped when active time or run action budget is exhausted', async () => {
+  for (const options of [
+    { activeTimeLimitSeconds: 0.001 },
+    { runActionsRemaining: 1 },
+  ]) {
+    const result = await runCase({
+      allowedActions: 8,
+      maxActionsPerCase: 8,
+      decisions: [{ done: true, toolCalls: [] }],
+      report: continuationReport(),
+      ...options,
+    });
+    assert.equal(
+      result.modelPayloads.filter((payload) =>
+        isReportSchema(payload.outputSchema),
+      ).length,
+      1,
+    );
+  }
+});
+
 test('a spent case allowance still produces a report and never stops the session', async () => {
   const { modelPayloads, finishes, records, stopped } = await runCase({
     allowedActions: 2,
@@ -281,6 +594,7 @@ test('a spent case allowance still produces a report and never stops the session
       blockerType: 'platform',
       blockedStep: 'menus_checked',
       blockerEvidence: 'caseActionLimit 已到上限，平台拒绝后续浏览器动作',
+      unattemptedSteps: ['检查菜单'],
       summary: '首页已打开，菜单只检查了一部分就到达动作上限。',
       verified: ['首页正常显示'],
       gaps: ['菜单未全部检查'],
@@ -303,6 +617,12 @@ test('a spent case allowance still produces a report and never stops the session
   // report call is the last model request.
   const reportPayload = modelPayloads.at(-1);
   assert.equal(isReportSchema(reportPayload.outputSchema), true);
+  assert.equal(
+    modelPayloads.filter((payload) => isReportSchema(payload.outputSchema))
+      .length,
+    1,
+    'case-action-limit hard stop does not trigger a continuation report',
+  );
   const reportInput = JSON.parse(reportPayload.messages[1].content[0].text);
   assert.deepEqual(reportInput.caseBudget, {
     maxActions: 4,
@@ -492,6 +812,7 @@ test('the recovery observe being refused still ends in a report, not a stop', as
       blockerType: 'platform',
       blockedStep: 'menus_checked',
       blockerEvidence: '平台拒绝恢复观察，返回 CASE_ACTION_LIMIT',
+      unattemptedSteps: ['检查菜单'],
       summary: '动作被拒后平台刷新观察也到达上限，用已有证据出结论。',
       verified: [],
       gaps: ['密码框的失败提示没有看到'],
@@ -518,6 +839,12 @@ test('the recovery observe being refused still ends in a report, not a stop', as
     },
   });
   assert.equal(isReportSchema(modelPayloads.at(-1).outputSchema), true);
+  assert.equal(
+    modelPayloads.filter((payload) => isReportSchema(payload.outputSchema))
+      .length,
+    1,
+    'recovery observation refused at the case cap cannot continue',
+  );
   const settled = finishes.at(-1);
   assert.deepEqual(settled.result.caseActionLimit, {
     maxActions: 4,

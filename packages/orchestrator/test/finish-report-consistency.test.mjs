@@ -435,6 +435,7 @@ function finishFixture({
     summary: long ? '长摘要'.repeat(400) : '执行代理的摘要',
     verified: long ? ['已确认'.repeat(300)] : ['首页可见'],
     gaps: long ? ['缺口'.repeat(500)] : ['焦点样式未确认'],
+    unattemptedSteps: [],
     criteria: [
       {
         criterionId: 'focus_order',

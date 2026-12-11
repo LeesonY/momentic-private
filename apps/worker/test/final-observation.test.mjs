@@ -194,6 +194,7 @@ const sampleReport = {
   blockerType: 'platform',
   blockedStep: 'only_missing_field_hint',
   blockerEvidence: 'fixture 未提供可执行验证结果',
+  unattemptedSteps: [],
   summary: '仅做输入验证',
   verified: [],
   gaps: ['测试 fixture 无法执行剩余验证'],
@@ -312,6 +313,7 @@ async function runExecutor({
             blockerType: null,
             blockedStep: null,
             blockerEvidence: null,
+            unattemptedSteps: [],
           },
         };
       }
@@ -817,12 +819,9 @@ test('an entry dialog stays on the navigate ledger step when capture is the only
     entry,
     () => snapshot([account]),
   );
-  assert.deepEqual(result.toolCalls, [
-    'navigate',
-    'capture',
-    'capture',
-    'observe',
-  ]);
+  // The agent's own closing screenshot is the case evidence; only the final
+  // observation follows it.
+  assert.deepEqual(result.toolCalls, ['navigate', 'capture', 'observe']);
   const [opening] = result.modelPayloads[0].messages.filter(
     ({ role }) => role === 'user',
   );
@@ -951,7 +950,6 @@ test('capture cannot replay a dialog; the final observe reports new dialogs as i
     'navigate',
     'click',
     'capture',
-    'capture',
     'observe',
   ]);
   const [afterClick, afterCapture] = result.modelPayloads[1].messages
@@ -976,7 +974,7 @@ test('capture cannot replay a dialog; the final observe reports new dialogs as i
     action: 'observe',
     phase: 'final_observation',
     executed: true,
-    seq: 5,
+    seq: 4,
     dialogs:
       '弹出确认框「晚到的确认提示」→ 已取消（这一步没有要求确认，默认点了取消）；弹出提示框「操作时提示」→ 已确定（提示框只有「确定」）',
   });
@@ -1053,7 +1051,11 @@ for (const [length, status, completeResult] of [
       summary: definition.summary,
       preconditions: definition.preconditions,
       outline,
-      criteria: criteria.map(({ id, description }) => ({ id, description })),
+      criteria: criteria.map(({ id, description, sourceKind }) => ({
+        id,
+        description,
+        sourceKind,
+      })),
     };
     const { title, expected, actual, reproSteps } = finding;
     const raw = {

@@ -245,9 +245,9 @@ test('executor agentReport stays null on model infrastructure errors but names t
     (error) => error.code === 'BUDGET_EXCEEDED',
   );
 
-  // 4. Empty/refused output has no report-specific code; malformed schema is a model failure.
+  // Empty/refused output has no report-specific code; a parser-invalid or malformed report is a model failure.
   for (const [record, missingReason] of [
-    [{ requestResult: 'ok', data: {} }, null],
+    [{ requestResult: 'ok', data: {} }, 'MODEL_FAILURE'],
     [
       { requestResult: 'malformed', errorCode: 'VALIDATION_ERROR', data: null },
       'MODEL_FAILURE',

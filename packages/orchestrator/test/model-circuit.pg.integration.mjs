@@ -957,6 +957,14 @@ test('P16 #2/#7: a schema repair that meets the trip and ends in 503 counts one 
   for (const { d } of requests) {
     assert.equal(d.repairCount, 1);
     assert.deepEqual(d.schemaErrorTrace, ['/done:type']);
+    assert.ok(Array.isArray(d.outputShapeDiagnostics));
+    assert.ok(
+      d.outputShapeDiagnostics.every((shape) =>
+        ['empty', '1-64', '65-256', '257-1024', '1025-4096', '4097+'].includes(
+          shape.lengthBucket,
+        ),
+      ),
+    );
   }
   assert.ok(!JSON.stringify(requests).includes('LEAK_SENTINEL'));
   // P16 review D1: each failed send settles its input estimate only; the
@@ -1055,6 +1063,19 @@ test('P16 #7: a repaired call keeps repairCount and first-round schema paths on 
     assert.equal(status, 'settled');
     assert.equal(d.repairCount, 1);
     assert.deepEqual(d.schemaErrorTrace, ['/done:type']);
+    assert.ok(Array.isArray(d.outputShapeDiagnostics));
+    assert.equal(
+      typeof d.outputShapeDiagnostics[0]?.containsCodeFence,
+      'boolean',
+    );
+    assert.equal(
+      typeof d.outputShapeDiagnostics[0]?.hasOpeningBrace,
+      'boolean',
+    );
+    assert.equal(
+      typeof d.outputShapeDiagnostics[0]?.hasClosingBrace,
+      'boolean',
+    );
   }
   assert.ok(!JSON.stringify(requests).includes('LEAK_SENTINEL'));
   await clearQueue();

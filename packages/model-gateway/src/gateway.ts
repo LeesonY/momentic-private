@@ -21,6 +21,7 @@ import {
   type NormalizedCall,
   type ProviderAdapter,
   type ProviderResponse,
+  type ProviderOutputMetadata,
   type StructuredOutputMode,
   type WireSchemaDiagnostic,
 } from './adapter.js';
@@ -266,6 +267,17 @@ export interface Assessment {
   criterionResult: 'passed' | 'failed' | 'not_evaluated' | 'unknown' | null;
 }
 
+export interface OutputShapeDiagnostic {
+  lengthBucket:
+    'empty' | '1-64' | '65-256' | '257-1024' | '1025-4096' | '4097+';
+  containsCodeFence: boolean;
+  hasOpeningBrace: boolean;
+  hasClosingBrace: boolean;
+  finishReason: ProviderOutputMetadata['finishReason'];
+  contentChannel: ProviderOutputMetadata['contentChannel'];
+  toolCallCount: ProviderOutputMetadata['toolCallCount'];
+}
+
 export interface CallRecord {
   method:
     'capabilityProbe' | 'generateDecision' | 'evaluateCriterion' | 'complete';
@@ -322,6 +334,8 @@ export interface CallRecord {
    * keyword and a missing property name. Never values, response text or
    * extra-property names. At most six entries per call. */
   schemaErrorTrace?: string[];
+  /** Safe response-shape metadata only; never response content or field values. */
+  outputShapeDiagnostics?: OutputShapeDiagnostic[];
   assessment: Assessment | null;
   attemptedModelIds: string[];
 }
@@ -1013,6 +1027,7 @@ export function createGateway(options: {
       });
     }
     const imageUrls: Record<string, string> = {};
+    let imageTokenEstimate = 0;
     if (imageIds.length > 0) {
       if (!profile.capabilities.imageInput) {
         return preflight('capability_missing', 'MODEL_CAPABILITY_MISSING');
@@ -1036,12 +1051,12 @@ export function createGateway(options: {
         }
         imageUrls[artifactId] = url;
       }
-      const imageTokens =
+      imageTokenEstimate =
         estimateTokens(Object.values(imageUrls).join('')) ?? 0;
-      if (inputEstimate + imageTokens > maxInput) {
+      if (inputEstimate + imageTokenEstimate > maxInput) {
         return preflight('budget_exceeded', 'BUDGET_EXCEEDED', {
           usageSource: 'estimated',
-          inputTokens: inputEstimate + imageTokens,
+          inputTokens: inputEstimate + imageTokenEstimate,
           outputTokens: null,
         });
       }
@@ -1055,6 +1070,7 @@ export function createGateway(options: {
     let repairCount = 0;
     let rateLimitRetries = 0;
     const outputShapeTrace: NonNullable<CallRecord['outputShapeTrace']> = [];
+    const outputShapeDiagnostics: OutputShapeDiagnostic[] = [];
     const schemaErrorTrace: string[] = [];
     let visualTransmitted = false;
     let reportedModelId: string | null = null;
@@ -1194,6 +1210,9 @@ export function createGateway(options: {
         ...(validationFailureKind ? { validationFailureKind } : {}),
         ...(requestResult === 'malformed' && outputShapeTrace.length > 0
           ? { outputShapeTrace: [...outputShapeTrace] }
+          : {}),
+        ...(outputShapeDiagnostics.length > 0
+          ? { outputShapeDiagnostics: [...outputShapeDiagnostics] }
           : {}),
         ...(schemaErrorTrace.length > 0
           ? { schemaErrorTrace: schemaErrorTrace.slice(0, 6) }
@@ -1406,16 +1425,37 @@ export function createGateway(options: {
         const parsed = parseJson(response.raw);
         return finish('ok', null, parsed, null);
       }
+      if (response.outputMetadata?.finishReason === 'length') {
+        outputShapeTrace.push(classifyOutputShape(response.raw));
+        outputShapeDiagnostics.push(
+          classifyOutputShapeDiagnostics(response.raw, response.outputMetadata),
+        );
+        return finish(
+          'malformed',
+          'MODEL_OUTPUT_TRUNCATED',
+          null,
+          null,
+          'invalid_json',
+        );
+      }
       let parsed = parseWithSchema(response.raw, validator, input.outputSchema);
+      if (parsed.ok && parsed.recoveredFromFence) {
+        outputShapeTrace.push(classifyOutputShape(response.raw));
+        outputShapeDiagnostics.push(
+          classifyOutputShapeDiagnostics(response.raw, response.outputMetadata),
+        );
+      }
       if (!parsed.ok) {
         outputShapeTrace.push(classifyOutputShape(response.raw));
+        outputShapeDiagnostics.push(
+          classifyOutputShapeDiagnostics(response.raw, response.outputMetadata),
+        );
         schemaErrorTrace.push(...parsed.errors);
       }
       // Every provider attempt has its own budget reservation; each also uses
-      // the original call deadline in sendOnce(). Only structured decide
-      // schemas can receive a second repair, and only while the current reply
-      // is still valid JSON with a schema mismatch. Other calls and a second
-      // invalid-JSON reply keep the single-repair policy.
+      // the original call deadline in sendOnce(). A first reply that is not
+      // JSON, or a structured decision that misses its schema, can receive a
+      // second repair; every other schema mismatch keeps the single repair.
       const requiredOutputFields = Array.isArray(input.outputSchema['required'])
         ? (input.outputSchema['required'] as unknown[])
         : [];
@@ -1427,26 +1467,81 @@ export function createGateway(options: {
         input.purpose === 'decide' &&
         isDecisionSchema &&
         initialFailureKind === 'schema_mismatch';
-      const maxRepairs = allowSecondDecisionRepair ? 2 : 1;
+      const allowSecondInvalidJsonRepair =
+        initialFailureKind === 'invalid_json';
+      const maxRepairs =
+        allowSecondDecisionRepair || allowSecondInvalidJsonRepair ? 2 : 1;
+      let previousRepair: ModelMessage | null = null;
       while (
         !parsed.ok &&
         repairCount < maxRepairs &&
         (repairCount === 0 ||
-          (allowSecondDecisionRepair && parsed.kind === 'schema_mismatch'))
+          allowSecondDecisionRepair ||
+          allowSecondInvalidJsonRepair)
       ) {
+        const priorFailure = parsed;
         repairCount++;
+        // Every repair keeps the request it belongs to: an action or a verdict
+        // must never be decided from a clipped excerpt of the evidence. The
+        // last attempt replaces the earlier instruction with a stricter one.
         const repair = messageFromText(
           'user',
-          formatRepairInstruction(input, parsed.kind, parsed.errors),
+          formatRepairInstruction(
+            input,
+            priorFailure.kind,
+            priorFailure.errors,
+            repairCount > 1,
+          ),
         );
+        if (previousRepair) {
+          const stale = previousRepair;
+          pinned.delete(stale);
+          messages = messages.filter((message) => message !== stale);
+        }
+        previousRepair = repair;
         pinned.add(repair);
         messages = [...messages, repair];
+        // A long case can sit right at its input limit. Make room the same way
+        // the first request does before giving up.
+        while (
+          (estimateTokens(JSON.stringify(messages)) ?? 1) + imageTokenEstimate >
+          maxInput
+        ) {
+          const next = dropHistory(messages);
+          if (!next)
+            throw Object.assign(new Error('MODEL_CONTEXT_EXCEEDED'), {
+              code: 'BUDGET_EXCEEDED',
+            });
+          messages = next;
+        }
         response = await sendWithUsage(messages);
         const repairedStop = stopForProvider(response);
         if (repairedStop) return repairedStop;
+        if (response.outputMetadata?.finishReason === 'length') {
+          outputShapeTrace.push(classifyOutputShape(response.raw));
+          outputShapeDiagnostics.push(
+            classifyOutputShapeDiagnostics(
+              response.raw,
+              response.outputMetadata,
+            ),
+          );
+          return finish(
+            'malformed',
+            'MODEL_OUTPUT_TRUNCATED',
+            null,
+            null,
+            'invalid_json',
+          );
+        }
         parsed = parseWithSchema(response.raw, validator, input.outputSchema);
         if (!parsed.ok) {
           outputShapeTrace.push(classifyOutputShape(response.raw));
+          outputShapeDiagnostics.push(
+            classifyOutputShapeDiagnostics(
+              response.raw,
+              response.outputMetadata,
+            ),
+          );
         }
       }
       if (!parsed.ok)
@@ -1483,7 +1578,7 @@ export function createGateway(options: {
         );
       }
       return finish(
-        repairCount > 0 ? 'repaired' : 'ok',
+        repairCount > 0 || parsed.recoveredFromFence ? 'repaired' : 'ok',
         null,
         parsed.value,
         null,
@@ -1861,6 +1956,80 @@ function parseJson(raw: string): unknown {
   }
 }
 
+function classifyOutputShapeDiagnostics(
+  raw: string,
+  metadata?: ProviderOutputMetadata,
+): OutputShapeDiagnostic {
+  const lengthBucket: OutputShapeDiagnostic['lengthBucket'] =
+    raw.length === 0
+      ? 'empty'
+      : raw.length <= 64
+        ? '1-64'
+        : raw.length <= 256
+          ? '65-256'
+          : raw.length <= 1024
+            ? '257-1024'
+            : raw.length <= 4096
+              ? '1025-4096'
+              : '4097+';
+  const parsed = parseJson(raw);
+  const root =
+    parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  const choices = root?.['choices'];
+  const firstChoice =
+    Array.isArray(choices) && choices[0] && typeof choices[0] === 'object'
+      ? (choices[0] as Record<string, unknown>)
+      : null;
+  const message =
+    firstChoice?.['message'] && typeof firstChoice['message'] === 'object'
+      ? (firstChoice['message'] as Record<string, unknown>)
+      : null;
+  const finishReason = metadata?.finishReason ?? firstChoice?.['finish_reason'];
+  const safeFinishReason: OutputShapeDiagnostic['finishReason'] =
+    finishReason === 'stop' ||
+    finishReason === 'length' ||
+    finishReason === 'tool_calls' ||
+    finishReason === 'function_call' ||
+    finishReason === 'content_filter'
+      ? finishReason
+      : firstChoice && finishReason !== null && finishReason !== undefined
+        ? 'other'
+        : 'unknown';
+  const calls = message?.['tool_calls'];
+  const toolCallCount: OutputShapeDiagnostic['toolCallCount'] =
+    metadata?.toolCallCount ??
+    (Array.isArray(calls)
+      ? calls.length === 0
+        ? 'none'
+        : calls.length === 1
+          ? 'one'
+          : 'multiple'
+      : message
+        ? 'none'
+        : 'unknown');
+  const content = message?.['content'];
+  const contentChannel: OutputShapeDiagnostic['contentChannel'] =
+    metadata?.contentChannel ??
+    (typeof content === 'string'
+      ? content.trim().length > 0
+        ? 'nonempty'
+        : 'empty'
+      : message
+        ? 'empty'
+        : 'unknown');
+  return {
+    lengthBucket,
+    containsCodeFence: raw.includes('```'),
+    hasOpeningBrace: raw.includes('{'),
+    hasClosingBrace: raw.includes('}'),
+    finishReason: safeFinishReason,
+    contentChannel,
+    toolCallCount,
+  };
+}
+
 function classifyOutputShape(
   raw: string,
 ): NonNullable<CallRecord['outputShapeTrace']>[number] {
@@ -1905,6 +2074,7 @@ function formatRepairInstruction(
   input: CallInput,
   kind: 'invalid_json' | 'schema_mismatch',
   errors: readonly string[] = [],
+  final = false,
 ): string {
   const syntax =
     kind === 'invalid_json'
@@ -1948,21 +2118,38 @@ function formatRepairInstruction(
     : [];
   return [
     REPAIR_MARK,
-    syntax,
-    '必须输出一个完整且可直接 JSON.parse 的 JSON 对象；不要 Markdown、代码块、解释、前后缀或推理文本。',
-    ...diagnostics,
-    decision
+    ...(final
       ? [
-          `严格只用这些顶层字段：{"done":boolean,"toolCalls":[{"name":"工具名","args":{}}]${noteRequired ? ',"note":"一句话说明这一步做什么"' : ''}}。如无工具调用则 toolCalls=[]；工具名称和参数必须来自原请求批准的 tools，不能臆造目标、参数或权限。`,
-          ...(noteRequired
+          '这是最后一次格式修复。内容依据上文的任务和最近一次观察，格式只按本请求冻结的 outputSchema：输出一个完整 JSON 对象，只输出 JSON，不要代码块、解释、前后缀或推理文本。',
+          ...(decision
             ? [
-                '常见错位：note 必须与 done、toolCalls 一样放在顶层；toolCalls 必须是数组；每项只能包含 name 和 args；args 只能包含该工具定义的参数（如 target、url 或 text），不能把 note、done 或 toolCalls 放进 args。',
+                `严格只用这些顶层字段：{"done":boolean,"toolCalls":[{"name":"工具名","args":{}}]${noteRequired ? ',"note":"一句话说明这一步做什么"' : ''}}。如无工具调用则 toolCalls=[]；工具名称和参数必须来自原请求批准的 tools，不能臆造目标、参数或权限。`,
+                ...(noteRequired
+                  ? [
+                      'note 是必填字段，且必须与 done、toolCalls 一样放在顶层；toolCalls 必须是数组；每项只能包含 name 和 args。',
+                    ]
+                  : []),
               ]
             : []),
-        ].join('\n')
-      : '必须完全满足原请求已经批准的 outputSchema，不能改写测试期望。',
-    '这是原授权请求内有界的结构化重写，不允许增加工具执行或自行修改断言。',
-  ].join('\n');
+          ...diagnostics,
+        ]
+      : [
+          syntax,
+          '必须输出一个完整且可直接 JSON.parse 的 JSON 对象；不要 Markdown、代码块、解释、前后缀或推理文本。',
+          ...diagnostics,
+          decision
+            ? [
+                `严格只用这些顶层字段：{"done":boolean,"toolCalls":[{"name":"工具名","args":{}}]${noteRequired ? ',"note":"一句话说明这一步做什么"' : ''}}。如无工具调用则 toolCalls=[]；工具名称和参数必须来自原请求批准的 tools，不能臆造目标、参数或权限。`,
+                ...(noteRequired
+                  ? [
+                      '常见错位：note 必须与 done、toolCalls 一样放在顶层；toolCalls 必须是数组；每项只能包含 name 和 args；args 只能包含该工具定义的参数（如 target、url 或 text），不能把 note、done 或 toolCalls 放进 args。',
+                    ]
+                  : []),
+              ].join('\n')
+            : '必须完全满足原请求已经批准的 outputSchema，不能改写测试期望。',
+          '这是原授权请求内有界的结构化重写，不允许增加工具执行或自行修改断言。',
+        ]),
+  ].join('\n\n');
 }
 
 /**
@@ -2084,7 +2271,7 @@ function parseWithSchema(
   validator: ReturnType<typeof ajv.compile> | null,
   schema?: Record<string, unknown>,
 ):
-  | { ok: true; value: unknown }
+  | { ok: true; value: unknown; recoveredFromFence?: boolean }
   | {
       ok: false;
       kind: 'invalid_json' | 'schema_mismatch';
@@ -2092,15 +2279,47 @@ function parseWithSchema(
     } {
   let value = parseJson(raw);
   if (value === null) {
-    // Only the entire output being one fenced JSON document qualifies.
-    // Never scan prose for JSON or synthesize a tool. The existing strict
-    // AJV and canonical tool checks remain mandatory after parsing.
-    const fence = /^\s*```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(
-      raw,
-    );
-    if (fence) value = parseJson(fence[1]!);
+    const fences = [
+      ...raw.matchAll(/```([^\r\n]*)\r?\n([\s\S]*?)\r?\n[ \t]*```/gu),
+    ];
+    // Recover only one explicitly fenced JSON document. Surrounding prose is
+    // ignored only when the fence is unique; never scan or stitch free text.
+    if (fences.length === 1) {
+      const fence = fences[0]!;
+      const fenceIndex = fence.index ?? 0;
+      const prefix = raw.slice(0, fenceIndex);
+      const suffix = raw.slice(fenceIndex + fence[0].length);
+      const uniqueFence = !prefix.includes('```') && !suffix.includes('```');
+      const language = fence[1]!.trim().toLowerCase();
+      const fencedValue =
+        uniqueFence && (language === '' || language === 'json')
+          ? parseJson(fence[2]!)
+          : null;
+      if (
+        fencedValue &&
+        typeof fencedValue === 'object' &&
+        !Array.isArray(fencedValue)
+      ) {
+        const normalizedFencedValue = dropEmptyOptionalFields(
+          fillMissingRequiredAnnotation(fencedValue, schema),
+          schema,
+          schema ?? {},
+        );
+        if (!validator || !validator(normalizedFencedValue))
+          return {
+            ok: false,
+            kind: 'schema_mismatch',
+            errors: schemaErrorPaths(validator?.errors ?? [], schema),
+          };
+        return {
+          ok: true,
+          value: normalizedFencedValue,
+          recoveredFromFence: true,
+        };
+      }
+    }
+    if (value === null) return { ok: false, kind: 'invalid_json', errors: [] };
   }
-  if (value === null) return { ok: false, kind: 'invalid_json', errors: [] };
   value = fillMissingRequiredAnnotation(value, schema);
   if (schema) value = dropEmptyOptionalFields(value, schema, schema);
   if (!validator || !validator(value))

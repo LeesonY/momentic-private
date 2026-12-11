@@ -42,11 +42,14 @@ export interface AgentReport {
     /** Minimal steps the agent actually took; absent in older reports. */
     steps?: string[];
   } | null;
+  /** Frozen outline steps the agent explicitly did not attempt. */
+  unattemptedSteps?: string[];
   /** Optional reproducer anchors; absence never invalidates a case report. */
   reproStepActions?: ReproStepAction[];
 }
 
 export interface AgentReportExpectation {
+  outline?: readonly string[];
   criteria: readonly { id: string; description: string }[];
 }
 
@@ -68,35 +71,43 @@ export const AGENT_REPORT_SCHEMA: Record<string, unknown> = {
     'gaps',
     'criteria',
     'bug',
+    'unattemptedSteps',
   ],
   properties: {
     reportVersion: { type: 'integer', enum: [2] },
     reproStepActions: { type: 'array', items: {} },
     status: {
       type: 'string',
-      enum: ['passed', 'issue_found', 'blocked'],
+      enum: ['passed', 'issue_found', 'blocked', 'inconclusive'],
       description:
-        'blocked 表示有验收项没能完成验证，并能给出具体步骤和已观察到的证据。有验收项没有尝试过时，blockerType 用 agent，不得写成 environment/data/platform；所有 criteria 均 passed 时也不得报告 blocked；空列表不能证明查询/排序/详情通过。',
+        'inconclusive=存在验收项为 unknown，但没有有效证据证明是缺陷或明确阻断；用户未要求且未观察到的推测入口应保持 unknown，并在 gaps 说明不适用。blocked 表示有验收项没能完成验证，并能给出具体步骤和已观察到的证据。有验收项没有尝试过时，blockerType 用 agent，不得写成 environment/data/platform；所有 criteria 均 passed 时也不得报告 blocked；空列表不能证明查询/排序/详情通过。',
     },
     blockerType: {
       type: ['string', 'null'],
       enum: ['agent', 'platform', 'environment', 'data', null],
       description:
-        'blocked 时必填四选一：agent=执行代理自己没能完成（含有步骤没尝试）；platform=平台工具/权限/策略限制；environment=目标服务错误或缺 SSCRA 等外部前置条件；data=记录为空/不足且不允许或无法安全造数。不得将 environment/data/platform 归为 agent。passed/issue_found 时必须为 null。',
+        'blocked 时必填四选一：agent=执行代理自己没能完成（含有步骤没尝试）；platform=平台工具/权限/策略限制；environment=目标服务错误或缺 SSCRA 等外部前置条件；data=记录为空/不足且不允许或无法安全造数。不得将 environment/data/platform 归为 agent。非 blocked 状态 blockerType 必须为 null。',
     },
     blockedStep: {
       type: ['string', 'null'],
       description:
-        'blocked 时必填：blockedStep 必须逐字引用某个结果为 unknown/failed 的冻结 criterion id 或 description；同时将该 criterion 标为 unknown 或 failed，不能只写“无法验证”；其他状态必须为 null。',
+        'blocked 时必填：blockedStep 必须逐字引用某个结果为 unknown/failed 的冻结 criterion id 或 description；同时将该 criterion 标为 unknown 或 failed，不能只写“无法验证”；非 blocked 状态必须为 null。',
     },
     blockerEvidence: {
       type: ['string', 'null'],
       description:
-        'blocked 时必填：给出具体已执行尝试或页面观察到的阻断证据（如服务器错误、缺 SSCRA 提示、记录数/页数）；新报告必须有非空 gaps。不要建议提 Bug；其他状态必须为 null。',
+        'blocked 时必填：给出具体已执行尝试或页面观察到的阻断证据（如服务器错误、缺 SSCRA 提示、记录数/页数）；新报告必须有非空 gaps。不要建议提 Bug；非 blocked 状态必须为 null。',
     },
     summary: { type: 'string' },
     verified: { type: 'array', items: { type: 'string' } },
     gaps: { type: 'array', items: { type: 'string' } },
+    unattemptedSteps: {
+      type: 'array',
+      maxItems: 30,
+      items: { type: 'string', maxLength: 500 },
+      description:
+        '列出确实尚未尝试的冻结 outline 步骤，逐字照录原步骤；没有则填 []。不要把已尝试但结果 unknown 的步骤列在这里。此字段用于平台在预算充足时请求一次有限续做。',
+    },
     criteria: {
       type: 'array',
       minItems: 1,
@@ -195,6 +206,13 @@ export function parseAgentReport(
   const blockedStep = text(row['blockedStep'], 500);
   const blockerEvidence = text(row['blockerEvidence'], 1000);
   const sourceGaps = list(row['gaps'], 30, 2000);
+  const sourceUnattemptedSteps = list(row['unattemptedSteps'], 30, 500);
+  const allowedOutline = expectation?.outline;
+  const unattemptedSteps = [...new Set(sourceUnattemptedSteps)].filter(
+    (step) =>
+      (!allowedOutline || allowedOutline.includes(step)) &&
+      !/^【范围：.*】$/.test(step),
+  );
   const criteriaAllPassed =
     criteria.length > 0 &&
     criteria.every((criterion) => criterion.result === 'passed');
@@ -250,6 +268,7 @@ export function parseAgentReport(
     ...(blockerType ? { blockerType } : {}),
     ...(status === 'blocked' ? { blockedStep, blockerEvidence } : {}),
     ...(anchors.length ? { reproStepActions: anchors } : {}),
+    unattemptedSteps,
     summary: incompleteBlock
       ? `${text(row['summary'], 1700) || '执行代理未能完成验证。'} 报告未说明具体阻断步骤和可观察依据。`.slice(
           0,

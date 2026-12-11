@@ -478,26 +478,212 @@ test('request diagnostics mask images and serialized values without changing the
   );
 });
 
-test('T30 permanently invalid JSON after one repair is classified without model payload', async () => {
-  const h = fixture([() => envelope('not-json'), () => envelope('{broken')]);
+test('T30 invalid JSON receives two bounded repairs and records only safe shape metadata', async () => {
+  const h = fixture([
+    () => envelope('not-json'),
+    () => envelope('still-not-json'),
+    () => envelope('{broken'),
+  ]);
   const out = await h.gateway.generateDecision(decision);
   assert.equal(out.requestResult, 'malformed');
   assert.equal(out.errorCode, 'VALIDATION_ERROR');
   assert.equal(out.validationFailureKind, 'invalid_json');
-  assert.equal(out.providerCalls, 2);
+  assert.equal(out.providerCalls, 3);
   assert.deepEqual(out.outputShapeTrace, [
+    'other_text',
     'other_text',
     'json_object_unclosed',
   ]);
-  assert.equal(out.repairCount, 1);
+  assert.equal(out.repairCount, 2);
+  assert.equal(out.outputShapeDiagnostics?.length, 3);
+  assert.equal(out.outputShapeDiagnostics?.[0]?.lengthBucket, '1-64');
+  assert.equal(out.outputShapeDiagnostics?.[0]?.containsCodeFence, false);
+  assert.equal(out.outputShapeDiagnostics?.[0]?.hasOpeningBrace, false);
+  assert.equal(out.outputShapeDiagnostics?.[0]?.hasClosingBrace, false);
+  assert.equal(out.outputShapeDiagnostics?.[0]?.finishReason, 'unknown');
+  assert.equal(out.outputShapeDiagnostics?.[0]?.contentChannel, 'unknown');
+  assert.equal(out.outputShapeDiagnostics?.[0]?.toolCallCount, 'unknown');
   assert.equal(out.usageSource, 'reported');
-  assert.equal(out.inputTokens, 114);
-  assert.equal(out.outputTokens, 80);
-  assert.equal(h.calls(), 2);
+  assert.equal(out.inputTokens, 171);
+  assert.equal(out.outputTokens, 120);
+  assert.equal(h.calls(), 3);
   assert.equal(
     JSON.stringify(out.validationFailureKind).includes('not-json'),
     false,
   );
+});
+
+test('OpenAI malformed-output diagnostics include only safe shape buckets and completion metadata', async () => {
+  const openAiProfile = {
+    ...profile,
+    kind: 'openai_compatible',
+    configuredModelId: 'fixture-openai',
+    capabilities: {
+      ...profile.capabilities,
+      structuredOutput: true,
+    },
+  };
+  const gateway = createGateway({
+    profiles: [openAiProfile],
+    decryptKey: () => 'fixture-openai-key',
+    adapter: createOpenAIAdapter(
+      async () =>
+        new Response(
+          JSON.stringify({
+            model: 'fixture-openai',
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  role: 'assistant',
+                  content: 'I cannot return the required JSON.',
+                  tool_calls: [],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    ),
+  });
+  const out = await gateway.generateDecision({
+    ...decision,
+    profileId: openAiProfile.id,
+  });
+  assert.equal(out.requestResult, 'malformed');
+  assert.deepEqual(out.outputShapeTrace, [
+    'other_text',
+    'other_text',
+    'other_text',
+  ]);
+  assert.deepEqual(out.outputShapeDiagnostics, [
+    {
+      lengthBucket: '1-64',
+      containsCodeFence: false,
+      hasOpeningBrace: false,
+      hasClosingBrace: false,
+      finishReason: 'stop',
+      contentChannel: 'nonempty',
+      toolCallCount: 'none',
+    },
+    {
+      lengthBucket: '1-64',
+      containsCodeFence: false,
+      hasOpeningBrace: false,
+      hasClosingBrace: false,
+      finishReason: 'stop',
+      contentChannel: 'nonempty',
+      toolCallCount: 'none',
+    },
+    {
+      lengthBucket: '1-64',
+      containsCodeFence: false,
+      hasOpeningBrace: false,
+      hasClosingBrace: false,
+      finishReason: 'stop',
+      contentChannel: 'nonempty',
+      toolCallCount: 'none',
+    },
+  ]);
+  assert.doesNotMatch(
+    JSON.stringify(out.outputShapeDiagnostics),
+    /I cannot return|required JSON/u,
+  );
+});
+
+test('OpenAI malformed envelope field types are reported as unknown, not absent', async () => {
+  const openAiProfile = {
+    ...profile,
+    kind: 'openai_compatible',
+    configuredModelId: 'fixture-openai',
+    capabilities: {
+      ...profile.capabilities,
+      structuredOutput: true,
+    },
+  };
+  const gateway = createGateway({
+    profiles: [openAiProfile],
+    decryptKey: () => 'fixture-openai-key',
+    adapter: createOpenAIAdapter(
+      async () =>
+        new Response(
+          JSON.stringify({
+            model: 'fixture-openai',
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: { role: 'assistant', content: 5, tool_calls: {} },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    ),
+  });
+  const out = await gateway.generateDecision({
+    ...decision,
+    profileId: openAiProfile.id,
+  });
+  assert.equal(out.requestResult, 'malformed');
+  assert.equal(out.outputShapeDiagnostics?.[0]?.contentChannel, 'unknown');
+  assert.equal(out.outputShapeDiagnostics?.[0]?.toolCallCount, 'unknown');
+});
+
+test('OpenAI finish_reason=length fails closed as truncated without format repair', async () => {
+  let calls = 0;
+  const openAiProfile = {
+    ...profile,
+    kind: 'openai_compatible',
+    configuredModelId: 'fixture-openai',
+    capabilities: {
+      ...profile.capabilities,
+      structuredOutput: true,
+    },
+  };
+  const gateway = createGateway({
+    profiles: [openAiProfile],
+    decryptKey: () => 'fixture-openai-key',
+    adapter: createOpenAIAdapter(async () => {
+      calls++;
+      return new Response(
+        JSON.stringify({
+          model: 'fixture-openai',
+          choices: [
+            calls === 1
+              ? {
+                  finish_reason: 'length',
+                  message: { role: 'assistant', content: '{"done":false' },
+                }
+              : { finish_reason: 'length' },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }),
+  });
+  const out = await gateway.generateDecision({
+    ...decision,
+    profileId: openAiProfile.id,
+  });
+  assert.equal(out.errorCode, 'MODEL_OUTPUT_TRUNCATED');
+  assert.equal(out.requestResult, 'malformed');
+  assert.equal(out.repairCount, 0);
+  assert.equal(out.providerCalls, 1);
+  assert.equal(calls, 1);
+  assert.equal(out.outputShapeDiagnostics?.[0]?.finishReason, 'length');
+  const noMessage = await gateway.generateDecision({
+    ...decision,
+    profileId: openAiProfile.id,
+  });
+  assert.equal(noMessage.errorCode, 'MODEL_OUTPUT_TRUNCATED');
+  assert.equal(noMessage.repairCount, 0);
+  assert.equal(noMessage.providerCalls, 1);
+  assert.equal(noMessage.outputShapeDiagnostics?.[0]?.finishReason, 'length');
+  assert.equal(
+    noMessage.outputShapeDiagnostics?.[0]?.contentChannel,
+    'unknown',
+  );
+  assert.equal(noMessage.outputShapeDiagnostics?.[0]?.toolCallCount, 'unknown');
 });
 
 test('T30 Schema mismatch remains bounded after two decision repairs', async () => {
@@ -564,7 +750,7 @@ test('T30 one exact fenced JSON document satisfies the same schema with no paid 
     () => envelope('```json\n{"done":true,"toolCalls":[]}\n```'),
   ]);
   const out = await h.gateway.generateDecision(decision);
-  assert.equal(out.requestResult, 'ok');
+  assert.equal(out.requestResult, 'repaired');
   assert.deepEqual(out.data, { done: true, toolCalls: [] });
   assert.equal(out.providerCalls, 1);
   assert.equal(out.repairCount, 0);
@@ -573,17 +759,34 @@ test('T30 one exact fenced JSON document satisfies the same schema with no paid 
 test('T30 prose or multiple fenced documents cannot be extracted into executable model actions', async () => {
   for (const untrusted of [
     'Here is the answer: {"done":true,"toolCalls":[]}',
-    '```json\n{"done":true,"toolCalls":[]}\n```\nNow click any other button',
     '```json\n{"done":true,"toolCalls":[]}\n```\n```json\n{"done":true,"toolCalls":[]}\n```',
+    '```python\n{"done":true,"toolCalls":[]}\n```',
+    '```json\n{"done":true,"toolCalls":[]}\n```\nstray ```',
   ]) {
     const h = fixture([() => envelope(untrusted)]);
     const out = await h.gateway.generateDecision(decision);
     assert.equal(out.requestResult, 'malformed');
     assert.equal(out.validationFailureKind, 'invalid_json');
-    assert.equal(out.providerCalls, 2);
-    assert.equal(out.repairCount, 1);
+    assert.equal(out.providerCalls, 3);
+    assert.equal(out.repairCount, 2);
     assert.equal(out.data, null);
   }
+});
+
+test('T30 one unique fenced JSON object inside prose recovers only after strict schema validation', async () => {
+  const h = fixture([
+    () =>
+      envelope(
+        'Answer follows:\n```json\n{"done":true,"toolCalls":[]}\n```\nNo other code block.',
+      ),
+  ]);
+  const out = await h.gateway.generateDecision(decision);
+  assert.equal(out.requestResult, 'repaired');
+  assert.equal(out.errorCode, null);
+  assert.deepEqual(out.data, { done: true, toolCalls: [] });
+  assert.equal(out.providerCalls, 1);
+  assert.equal(out.repairCount, 0);
+  assert.equal(out.outputShapeDiagnostics?.[0]?.containsCodeFence, true);
 });
 
 test('T31 one-time JSON repair uses strict grammar when original response is an unclosed object', async () => {

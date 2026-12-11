@@ -305,7 +305,8 @@ async function runCaptureFallbackScenario({
           },
         ];
         if (priorCapture) {
-          calls.push({
+          // Taken before the last step, so the closing screenshot is still due.
+          calls.unshift({
             name: 'capture',
             args: { pageId, reason: 'mid-case screenshot' },
           });

@@ -112,11 +112,13 @@ test('the compact decision description names the required note', async () => {
   assert.equal(prompt.includes('snapshotId'), false);
 });
 
-test('a decision schema without a note keeps the previous description', async () => {
+test('a minimal decision-schema repair preserves a no-note schema without adding note', async () => {
   const { prompt, compact } = await promptFor(schemaWithoutNote);
+  assert.match(prompt, /outputSchema=/);
+  assert.match(prompt, /只按本请求冻结的 outputSchema/);
   assert.match(
     prompt,
-    /必须返回 \{"done":boolean,"toolCalls":\[\{"name":工具名,"args":参数对象\}\]\}；无工具调用时 toolCalls=\[\]。仅使用列出的工具名称及其参数，禁止增加其他字段。/,
+    /严格只用这些顶层字段：\{"done":boolean,"toolCalls":\[\{"name":"工具名","args":\{\}\}\]\}/,
   );
   assert.match(prompt, /\/:additionalProperties/);
   assert.doesNotMatch(prompt, /note/);

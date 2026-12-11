@@ -224,19 +224,19 @@ test('browser role prompts explain onDialog, promptText, and hover, while non-br
   }
 });
 
-test('prompt version is mo.25 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.25');
+test('prompt version is mo.26 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.26');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.25', `${role} version is mo.25`);
-    assert.match(rendered.text, /^promptVersion=mo\.25$/m);
+    assert.equal(rendered.version, 'mo.26', `${role} version is mo.26`);
+    assert.match(rendered.text, /^promptVersion=mo\.26$/m);
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.25');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.25$/m);
+  assert.equal(assertionPrompt.version, 'mo.26');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.26$/m);
 });
 
-test('executor and reproducer prompts forbid premature blocked completion', () => {
+test('executor and reproducer prompts forbid premature blocked completion and repeated evidence', () => {
   for (const role of ['executor', 'reproducer']) {
     const prompt = renderPrompt(role).text;
     assert.match(
@@ -244,6 +244,9 @@ test('executor and reproducer prompts forbid premature blocked completion', () =
       /(?:逐项执行冻结的 outline 和 criteria|逐项执行 outline 和 criteria)/,
     );
     assert.match(prompt, /尚有.*未尝试.*预算和权限允许时.*继续.*尝试/);
+    assert.match(prompt, /一次直接有效的页面证据就足够/);
+    assert.match(prompt, /不要反复 capture\/observe/);
+    assert.match(prompt, /没有触发证据.*先找搜索按钮.*unknown/);
     if (role === 'executor')
       assert.match(prompt, /新增流程不能只打开表单或点取消就报告完成/);
     else assert.match(prompt, /取消表单不算完成验证/);
@@ -253,7 +256,21 @@ test('executor and reproducer prompts forbid premature blocked completion', () =
 test('report prompt requires versioned blocker classification and a completed self-check', () => {
   for (const reproducing of [false, true]) {
     const prompt = reportPrompt(reproducing);
-    assert.match(prompt, /reportVersion 必须为整数 2/);
+    assert.match(prompt, /unattemptedSteps 必须是数组/);
+    assert.match(
+      prompt,
+      /status 可为 passed、issue_found、blocked、inconclusive/,
+    );
+    assert.match(
+      prompt,
+      /passed、issue_found、inconclusive 时 blockerType.*必须为 null/,
+    );
+    assert.match(prompt, /assignedCase\.criteria\[\]\.sourceKind/);
+    assert.match(prompt, /推测新增\/导出入口未观察到时/);
+    assert.match(prompt, /status=inconclusive/);
+    assert.match(prompt, /没有未尝试步骤时填 \[\]/);
+    assert.match(prompt, /操作阶段已经结束，现在只提交报告对象/);
+    assert.match(prompt, /没有尝试过的步骤如实标 unknown/);
     assert.match(
       prompt,
       /blockerType 必须选 agent、platform、environment、data 之一/,
@@ -271,12 +288,14 @@ test('report prompt requires versioned blocker classification and a completed se
       /操作阶段已经结束.*只提交报告对象.*不要输出 done\/toolCalls/,
     );
     assert.doesNotMatch(prompt, /继续操作/);
-    assert.match(prompt, /不允许造数时标 data/);
+    assert.match(prompt, /data 表示记录为空\/不足且不允许或无法安全造数/);
     assert.match(prompt, /不得建议提 Bug/);
   }
 });
 
 test('the session planner splits independent pages and budgets individual actions', () => {
+  assert.match(SESSION_AGENT_PROMPT, /user_spec 只应表达用户明确要求/);
+  assert.match(SESSION_AGENT_PROMPT, /inferred 只用实际观察到的业务行为/);
   assert.match(SESSION_AGENT_PROMPT, /一条用例只验证一个独立模块或页面/);
   assert.match(SESSION_AGENT_PROMPT, /用户管理与操作日志分别写用例/);
   assert.match(SESSION_AGENT_PROMPT, /数据检索与报告管理也分别写/);
@@ -284,10 +303,15 @@ test('the session planner splits independent pages and budgets individual action
   assert.match(SESSION_AGENT_PROMPT, /maxActionsPerCase.*最终观察至少留 2 步/);
   assert.match(SESSION_AGENT_PROMPT, /【仅首末观察】.*至少需要 3 步预算/);
   assert.match(SESSION_AGENT_PROMPT, /不能用于必须交互或比较首末页面状态/);
-  assert.match(SESSION_AGENT_PROMPT, /超出上限.*在 cases 里拆成/);
+  assert.match(SESSION_AGENT_PROMPT, /每条验收项留一张有效截图即可/);
+  assert.match(SESSION_AGENT_PROMPT, /预计超过上限的 80% 就在 cases 里拆成/);
   assert.match(
     SESSION_AGENT_PROMPT,
     /remainingCases 不够.*coverageGaps.*不能重新合并/,
+  );
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /验收已通过的部分保留.*拆成新小用例，否则在 coverageGaps 记录原因与未覆盖项/,
   );
   assert.match(
     SESSION_AGENT_PROMPT,
@@ -309,6 +333,11 @@ test('the session planner splits independent pages and budgets individual action
   assert.match(SESSION_AGENT_PROMPT, /所缺样本及受影响标准/);
   assert.match(SESSION_AGENT_PROMPT, /服务端报错、第三方认证\/SSCRA/);
   assert.match(SESSION_AGENT_PROMPT, /点击取消代替创建/);
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /若用户明确要求该功能存在，才用 sourceKind=user_spec 验收该入口/,
+  );
+  assert.match(SESSION_AGENT_PROMPT, /推测该入口存在.*后续报告按不适用说明/);
 });
 
 test('the planner distinguishes a repeated blocker from an actually changed precondition', () => {

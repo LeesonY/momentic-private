@@ -343,8 +343,8 @@ test('format repair happens once', async () => {
     },
   });
   const failed = await stuck.generateDecision(baseInput(FIXTURE.profileId));
-  assert.equal(calls, 2);
-  assert.equal(failed.repairCount, 1);
+  assert.equal(calls, 3);
+  assert.equal(failed.repairCount, 2);
   assert.equal(failed.requestResult, 'malformed');
   keep('format-repair.stop', failed);
 });
@@ -1501,7 +1501,7 @@ test('non-json, http errors, and over-limit bodies are not successful completion
       fallbackProfileId: '23232323-2323-4232-8232-232323232323',
     }),
   );
-  assert.equal(junkCalls, 2);
+  assert.equal(junkCalls, 3);
   assert.equal(junkRecord.requestResult, 'malformed');
   assert.equal(junkRecord.errorCode, 'VALIDATION_ERROR');
   assert.equal(junkRecord.data, null);
@@ -1509,7 +1509,11 @@ test('non-json, http errors, and over-limit bodies are not successful completion
   assert.equal(junkRecord.fallbackUsed, false);
   assert.deepEqual(
     junkRecord.rawOutput.split('\n').map((part) => part.length),
-    [OPENAI_DIAGNOSTIC_SAMPLE_CHARS, OPENAI_DIAGNOSTIC_SAMPLE_CHARS],
+    [
+      OPENAI_DIAGNOSTIC_SAMPLE_CHARS,
+      OPENAI_DIAGNOSTIC_SAMPLE_CHARS,
+      OPENAI_DIAGNOSTIC_SAMPLE_CHARS,
+    ],
   );
   keep('g3b.non-json', junkRecord);
 

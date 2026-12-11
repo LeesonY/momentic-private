@@ -38,6 +38,19 @@ export interface ProviderUsage {
   outputTokens: number;
 }
 
+export interface ProviderOutputMetadata {
+  finishReason:
+    | 'stop'
+    | 'length'
+    | 'tool_calls'
+    | 'function_call'
+    | 'content_filter'
+    | 'other'
+    | 'unknown';
+  contentChannel: 'empty' | 'nonempty' | 'unknown';
+  toolCallCount: 'none' | 'one' | 'multiple' | 'unknown';
+}
+
 export interface ProviderResponse {
   /** Complete body used for parsing. Empty when the body is refused. */
   raw: string;
@@ -49,6 +62,8 @@ export interface ProviderResponse {
   errorCode: ProviderErrorCode;
   /** A streamed provider response began returning generated content. */
   receivedContent?: boolean;
+  /** Finite, content-free metadata extracted from a completion envelope. */
+  outputMetadata?: ProviderOutputMetadata;
   /** HTTP status embedded in a provider error envelope, distinct from wire HTTP. */
   providerStatus?: number;
   /** Explicit upstream error frame/envelope vs HTTP refusal or malformed stream. */

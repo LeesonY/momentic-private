@@ -474,6 +474,7 @@ test('worker signs in once, then executes in that exact context without a live f
         { criterionId: 'dashboard', result: 'passed', reason: '内容可见' },
       ],
       bug: null,
+      unattemptedSteps: [],
     };
   };
   try {

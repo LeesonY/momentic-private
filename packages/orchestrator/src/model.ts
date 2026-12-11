@@ -642,6 +642,7 @@ export class BoundModel {
                   httpStatus: response.httpStatus,
                   providerStatus: response.providerStatus ?? null,
                   providerFailureSource: response.failureSource ?? null,
+                  outputMetadata: response.outputMetadata ?? null,
                   errorCode: response.errorCode,
                   latencyMs,
                 }),
@@ -756,6 +757,7 @@ export class BoundModel {
           validationFailureKind: record.validationFailureKind ?? null,
           providerStatus: record.providerStatus ?? null,
           outputShapeTrace: record.outputShapeTrace ?? [],
+          outputShapeDiagnostics: record.outputShapeDiagnostics ?? [],
           schemaErrorTrace: record.schemaErrorTrace ?? [],
         }),
       );
@@ -777,6 +779,8 @@ export class BoundModel {
               {
                 repairCount: record.repairCount,
                 schemaErrorTrace: (record.schemaErrorTrace ?? []).slice(0, 6),
+                outputShapeTrace: record.outputShapeTrace ?? [],
+                outputShapeDiagnostics: record.outputShapeDiagnostics ?? [],
               },
             ],
           );

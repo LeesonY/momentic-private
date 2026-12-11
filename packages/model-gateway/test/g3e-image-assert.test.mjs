@@ -256,6 +256,80 @@ test('approved png bytes become a data URL and the diagnostic hides the payload'
   assert.equal(record.outboundRedacted.includes('artifact://'), false);
 });
 
+test('a second invalid-json repair preserves the approved visual image input', async () => {
+  const sent = [];
+  const replies = [
+    'not-json',
+    'still-not-json',
+    JSON.stringify({
+      criterionId: 'g3e.current',
+      result: 'passed',
+      reason: '图像符合标准',
+      evidenceRefs: [owned],
+    }),
+  ];
+  const gateway = createGateway({
+    profiles: [profile(true)],
+    decryptKey: () => 'local-test-key',
+    resolveArtifact: () => ({ mediaType: 'image/png', bytes: png }),
+    adapter: createOpenAIAdapter(async (_url, init) => {
+      const body = JSON.parse(init.body);
+      sent.push(body);
+      return new Response(
+        JSON.stringify({
+          model: 'g3e-model',
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: { role: 'assistant', content: replies[sent.length - 1] },
+            },
+          ],
+          usage: { prompt_tokens: 12, completion_tokens: 8 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }),
+  });
+  const record = await gateway.evaluateCriterion({
+    taskId,
+    profileId,
+    contextVersion: 1,
+    role: 'assertion',
+    promptVersion: '1.0',
+    purpose: 'assert',
+    messages: [imageMessage()],
+    approvedImageIds: [imageId],
+    toolSchemas: [],
+    outputSchema: judgmentSchema(),
+    timeoutMs: 5000,
+    maxOutputTokens: 100,
+    knownEvidenceIds: [owned],
+    criterion: {
+      id: 'g3e.current',
+      kind: 'visual',
+      description: 'Stored visual criterion.',
+      sourceKind: 'user_spec',
+      sourceRef: 'g3e-fixture',
+    },
+  });
+  assert.equal(record.requestResult, 'passed');
+  assert.equal(record.repairCount, 2);
+  assert.equal(record.providerCalls, 3);
+  assert.ok(
+    sent.every((body) =>
+      body.messages.some(
+        (message) =>
+          Array.isArray(message.content) &&
+          message.content.some(
+            (part) =>
+              part.type === 'image_url' &&
+              String(part.image_url?.url).startsWith('data:image/png;base64,'),
+          ),
+      ),
+    ),
+  );
+});
+
 test('visual text that names an artifact id does not pass', async () => {
   let calls = 0;
   const gateway = createGateway({

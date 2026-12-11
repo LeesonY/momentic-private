@@ -637,6 +637,18 @@ test('BoundModel persists repair count and only first-round schema paths', async
   const diagnostic = diagnosticUpdate.params[4];
   assert.equal(diagnostic.repairCount, 1);
   assert.ok(diagnostic.schemaErrorTrace.length > 0);
+  assert.ok(Array.isArray(diagnostic.outputShapeDiagnostics));
+  assert.ok(
+    diagnostic.outputShapeDiagnostics.every((item) =>
+      ['empty', '1-64', '65-256', '257-1024', '1025-4096', '4097+'].includes(
+        item.lengthBucket,
+      ),
+    ),
+  );
+  assert.doesNotMatch(
+    JSON.stringify(diagnostic),
+    /model-output-private-sentinel/u,
+  );
   assert.ok(
     diagnostic.schemaErrorTrace.every(
       (path) => !path.includes('LEAK_SENTINEL'),

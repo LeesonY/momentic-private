@@ -3855,6 +3855,7 @@ export class Coordinator {
           result['agentReport'],
           definition
             ? {
+                outline: definition.outline,
                 criteria: definition.criteria.map(({ id, description }) => ({
                   id,
                   description,
@@ -3878,6 +3879,7 @@ export class Coordinator {
                     result['agentReport'],
                     definition
                       ? {
+                          outline: definition.outline,
                           criteria: definition.criteria.map(
                             ({ id, description }) => ({ id, description }),
                           ),
@@ -3996,6 +3998,7 @@ export class Coordinator {
         const report =
           byAgent && definition
             ? parseAgentReport(result['agentReport'], {
+                outline: definition.outline,
                 criteria: definition.criteria.map(({ id, description }) => ({
                   id,
                   description,

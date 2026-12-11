@@ -3,7 +3,11 @@ import type {
   ReadableStreamReadResult,
 } from 'node:stream/web';
 import { setImmediate as yieldToTimers } from 'node:timers/promises';
-import type { ProviderErrorCode, ProviderUsage } from './adapter.js';
+import type {
+  ProviderErrorCode,
+  ProviderOutputMetadata,
+  ProviderUsage,
+} from './adapter.js';
 
 /**
  * Environment variable controlling whether `createOpenAIAdapter` uses SSE
@@ -48,7 +52,11 @@ export type OpenAIResponseReadResult =
       readonly text: string;
       readonly overLimit: boolean;
     }
-  | { readonly kind: 'sse_ok'; readonly text: string }
+  | {
+      readonly kind: 'sse_ok';
+      readonly text: string;
+      readonly outputMetadata: ProviderOutputMetadata;
+    }
   | ({ readonly kind: 'sse_over_limit' } & StreamMetadata)
   | ({
       readonly kind: 'sse_error';
@@ -842,9 +850,35 @@ async function consumeSseStream(params: {
   });
   if (reconstructed.length > charLimit)
     return { kind: 'sse_over_limit', ...metadata };
+  const firstChoice = [...choices.entries()]
+    .sort(([left], [right]) => left - right)
+    .map(([, choice]) => choice)[0];
+  const outputMetadata: ProviderOutputMetadata = {
+    finishReason:
+      firstChoice?.finishReason === 'stop' ||
+      firstChoice?.finishReason === 'length' ||
+      firstChoice?.finishReason === 'tool_calls' ||
+      firstChoice?.finishReason === 'function_call' ||
+      firstChoice?.finishReason === 'content_filter'
+        ? firstChoice.finishReason
+        : firstChoice?.finishReason == null
+          ? 'unknown'
+          : 'other',
+    contentChannel:
+      typeof firstChoice?.content === 'string' && firstChoice.content.trim()
+        ? 'nonempty'
+        : 'empty',
+    toolCallCount:
+      (firstChoice?.toolCalls.size ?? 0) === 0
+        ? 'none'
+        : firstChoice!.toolCalls.size === 1
+          ? 'one'
+          : 'multiple',
+  };
   return {
     kind: 'sse_ok',
     text: reconstructed,
+    outputMetadata,
   };
 }
 

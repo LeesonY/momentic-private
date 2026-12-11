@@ -950,6 +950,9 @@ export function modelFailureCode(record: { errorCode: string | null }): string {
   return record.errorCode ?? 'MODEL_FAILURE';
 }
 
+export const MAX_MALFORMED_DECISION_RETRIES_PER_CASE = 2;
+export const MAX_MALFORMED_REPORT_RETRIES = 1;
+
 class ModelTaskFailure extends DomainError {
   constructor(
     code: string,
@@ -961,6 +964,14 @@ class ModelTaskFailure extends DomainError {
 
 /** Internal sentinel when a transient retry check already deferred the task via P10. */
 class TaskOutageDeferred extends Error {}
+
+function isMalformedOutputFailure(error: unknown): error is ModelTaskFailure {
+  return (
+    error instanceof ModelTaskFailure &&
+    error.outcome === 'malformed' &&
+    (error.code === 'MODEL_FAILURE' || error.code === 'MODEL_OUTPUT_TRUNCATED')
+  );
+}
 
 /** Why an agent's work stopped, in words for the user and the session agent. */
 function blockedDetail(code: string): string {
@@ -1430,11 +1441,13 @@ export function reportPrompt(reproducing: boolean): string {
       ? '你刚在一个全新的浏览器里，从头独立复现了一个疑似问题。根据操作记录和最终页面提交复现报告。只输出 JSON。'
       : '你刚在自己的浏览器里执行完一条测试用例。根据操作记录和最终页面，像测试工程师一样提交报告。只输出 JSON。',
     reproducing
-      ? 'status：issue_found=问题再次出现（复现成功）；passed=按步骤操作后没有出现这个问题；blocked=有具体步骤及观察证据证明无法继续。'
-      : 'status：passed=页面表现符合全部验收标准；issue_found=观察到与验收标准不符的产品行为；blocked=有具体步骤及观察证据证明无法继续。',
-    '本报告必须 reportVersion=2。blocked 时 blockerType 必须选 agent、platform、environment、data 之一；同时 blockedStep 必须逐字引用某个未完成 criterion 的 id 或 description；blockerEvidence 写出已观察到的证据，gaps 非空且说明未覆盖项；每个未完成 criterion 应为 unknown 或 failed，不得所有 criteria 都 passed。passed 或 issue_found 时 blockerType、blockedStep、blockerEvidence 必须为 null。',
+      ? 'status：issue_found=问题再次出现（复现成功）；passed=按步骤操作后没有出现这个问题；blocked=有具体步骤及观察证据证明无法继续；inconclusive=证据不足或验收项不适用，不能判缺陷。'
+      : 'status：passed=页面表现符合全部验收标准；issue_found=已确认用户要求的验收项与目标页面不符；blocked=有具体步骤及观察证据证明无法继续；inconclusive=证据不足或验收项不适用，不能判缺陷。',
+    '本报告必须 reportVersion=2。status 可为 passed、issue_found、blocked、inconclusive。blocked 时 blockerType 必须选 agent、platform、environment、data 之一；同时 blockedStep 必须逐字引用某个未完成 criterion 的 id 或 description；blockerEvidence 写出已观察到的证据，gaps 非空且说明未覆盖项；每个未完成 criterion 应为 unknown 或 failed，不得所有 criteria 都 passed。passed、issue_found、inconclusive 时 blockerType、blockedStep、blockerEvidence 必须为 null。',
+    'unattemptedSteps 必须是数组，只填确实尚未尝试的冻结 outline 步骤原文，不能新增或改写步骤；没有未尝试步骤时填 []。没有触发查询时不要声称查询结果不符。',
     'agent 表示执行代理自己没能完成（含有步骤没尝试）；platform 表示平台工具、权限或策略限制；environment 表示目标服务报错、第三方认证配置缺失等外部前置条件；data 表示记录为空/不足且不允许或无法安全造数。环境、数据、平台限制不是目标系统产品缺陷，不写 bug，也不得建议提 Bug。',
     '结论前逐项对照冻结 outline、criteria 与 actions[]。操作阶段已经结束，现在只提交报告对象，不能再操作，不要输出 done/toolCalls。没有尝试过的步骤如实标 unknown、写进 gaps，blockerType 用 agent；只打开列表、点击名称文本、悬停表头或取消表单不算尝试过。确实缺数据且不允许造数时标 data。',
+    '验收入口是否存在必须看 assignedCase.criteria[].sourceKind：user_spec 表示用户明确要求；完整查看当前页面及相关可访问菜单/控件后仍缺少用户明确要求的新增/导出入口，可将对应标准标 failed 并 issue_found。inferred 是观察推断，不等于用户要求；推测新增/导出入口未观察到时，除非用户明确要求存在，否则标 unknown、status=inconclusive、bug=null，并在 gaps 说明不适用或待确认，不能当成产品问题。未完整查看可访问页面/菜单时，先按授权 outline 尝试，不能断言入口缺失。',
     'status=passed 只在每条验收标准都判为 passed 时使用；有标准没法判定就照实写 unknown 并写进 gaps，平台会按 inconclusive 记录，不要为了看起来完成而写 passed。',
     'summary：一两句话说明做了什么、看到了什么。verified：已经确认符合预期的点。gaps：没能确认的点和原因。',
     ...(reproducing
@@ -1466,6 +1479,89 @@ type ReportCaseBudget = {
   actionsUsed: number;
   limitReached: boolean;
 };
+
+export const MAX_CASE_CONTINUATIONS_PER_CASE = 1;
+export const CASE_CONTINUATION_MIN_ACTIVE_TIME_MS = 15_000;
+const CASE_CONTINUATION_HARD_STOP_REASONS = new Set([
+  'AUTH_FAILED',
+  'AUTH_REQUIRED',
+  'AUTH_EXPIRED',
+  'ACTION_TIMEOUT',
+  'REPEATED_ACTION_LIMIT',
+  'TARGET_NOT_ALLOWED',
+  'POLICY_DENIED',
+  'SELECT_TARGET_UNSUPPORTED',
+  'OPTION_SCAN_LIMIT',
+  'OPTION_NOT_APPLIED',
+  'BROWSER_UNAVAILABLE',
+  'BROWSER_FAILED',
+  'CAPTURE_FAILED',
+  'NO_OBSERVATION',
+  'ACTION_OUTCOME_UNKNOWN',
+  'CASE_ACTION_LIMIT',
+  'BUDGET_EXCEEDED',
+  'LEASE_EXPIRED',
+  'CANCELLED',
+  'USER_CANCELLED',
+]);
+
+export function hasCaseContinuationHardStop(input: {
+  caseLimitReached: boolean;
+  repeatedActionStalled: boolean;
+  exploreWriteNoProgress: boolean;
+  cancelled: boolean;
+  authDenied: boolean;
+  browserGone: boolean;
+  environmentBlocked: boolean;
+  hardStopReasonCode: string | null;
+  actionReasonCodes: readonly string[];
+}): boolean {
+  return (
+    input.caseLimitReached ||
+    input.repeatedActionStalled ||
+    input.exploreWriteNoProgress ||
+    input.cancelled ||
+    input.authDenied ||
+    input.browserGone ||
+    input.environmentBlocked ||
+    (!!input.hardStopReasonCode &&
+      CASE_CONTINUATION_HARD_STOP_REASONS.has(input.hardStopReasonCode)) ||
+    input.actionReasonCodes.some((code) =>
+      CASE_CONTINUATION_HARD_STOP_REASONS.has(code),
+    )
+  );
+}
+
+export function shouldContinueAgentCase(input: {
+  report: AgentReport | null;
+  role: 'executor' | 'reproducer';
+  continuationCount: number;
+  remainingActions: number;
+  remainingRunActions: number;
+  remainingActiveTimeMs: number | null;
+  hardStop: boolean;
+}): boolean {
+  const { report } = input;
+  if (
+    !report ||
+    input.continuationCount >= MAX_CASE_CONTINUATIONS_PER_CASE ||
+    input.remainingActions <= 0 ||
+    input.remainingRunActions < 3 ||
+    input.hardStop ||
+    (input.remainingActiveTimeMs !== null &&
+      input.remainingActiveTimeMs < CASE_CONTINUATION_MIN_ACTIVE_TIME_MS) ||
+    !Array.isArray(report.unattemptedSteps) ||
+    report.unattemptedSteps.length === 0 ||
+    (report.blockerType !== undefined && report.blockerType !== 'agent')
+  )
+    return false;
+  const isAgentBlocked =
+    report.status === 'blocked' && report.blockerType === 'agent';
+  const hasUnknownCriterion = report.criteria.some(
+    (criterion) => criterion.result === 'unknown',
+  );
+  return isAgentBlocked || hasUnknownCriterion;
+}
 
 export const REPORT_PART_LIMIT = 60_000; // ModelPart.text
 // Older profiles allow 12k estimated input tokens. Include both messages in
@@ -1818,6 +1914,12 @@ function clipReportField(value: string, limit: number): string {
 type ReportCriterion = {
   id: string;
   description: string;
+  sourceKind?:
+    | 'generic_smoke'
+    | 'user_spec'
+    | 'project_knowledge'
+    | 'saved_case'
+    | 'inferred';
   descriptionTruncated?: true;
 };
 
@@ -1874,7 +1976,7 @@ function agentReportMessages(
 ): { messages: ModelMessage[]; clippedCriteria: ReadonlySet<string> } {
   const definition = work.definition!;
   const criteria: ReportCriterion[] = definition.criteria.map(
-    ({ id, description }) => ({ id, description }),
+    ({ id, description, sourceKind }) => ({ id, description, sourceKind }),
   );
   const assignedCase = {
     title: definition.title,
@@ -2062,11 +2164,12 @@ function agentReportMessages(
           shorten(item, 72),
         ),
         outline: assignedCase.outline.map((item) => shorten(item, 96)),
-        criteria: criteria.map(({ id, description }) => {
+        criteria: criteria.map(({ id, description, sourceKind }) => {
           const short = shorten(description, 220);
           return {
             id,
             description: short,
+            ...(sourceKind ? { sourceKind } : {}),
             ...(short === description ? {} : { descriptionTruncated: true }),
           };
         }),
@@ -2564,6 +2667,33 @@ export class Worker {
     };
     try {
       const work = await this.runtime.work(proof);
+      let agentContinuationAttempts = 0;
+      let agentContinuationReasonCode: string | null = null;
+      let agentContinuationResultLogged = false;
+      const recordAgentContinuationResult = (
+        outcome: string,
+        resultCode: string | null = null,
+      ) => {
+        if (
+          !agentContinuationAttempts ||
+          agentContinuationResultLogged ||
+          !work.definition
+        )
+          return;
+        console.info(
+          JSON.stringify({
+            event: 'worker.case.continuation_result',
+            taskId: proof.taskId,
+            caseId: work.definition.id,
+            role: work.task.role,
+            attempts: agentContinuationAttempts,
+            reasonCode: agentContinuationReasonCode,
+            outcome,
+            resultCode,
+          }),
+        );
+        agentContinuationResultLogged = true;
+      };
       if (work.deferredAuthState) return true;
       if (signal.aborted) throw new DomainError('CANCELLED');
       if (work.authStateWaitExpired) {
@@ -3071,6 +3201,7 @@ export class Worker {
       let reported = false;
       /** The agent's browser work began (so a later failure is not sign-in). */
       let browserWorkStarted = false;
+      const malformedEvidenceRefs = new Set<string>();
       /** Set only after private sign-in succeeds and its authority is closed. */
       let taskSignedIn = false;
       let taskLoginPage: URL | null = null;
@@ -3183,6 +3314,7 @@ export class Worker {
         };
         const knownEvidenceIds = new Set<string>();
         const capturedArtifactIds: string[] = [];
+        let lastCapturedArtifact: Artifact | null = null;
         const maxCaseActions =
           work.run.effectiveConfig.budget.maxActionsPerCase;
         // One action is reserved for the report phase's final observation, so
@@ -3194,6 +3326,7 @@ export class Worker {
         );
         let actionsUsed = 0;
         let caseLimitReached = false;
+        let malformedDecisionRetries = 0;
         let exploreLimitReached = false;
         const caseActionBudget = () => ({
           remainingActions: Math.max(0, modelActionAllowance - actionsUsed),
@@ -3502,6 +3635,8 @@ export class Worker {
               ]);
               knownEvidenceIds.add(artifact.id);
               capturedArtifactIds.push(artifact.id);
+              lastCapturedArtifact = artifact;
+              malformedEvidenceRefs.add(artifact.id);
               return artifact;
             }
             const previousObservation = snapshot;
@@ -3983,15 +4118,52 @@ export class Worker {
                 this.options.regressionAiAction ??
                 createRegressionAiAction({
                   role: work.task.role as AgentRole,
-                  decide: (messages, actionSignal) =>
-                    this.decide(
-                      proof,
-                      work.task.role as AgentRoleName,
-                      messages,
-                      actionSignal,
-                      true,
-                      'regression_ai_action',
-                    ),
+                  decide: async (messages, actionSignal) => {
+                    for (;;) {
+                      const response = await this.decide(
+                        proof,
+                        work.task.role as AgentRoleName,
+                        messages,
+                        actionSignal,
+                        true,
+                        'regression_ai_action',
+                      );
+                      const malformed =
+                        response.requestResult === 'malformed' &&
+                        response.providerStatus === undefined &&
+                        (response.errorCode === 'MODEL_OUTPUT_TRUNCATED' ||
+                          response.validationFailureKind === 'invalid_json' ||
+                          response.validationFailureKind ===
+                            'schema_mismatch' ||
+                          response.validationFailureKind ===
+                            'tool_contract_mismatch');
+                      if (!malformed) return response;
+                      if (
+                        malformedDecisionRetries >=
+                        MAX_MALFORMED_DECISION_RETRIES_PER_CASE
+                      ) {
+                        delete response.validationFailureKind;
+                        return {
+                          ...response,
+                          requestResult: 'failed',
+                          errorCode: 'MODEL_FAILURE',
+                        };
+                      }
+                      if (actionSignal.aborted)
+                        throw new DomainError('CANCELLED');
+                      malformedDecisionRetries++;
+                      console.warn(
+                        JSON.stringify({
+                          event: 'worker.model.malformed_decision_retry',
+                          taskId: proof.taskId,
+                          caseId: work.definition!.id,
+                          retry: malformedDecisionRetries,
+                          maxRetries: MAX_MALFORMED_DECISION_RETRIES_PER_CASE,
+                          regressionAiAction: true,
+                        }),
+                      );
+                    }
+                  },
                   observation: () => snapshot,
                   evidence: () => Array.from(knownEvidenceIds),
                 }),
@@ -4265,16 +4437,287 @@ export class Worker {
             );
           },
         };
-        for (let round = 0; round < maxCaseActions; round++) {
-          const decision = await this.decide(
+        type AgentCaseReportPass = {
+          report: AgentReport | null;
+          missingReason: string | null;
+          captured: Artifact | null;
+          evidenceCaptureFailureCode: string | null;
+          hardStopReasonCode: string | null;
+        };
+        const prepareAgentReport = async (): Promise<AgentCaseReportPass> => {
+          if (!work.definition) throw new DomainError('MISSING_CASE');
+          let hardStopReasonCode: string | null = null;
+          let evidenceCaptureFailureCode: string | null = null;
+          // A screenshot the agent took as its last step already shows the page
+          // being judged, so it is the case evidence.
+          let captured: Artifact | null =
+            trail.at(-1)?.action === 'capture' && trail.at(-1)?.executed
+              ? lastCapturedArtifact
+              : null;
+          if (!captured) {
+            try {
+              captured = (await execute({
+                name: 'capture',
+                args: {
+                  pageId: session!.activePageId,
+                  reason: 'Case evidence',
+                },
+              })) as Artifact;
+            } catch (error) {
+              if (
+                !signal.aborted &&
+                !taskBrowserGone(session) &&
+                error instanceof ScopedBrowserActionFailure &&
+                error.reasonCode === 'CAPTURE_FAILED'
+              ) {
+                evidenceCaptureFailureCode = error.reasonCode;
+                hardStopReasonCode = error.reasonCode;
+                console.warn(
+                  JSON.stringify({
+                    event: 'worker.case.capture_degraded',
+                    taskId: proof.taskId,
+                    caseId: work.definition.id,
+                    code: error.reasonCode,
+                    hasPriorScreenshot: capturedArtifactIds.length > 0,
+                  }),
+                );
+              } else {
+                throw error;
+              }
+            }
+          }
+          // The report must describe the page as it is now, not the page as it
+          // was one action ago: a validation message can finish its leave
+          // transition and a toast can expire in between. Refreshing is safe:
+          // a continuation is handed this same refreshed observation. The
+          // snapshot goes through the same redacted session path and is
+          // persisted by the action ledger like any other observation.
+          const lastActionSnapshot = snapshot as BrowserSnapshot;
+          let reportSnapshot = lastActionSnapshot;
+          let changesSinceLastAction: TextChangeSummary | null = null;
+          let selectionSinceLastAction: SelectionChangeSummary | null = null;
+          try {
+            reportSnapshot = await observeForPlatform(
+              { name: 'observe', args: {} },
+              'final_observation',
+            );
+            changesSinceLastAction = textChanges(
+              lastActionSnapshot,
+              reportSnapshot,
+            );
+            selectionSinceLastAction = selectionChanges(
+              lastActionSnapshot,
+              reportSnapshot,
+            );
+          } catch (error) {
+            // A spent action allowance or one failed observation must not cost
+            // an otherwise complete case: the last observation is reported.
+            const code = (error as { code?: unknown } | null)?.code;
+            if (error instanceof ScopedBrowserActionFailure)
+              hardStopReasonCode ??= error.reasonCode;
+            else if (code === 'BUDGET_EXCEEDED' || code === 'CASE_ACTION_LIMIT')
+              hardStopReasonCode ??= code;
+            else throw error;
+          }
+          const evidenceScreenshotMissing: ReportEvidenceScreenshotMissing | null =
+            evidenceCaptureFailureCode
+              ? {
+                  code: evidenceCaptureFailureCode,
+                  note: `${evidenceScreenshotMissingNote(evidenceCaptureFailureCode)} 请仍依据动作记录与最终页面观察如实判定验收标准，不要仅因证据截图缺失将已完成验证的标准判为 blocked 或 unknown。`,
+                }
+              : null;
+          // Mo-style: the agent that did the work submits the verdict.
+          const missing: { reason: string | null } = { reason: null };
+          const report = await this.agentReport(
             proof,
-            role,
-            messages,
+            role === 'reproducer' ? 'reproducer' : 'executor',
+            work,
+            reportSnapshot,
+            trail,
             signal,
-            false,
-            undefined,
+            changesSinceLastAction,
+            {
+              maxActions: maxCaseActions,
+              actionsUsed,
+              limitReached: caseLimitReached,
+            },
+            milestones,
+            selectionSinceLastAction,
+            missing,
             transientModelRetry,
+            evidenceScreenshotMissing,
           );
+          return {
+            report,
+            missingReason: report ? null : missing.reason,
+            captured,
+            evidenceCaptureFailureCode,
+            hardStopReasonCode,
+          };
+        };
+        let finalReportPass: AgentCaseReportPass | null = null;
+        const requestAgentContinuation = (
+          reportPass: AgentCaseReportPass,
+          remainingDecisionRounds: number,
+        ): boolean => {
+          if (!work.definition || remainingDecisionRounds <= 0) return false;
+          const continuationRole =
+            role === 'reproducer' ? 'reproducer' : 'executor';
+          const continuationRemainingActions = Math.max(
+            0,
+            modelActionAllowance - actionsUsed,
+          );
+          const runActionRemaining = Math.max(
+            0,
+            work.run.effectiveConfig.budget.maxActions -
+              (work.run.budgetUsed?.actions ?? 0) -
+              actionsUsed,
+          );
+          const continuationActiveTimeMs = runActiveTimeRemainingMs(
+            work.run,
+            claimedAt,
+          );
+          const observedResponseStatus = (snapshot as BrowserSnapshot | null)
+            ?.responseStatus;
+          const continuationHardStop = hasCaseContinuationHardStop({
+            caseLimitReached,
+            repeatedActionStalled,
+            exploreWriteNoProgress,
+            cancelled: signal.aborted,
+            authDenied: authResponseDenied,
+            browserGone: taskBrowserGone(session),
+            environmentBlocked:
+              observedResponseStatus === 401 ||
+              observedResponseStatus === 403 ||
+              (typeof observedResponseStatus === 'number' &&
+                observedResponseStatus >= 500),
+            hardStopReasonCode: reportPass.hardStopReasonCode,
+            actionReasonCodes: trail.flatMap((entry) =>
+              entry.reasonCode ? [entry.reasonCode] : [],
+            ),
+          });
+          const report = reportPass.report;
+          if (
+            !shouldContinueAgentCase({
+              report,
+              role: continuationRole,
+              continuationCount: agentContinuationAttempts,
+              remainingActions: continuationRemainingActions,
+              remainingRunActions: runActionRemaining,
+              remainingActiveTimeMs: continuationActiveTimeMs,
+              hardStop: continuationHardStop,
+            })
+          )
+            return false;
+          const unattemptedSteps = (report!.unattemptedSteps ?? []).filter(
+            (step) => work.definition!.outline.includes(step),
+          );
+          if (!unattemptedSteps.length) return false;
+          const unknownCriteria = work.definition.criteria.flatMap(
+            ({ id, description }) =>
+              report!.criteria.some(
+                (criterion) =>
+                  criterion.criterionId === id &&
+                  criterion.result === 'unknown',
+              )
+                ? [{ id, description }]
+                : [],
+          );
+          agentContinuationAttempts += 1;
+          agentContinuationReasonCode =
+            report!.status === 'blocked' && report!.blockerType === 'agent'
+              ? 'AGENT_BLOCKED_UNATTEMPTED_STEPS'
+              : 'UNKNOWN_CRITERIA_UNATTEMPTED_STEPS';
+          console.info(
+            JSON.stringify({
+              event: 'worker.case.continuation',
+              taskId: proof.taskId,
+              caseId: work.definition.id,
+              role: continuationRole,
+              attempts: agentContinuationAttempts,
+              reasonCode: agentContinuationReasonCode,
+              unattemptedStepCount: unattemptedSteps.length,
+              unknownCriterionCount: unknownCriteria.length,
+              remainingActions: continuationRemainingActions,
+              remainingRunActions: runActionRemaining,
+              remainingActiveTimeMs: continuationActiveTimeMs,
+            }),
+          );
+          messages = [
+            ...messages,
+            {
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    continuation: {
+                      attempt: agentContinuationAttempts,
+                      maxAttempts: MAX_CASE_CONTINUATIONS_PER_CASE,
+                      unattemptedSteps,
+                      unknownCriteria,
+                      observation: actionObservation(snapshot),
+                      caseBudget: caseActionBudget(),
+                      runActionsRemaining: runActionRemaining,
+                      activeTimeRemainingMs: continuationActiveTimeMs,
+                      actionPolicy: work.run.effectiveConfig.actionPolicy,
+                      writeScope: work.run.effectiveConfig.writeScope ?? [],
+                      instruction:
+                        '仅在当前浏览器会话继续执行这里列出的、原样来自冻结用例的未尝试步骤，核验列出的未判定标准。不得新增/改写范围、步骤、验收标准、数据授权或 writeScope；遵守原 actionPolicy 与 writeScope。不要重复已尝试动作或已有充分证据的观察/capture；遇到登录、环境、数据、平台、浏览器或预算硬停止就停止，随后按证据结束。',
+                    },
+                  }),
+                },
+              ],
+            },
+          ];
+          return true;
+        };
+        for (let round = 0; round < maxCaseActions; round++) {
+          let decision: Awaited<ReturnType<Worker['decide']>>;
+          for (;;) {
+            try {
+              decision = await this.decide(
+                proof,
+                role,
+                messages,
+                signal,
+                false,
+                undefined,
+                transientModelRetry,
+              );
+              break;
+            } catch (error) {
+              if (
+                !work.definition ||
+                (work.task.role !== 'executor' &&
+                  work.task.role !== 'reproducer') ||
+                !isMalformedOutputFailure(error)
+              )
+                throw error;
+              if (
+                malformedDecisionRetries >=
+                MAX_MALFORMED_DECISION_RETRIES_PER_CASE
+              ) {
+                if (error.code === 'MODEL_OUTPUT_TRUNCATED')
+                  throw new ModelTaskFailure('MODEL_FAILURE', 'malformed');
+                throw error;
+              }
+              if (signal.aborted) throw new DomainError('CANCELLED');
+              malformedDecisionRetries++;
+              console.warn(
+                JSON.stringify({
+                  event: 'worker.model.malformed_decision_retry',
+                  taskId: proof.taskId,
+                  caseId: work.definition.id,
+                  retry: malformedDecisionRetries,
+                  maxRetries: MAX_MALFORMED_DECISION_RETRIES_PER_CASE,
+                }),
+              );
+              // This is still before reading/dispatching toolCalls. Retrying
+              // the exact input/snapshot cannot replay a browser action, and
+              // completed action results remain in the unchanged messages.
+            }
+          }
           if (
             decision.requestResult !== 'ok' &&
             decision.requestResult !== 'repaired'
@@ -4285,7 +4728,16 @@ export class Worker {
             toolCalls: unknown[];
             note?: unknown;
           };
-          if (data.done || !data.toolCalls.length) break;
+          if (data.done || !data.toolCalls.length) {
+            if (work.stage === 'explore') break;
+            const reportPass = await prepareAgentReport();
+            if (
+              requestAgentContinuation(reportPass, maxCaseActions - round - 1)
+            )
+              continue;
+            finalReportPass = reportPass;
+            break;
+          }
           pendingDecisionNote = data.note;
           const roundSnapshotsById = new Map<string, BrowserSnapshot>();
           const initialRoundSnapshot = snapshot as BrowserSnapshot | null;
@@ -4803,99 +5255,10 @@ export class Worker {
           return true;
         }
         if (!work.definition) throw new DomainError('MISSING_CASE');
-        let captured: Artifact | null = null;
-        let evidenceCaptureFailureCode: string | null = null;
-        try {
-          captured = (await execute({
-            name: 'capture',
-            args: { pageId: session!.activePageId, reason: 'Case evidence' },
-          })) as Artifact;
-        } catch (error) {
-          if (
-            !signal.aborted &&
-            !taskBrowserGone(session) &&
-            error instanceof ScopedBrowserActionFailure &&
-            error.reasonCode === 'CAPTURE_FAILED'
-          ) {
-            evidenceCaptureFailureCode = error.reasonCode;
-            console.warn(
-              JSON.stringify({
-                event: 'worker.case.capture_degraded',
-                taskId: proof.taskId,
-                caseId: work.definition.id,
-                code: error.reasonCode,
-                hasPriorScreenshot: capturedArtifactIds.length > 0,
-              }),
-            );
-          } else {
-            throw error;
-          }
-        }
-        // The report must describe the page as it is now, not the page as it
-        // was one action ago: a validation message can finish its leave
-        // transition and a toast can expire in between. No model action
-        // follows, so refreshing cannot invalidate a target the model still
-        // holds — the reason a capture no longer replaces the working
-        // snapshot does not apply at this point. The refreshed snapshot goes
-        // through the same redacted session path and is persisted by the
-        // action ledger like any other observation.
-        const lastActionSnapshot = snapshot as BrowserSnapshot;
-        let reportSnapshot = lastActionSnapshot;
-        let changesSinceLastAction: TextChangeSummary | null = null;
-        let selectionSinceLastAction: SelectionChangeSummary | null = null;
-        try {
-          reportSnapshot = await observeForPlatform(
-            { name: 'observe', args: {} },
-            'final_observation',
-          );
-          changesSinceLastAction = textChanges(
-            lastActionSnapshot,
-            reportSnapshot,
-          );
-          selectionSinceLastAction = selectionChanges(
-            lastActionSnapshot,
-            reportSnapshot,
-          );
-        } catch (error) {
-          // A spent action allowance or one failed observation must not cost an
-          // otherwise complete case: the last observation is reported instead.
-          const code = (error as { code?: unknown } | null)?.code;
-          if (
-            !(error instanceof ScopedBrowserActionFailure) &&
-            code !== 'BUDGET_EXCEEDED' &&
-            code !== 'CASE_ACTION_LIMIT'
-          )
-            throw error;
-        }
-        const evidenceScreenshotMissing: ReportEvidenceScreenshotMissing | null =
-          evidenceCaptureFailureCode
-            ? {
-                code: evidenceCaptureFailureCode,
-                note: `${evidenceScreenshotMissingNote(evidenceCaptureFailureCode)} 请仍依据动作记录与最终页面观察如实判定验收标准，不要仅因证据截图缺失将已完成验证的标准判为 blocked 或 unknown。`,
-              }
-            : null;
-        // Mo-style: the agent that did the work submits the verdict.
-        const missing: { reason: string | null } = { reason: null };
-        const report = await this.agentReport(
-          proof,
-          role === 'reproducer' ? 'reproducer' : 'executor',
-          work,
-          reportSnapshot,
-          trail,
-          signal,
-          changesSinceLastAction,
-          {
-            maxActions: maxCaseActions,
-            actionsUsed,
-            limitReached: caseLimitReached,
-          },
-          milestones,
-          selectionSinceLastAction,
-          missing,
-          transientModelRetry,
-          evidenceScreenshotMissing,
-        );
-        const missingReason = report ? null : missing.reason;
+        const reportPass = finalReportPass ?? (await prepareAgentReport());
+        const report = reportPass.report;
+        const missingReason = reportPass.missingReason;
+        const { captured, evidenceCaptureFailureCode } = reportPass;
         // The case allowance note is deterministic: the model's own gaps may
         // omit it, and the verdict must say why the case stopped early.
         if (caseLimitReached && report) {
@@ -4999,6 +5362,10 @@ export class Worker {
           report ? undefined : (missingReason ?? undefined),
         );
         reported = true;
+        recordAgentContinuationResult(
+          report?.status ?? 'missing',
+          missingReason,
+        );
         return true;
       };
       const runBrowserWork = async (): Promise<boolean> => {
@@ -5007,9 +5374,17 @@ export class Worker {
           return await executeBrowserWork();
         } catch (error) {
           if (error instanceof TaskOutageDeferred) {
+            recordAgentContinuationResult('deferred', 'MODEL_OUTAGE_DEFERRED');
             reported = true;
             return true;
           }
+          if (agentContinuationAttempts)
+            recordAgentContinuationResult(
+              'interrupted',
+              error instanceof StorageError || error instanceof DomainError
+                ? error.code
+                : errorCodeOf(error),
+            );
           if (!(error instanceof ScopedBrowserActionFailure)) {
             // Mo-style: one agent's failure blocks its own work only. Run
             // limits, cancellation and lease loss still stop the task.
@@ -5081,6 +5456,9 @@ export class Worker {
                 code,
                 error instanceof ModelTaskFailure ? error.outcome : undefined,
               ),
+              error instanceof ModelTaskFailure && error.outcome === 'malformed'
+                ? [...malformedEvidenceRefs].slice(0, 30)
+                : [],
             );
             reported = true;
             return true;
@@ -5728,6 +6106,7 @@ export class Worker {
     },
     taskRecording?: TaskRecording,
     failure?: { code: string; detail: string },
+    preservedEvidenceRefs: readonly string[] = [],
   ): Promise<void> {
     // Constant codes only: the next time a case is blocked, the real cause is
     // in the logs instead of only in the generic user-facing text.
@@ -5782,6 +6161,7 @@ export class Worker {
           summary: detail,
           verified: [],
           gaps: [detail],
+          unattemptedSteps: [],
           criteria: work.definition.criteria.map(({ id }) => ({
             criterionId: id,
             result: 'unknown' as const,
@@ -5796,7 +6176,7 @@ export class Worker {
         criterionId: criterion.id,
         result: 'not_evaluated' as const,
         reason: code,
-        evidenceRefs: [],
+        evidenceRefs: [...preservedEvidenceRefs],
       })),
       code,
     );
@@ -5864,6 +6244,7 @@ export class Worker {
   ): Promise<{ report: AgentReport | null; missingReason: string | null }> {
     let record;
     let input;
+    let parsedReport: AgentReport | null = null;
     try {
       input = agentReportMessages(
         role,
@@ -5891,11 +6272,11 @@ export class Worker {
           undefined,
           attemptSignal,
         );
-      if (transientRetry) {
-        // An executor's report belongs to the case it already ran: a breaker
-        // that opens meanwhile leaves it inconclusive with the original code
-        // and its evidence, never a deferred re-run of the whole case. A
-        // reproducer keeps its P10 deferral.
+      const requestReport = async () => {
+        if (!transientRetry) return invokeReport();
+        // The report belongs to evidence already gathered. A breaker outage
+        // keeps the executor report inconclusive; the reproducer keeps P10's
+        // existing deferral behavior.
         const retryOutcome = await runWithTransientModelRetry({
           invoke: invokeReport,
           signal,
@@ -5912,9 +6293,66 @@ export class Worker {
             transientRetry.onRetryScheduled?.({ ...event, stage: 'report' }),
         });
         if (retryOutcome.status === 'deferred') throw new TaskOutageDeferred();
-        record = retryOutcome.record;
-      } else {
-        record = await invokeReport();
+        return retryOutcome.record;
+      };
+      const criteria = work.definition
+        ? {
+            outline: work.definition.outline,
+            criteria: work.definition.criteria.map(({ id, description }) => ({
+              id,
+              description,
+            })),
+          }
+        : undefined;
+      let malformedReportRetries = 0;
+      for (;;) {
+        record = await requestReport();
+        if (['ok', 'repaired'].includes(record.requestResult)) {
+          parsedReport = parseAgentReport(record.data, criteria);
+          if (parsedReport) break;
+          if (malformedReportRetries < MAX_MALFORMED_REPORT_RETRIES) {
+            if (signal.aborted) throw new DomainError('CANCELLED');
+            malformedReportRetries++;
+            console.warn(
+              JSON.stringify({
+                event: 'worker.model.malformed_report_retry',
+                taskId: proof.taskId,
+                role,
+                retry: malformedReportRetries,
+                maxRetries: MAX_MALFORMED_REPORT_RETRIES,
+                parserRejected: true,
+              }),
+            );
+            continue;
+          }
+          break;
+        }
+        const malformedRecord =
+          record.requestResult === 'malformed' &&
+          record.providerStatus === undefined &&
+          (record.errorCode === 'MODEL_OUTPUT_TRUNCATED' ||
+            record.validationFailureKind === 'invalid_json' ||
+            record.validationFailureKind === 'schema_mismatch');
+        if (
+          malformedRecord &&
+          malformedReportRetries < MAX_MALFORMED_REPORT_RETRIES
+        ) {
+          if (signal.aborted) throw new DomainError('CANCELLED');
+          malformedReportRetries++;
+          console.warn(
+            JSON.stringify({
+              event: 'worker.model.malformed_report_retry',
+              taskId: proof.taskId,
+              role,
+              retry: malformedReportRetries,
+              maxRetries: MAX_MALFORMED_REPORT_RETRIES,
+              validationFailureKind: record.validationFailureKind,
+              parserRejected: false,
+            }),
+          );
+          continue;
+        }
+        break;
       }
     } catch (error) {
       if (error instanceof TaskOutageDeferred) throw error;
@@ -5952,21 +6390,13 @@ export class Worker {
               : null,
       };
     }
-    const report = parseAgentReport(
-      record.data,
-      work.definition
-        ? {
-            criteria: work.definition.criteria.map(({ id, description }) => ({
-              id,
-              description,
-            })),
-          }
-        : undefined,
-    );
-    if (!report && role === 'reproducer')
-      throw new ModelTaskFailure('MODEL_FAILURE', 'malformed');
-    if (!report || !input.clippedCriteria.size)
-      return { report, missingReason: null };
+    if (!parsedReport) {
+      if (role === 'reproducer')
+        throw new ModelTaskFailure('MODEL_FAILURE', 'malformed');
+      return { report: null, missingReason: 'MODEL_FAILURE' };
+    }
+    const report = parsedReport;
+    if (!input.clippedCriteria.size) return { report, missingReason: null };
     const incomplete = '结案输入缩短了原验收标准，无法判定。';
     // Incomplete criteria yield unknown, so the existing verdict validator
     // cannot accept a pass just because the model guessed the missing text.

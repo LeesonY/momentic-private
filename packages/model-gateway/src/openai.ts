@@ -8,6 +8,7 @@ import {
 import type { ModelMessage, ModelReasoningEffort } from '@localqa/contracts';
 import type {
   ProviderAdapter,
+  ProviderOutputMetadata,
   ProviderResponse,
   StructuredOutputMode,
   WireSchemaDiagnostic,
@@ -254,6 +255,73 @@ export async function readBoundedBody(
   return boundedText(text);
 }
 
+function completionOutputMetadata(
+  raw: string,
+): ProviderOutputMetadata | undefined {
+  let root: unknown;
+  try {
+    root = JSON.parse(raw) as unknown;
+  } catch {
+    return undefined;
+  }
+  if (!root || typeof root !== 'object' || Array.isArray(root))
+    return undefined;
+  const choices = (root as Record<string, unknown>)['choices'];
+  const choice =
+    Array.isArray(choices) && choices[0] && typeof choices[0] === 'object'
+      ? (choices[0] as Record<string, unknown>)
+      : null;
+  if (!choice) return undefined;
+  const message =
+    choice['message'] && typeof choice['message'] === 'object'
+      ? (choice['message'] as Record<string, unknown>)
+      : null;
+  const reason = choice['finish_reason'];
+  const finishReason: ProviderOutputMetadata['finishReason'] =
+    reason === 'stop' ||
+    reason === 'length' ||
+    reason === 'tool_calls' ||
+    reason === 'function_call' ||
+    reason === 'content_filter'
+      ? reason
+      : reason == null
+        ? 'unknown'
+        : 'other';
+  const calls = message?.['tool_calls'];
+  const toolCallCount: ProviderOutputMetadata['toolCallCount'] = Array.isArray(
+    calls,
+  )
+    ? calls.length === 0
+      ? 'none'
+      : calls.length === 1
+        ? 'one'
+        : 'multiple'
+    : !message || calls === null || calls === undefined
+      ? message
+        ? 'none'
+        : 'unknown'
+      : 'unknown';
+  const content = message?.['content'];
+  const contentChannel: ProviderOutputMetadata['contentChannel'] =
+    typeof content === 'string'
+      ? content.trim().length > 0
+        ? 'nonempty'
+        : 'empty'
+      : !message || content === null || content === undefined
+        ? message
+          ? 'empty'
+          : 'unknown'
+        : 'unknown';
+  return { finishReason, contentChannel, toolCallCount };
+}
+
+function outputMetadataField(raw: string): {
+  outputMetadata?: ProviderOutputMetadata;
+} {
+  const outputMetadata = completionOutputMetadata(raw);
+  return outputMetadata ? { outputMetadata } : {};
+}
+
 function completionFields(text: string): {
   reportedModelId: string | null;
   usage: ProviderResponse['usage'];
@@ -469,6 +537,7 @@ export function createOpenAIAdapter(
             failureSource: streamRead.providerError
               ? 'upstream_error'
               : 'invalid_stream',
+            ...outputMetadataField(streamRead.rawSample),
           };
         }
         bounded =
@@ -502,6 +571,7 @@ export function createOpenAIAdapter(
           usage: null,
           errorCode: statusError,
           failureSource: 'http',
+          ...outputMetadataField(resolvedBounded.text),
         };
       }
       const embedded = upstreamErrorEnvelope(resolvedBounded.text);
@@ -518,6 +588,7 @@ export function createOpenAIAdapter(
           errorCode: embedded.errorCode,
           receivedContent: false,
           failureSource: 'upstream_error',
+          ...outputMetadataField(resolvedBounded.text),
         };
       }
       let reportedModelId: string | null = null;
@@ -539,6 +610,7 @@ export function createOpenAIAdapter(
         reportedModelId,
         usage,
         errorCode: null,
+        ...outputMetadataField(resolvedBounded.text),
       };
     },
   };
