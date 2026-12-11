@@ -5891,12 +5891,20 @@ export class Worker {
       // turning a legitimate navigation into "BrowserSession is closed".
       return await runBrowserWork();
     } catch (error) {
+      // The platform's own database was busy: no model failed. Only planning and
+      // finalization have a bounded retry for this code; for other tasks it
+      // would end the whole run, so they recover like any worker failure.
+      const platformUnavailable =
+        isTransientDatabaseError(error) &&
+        !['coordinator', 'finalizer'].includes(lease.task.role);
       const { code, reason } = taskStopReason(
-        error instanceof StorageError || error instanceof DomainError
-          ? error.code
-          : errorCodeOf(error) === 'BROWSER_UNAVAILABLE'
-            ? 'BROWSER_UNAVAILABLE'
-            : 'WORKER_FAILURE',
+        platformUnavailable
+          ? 'WORKER_FAILURE'
+          : error instanceof StorageError || error instanceof DomainError
+            ? error.code
+            : errorCodeOf(error) === 'BROWSER_UNAVAILABLE'
+              ? 'BROWSER_UNAVAILABLE'
+              : 'WORKER_FAILURE',
         lease.task.role,
       );
       if (
@@ -5918,6 +5926,9 @@ export class Worker {
           taskId: proof.taskId,
           code,
           reason,
+          ...(isTransientDatabaseError(error)
+            ? { cause: 'DATABASE_UNAVAILABLE' }
+            : {}),
           lastSuccessfulHeartbeatAt: lastSuccessfulHeartbeatAt
             ? new Date(lastSuccessfulHeartbeatAt).toISOString()
             : null,

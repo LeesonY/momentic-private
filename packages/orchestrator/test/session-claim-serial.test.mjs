@@ -470,6 +470,7 @@ test('work retries a run-context snapshot race after its transaction rolls back'
   };
   let prefetched = 0;
   let validated = 0;
+  const locked = new Error('reached the run lock');
   fixture.coordinator.prefetchLeaseRun = async () => {
     prefetched += 1;
     return {
@@ -481,17 +482,19 @@ test('work retries a run-context snapshot race after its transaction rolls back'
       result: job.result,
     };
   };
-  fixture.coordinator.validateLease = async () => {
+  fixture.coordinator.validateLease = async (...args) => {
     validated += 1;
+    // No prefetched snapshot: the caller takes the locks before reading.
+    if (args[6] === undefined) throw locked;
     throw PREFETCH_RETRY;
   };
 
   await assert.rejects(
     fixture.coordinator.work(scope, proof),
-    (error) => error === PREFETCH_RETRY,
+    (error) => error === locked,
   );
-  assert.equal(prefetched, 3, 'initial read plus two bounded retries');
-  assert.equal(validated, 3);
+  assert.equal(prefetched, 2, 'two unlocked reads');
+  assert.equal(validated, 3, 'the third try locks the run before reading');
 });
 
 test('input timeout fences an already-issued ordinary lease', async () => {

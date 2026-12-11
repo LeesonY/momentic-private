@@ -866,3 +866,36 @@ test('4. pulseActiveTime migrates legacy audit_log active.sample onto run_budget
     'repeated pulses/heartbeats must never append active.sample rows to audit_log',
   );
 });
+
+test('5. work() starts a task although other tasks keep adding run events while it reads', async () => {
+  await closeActiveRuns();
+  const seeded = await seedRun({ jobs: 1 });
+  const scope = { projectId: project.id, workerId: 'busy-run-worker' };
+  const runtime = new RuntimeClient(coordinator, scope, {}, {});
+  const lease = await runtime.claim(30);
+  assert.ok(lease);
+
+  let reads = 0;
+  let overtaken = 0;
+  const prefetchLeaseRun = coordinator.prefetchLeaseRun;
+  coordinator.prefetchLeaseRun = async function (...args) {
+    const snapshot = await prefetchLeaseRun.apply(this, args);
+    reads += 1;
+    // Another task's event right after every read, unless the run is locked.
+    const { rowCount } = await root.query(
+      `UPDATE runs SET event_seq=event_seq+1 WHERE id=(
+         SELECT id FROM runs WHERE id=$1 FOR UPDATE SKIP LOCKED)`,
+      [seeded.runId],
+    );
+    overtaken += rowCount;
+    return snapshot;
+  };
+  try {
+    const work = await runtime.work(proofOf(lease));
+    assert.equal(work.task.id, lease.task.id);
+  } finally {
+    delete coordinator.prefetchLeaseRun;
+  }
+  assert.ok(overtaken >= 2, 'the unlocked reads were overtaken');
+  assert.equal(reads - overtaken, 1, 'the last read held the run lock');
+});

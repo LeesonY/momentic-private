@@ -15,6 +15,7 @@ import { pathToFileURL } from 'node:url';
 import { BrowserManager } from '@localqa/browser';
 import { parseContract } from '@localqa/contracts';
 import { DomainError, TRANSIENT_REPRODUCTION_FAILURES } from '@localqa/domain';
+import { DatabaseUnavailableError } from '@localqa/storage';
 import { Worker, taskStopReason } from '../dist/index.js';
 import {
   checkPersistentBrowserHealth,
@@ -238,6 +239,48 @@ test('taskStopReason maps BROWSER_UNAVAILABLE and WORKER_FAILURE to worker_failu
     code: 'CAPTURE_FAILED',
     reason: 'worker_failure',
   });
+});
+
+test('a busy platform database never stops an agent task as a model failure', async () => {
+  for (const [role, reason, code] of [
+    ['executor', 'worker_failure', 'WORKER_FAILURE'],
+    ['explorer', 'worker_failure', 'WORKER_FAILURE'],
+    // Planning keeps the code its own bounded retry looks for.
+    ['coordinator', 'model_failure', 'SERVICE_UNAVAILABLE'],
+  ]) {
+    const scratch = mkdtempSync(join(tmpdir(), 'localqa-db-busy-'));
+    const stops = [];
+    try {
+      const worker = new Worker({
+        runtime: {
+          async claim() {
+            return {
+              task: { id: randomUUID(), runId: randomUUID(), role },
+              fencingToken: 1,
+              leaseToken: 'fake',
+              contextVersion: 1,
+            };
+          },
+          async work() {
+            throw new DatabaseUnavailableError();
+          },
+          async stop(_proof, stopReason, failure) {
+            stops.push([stopReason, failure.code]);
+          },
+          async heartbeat() {
+            return { contextVersion: 1, cancelRequested: false };
+          },
+        },
+        browser: {},
+        scratch,
+        heartbeatMs: 10000,
+      });
+      await worker.once();
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+    assert.deepEqual(stops, [[reason, code]], role);
+  }
 });
 
 test('P22 #1: work.signIn createSession crash stops as worker_failure/BROWSER_UNAVAILABLE (never AUTH_FAILED) and next task recovers', async () => {

@@ -1769,16 +1769,26 @@ export class Coordinator {
     });
   }
   async work(scope: WorkerScope, proof: LeaseProof): Promise<Work> {
-    for (let attempt = 0; ; attempt++) {
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
         return await this.workIn(scope, proof);
       } catch (error) {
-        if (error !== PREFETCH_RETRY || attempt >= 2) throw error;
+        if (error !== PREFETCH_RETRY) throw error;
       }
     }
+    // Every event of the run makes an unlocked snapshot stale, and a run with
+    // several active tasks emits them faster than this reads. Read the last
+    // time under the run lock, which no event can overtake: giving up here
+    // would stop the task before it did anything.
+    return this.workIn(scope, proof, true);
   }
-  private async workIn(scope: WorkerScope, proof: LeaseProof): Promise<Work> {
+  private async workIn(
+    scope: WorkerScope,
+    proof: LeaseProof,
+    lockFirst = false,
+  ): Promise<Work> {
     return this.tx(async (client) => {
+      if (lockFirst) await this.validateLease(client, scope, proof);
       const prefetch = await this.prefetchLeaseRun(client, scope, proof);
       if (prefetch.run.contextVersion !== proof.contextVersion)
         throw new StorageError('LEASE_EXPIRED');
