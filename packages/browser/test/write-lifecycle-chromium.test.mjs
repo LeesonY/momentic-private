@@ -181,6 +181,121 @@ test(
 );
 
 test(
+  'a completed POST remains known through list navigation, sustained DOM updates and failed polling GETs, then edit/delete continue',
+  TEST_OPTIONS,
+  async (t) => {
+    const listPage = html(
+      '记录列表',
+      `<h1 id="state">记录列表</h1><div id="pulse"></div>
+       <button type="button" id="edit">编辑</button>
+       <button type="button" id="delete">删除</button>`,
+      `setInterval(() => {
+         const node = document.createElement('i');
+         document.getElementById('pulse').appendChild(node);
+         setTimeout(() => node.remove(), 5);
+       }, 30);
+       setInterval(() => fetch('/poll').catch(() => {}), 100);
+       document.getElementById('edit').onclick = async () => {
+         await fetch('/edit', { method: 'POST' });
+         document.getElementById('state').textContent = '编辑完成';
+       };
+       document.getElementById('delete').onclick = async () => {
+         await fetch('/delete', { method: 'DELETE' });
+         document.getElementById('state').textContent = '清理完成';
+       };`,
+    );
+    const host = await fixture(
+      t,
+      savePage({
+        script: `document.querySelector('form').addEventListener('submit', async (event) => {
+          event.preventDefault();
+          await (await fetch('/save', { method: 'POST' })).text();
+          window.location.href = '/list';
+        });`,
+      }),
+      {
+        'POST /save': (res) => res.writeHead(200).end('saved'),
+        'GET /list': (res) => sendHtml(res, listPage),
+        'GET /poll': (res) => res.writeHead(502).end('poll unavailable'),
+        'POST /edit': (res) => res.writeHead(200).end('edited'),
+        'DELETE /delete': (res) => res.writeHead(200).end('deleted'),
+      },
+    );
+    const saved = await save(host);
+    assert.equal(saved.snapshot.displayUrl, `${host.origin}/list`);
+    assert.equal(saved.snapshot.title, '记录列表');
+    assertPhases(saved.phases);
+    assert.equal(
+      saved.snapshot.settled,
+      false,
+      'DOM churn only degrades the observation',
+    );
+    const edited = await host.session.executeTool(
+      click(saved.snapshot, '编辑'),
+      {
+        onWritePhase: (phase) => saved.phases.push(phase),
+      },
+    );
+    assertSucceeded(edited);
+    const deleted = await host.session.executeTool(click(edited.data, '删除'), {
+      onWritePhase: (phase) => saved.phases.push(phase),
+    });
+    assertSucceeded(deleted);
+    assertVisible(deleted.data, '清理完成');
+    assert.ok(!saved.phases.includes('unconfirmed'), saved.phases.join(','));
+    assert.deepEqual(host.requests.slice(0, 4), [
+      'GET /start',
+      'POST /save',
+      'GET /list',
+      'GET /poll',
+    ]);
+    assert.ok(host.requests.includes('POST /edit'));
+    assert.ok(host.requests.includes('DELETE /delete'));
+  },
+);
+
+test(
+  'a completed HTTP 500 is a known response and the observed error remains available',
+  TEST_OPTIONS,
+  async (t) => {
+    const host = await fixture(
+      t,
+      savePage({
+        script: `document.querySelector('form').addEventListener('submit', async (event) => {
+          event.preventDefault();
+          const response = await fetch('/save', { method: 'POST' });
+          document.getElementById('state').textContent = 'HTTP ' + response.status;
+        });`,
+      }),
+      {
+        'POST /save': (res) =>
+          res
+            .writeHead(500, { 'Content-Type': 'text/plain' })
+            .end('save rejected'),
+      },
+    );
+    const { snapshot, phases } = await save(host);
+    assertPhases(phases);
+    assertVisible(snapshot, 'HTTP 500');
+    assert.deepEqual(host.requests, ['GET /start', 'POST /save']);
+  },
+);
+
+test(
+  'a failed POST connection remains outcome unknown',
+  TEST_OPTIONS,
+  async (t) => {
+    const host = await fixture(t, savePage({ script: FETCH_SAVE }), {
+      'POST /save': (res) => res.socket.destroy(),
+    });
+    const { snapshot, phases } = await save(host);
+    assertPhases(phases, true);
+    assertVisible(snapshot, '读响应失败');
+    assert.deepEqual(host.requests, ['GET /start', 'POST /save']);
+  },
+);
+
+test(
   'POST response with headers but no body end is unconfirmed, without replay',
   TEST_OPTIONS,
   async (t) => {
@@ -463,7 +578,7 @@ test(
 );
 
 test(
-  'known conservative baseline: a hash-only change after 303 is unconfirmed',
+  'main-frame hash change after a completed write affects only observation stability',
   TEST_OPTIONS,
   async (t) => {
     const host = await fixture(
@@ -476,8 +591,8 @@ test(
       `),
     );
     const { snapshot, phases } = await save(host);
+    assertPhases(phases);
     assertReceipt(snapshot, `${host.origin}/saved#receipt`);
-    assertPhases(phases, true); // Known false positive, not a failed save.
     assert.deepEqual(host.requests, POST_REDIRECT_GET);
   },
 );

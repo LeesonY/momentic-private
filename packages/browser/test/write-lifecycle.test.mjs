@@ -438,12 +438,13 @@ for (const [phase, effect, reasonCode] of [
   });
 }
 
-for (const [label, effect, settled] of [
+for (const [label, effect, settled, unconfirmed] of [
   [
     'DOM cap',
     (state) => {
       state.churn = true;
     },
+    false,
     false,
   ],
   [
@@ -451,6 +452,8 @@ for (const [label, effect, settled] of [
     (state) => {
       state.probeLost = true;
     },
+    false,
+    false,
   ],
   [
     'title fallback',
@@ -459,12 +462,16 @@ for (const [label, effect, settled] of [
         throw new Error('Title unavailable');
       };
     },
+    false,
+    false,
   ],
   [
     'main frame fallback',
     (state) => {
       state.mainUnavailable = true;
     },
+    false,
+    false,
   ],
   [
     'page closed during capture',
@@ -474,6 +481,8 @@ for (const [label, effect, settled] of [
         return 'Workflow';
       };
     },
+    false,
+    true,
   ],
   [
     'another HTTP request is still pending after the first fully completed',
@@ -483,9 +492,11 @@ for (const [label, effect, settled] of [
       first.finish();
       httpRequest(page, { method: 'PATCH' });
     },
+    false,
+    true,
   ],
 ]) {
-  test(`${label} leaves the existing success envelope internally unconfirmed`, async (t) => {
+  test(`${label} affects observation stability independently from write completion`, async (t) => {
     const { execute, click, state, page, events } = await fixture(t);
     state.effect = () => effect(state, page);
     const result = await execute(click);
@@ -495,8 +506,9 @@ for (const [label, effect, settled] of [
       'pre_dispatch',
       'dispatching',
       'driver:click',
-      'unconfirmed',
+      ...(unconfirmed ? ['unconfirmed'] : []),
     ]);
+    if (!unconfirmed) assert.equal(result.data.settled, false);
   });
 }
 
@@ -547,7 +559,7 @@ for (const writeClick of ['open', 'choose']) {
   });
 }
 
-for (const code of [400, 503]) {
+for (const code of [400, 500, 503]) {
   test(`a fully received HTTP ${code} is observed and an unrelated pending GET is ignored`, async (t) => {
     const { execute, click, state, page, events } = await fixture(t);
     state.networkMaxMs = 500;
@@ -573,6 +585,46 @@ for (const code of [400, 503]) {
     assert.deepEqual(events, ['pre_dispatch', 'dispatching', 'driver:click']);
   });
 }
+
+test('completed POST is known while DOM churn and failed periodic GETs leave the observation unsettled', async (t) => {
+  const { execute, click, state, page, events } = await fixture(t);
+  state.domMaxMs = 60;
+  state.networkMaxMs = 300;
+  state.churn = true;
+  state.effect = () => {
+    const post = httpRequest(page);
+    post.headers(200);
+    post.finish();
+    const polling = httpRequest(page, { method: 'GET', url: `${origin}/poll` });
+    polling.headers(502);
+    polling.finish();
+  };
+  const result = await execute(click);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(
+    result.data.settled,
+    false,
+    'the DOM probe only affects observation',
+  );
+  assert.deepEqual(events, ['pre_dispatch', 'dispatching', 'driver:click']);
+});
+
+test('a write request that fails after response headers remains outcome unknown', async (t) => {
+  const { execute, click, state, page, events } = await fixture(t);
+  state.effect = () => {
+    const post = httpRequest(page);
+    post.headers(200);
+    post.fail();
+  };
+  const result = await execute(click);
+  assert.equal(result.status, 'succeeded');
+  assert.deepEqual(events, [
+    'pre_dispatch',
+    'dispatching',
+    'driver:click',
+    'unconfirmed',
+  ]);
+});
 
 for (const late of ['pending', 'failed after headers']) {
   test(`a request ${late} during snapshot still prevents write confirmation`, async (t) => {
@@ -615,13 +667,12 @@ test('a redirected fetch with headers but a lost body stays unconfirmed without 
   };
   const result = await execute(click);
   assert.equal(result.status, 'succeeded');
-  assert.equal(result.data.settled, undefined);
-  assert.deepEqual(events, [
-    'pre_dispatch',
-    'dispatching',
-    'driver:click',
-    'unconfirmed',
-  ]);
+  assert.equal(
+    result.data.settled,
+    false,
+    'failed redirect GET only degrades observation',
+  );
+  assert.deepEqual(events, ['pre_dispatch', 'dispatching', 'driver:click']);
 });
 
 for (const redirect of [
@@ -637,7 +688,9 @@ for (const redirect of [
 ]) {
   test(`POST 303: ${redirect}`, { timeout: 1500 }, async (t) => {
     const { execute, state, page, target, events } = await fixture(t);
-    const confirmed = redirect === 'finished';
+    const observationConfirmed = redirect === 'finished';
+    const outcomeUnknown =
+      redirect === '303 response lost' || redirect === 'foreign origin';
     const stalls = redirect.startsWith('stalled rearm');
     state.domMaxMs = redirect === 'no rearm budget' ? 0 : 100;
     if (stalls) state.stallRearm = redirect.split(' ').at(-1);
@@ -699,15 +752,23 @@ for (const redirect of [
     }
     assert.equal(
       state.domProbes,
-      confirmed || stalls || redirect === 'later unproven document' ? 2 : 1,
+      observationConfirmed || stalls || redirect === 'later unproven document'
+        ? 2
+        : 1,
       'only a completed owned replacement within the cap re-arms, at most once',
     );
     assert.deepEqual(events, [
       'pre_dispatch',
       'dispatching',
       'driver:element.press',
-      ...(confirmed ? [] : ['unconfirmed']),
+      ...(outcomeUnknown ? ['unconfirmed'] : []),
     ]);
+    if (
+      !outcomeUnknown &&
+      redirect !== 'foreign origin' &&
+      !observationConfirmed
+    )
+      assert.equal(result.data.settled, false);
   });
 }
 
@@ -808,17 +869,18 @@ function complete303(state, page, url) {
 }
 
 test('a rejected replacement install consumes the single re-arm allowance even with budget remaining', async (t) => {
-  const { execute, click, state, page, events } = await fixture(t);
+  const { session, execute, click, state, page, events } = await fixture(t);
   state.effect = () => complete303(state, page, `${origin}/approved/receipt`);
   state.stallRearm = 'rejected install';
-  assert.equal((await execute(click)).status, 'succeeded');
+  const result = await execute(click);
+  assert.equal(result.status, 'succeeded');
   assert.equal(state.domProbes, 2);
-  assert.deepEqual(events, [
-    'pre_dispatch',
-    'dispatching',
-    'driver:click',
-    'unconfirmed',
-  ]);
+  assert.deepEqual(events, ['pre_dispatch', 'dispatching', 'driver:click']);
+  assert.equal(result.data.settled, false);
+  assert.equal(
+    (await session.executeTool({ name: 'observe', args: {} })).status,
+    'succeeded',
+  );
 });
 
 for (const scenario of [
@@ -929,7 +991,7 @@ test('document replaced during node extraction is re-observed, not confirmed as 
   assert.deepEqual(events, ['pre_dispatch', 'dispatching', 'driver:click']);
 });
 
-test('document lost at the same URL without replacement proof is unconfirmed', async (t) => {
+test('document lost at the same URL without replacement proof affects observation only', async (t) => {
   const { execute, click, state, events } = await fixture(t);
   state.effect = () => {
     state.title = async () => {
@@ -937,14 +999,11 @@ test('document lost at the same URL without replacement proof is unconfirmed', a
       return 'Unproved document';
     };
   };
-  assert.equal((await execute(click)).status, 'succeeded');
+  const result = await execute(click);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.data.settled, false);
   assert.equal(state.domProbes, 1);
-  assert.deepEqual(events, [
-    'pre_dispatch',
-    'dispatching',
-    'driver:click',
-    'unconfirmed',
-  ]);
+  assert.deepEqual(events, ['pre_dispatch', 'dispatching', 'driver:click']);
 });
 
 for (const result of [
@@ -966,17 +1025,14 @@ for (const result of [
         return 'Still editing';
       };
     };
-    assert.equal((await execute(click)).status, 'succeeded');
-    assert.deepEqual(events, [
-      'pre_dispatch',
-      'dispatching',
-      'driver:click',
-      'unconfirmed',
-    ]);
+    const receipt = await execute(click);
+    assert.equal(receipt.status, 'succeeded');
+    assert.equal(receipt.data.settled, false);
+    assert.deepEqual(events, ['pre_dispatch', 'dispatching', 'driver:click']);
   });
 }
 
-test('two unfinished independent main navigation requests at the same URL do not prove a replacement by URL alone', async (t) => {
+test('two unfinished independent main navigation requests do not change known write outcome', async (t) => {
   const { execute, click, state, page, events } = await fixture(t);
   state.effect = () => {
     const url = `${origin}/approved/receipt`;
@@ -984,8 +1040,6 @@ test('two unfinished independent main navigation requests at the same URL do not
     const second = httpRequest(page, { method: 'GET', url, navigation: true });
     first.headers(200);
     second.headers(204);
-    // Only the first request commits a document. Both transfers eventually
-    // finish, but the event by URL cannot identify the later request's commit.
     state.url = url;
     state.document++;
     page.emit('framenavigated', page.mainFrame());
@@ -993,14 +1047,11 @@ test('two unfinished independent main navigation requests at the same URL do not
     first.finish();
     second.finish();
   };
-  assert.equal((await execute(click)).status, 'succeeded');
+  const result = await execute(click);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.data.settled, false);
   assert.equal(state.domProbes, 1, 'no unique navigation proof to re-arm');
-  assert.deepEqual(events, [
-    'pre_dispatch',
-    'dispatching',
-    'driver:click',
-    'unconfirmed',
-  ]);
+  assert.deepEqual(events, ['pre_dispatch', 'dispatching', 'driver:click']);
 });
 
 // Advance the network/DOM/cleanup timers deterministically. No assertions on
@@ -1060,15 +1111,11 @@ test('a replacement install arriving after its deadline is released without dela
   state.stallRearm = 'late install';
   state.installWait = Promise.withResolvers();
   state.effect = () => complete303(state, page, `${origin}/approved/receipt`);
-  const result = await clock.run(execute(click));
-  assert.equal(result.status, 'succeeded');
+  const receipt = await clock.run(execute(click));
+  assert.equal(receipt.status, 'succeeded');
+  assert.equal(receipt.data.settled, false);
   assert.equal(clock.now(), 100);
-  assert.deepEqual(events, [
-    'pre_dispatch',
-    'dispatching',
-    'driver:click',
-    'unconfirmed',
-  ]);
+  assert.deepEqual(events, ['pre_dispatch', 'dispatching', 'driver:click']);
   assert.equal(
     (await session.executeTool({ name: 'observe', args: {} })).status,
     'succeeded',
@@ -1236,12 +1283,7 @@ test('a stalled recapture cannot publish a late snapshot or consume the next act
   const receipt = await clock.run(execute(click));
   assert.equal(read, 2, 'recapture was attempted');
   assert.equal(receipt.status, 'succeeded');
-  assert.deepEqual(events, [
-    'pre_dispatch',
-    'dispatching',
-    'driver:click',
-    'unconfirmed',
-  ]);
+  assert.deepEqual(events, ['pre_dispatch', 'dispatching', 'driver:click']);
   const observed = await session.executeTool({ name: 'observe', args: {} });
   assert.equal(observed.data.title, 'Later inspection');
   let frameReads = 0;
@@ -1337,12 +1379,7 @@ test('a recapture crossing its deadline in summaries does not drain diagnostics 
   assert.equal(crossed, true);
   assert.equal(result.status, 'succeeded');
   assert.equal(result.data.title, 'Old');
-  assert.deepEqual(events, [
-    'pre_dispatch',
-    'dispatching',
-    'driver:click',
-    'unconfirmed',
-  ]);
+  assert.deepEqual(events, ['pre_dispatch', 'dispatching', 'driver:click']);
   assert.equal(
     await retained(),
     true,
@@ -1418,8 +1455,8 @@ test('only an accepted recapture may evict witnesses and drain diagnostics, even
   assert.equal(result.data.downloads[0].suggestedFilename, 'receipt.txt');
   assert.deepEqual(
     events,
-    ['pre_dispatch', 'dispatching', 'driver:click', 'unconfirmed'],
-    'the deadline still prevents confirmation',
+    ['pre_dispatch', 'dispatching', 'driver:click'],
+    'observation deadline does not undo the completed write',
   );
   const inspected = await session.executeTool({ name: 'observe', args: {} });
   assert.equal(inspected.data.dialogs, undefined);
@@ -1438,15 +1475,12 @@ test('a second document replacement while recapturing cannot reuse the settled p
       return 'Changing documents';
     };
   };
-  assert.equal((await execute(click)).status, 'succeeded');
+  const receipt = await execute(click);
+  assert.equal(receipt.status, 'succeeded');
+  assert.equal(receipt.data.settled, false);
   assert.equal(state.document, 2);
   assert.equal(state.domProbes, 2, 'at most one replacement probe');
-  assert.deepEqual(events, [
-    'pre_dispatch',
-    'dispatching',
-    'driver:click',
-    'unconfirmed',
-  ]);
+  assert.deepEqual(events, ['pre_dispatch', 'dispatching', 'driver:click']);
 });
 
 for (const name of ['click', 'press']) {

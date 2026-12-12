@@ -11,9 +11,11 @@ export interface DomSettleResult {
 type ReplacementDocument = { request: Request; confirmed: boolean };
 
 export interface WriteNetworkWatch {
-  /** A checkpoint identifies a quiet interval, not merely an empty pending set. */
+  /** Wait for dispatch-time writes to receive requestfinished/requestfailed. */
   settle(signal?: AbortSignal, deadline?: number): Promise<number | undefined>;
   isConfirmed(checkpoint: number | undefined): boolean;
+  /** Whether the relevant document/redirect observation is ready; GET polling is ignored. */
+  isObservationReady(checkpoint: number | undefined): boolean;
   replacementDocument(): ReplacementDocument | undefined;
   stop(): void;
 }
@@ -89,7 +91,7 @@ const isReadRequest = (request: Request) =>
  */
 export function watchWriteNetwork(
   page: Page,
-  { graceMs = 250, quietMs = 250, maxMs = 2500 } = {},
+  { graceMs = 250, maxMs = 2500 } = {},
 ): WriteNetworkWatch {
   const context = page.context();
   const knownPages = new Set([...context.pages(), page]);
@@ -98,10 +100,13 @@ export function watchWriteNetwork(
   const withoutHash = (url: string) => url.split('#')[0];
   const tracked = new WeakSet<Request>();
   const pending = new Set<Request>();
-  let revision = 0;
-  let lastActivityAt = -Infinity;
-  let unconfirmed = false;
+  const pendingWrites = new Set<Request>();
+  let writeRevision = 0;
+  let lastWriteActivityAt = -Infinity;
+  let outcomeUnknown = false;
   let firstSettleAt: number | undefined;
+  let navigationUnknown = false;
+  let observationUnsettled = false;
   let navigation:
     | {
         request: Request;
@@ -110,12 +115,15 @@ export function watchWriteNetwork(
         finished: boolean;
       }
     | undefined;
-  const changed = () => {
-    revision++;
-    lastActivityAt = performance.now();
+  const writeChanged = () => {
+    writeRevision++;
+    lastWriteActivityAt = performance.now();
   };
   const newPage = (candidate: Page) => {
-    if (!knownPages.has(candidate)) unconfirmed = true;
+    if (!knownPages.has(candidate)) outcomeUnknown = true;
+  };
+  const onPageClosed = () => {
+    outcomeUnknown = true;
   };
   const onRequest = (request: Request) => {
     const url = request.url();
@@ -132,19 +140,19 @@ export function watchWriteNetwork(
       }
     } catch {
       // Initial popup navigation or a request with no provable page owner.
-      if (isNavigation || !isReadRequest(request)) unconfirmed = true;
+      if (isNavigation || !isReadRequest(request)) outcomeUnknown = true;
       return;
     }
     const from = request.redirectedFrom();
     const mainNavigation = isNavigation && frame === mainFrame;
-    if (
-      mainNavigation ||
-      !isReadRequest(request) ||
-      (from && tracked.has(from))
-    ) {
+    const writeRequest = !isReadRequest(request);
+    if (writeRequest) {
+      pendingWrites.add(request);
+      writeChanged();
+    }
+    if (mainNavigation || writeRequest || (from && tracked.has(from))) {
       tracked.add(request);
       pending.add(request);
-      changed();
     }
     // Even a standalone GET replacing the main document must be observed:
     // a response/snapshot from the old document is not its confirmation.
@@ -157,7 +165,7 @@ export function watchWriteNetwork(
         from !== navigation.request &&
         !(navigation.committed && navigation.loaded && navigation.finished)
       )
-        unconfirmed = true;
+        navigationUnknown = true;
       navigation = {
         request,
         committed: false,
@@ -168,20 +176,26 @@ export function watchWriteNetwork(
   };
   const onFinished = (request: Request) => {
     if (!pending.delete(request)) return;
-    changed();
+    if (pendingWrites.delete(request)) writeChanged();
     if (navigation?.request === request) navigation.finished = true;
   };
   const onFailed = (request: Request) => {
-    if (pending.delete(request)) {
-      changed();
-      unconfirmed = true;
+    const wasNavigation = navigation?.request === request;
+    const wasTracked = tracked.has(request);
+    const writeFailed = pendingWrites.delete(request);
+    pending.delete(request);
+    if (writeFailed) {
+      writeRevision++;
+      lastWriteActivityAt = performance.now();
+      outcomeUnknown = true;
     }
-    if (navigation?.request === request) navigation = undefined;
+    if (wasNavigation || (wasTracked && !writeFailed)) {
+      observationUnsettled = true;
+      if (wasNavigation) navigation = undefined;
+    }
   };
   const onNavigated = (frame: Frame) => {
-    if (frame !== mainFrame) return;
-    changed();
-    if (!navigation) return;
+    if (frame !== mainFrame || !navigation) return;
     if (
       !navigation.committed &&
       withoutHash(frame.url()) === withoutHash(navigation.request.url())
@@ -190,53 +204,61 @@ export function watchWriteNetwork(
     else {
       // A further history/hash change cannot prove which replacement was read.
       navigation = undefined;
-      unconfirmed = true;
+      navigationUnknown = true;
     }
   };
   const onLoaded = () => {
-    if (navigation?.committed && !navigation.loaded) {
-      navigation.loaded = true;
-      changed();
-    }
+    if (navigation?.committed && !navigation.loaded) navigation.loaded = true;
   };
   const navigationComplete = () =>
     !navigation ||
     (navigation.committed && navigation.loaded && navigation.finished);
-  const quiet = (now: number) =>
+  const writeComplete = (now: number, start: number) =>
     !page.isClosed() &&
-    pending.size === 0 &&
-    navigationComplete() &&
-    now - lastActivityAt >= quietMs;
+    !outcomeUnknown &&
+    pendingWrites.size === 0 &&
+    now - start >= graceMs &&
+    (lastWriteActivityAt === -Infinity || now - lastWriteActivityAt >= graceMs);
   context.on('page', newPage);
   context.on('request', onRequest);
   context.on('requestfinished', onFinished);
   context.on('requestfailed', onFailed);
   page.on('popup', newPage);
+  page.on('close', onPageClosed);
   page.on('framenavigated', onNavigated);
   page.on('domcontentloaded', onLoaded);
   return {
     settle: async (signal, deadline) => {
       const start = (firstSettleAt ??= performance.now());
       const end = deadline ?? start + maxMs;
-      while (!signal?.aborted && !unconfirmed) {
+      while (!signal?.aborted && !outcomeUnknown && !page.isClosed()) {
         const now = performance.now();
-        if (now <= end && now - start >= graceMs && quiet(now)) return revision;
+        if (now <= end && writeComplete(now, start)) return writeRevision;
         if (now >= end) break;
         await pause(end, signal);
       }
       // A cap without a complete quiet interval is not cured by a body
       // eventually arriving while the DOM or snapshot is being read.
-      unconfirmed = true;
+      outcomeUnknown = true;
       return undefined;
     },
     isConfirmed: (checkpoint) =>
       checkpoint !== undefined &&
-      !unconfirmed &&
-      checkpoint === revision &&
-      quiet(performance.now()),
+      !outcomeUnknown &&
+      !page.isClosed() &&
+      checkpoint === writeRevision &&
+      pendingWrites.size === 0,
+    isObservationReady: (checkpoint) =>
+      checkpoint !== undefined &&
+      !page.isClosed() &&
+      !observationUnsettled &&
+      !navigationUnknown &&
+      pending.size === 0 &&
+      navigationComplete(),
     replacementDocument: () => {
       if (
-        unconfirmed ||
+        navigationUnknown ||
+        outcomeUnknown ||
         !navigation ||
         page.isClosed() ||
         new URL(navigation.request.url()).origin !== origin
@@ -253,6 +275,7 @@ export function watchWriteNetwork(
       context.off('requestfinished', onFinished);
       context.off('requestfailed', onFailed);
       page.off('popup', newPage);
+      page.off('close', onPageClosed);
       page.off('framenavigated', onNavigated);
       page.off('domcontentloaded', onLoaded);
     },

@@ -1950,6 +1950,8 @@ export class BrowserSessionImpl implements BrowserSession {
       else
         callerSignal?.addEventListener('abort', callerAborted, { once: true });
       let writeUnconfirmed = false;
+      let writeDispatched = false;
+      let evidenceWatchUnavailable = false;
       const onWriteEvidence = options?.onWritePhase
         ? options.onWriteEvidence
         : undefined;
@@ -1961,7 +1963,10 @@ export class BrowserSessionImpl implements BrowserSession {
           ? await watchWriteEvidence(
               this.evidencePage(toolCall),
               () => this.socketFramesSent,
-            ).catch(() => undefined)
+            ).catch(() => {
+              evidenceWatchUnavailable = true;
+              return undefined;
+            })
           : undefined;
       try {
         await this.rememberCurrentSessionStorage();
@@ -1992,6 +1997,7 @@ export class BrowserSessionImpl implements BrowserSession {
             getIdlePollingSignatures: () => this.idlePollingSignatures,
             onWritePhase: onWritePhase
               ? (phase) => {
+                  if (phase === 'dispatching') writeDispatched = true;
                   if (phase === 'unconfirmed') writeUnconfirmed = true;
                   onWritePhase(phase);
                 }
@@ -2007,15 +2013,18 @@ export class BrowserSessionImpl implements BrowserSession {
         await this.rememberCurrentSessionStorage();
         this.currentSnapshot = snapshot;
         const evidence = await evidenceWatch?.finish();
-        if (
-          evidence &&
-          result.status === 'succeeded' &&
-          !combinedController.signal.aborted
-        ) {
-          // No write channel was used: the audit journal records the action's
-          // own outcome rather than an unconfirmed write.
-          if (!evidence.mutationObserved) writeUnconfirmed = false;
-          onWriteEvidence?.(evidence);
+        if (evidenceWatchUnavailable && writeDispatched) {
+          writeUnconfirmed = true;
+          options?.onWritePhase?.('unconfirmed');
+        }
+        if (evidence && !combinedController.signal.aborted) {
+          if (evidence.outcomeUnknown) {
+            writeUnconfirmed = true;
+            onWritePhase?.('unconfirmed');
+          }
+          if (result.status === 'succeeded') {
+            onWriteEvidence?.(evidence);
+          }
         }
         // The task continues in its login browser. Known auth values remain
         // private even if the application echoes them on a later page.

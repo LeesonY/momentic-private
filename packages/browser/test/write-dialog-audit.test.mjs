@@ -266,13 +266,14 @@ test('the local session audit requires review for unconfirmed writes without cha
   });
   let expected = envelope();
   const hooks = [];
+  let makeUnknown = true;
   t.mock.method(session.executor, 'execute', async (_, { onWritePhase }) => {
     hooks.push(onWritePhase);
     const intent = inspectActionAudit(auditPath).at(-1);
     assert.equal(intent.status, 'outcome_unknown', 'intent precedes dispatch');
     assert.equal(intent.outcome, null);
     onWritePhase?.('dispatching');
-    onWritePhase?.('unconfirmed');
+    if (makeUnknown) onWritePhase?.('unconfirmed');
     return { result: { ...expected }, snapshot };
   });
 
@@ -295,10 +296,26 @@ test('the local session audit requires review for unconfirmed writes without cha
   assert.equal(unknown.actionId, expected.actionId);
   assert.equal(unknown.requiresReview, true);
 
+  makeUnknown = false;
+  expected = envelope();
+  const completedPhases = [];
+  assert.deepEqual(
+    await session.executeTool(call, {
+      onWritePhase: (phase) => completedPhases.push(phase),
+    }),
+    expected,
+  );
+  assert.deepEqual(completedPhases, ['pre_dispatch', 'dispatching']);
+  const completed = inspectActionAudit(auditPath).at(-1);
+  assert.equal(completed.outcome, 'succeeded');
+  assert.equal(completed.reasonCode, null);
+  assert.equal(completed.requiresReview, false);
+
   expected = envelope();
   assert.deepEqual(await session.executeTool(call), expected);
-  assert.equal(hooks[1], undefined, 'unclassified calls do not gain a hook');
-  const [, legacy] = inspectActionAudit(auditPath);
+  assert.equal(hooks[2], undefined, 'unclassified calls do not gain a hook');
+  const legacy = inspectActionAudit(auditPath).at(-1);
+  assert.ok(legacy);
   assert.equal(legacy.status, 'settled');
   assert.equal(legacy.outcome, 'succeeded');
   assert.equal(legacy.reasonCode, null);

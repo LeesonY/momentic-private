@@ -452,12 +452,6 @@ const uncertainWriteScenarios = [
     unconfirmed: true,
   },
   {
-    label: 'unsettled snapshot despite success envelope',
-    name: 'click',
-    code: 'ACTION_OUTCOME_UNKNOWN',
-    unstable: true,
-  },
-  {
     label: 'unknown dispatch phase on a legacy port',
     name: 'click',
     code: 'BROWSER_UNAVAILABLE',
@@ -487,8 +481,6 @@ for (const scenario of uncertainWriteScenarios) {
           options.onWritePhase?.('unconfirmed');
           return success(snapshot([account]));
         }
-        if (scenario.unstable)
-          return success({ ...snapshot([account]), settled: false });
         return {
           status: scenario.cancelled ? 'cancelled' : 'failed',
           reasonCode: scenario.code,
@@ -528,6 +520,76 @@ for (const scenario of uncertainWriteScenarios) {
     }
   });
 }
+
+test('a fully completed write with an unsettled observation is ledgered as success and the case continues through edit and cleanup', async () => {
+  const entry = snapshot([node('save', { role: 'button', name: '保存' })]);
+  const afterSave = snapshot([
+    node('edit', { role: 'button', name: '编辑' }),
+    node('delete', { role: 'button', name: '删除' }),
+  ]);
+  const afterEdit = snapshot([
+    node('confirm-edit', { role: 'button', name: '确认编辑' }),
+    node('delete', { role: 'button', name: '删除' }),
+  ]);
+  const afterDelete = snapshot([
+    node('empty', { role: 'status', text: '已清理' }),
+  ]);
+  const call = (before, id) => ({
+    name: 'click',
+    args: {
+      target: {
+        snapshotId: before.snapshotId,
+        pageId,
+        frameId: 'main',
+        nodeId: id,
+      },
+    },
+  });
+  const phases = [];
+  const result = await runExecutor({
+    actionPolicy: 'approved_workflows',
+    writeKind: 'save',
+    proposedRounds: [
+      [call(entry, 'save')],
+      [call(afterSave, 'edit')],
+      [call(afterEdit, 'delete')],
+    ],
+    executeTool(action, options) {
+      if (action.name === 'navigate') return success(entry);
+      if (action.name === 'observe') return success(afterDelete);
+      options.onWritePhase?.('pre_dispatch');
+      options.onWritePhase?.('dispatching');
+      options.onWriteEvidence?.({ mutationObserved: true });
+      phases.push(action.args.target.nodeId);
+      if (action.args.target.nodeId === 'save')
+        return success({ ...afterSave, settled: false });
+      if (action.args.target.nodeId === 'edit') return success(afterEdit);
+      if (action.args.target.nodeId === 'delete') return success(afterDelete);
+      assert.fail(`unexpected write target ${action.args.target.nodeId}`);
+    },
+  });
+  assert.deepEqual(phases, ['save', 'edit', 'delete']);
+  assert.deepEqual(result.toolCalls, [
+    'navigate',
+    'click',
+    'click',
+    'click',
+    'capture',
+    'observe',
+  ]);
+  assert.deepEqual(
+    result.records.slice(1, 4).map((record) => record.status),
+    ['succeeded', 'succeeded', 'succeeded'],
+  );
+  assert.ok(
+    result.modelPayloads.some((payload) =>
+      JSON.stringify(payload).includes('settled'),
+    ),
+  );
+  assert.ok(JSON.stringify(result.modelPayloads).includes('settled=false'));
+  assert.ok(result.toolOptions[1].signal instanceof AbortSignal);
+  assert.equal(result.finishes[0]?.failure, undefined);
+});
 
 test('a proven pre-dispatch refusal and a read-only browser failure stay ordinary failures', async () => {
   const entry = snapshot([account]);

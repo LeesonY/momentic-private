@@ -16,25 +16,28 @@ export interface BrowserExecuteToolOptions {
    * Internal opt-in for an authorization classified as a business write.
    * Never enable it for an ordinary, unclassified interaction. The synchronous
    * signal is not part of a ToolResult.
-   * Emitted at entry, before each possible write command, and on a successful
-   * result whose completion could not be confirmed, respectively. Once a
-   * command is attempted, a failure or cancellation does not prove no write.
+   * Emitted at entry, before each possible write command, and when the write
+   * outcome cannot be determined. Once a command is attempted, a failure or
+   * cancellation does not prove no write.
    */
   onWritePhase?: (phase: BrowserWritePhase) => void;
   /**
    * Internal opt-in, only together with onWritePhase. Called once, after a
    * succeeded result, with what the observation window (from before the first
-   * driver command until the result) saw. `mutationObserved` is false only
-   * when no write channel was used: no non-GET request anywhere in the
-   * context, no new page, no native form submission and no WebSocket frame.
-   * Not called for a failed/cancelled result or when the watch could not start.
+   * driver command until the result) saw. `mutationObserved` only reports whether
+   * a write channel was detected; `outcomeUnknown` is the settlement signal.
+   * A completed non-GET request is a known result even if the DOM is still
+   * settling; uncertain form, WebSocket, new-page, closed-page, or watcher
+   * setup cases set `outcomeUnknown`.
    */
   onWriteEvidence?: (evidence: BrowserWriteEvidence) => void;
 }
 
 export interface BrowserWriteEvidence {
-  /** False only with complete proof that no write channel was used. */
+  /** True if any write channel was observed, including a completed HTTP write. */
   mutationObserved: boolean;
+  /** Present only for channels whose completion cannot be confirmed safely. */
+  outcomeUnknown?: true;
 }
 
 /**

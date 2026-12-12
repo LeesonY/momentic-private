@@ -176,8 +176,7 @@ test('P5: 新建Workflow opening a create page by GET navigation plus a route ch
   try {
     const open = await h.click('新建Workflow');
     assert.equal(open.result.status, 'succeeded');
-    // The production symptom: the write observation cannot confirm it.
-    assert.ok(open.phases.includes('unconfirmed'), open.phases.join(','));
+    assert.deepEqual(open.phases, ['pre_dispatch', 'dispatching']);
     assert.deepEqual(open.evidence, [{ mutationObserved: false }]);
     assert.deepEqual(open.writes, []);
   } finally {
@@ -190,18 +189,28 @@ test('every write channel keeps the write: POST, WebSocket frame, native form su
   try {
     const post = await h.click('一键创建');
     assert.deepEqual(post.evidence, [{ mutationObserved: true }]);
+    assert.ok(!post.phases.includes('unconfirmed'), post.phases.join(','));
     assert.deepEqual(post.writes, ['POST /api/quick']);
 
     const framesBefore = h.app.frames();
     const socket = await h.click('新建会话');
-    assert.deepEqual(socket.evidence, [{ mutationObserved: true }]);
+    assert.deepEqual(socket.evidence, [
+      { mutationObserved: true, outcomeUnknown: true },
+    ]);
+    assert.ok(socket.phases.includes('unconfirmed'), socket.phases.join(','));
     assert.ok(h.app.frames() > framesBefore, 'the frame reached the server');
 
     const form = await h.click('新建查询');
-    assert.deepEqual(form.evidence, [{ mutationObserved: true }]);
+    assert.deepEqual(form.evidence, [
+      { mutationObserved: true, outcomeUnknown: true },
+    ]);
+    assert.ok(form.phases.includes('unconfirmed'), form.phases.join(','));
 
     const popup = await h.click('新建窗口');
-    assert.deepEqual(popup.evidence, [{ mutationObserved: true }]);
+    assert.deepEqual(popup.evidence, [
+      { mutationObserved: true, outcomeUnknown: true },
+    ]);
+    assert.ok(popup.phases.includes('unconfirmed'), popup.phases.join(','));
   } finally {
     await h.close();
   }

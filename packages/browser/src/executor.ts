@@ -1259,7 +1259,8 @@ export class ToolExecutor {
         !observation.incomplete &&
         network.isConfirmed(networkCheckpoint) &&
         (await dom.verify()) &&
-        network.isConfirmed(networkCheckpoint);
+        network.isConfirmed(networkCheckpoint) &&
+        network.isObservationReady(networkCheckpoint);
       // Take the usual first observation even on a settle cap (diagnostic
       // evidence). A late or incomplete capture cannot itself prove success.
       let observation = await take(settled);
@@ -1333,7 +1334,8 @@ export class ToolExecutor {
           }
         }
       }
-      writeUnconfirmed ||= !proven;
+      writeUnconfirmed ||= !network.isConfirmed(networkCheckpoint);
+      if (!proven) observation.snapshot.settled = false;
       // The probe remains alive through both snapshot and proof. Cleanup
       // uses that probe's existing deadline/signal, even after a re-arm.
       await dom.stop();
