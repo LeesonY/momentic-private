@@ -110,7 +110,22 @@ test('unknown diagnostic is discarded and deterministic failures stay off the re
   }
 });
 
-test('executor agentReport stays null on model infrastructure errors but names the real code instead of AGENT_REPORT_MISSING', async () => {
+test('executor agentReport names the real model infrastructure code; a timeout, outage or rate limit ends the case inconclusive', async () => {
+  const transient = new Set([
+    'MODEL_TIMEOUT',
+    'SERVICE_UNAVAILABLE',
+    'RATE_LIMITED',
+  ]);
+  const assertOutcome = (outcome, expectedCode) => {
+    if (!transient.has(expectedCode)) {
+      assert.deepEqual(outcome, { report: null, missingReason: expectedCode });
+      return;
+    }
+    assert.equal(outcome.missingReason, expectedCode);
+    assert.equal(outcome.platformFailureReasonCode, expectedCode);
+    assert.equal(outcome.report.status, 'inconclusive');
+    assert.match(outcome.report.gaps[0], new RegExp(expectedCode));
+  };
   const work = {
     definition: {
       title: 'Fixture',
@@ -176,21 +191,18 @@ test('executor agentReport stays null on model infrastructure errors but names t
       browser: { close: async () => {} },
       scratch: '.',
     });
-    assert.deepEqual(await outcomeOf(worker), {
-      report: null,
-      missingReason: expectedCode,
-    });
-    assert.equal(
-      await worker.agentReport(
-        {},
-        'executor',
-        work,
-        emptySnapshot,
-        [],
-        new AbortController().signal,
-      ),
-      null,
+    assertOutcome(await outcomeOf(worker), expectedCode);
+    const report = await worker.agentReport(
+      {},
+      'executor',
+      work,
+      emptySnapshot,
+      [],
+      new AbortController().signal,
     );
+    if (transient.has(expectedCode))
+      assert.equal(report.status, 'inconclusive');
+    else assert.equal(report, null);
   }
 
   // 2. Thrown provider errors: domain codes as they are, plain codes only from
@@ -224,10 +236,7 @@ test('executor agentReport stays null on model infrastructure errors but names t
       browser: { close: async () => {} },
       scratch: '.',
     });
-    assert.deepEqual(await outcomeOf(worker), {
-      report: null,
-      missingReason: expectedCode,
-    });
+    assertOutcome(await outcomeOf(worker), expectedCode);
   }
 
   // 3. The run budget still stops the task, not just the report.
