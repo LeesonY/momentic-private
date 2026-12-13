@@ -2858,6 +2858,7 @@ export class Coordinator {
             decision.denial,
             decision.node,
             decision.enterButton,
+            decision.denial === 'TARGET_NOT_FOUND' ? owned?.pageId : undefined,
           );
         if (run.effectiveConfig.actionPolicy === 'approved_workflows') {
           writeTarget = classifyBusinessWriteTarget(call, owned);

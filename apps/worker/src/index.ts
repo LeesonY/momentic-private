@@ -112,7 +112,12 @@ import {
   packRrwebRecording,
   recordingArtifact,
 } from './recording.js';
-import { observeWindow } from './observation-window.js';
+import { actionNodeWindow, observeWindow } from './observation-window.js';
+import {
+  missingTarget,
+  RECENT_SNAPSHOT_LIMIT,
+  type MissingTarget,
+} from './target-not-found.js';
 import {
   MAX_SELECTION_CHANGE_ITEMS,
   MAX_SORT_CHANGE_ITEMS,
@@ -838,6 +843,7 @@ type GrantDenial = DeniedControl & {
   tool: string;
   reasonCode: string;
   enterButton?: DeniedControl;
+  targetNotFound?: MissingTarget['diagnostic'];
 };
 
 /**
@@ -870,7 +876,9 @@ export function denialGuidance(
 ): string {
   if (reasonCode === 'TARGET_NOT_FOUND' && isSwitchPageCall(rejectedCall))
     return '目标标签页不存在或已关闭，动作没有执行。不要重复切换到该 pageId；平台已重新观察，请仅使用最新观察 openPages 里仍存活且 switchable=true 的 pageId。';
-  if (reasonCode === 'VERSION_CONFLICT' || reasonCode === 'TARGET_NOT_FOUND')
+  if (reasonCode === 'TARGET_NOT_FOUND')
+    return '未找到目标。不要猜测编号或重复提交旧目标。若未附最新观察，请先调用 observe。';
+  if (reasonCode === 'VERSION_CONFLICT')
     return '快照已过期。不要重复提交同一个目标。先核对动作是否已生效，若未附最新观察，请先调用 observe。确需重试时只用最新观察里的 nodeId。';
   if (reasonCode === 'TARGET_NOT_ALLOWED') {
     return isSwitchPageCall(rejectedCall)
@@ -1332,7 +1340,7 @@ export function actionObservation(
   testDataNamePrefix?: string | null,
 ) {
   if (!snapshot) return null;
-  const visible = snapshot.nodes.filter((node) => node.visible);
+  const { nodes, truncated } = actionNodeWindow(snapshot);
   const openPages = summarizeOpenPages(snapshot.openPages, includeDialogs);
   return {
     snapshotId: snapshot.snapshotId,
@@ -1341,11 +1349,11 @@ export function actionObservation(
     title: clip(snapshot.title, 200),
     status: snapshot.responseStatus,
     ...(testDataNamePrefix ? { testDataNamePrefix } : {}),
-    truncated: snapshot.truncated || visible.length > 200,
+    truncated,
     // Visible controls are already in nodes; the full name list is added only
     // when nodes are cut, beside the collapsed-menu evidence nodes cannot show.
     ...(({ controls, controlsOmitted, ...dropdown }) =>
-      snapshot.truncated || visible.length > 200
+      truncated
         ? {
             controls,
             ...(controlsOmitted ? { controlsOmitted } : {}),
@@ -1406,7 +1414,7 @@ export function actionObservation(
           })),
         }
       : {}),
-    nodes: observeWindow(visible, 200).map((node) => {
+    nodes: nodes.map((node) => {
       const name = clip(node.name, 100);
       const text = clip(node.text, 160);
       return {
@@ -4020,6 +4028,45 @@ export class Worker {
         >();
         const staleGrants = new WeakSet<ToolCall>();
         const grantDenials: GrantDenial[] = [];
+        const missingTargets = new WeakMap<ToolCall, MissingTarget>();
+        const targetNotFoundCounts = {
+          total: 0,
+          neverObserved: 0,
+          fromOldSnapshot: 0,
+          observationTruncated: 0,
+        };
+        const denialSummary = () => ({
+          ...(grantDenials.length ? { grantDenials } : {}),
+          ...(targetNotFoundCounts.total ? { targetNotFoundCounts } : {}),
+        });
+        const recordTargetNotFound = (
+          call: ToolCall,
+          target: NodeTarget,
+          current: BrowserSnapshot,
+          trace: GrantDenial,
+          sourcePageId?: string,
+        ) => {
+          const existing = missingTargets.get(call);
+          if (existing) return existing;
+          const miss = missingTarget(target, current, recentSnapshots, {
+            role: trace.role,
+            name: trace.name,
+            ...(sourcePageId ? { sourcePageId } : {}),
+          });
+          missingTargets.set(call, miss);
+          trace.targetNotFound = miss.diagnostic;
+          targetNotFoundCounts.total++;
+          if (
+            !miss.diagnostic.inCurrentSnapshot &&
+            !miss.diagnostic.inPriorSnapshots
+          )
+            targetNotFoundCounts.neverObserved++;
+          if (miss.diagnostic.fromOldSnapshot)
+            targetNotFoundCounts.fromOldSnapshot++;
+          if (miss.diagnostic.observationTruncated)
+            targetNotFoundCounts.observationTruncated++;
+          return miss;
+        };
         const exploreWriteRefusals = new Map<string, ExplorerWriteRefusal>();
         const execute = async (
           call: ToolCall,
@@ -4084,6 +4131,7 @@ export class Worker {
               const denial = (
                 error as {
                   denial?: Partial<DeniedControl> & {
+                    sourcePageId?: string;
                     enterButton?: Partial<DeniedControl>;
                   };
                 } | null
@@ -4124,7 +4172,7 @@ export class Worker {
                   value: string | null | undefined,
                   limit: number,
                 ) =>
-                  exploreWriteDenials
+                  exploreWriteDenials || code === 'TARGET_NOT_FOUND'
                     ? redactWriteControlLabel(value ?? null, limit)
                     : (value ?? null);
                 trace = {
@@ -4141,6 +4189,20 @@ export class Worker {
                       }
                     : {}),
                 };
+              }
+              if (
+                code === 'TARGET_NOT_FOUND' &&
+                snapshot &&
+                'target' in actual.args &&
+                actual.args.target
+              ) {
+                recordTargetNotFound(
+                  call,
+                  actual.args.target,
+                  snapshot,
+                  trace,
+                  denial?.sourcePageId,
+                );
               }
               grantDenials.push(trace);
               if (grantDenials.length > 20) grantDenials.shift();
@@ -4997,7 +5059,7 @@ export class Worker {
               sourceVersionId: work.definition.regression!.sourceVersionId,
               sourceDocumentSha256:
                 work.definition.regression!.sourceDocumentSha256,
-              ...(grantDenials.length ? { grantDenials } : {}),
+              ...denialSummary(),
             },
             results,
             replay.reasonCode ?? undefined,
@@ -5617,7 +5679,7 @@ export class Worker {
                 currentSnapshotBeforeCall.snapshotId,
                 currentSnapshotBeforeCall,
               );
-              if (recentSnapshots.size > 4)
+              if (recentSnapshots.size > RECENT_SNAPSHOT_LIMIT)
                 recentSnapshots.delete(recentSnapshots.keys().next().value!);
             }
             const parsed = parseTargetedRebindableToolCall(rawCall);
@@ -5888,6 +5950,32 @@ export class Worker {
             if (!executed) {
               // The agent is told and decides what to do next, as in Mo.
               const reasonCode = dispatch.reasonCode ?? 'POLICY_DENIED';
+              if (reasonCode === 'TARGET_NOT_FOUND' && before) {
+                const failedCall =
+                  parseTargetedRebindableToolCall(effectiveCall);
+                if (failedCall) {
+                  const target = failedCall.args.target;
+                  const frameId = target.frameId ?? 'main';
+                  const node = before.nodes.find(
+                    (candidate) =>
+                      candidate.nodeId === target.nodeId &&
+                      candidate.frameId === frameId,
+                  );
+                  const browserTrace: GrantDenial = {
+                    tool: failedCall.name,
+                    reasonCode,
+                    role: redactWriteControlLabel(node?.role ?? null, 120),
+                    name: redactWriteControlLabel(node?.name ?? null, 200),
+                  };
+                  const call = effectiveCall as ToolCall;
+                  const alreadyRecorded = missingTargets.has(call);
+                  recordTargetNotFound(call, target, before, browserTrace);
+                  if (!alreadyRecorded) {
+                    grantDenials.push(browserTrace);
+                    if (grantDenials.length > 20) grantDenials.shift();
+                  }
+                }
+              }
               if (reasonCode === 'CASE_ACTION_LIMIT') caseLimitReached = true;
               if (reasonCode === 'EXPLORE_PAGE_LIMIT')
                 exploreLimitReached = true;
@@ -6030,6 +6118,16 @@ export class Worker {
                   });
                 }
               }
+              if (reasonCode === 'TARGET_NOT_FOUND' && before && parsed) {
+                // Browser failures can use the same advice without being
+                // attributed to the grant stage or changing retry decisions.
+                const call = effectiveCall as TargetedRebindableToolCall;
+                const miss =
+                  missingTargets.get(call) ??
+                  missingTarget(call.args.target, before, recentSnapshots);
+                const feedback = miss.feedback(latestObservation ?? before);
+                if (feedback) content.push({ type: 'text', text: feedback });
+              }
               const postDenialSnapshotId =
                 latestObservation?.snapshotId ??
                 (snapshot as BrowserSnapshot | null)?.snapshotId ??
@@ -6151,7 +6249,7 @@ export class Worker {
             ...(exploreWriteRefusals.size
               ? { exploreWriteRefusals: [...exploreWriteRefusals.values()] }
               : {}),
-            ...(grantDenials.length ? { grantDenials } : {}),
+            ...denialSummary(),
             ...(exploreLimitReached
               ? {
                   exploreLimit: {
@@ -6265,7 +6363,7 @@ export class Worker {
                   modelActionDenialReasons,
                 }
               : {}),
-            ...(grantDenials.length ? { grantDenials } : {}),
+            ...denialSummary(),
             ...(caseLimitReached
               ? {
                   caseActionLimit: {

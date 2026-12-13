@@ -630,6 +630,457 @@ const writeRef = (snap, node, controlType = 'button') => ({
   controlIndex: snap.nodes.indexOf(node) + 1,
 });
 
+// Exercise the dispatch, grant, recovery observation and job-result paths.
+async function runMissingTarget(observations, decisions, denial) {
+  let shown = 0;
+  const result = await runExplorer({
+    first: observations[0],
+    maxActionsPerCase: 30,
+    decisions: () => decisions,
+    grant(call) {
+      if (call.args.target)
+        throw Object.assign(new StorageError('TARGET_NOT_FOUND'), { denial });
+      return { step: { id: randomUUID() } };
+    },
+    executeTool(call) {
+      assert.ok(['navigate', 'observe'].includes(call.name));
+      return success(observations[shown++] ?? observations.at(-1));
+    },
+  });
+  const feedback = result.modelPayloads
+    .at(-1)
+    .messages.filter((msg) => msg.role === 'tool')
+    .at(-1);
+  return {
+    job: result.finishes[0],
+    feedback: feedback.content.map((part) => part.text).join('\n'),
+    ...result,
+  };
+}
+
+test('P57: never-observed IDs retain only shape, even for page text and frame names', async () => {
+  const first = businessSnapshot(1, [businessNode('main_node_1', '查找')]);
+  const cases = [
+    ['testid_页面标记' + '尾'.repeat(90), 'testid_prefix'],
+    ['frame-3-页面标记_text_12', 'generated_text'],
+    ['main_node_123', 'generated_node'],
+    ['页面标记_node_12', 'other'],
+  ];
+  for (const [nodeId, shape] of cases) {
+    const target = {
+      snapshotId: first.snapshotId,
+      pageId: first.pageId,
+      nodeId,
+    };
+    const { job, feedback, browserCalls } = await runMissingTarget(
+      [first],
+      [toolDecision('type_text', { target, text: '输入内容不进入诊断' })],
+    );
+    assert.deepEqual(job.grantDenials, [
+      {
+        tool: 'type_text',
+        reasonCode: 'TARGET_NOT_FOUND',
+        role: null,
+        name: null,
+        targetNotFound: {
+          nodeIdShape: shape,
+          snapshotLag: 0,
+          inCurrentSnapshot: false,
+          inPriorSnapshots: false,
+          observedLag: null,
+          fromOldSnapshot: false,
+          observationTruncated: false,
+        },
+      },
+    ]);
+    assert.deepEqual(job.targetNotFoundCounts, {
+      total: 1,
+      neverObserved: 1,
+      fromOldSnapshot: 0,
+      observationTruncated: 0,
+    });
+    assert.doesNotMatch(JSON.stringify(job), /页面标记|输入内容不进入诊断/);
+    assert.ok(!JSON.stringify(job.grantDenials).includes(nodeId));
+    assert.ok(shape.length <= 60);
+    assert.match(
+      feedback,
+      /该 nodeId 不在任何观察里，只能使用最新观察中的 nodeId/,
+    );
+    assert.doesNotMatch(
+      feedback,
+      /页面标记|快照已过期|suggestedTarget|retryTarget/,
+    );
+    assert.deepEqual(
+      browserCalls.map((call) => call.name),
+      ['navigate', 'observe'],
+    );
+  }
+});
+
+test('P57: a reused old ID yields only the unique usable target in the recovery observation', async () => {
+  const original = businessNode('main_node_5', '查询');
+  const first = businessSnapshot(1, [original]);
+  const next = businessSnapshot(2, [businessNode('main_node_8', '查询')]);
+  const current = businessSnapshot(3, [businessNode('main_node_9', '查询')]);
+  const match = businessNode('main_node_10', '查询');
+  const recovered = businessSnapshot(4, [
+    match,
+    businessNode('another', '查询', { role: 'link' }),
+    businessNode('hidden', '查询', { visible: false }),
+    businessNode('disabled', '查询', { enabled: false }),
+  ]);
+  for (const cited of [first, current]) {
+    const { job, feedback, grants, browserCalls } = await runMissingTarget(
+      [first, next, current, recovered],
+      [
+        toolDecision('observe', {}),
+        toolDecision('observe', {}),
+        click(cited, original),
+      ],
+    );
+    assert.deepEqual(job.grantDenials[0].targetNotFound, {
+      nodeIdShape: 'generated_node',
+      snapshotLag: cited === first ? 2 : 0,
+      inCurrentSnapshot: false,
+      inPriorSnapshots: true,
+      observedLag: 2,
+      fromOldSnapshot: true,
+      observationTruncated: false,
+    });
+    assert.deepEqual(job.targetNotFoundCounts, {
+      total: 1,
+      neverObserved: 0,
+      fromOldSnapshot: 1,
+      observationTruncated: 0,
+    });
+    assert.match(feedback, /旧快照.*最新观察/);
+    assert.match(feedback, /仅供核对.*未自动执行/);
+    assert.ok(
+      feedback.includes(
+        `"suggestedTarget":${JSON.stringify(targetOf(recovered, match))}`,
+      ),
+    );
+    assert.doesNotMatch(
+      feedback,
+      /不在任何观察里|retryTarget|已按当前页面重新定位/,
+    );
+    assert.equal(grants.filter(({ call }) => call.name === 'click').length, 1);
+    assert.deepEqual(
+      browserCalls.map((call) => call.name),
+      ['navigate', 'observe', 'observe', 'observe'],
+    );
+  }
+});
+
+test('P57: coordinator labels can identify a new ID but ambiguous or unusable matches cannot', async () => {
+  const first = businessSnapshot(1, [businessNode('first', '菜单')]);
+  const actual = businessNode('testid_new', '更多');
+  const target = {
+    ...targetOf(first, actual),
+    snapshotId: randomUUID(),
+    nodeId: 'unseen',
+  };
+  for (const nodes of [
+    [actual],
+    [actual, { ...actual, nodeId: 'second' }],
+    [{ ...actual, visible: false }],
+    [{ ...actual, enabled: false }],
+    [{ ...actual, sensitive: true }],
+    [{ ...actual, role: 'link' }],
+    [actual, { ...actual, name: '重复编号' }],
+  ]) {
+    const recovered = businessSnapshot(2, nodes);
+    const { job, feedback } = await runMissingTarget(
+      [first, recovered],
+      [toolDecision('hover', { target })],
+      actual,
+    );
+    assert.equal(job.grantDenials[0].targetNotFound.snapshotLag, null);
+    assert.equal(job.targetNotFoundCounts.fromOldSnapshot, 0);
+    if (nodes.length === 1 && nodes[0] === actual) {
+      assert.ok(
+        feedback.includes(
+          `"suggestedTarget":${JSON.stringify(targetOf(recovered, actual))}`,
+        ),
+      );
+    } else {
+      assert.doesNotMatch(feedback, /suggestedTarget/);
+    }
+    assert.ok(!JSON.stringify(job.grantDenials).includes('testid_new'));
+  }
+});
+
+test('P57: distinguish raw snapshot hits, promoted nodes and a truncated acting window', async () => {
+  const controls = Array.from({ length: 200 }, (_, n) =>
+    businessNode(`main_node_${n}`, `查询 ${n}`),
+  );
+  const omitted = controls.at(-1);
+  const notice = businessNode('main_text_7', '消息', { role: 'alert' });
+  const large = businessSnapshot(1, [...controls, notice]);
+  const small = businessSnapshot(2, [businessNode('new', '重新查询')]);
+  for (const [first, node, observedLag] of [
+    [large, omitted, null],
+    [large, notice, 0],
+    [{ ...small, truncated: true }, businessNode('never', '其他'), null],
+    [businessSnapshot(3, controls), omitted, 0],
+  ]) {
+    const { job, feedback } = await runMissingTarget(
+      [first, small],
+      [click(first, node)],
+    );
+    const trace = job.grantDenials[0].targetNotFound;
+    assert.equal(trace.inCurrentSnapshot, node.nodeId !== 'never');
+    assert.equal(trace.observedLag, observedLag);
+    assert.equal(
+      job.targetNotFoundCounts.neverObserved,
+      Number(!trace.inCurrentSnapshot && !trace.inPriorSnapshots),
+    );
+    const truncated = first.stateVersion !== 3;
+    assert.equal(trace.observationTruncated, truncated);
+    assert.equal(
+      job.targetNotFoundCounts.observationTruncated,
+      Number(truncated),
+    );
+    assert.equal(/观察被截断.*滚动或聚焦.*observe/.test(feedback), truncated);
+  }
+});
+
+test('P57: an explicit frame ID permits a unique subframe replacement', async () => {
+  const original = businessNode('frame-1-panel_node_2', '筛选', {
+    frameId: 'frame-1-panel',
+  });
+  const first = businessSnapshot(1, [original]);
+  const fresh = { ...original, nodeId: 'frame-1-panel_node_7' };
+  const refreshed = businessSnapshot(2, [fresh]);
+  const { job, feedback } = await runMissingTarget(
+    [first, refreshed],
+    [
+      toolDecision('click', {
+        target: {
+          snapshotId: first.snapshotId,
+          pageId: first.pageId,
+          frameId: original.frameId,
+          nodeId: original.nodeId,
+        },
+      }),
+    ],
+  );
+  assert.equal(job.grantDenials[0].targetNotFound.observedLag, 0);
+  assert.ok(
+    feedback.includes(
+      `"suggestedTarget":${JSON.stringify(targetOf(refreshed, fresh))}`,
+    ),
+  );
+});
+
+test('P57: same node IDs in another frame or page are not target evidence', async () => {
+  const subframe = businessNode('testid_save', '保存', {
+    frameId: 'frame-1-checkout',
+  });
+  const first = businessSnapshot(1, [subframe]);
+  const target = {
+    snapshotId: first.snapshotId,
+    pageId: first.pageId,
+    nodeId: subframe.nodeId,
+  };
+  const current = businessSnapshot(2, [subframe]);
+  const { job, feedback } = await runMissingTarget(
+    [first, current],
+    [toolDecision('observe', {}), toolDecision('hover', { target })],
+    { role: 'button', name: '保存' },
+  );
+  assert.equal(job.grantDenials[0].targetNotFound.inCurrentSnapshot, false);
+  assert.equal(job.grantDenials[0].targetNotFound.inPriorSnapshots, false);
+  assert.doesNotMatch(feedback, /suggestedTarget/);
+
+  const otherPage = {
+    ...businessSnapshot(3, [businessNode('testid_save', '保存')]),
+    pageId: '33333333-3333-4333-8333-333333333333',
+  };
+  const sameIdOnCurrentPage = {
+    ...businessSnapshot(4, [businessNode('main_save', '保存')]),
+    pageId: '44444444-4444-4444-8444-444444444444',
+  };
+  const pageTarget = {
+    snapshotId: otherPage.snapshotId,
+    pageId: sameIdOnCurrentPage.pageId,
+    nodeId: 'testid_save',
+  };
+  const crossPage = await runMissingTarget(
+    [otherPage, sameIdOnCurrentPage],
+    [
+      toolDecision('observe', {}),
+      toolDecision('hover', { target: pageTarget }),
+    ],
+    { role: 'button', name: '保存' },
+  );
+  assert.equal(
+    crossPage.job.grantDenials[0].targetNotFound.inCurrentSnapshot,
+    false,
+  );
+  assert.equal(
+    crossPage.job.grantDenials[0].targetNotFound.inPriorSnapshots,
+    false,
+  );
+  assert.doesNotMatch(crossPage.feedback, /suggestedTarget/);
+});
+
+test('P57: an aged-out cross-page citation cannot borrow a current-page suggestion', async () => {
+  const pageA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const pageB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const original = businessNode('old_save', '保存');
+  const first = {
+    ...businessSnapshot(1, [original]),
+    pageId: pageA,
+  };
+  const later = Array.from({ length: 6 }, (_, index) => ({
+    ...businessSnapshot(index + 2, [
+      businessNode(`current_save_${index}`, '保存'),
+    ]),
+    pageId: pageB,
+  }));
+  const { job, feedback } = await runMissingTarget(
+    [first, ...later],
+    [
+      toolDecision('observe', {}),
+      toolDecision('observe', {}),
+      toolDecision('observe', {}),
+      toolDecision('observe', {}),
+      toolDecision('observe', {}),
+      toolDecision('hover', {
+        target: {
+          snapshotId: first.snapshotId,
+          pageId: pageB,
+          frameId: 'main',
+          nodeId: original.nodeId,
+        },
+      }),
+    ],
+    { role: 'button', name: '保存', sourcePageId: pageA },
+  );
+  assert.equal(job.grantDenials[0].targetNotFound.snapshotLag, null);
+  assert.equal(job.grantDenials[0].targetNotFound.inCurrentSnapshot, false);
+  assert.doesNotMatch(feedback, /suggestedTarget/);
+});
+
+test('P57: raw target outside the acting window is not called never observed', async () => {
+  const nodes = Array.from({ length: 200 }, (_, index) =>
+    businessNode(`main_node_${index}`, `按钮 ${index}`),
+  );
+  const omitted = businessNode('main_node_omitted', '最后一个');
+  const first = businessSnapshot(1, [...nodes, omitted]);
+  const { job, feedback } = await runMissingTarget(
+    [first],
+    [click(first, omitted)],
+  );
+  const diagnostic = job.grantDenials[0].targetNotFound;
+  assert.equal(diagnostic.inCurrentSnapshot, true);
+  assert.equal(diagnostic.observedLag, null);
+  assert.equal(job.targetNotFoundCounts.neverObserved, 0);
+  assert.match(feedback, /观察被截断/);
+  assert.doesNotMatch(feedback, /不在任何观察里/);
+});
+
+test('P57: browser-side TARGET_NOT_FOUND also records bounded diagnostics', async () => {
+  const node = businessNode('main_node_2', '查询');
+  const first = businessSnapshot(1, [node]);
+  const current = businessSnapshot(2, [node]);
+  const { finishes, modelPayloads, grants } = await runExplorer({
+    first,
+    decisions: () => [click(first, node)],
+    grant: () => ({ step: { id: randomUUID() } }),
+    executeTool(call) {
+      if (call.name === 'click')
+        return {
+          status: 'failed',
+          reasonCode: 'TARGET_NOT_FOUND',
+          data: first,
+        };
+      return success(call.name === 'navigate' ? first : current);
+    },
+  });
+  const result = finishes[0];
+  assert.equal(grants.filter(({ call }) => call.name === 'click').length, 1);
+  assert.equal(result.grantDenials.length, 1);
+  assert.deepEqual(result.grantDenials[0].targetNotFound, {
+    nodeIdShape: 'generated_node',
+    snapshotLag: 0,
+    inCurrentSnapshot: true,
+    inPriorSnapshots: false,
+    observedLag: 0,
+    fromOldSnapshot: false,
+    observationTruncated: false,
+  });
+  assert.deepEqual(result.targetNotFoundCounts, {
+    total: 1,
+    neverObserved: 0,
+    fromOldSnapshot: 0,
+    observationTruncated: 0,
+  });
+  assert.ok(
+    modelPayloads[1].messages.some((message) => message.role === 'tool'),
+  );
+});
+
+test('P57: exhausted recovery budget preserves the denial without an empty message or unchanged suggestion', async () => {
+  const node = businessNode('main_node_2', '查询');
+  const first = businessSnapshot(1, [node]);
+  const { modelPayloads, browserCalls, finishes } = await runExplorer({
+    first,
+    decisions: () => [click(first, node)],
+    grant(call) {
+      if (call.name === 'click') throw new StorageError('TARGET_NOT_FOUND');
+      if (call.name === 'observe') throw new StorageError('BUDGET_EXCEEDED');
+      return { step: { id: randomUUID() } };
+    },
+    executeTool: () => success(first),
+  });
+  const tool = modelPayloads[1].messages.find(
+    (message) => message.role === 'tool',
+  );
+  assert.ok(tool.content.every((part) => part.text?.trim()));
+  const feedback = tool.content.map((part) => part.text).join('\n');
+  assert.match(feedback, /未找到目标.*先调用 observe/);
+  assert.doesNotMatch(feedback, /suggestedTarget|retryTarget|不在任何观察里/);
+  assert.deepEqual(
+    browserCalls.map((call) => call.name),
+    ['navigate'],
+  );
+  assert.equal(finishes[0].targetNotFoundCounts.total, 1);
+});
+
+test('P57: counts overlap and outlive the four-snapshot window and 20-entry denial trace', async () => {
+  const original = businessNode('main_node_0', '旧控件');
+  const first = businessSnapshot(1, [original]);
+  const recent = Array.from({ length: 4 }, (_, i) => ({
+    ...businessSnapshot(i + 2, [businessNode(`next_${i}`, '新控件')]),
+    truncated: true,
+  }));
+  const { job, feedback } = await runMissingTarget(
+    [first, ...recent],
+    [
+      ...recent.map(() => toolDecision('observe', {})),
+      click(recent[0], businessNode('unknown', '无')),
+      ...Array.from({ length: 20 }, () => click(first, original)),
+    ],
+  );
+  assert.equal(job.grantDenials.length, 20);
+  assert.ok(
+    job.grantDenials.every(
+      ({ targetNotFound: d }) =>
+        d.snapshotLag === null && !d.inPriorSnapshots && d.observedLag === null,
+    ),
+  );
+  assert.deepEqual(job.targetNotFoundCounts, {
+    total: 21,
+    neverObserved: 21,
+    fromOldSnapshot: 1,
+    observationTruncated: 21,
+  });
+  assert.match(feedback, /不在任何观察里/);
+  assert.doesNotMatch(feedback, /旧快照或旧节点/);
+});
+
 async function runRefusalSequence(observations, decisions) {
   const byId = new Map(observations.map((snap) => [snap.snapshotId, snap]));
   const classify = (call) =>

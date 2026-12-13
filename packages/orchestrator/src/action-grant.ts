@@ -545,24 +545,26 @@ export function actionDenied(
   code: ActionDenialCode,
   node?: Pick<SnapshotNode, 'role' | 'name'> | null,
   enterButton?: Pick<SnapshotNode, 'role' | 'name'> | null,
+  sourcePageId?: string,
 ): StorageError {
   // A StorageError, not a DomainError: Coordinator.tx rewrites DomainError
   // codes outside its short allowlist to VALIDATION_ERROR, and Database then
   // maps non-StorageError failures to SERVICE_UNAVAILABLE. A refusal must
   // reach the dispatcher with its own code.
   const error = new StorageError(code);
-  if (node)
+  if (node || sourcePageId)
     (
       error as StorageError & {
         denial?: {
           role: string | null;
           name: string | null;
           enterButton?: { role: string | null; name: string | null };
+          sourcePageId?: string;
         };
       }
     ).denial = {
-      role: node.role ? node.role.slice(0, 120) : null,
-      name: node.name ? node.name.slice(0, 200) : null,
+      role: node?.role ? node.role.slice(0, 120) : null,
+      name: node?.name ? node.name.slice(0, 200) : null,
       ...(enterButton
         ? {
             enterButton: {
@@ -571,6 +573,7 @@ export function actionDenied(
             },
           }
         : {}),
+      ...(sourcePageId ? { sourcePageId: sourcePageId.slice(0, 64) } : {}),
     };
   return error;
 }

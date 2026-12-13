@@ -1,3 +1,5 @@
+import type { BrowserSnapshot } from '@localqa/contracts';
+
 /**
  * Model-facing node window.
  *
@@ -19,6 +21,16 @@ export interface ObservableNode {
 const LIVE_ROLES = new Set(['alert', 'status', 'log']);
 /** Upper bound on promoted ids (a text node and its control count separately). */
 const PROMOTED_LIMIT = 60;
+const ACTION_NODE_LIMIT = 200;
+
+/** Denial diagnostics must see exactly the same IDs as the acting agent. */
+export function actionNodeWindow(snapshot: BrowserSnapshot) {
+  const visible = snapshot.nodes.filter((node) => node.visible);
+  return {
+    nodes: observeWindow(visible, ACTION_NODE_LIMIT),
+    truncated: snapshot.truncated || visible.length > ACTION_NODE_LIMIT,
+  };
+}
 
 export function observeWindow<T extends ObservableNode>(
   nodes: readonly T[],

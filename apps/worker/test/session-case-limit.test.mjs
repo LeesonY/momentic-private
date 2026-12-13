@@ -484,6 +484,7 @@ test('one continuation reuses the case session and only the final report is comm
       if (call.name === 'click')
         throw Object.assign(new Error('target not found'), {
           code: 'TARGET_NOT_FOUND',
+          denial: { role: 'button', name: `菜单\0${'项'.repeat(210)}` },
         });
       return { step: { id: randomUUID() } };
     },
@@ -495,6 +496,17 @@ test('one continuation reuses the case session and only the final report is comm
   );
   assert.equal(reports.length, 2, 'first report is only an eligibility signal');
   assert.equal(result.finishes.length, 1, 'the task is settled once');
+  const [denied] = result.finishes[0].result.grantDenials;
+  assert.equal(denied.name.length, 200);
+  assert.doesNotMatch(denied.name, /\0/);
+  assert.equal(denied.targetNotFound.snapshotLag, null);
+  assert.equal(denied.targetNotFound.observedLag, 0);
+  assert.deepEqual(result.finishes[0].result.targetNotFoundCounts, {
+    total: 1,
+    neverObserved: 0,
+    fromOldSnapshot: 0,
+    observationTruncated: 0,
+  });
   assert.equal(
     result.uploads.filter((artifact) => artifact.kind === 'screenshot').length,
     2,

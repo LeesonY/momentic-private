@@ -328,20 +328,31 @@ test('report prompt does not turn inferred security acceptance into a defect fin
   }
 });
 
-test('prompt version is mo.41 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.41');
+test('prompt version is mo.42 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.42');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.41', `${role} version is mo.41`);
-    assert.match(rendered.text, /^promptVersion=mo\.41$/m);
+    assert.equal(rendered.version, 'mo.42', `${role} version is mo.42`);
+    assert.match(rendered.text, /^promptVersion=mo\.42$/m);
     assert.match(
       rendered.text,
       /:user-invalid.*invalid=true.*不能单独证明出现了可见提示文字/,
     );
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.41');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.41$/m);
+  assert.equal(assertionPrompt.version, 'mo.42');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.42$/m);
+});
+
+test('P57: browser agents verify suggested targets against the latest observation', () => {
+  for (const role of ['explorer', 'executor', 'reproducer']) {
+    const { text } = renderPrompt(role);
+    assert.match(text, /nodeId 必须来自同一份最新观察/);
+    assert.match(
+      text,
+      /TARGET_NOT_FOUND.*suggestedTarget 仅供核对.*没有自动执行/,
+    );
+  }
 });
 
 test('executor and reproducer prompts forbid premature blocked completion and repeated evidence', () => {
