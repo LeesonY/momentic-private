@@ -25,7 +25,7 @@ async function listen() {
     res.end(`<!doctype html><button id="query">查询</button>
       <script>
         let pollTimer;
-        setTimeout(() => { pollTimer = setInterval(() => fetch('/api/poll?_ts=' + Date.now()).catch(() => {}), 80); }, 100);
+        setTimeout(() => { pollTimer = setInterval(() => fetch('/api/poll?_ts=' + Date.now()).catch(() => {}), 250); }, 100);
         document.querySelector('#query').addEventListener('click', () => {
           clearInterval(pollTimer);
           fetch('/api/list?access_token=READ_FAILURE_SECRET').catch(() => {});
@@ -75,7 +75,8 @@ test('action reads include failed requests but not repeated idle polls or URL se
     const activePageId = session.activePageId;
     const activePage = session.getPageById(activePageId);
     assert.ok(activePage);
-    await new Promise((resolve) => setTimeout(resolve, 350));
+    // Several polls on a steady cadence before the action, even on a busy host.
+    await new Promise((resolve) => setTimeout(resolve, 1300));
     assert.ok(
       session.recorder
         .getRawNetworkForPages([activePage])
