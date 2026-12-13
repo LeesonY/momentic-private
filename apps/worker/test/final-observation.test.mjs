@@ -273,8 +273,16 @@ async function runExecutor({
     },
     async work() {
       return {
-        stage: role === 'explorer' ? 'explore' : 'execute',
+        stage:
+          role === 'explorer'
+            ? 'explore'
+            : role === 'reproducer'
+              ? 'reproduce'
+              : 'execute',
         task: { id: ids.task, role },
+        ...(role === 'reproducer'
+          ? { finding: findingWithSteps(definition.outline) }
+          : {}),
         ...(role === 'explorer' ? {} : { definition }),
         targetUrl: 'http://fixture.local/login',
         contextId: ids.context,
@@ -1125,10 +1133,10 @@ for (const [length, status, completeResult] of [
         sourceKind,
       })),
     };
-    const { title, expected, actual, reproSteps } = finding;
+    const { title, expected, expectedSource, actual, reproSteps } = finding;
     const raw = {
       assignedCase,
-      suspectedBug: { title, expected, actual, reproSteps },
+      suspectedBug: { title, expected, expectedSource, actual, reproSteps },
       actions: actions.map(({ dialogs, ...entry }) => ({
         ...entry,
         ...(dialogs ? { dialogs: dialogLine(dialogs) } : {}),
@@ -1263,6 +1271,7 @@ for (const [length, status, completeResult] of [
       packed.assignedCase.criteria.map(({ id }) => id),
       criteria.map(({ id }) => id),
     );
+    assert.equal(packed.suspectedBug.expectedSource, 'inferred');
     assert.equal(
       packed.suspectedBug.reproSteps.length,
       finding.reproSteps.length,
@@ -3716,6 +3725,27 @@ test('P28 F3: worker does NOT treat an allowed-origin failedSnapshot on TARGET_N
     /当前活动页面已超出 allowedOrigins/,
   );
   assert.match(recoveryPayload.instruction, /平台重新采集的最新观察/);
+});
+
+test('reproducer gets the inferred source with the hypothesis at decision and report time', async () => {
+  const result = await runExecutor({
+    role: 'reproducer',
+    proposedRounds: [],
+    executeTool: () => success(snapshot([])),
+  });
+  const first = result.modelPayloads[0].messages.find((m) => m.role === 'user');
+  const opening = JSON.parse(first.content[0].text);
+  assert.match(opening.instruction, /验收依据和适用前提.*推翻首次判断/);
+  for (const input of [opening, reportInput(result)]) {
+    assert.equal(input.suspectedBug.expectedSource, 'inferred');
+    assert.equal(input.assignedCase.criteria[0].sourceKind, 'inferred');
+    assert.deepEqual(
+      input.assignedCase.preconditions,
+      definition.preconditions,
+    );
+    assert.equal(input.suspectedBug.actual, opening.suspectedBug.actual);
+    assert.equal(input.suspectedBug.evidenceRefs, undefined);
+  }
 });
 
 test('unchanged query, page, Enter and clear each retain their immediate table, even before a later sort', () => {

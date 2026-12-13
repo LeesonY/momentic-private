@@ -23,6 +23,7 @@ import {
   parseContract,
   type BrowserSnapshot,
   type DownloadNote,
+  type Finding,
   type NodeTarget,
   type SnapshotNode,
   type SnapshotTable,
@@ -72,6 +73,7 @@ import {
   renderAssertionPrompt,
   decisionSchemaForProfile,
   CAPABILITY_VERDICT,
+  REPRODUCTION_REVIEW,
   SESSION_AGENT_PROMPT,
   type AgentRole,
   type ToolProfile,
@@ -1743,7 +1745,7 @@ export function reportPrompt(reproducing: boolean): string {
     'readFailures 只是线索：只有失败请求读取的正是本用例要核对的数据时才影响判断；与本用例无关的失败（页面加载时其他模块的接口、后台轮询）只在 gaps 简单记一句，不得因此把已有页面证据的验收项改判为 unknown，也不得因此把整条用例判为 inconclusive 或 blocked。只读动作之后的 actions[].readFailures 只列本次操作页面在该步骤期间新发起、之后失败的 GET/HEAD/POST XHR/fetch（HTTP 方法、无查询串的脱敏路径、状态码；网络失败的状态码为 null），不含其它标签页历史；若随后在同范围重读成功，summary 写“环境偶发、已重试恢复”，不把它判成目标系统缺陷。只有重读仍失败时才在 gaps 写“重试后仍失败”以及方法、路径、状态码，并按 environment/platform 受阻或 unknown 如实结案；不能凭失败记录本身认定业务数据不符。写操作不可重复提交，严格按现有写安全和结果未知规则处理。',
     '若 testDataNamePrefix 存在，冻结用例中的旧 LQA-TEST-xxx 名称按此前缀加 xxx 后缀解释；只读查询可使用可见样本值，不要求带前缀。编辑、删除和清理仅限本用例新建的带标记数据。若新建、编辑、删除或清理了数据，在 summary 或 verified 写出每个实际完整名称及清理复查结果；未能改名的页面字段与下载文件名除外。',
     reproducing
-      ? '你刚在一个全新的浏览器里，从头独立复现了一个疑似问题。根据操作记录和最终页面提交复现报告。只输出 JSON。'
+      ? '你刚在全新的浏览器里独立核验了一个疑似问题。根据本轮操作记录和页面观察提交复现报告。只输出 JSON。'
       : '你刚在自己的浏览器里执行完一条测试用例。根据操作记录和最终页面，像测试工程师一样提交报告。只输出 JSON。',
     reproducing
       ? 'status：issue_found=问题再次出现（复现成功）；passed=按步骤操作后没有出现这个问题；blocked=有具体步骤及观察证据证明无法继续；inconclusive=证据不足或验收项不适用，不能判缺陷。'
@@ -1761,6 +1763,8 @@ export function reportPrompt(reproducing: boolean): string {
     'summary：一两句话说明做了什么、看到了什么。verified：已经确认符合预期的点。gaps：没能确认的点和原因。',
     ...(reproducing
       ? [
+          REPRODUCTION_REVIEW,
+          '复现报告只在适用条款确实不符且本轮独立证据再次显示 suspectedBug.actual 的同一具体现象时判 issue_found。在对应 criterion 的 reason 写出交叉核对结果和本轮动作或观察依据。首次描述、相同步骤或其他异常均不能代替该证据。无法对应条款、前提不满足或证据不足以确认原问题时，判 inconclusive、bug=null，在 gaps 说明疑点，确有阻断按 blocked 规则处理。原现象未出现且全部验收项通过才判 passed。',
           'reproStepActions=[{index,seq}]：尽量给每条复现步骤都标出它在 actions 里对应的动作——index 是 suspectedBug.reproSteps 的第几条（从 1 开始），seq 是该动作的编号，不是数组下标。操作类步骤（点击、输入、跳转、提交）标到真正执行它的那个动作；观察或检查类步骤（等待加载完成、看地址栏、看提示文字或校验结果）标到观察到它的那个 capture 或 observe 动作；「打开入口地址 / 进入首页」标到对应的 navigate。index 递增，seq 单调不减，必须来自本任务已有动作，禁止编造不存在的编号；只有确实没有任何动作能对应的步骤才省略。不合法锚点只会被丢弃，不影响报告结论。',
         ]
       : []),
@@ -2477,6 +2481,16 @@ function clipReportField(value: string, limit: number): string {
   return `${characters.slice(0, low).join('')}…`;
 }
 
+function reproductionInput({
+  title,
+  expected,
+  expectedSource,
+  actual,
+  reproSteps,
+}: Finding) {
+  return { title, expected, expectedSource, actual, reproSteps };
+}
+
 type ReportCriterion = {
   id: string;
   description: string;
@@ -2588,12 +2602,7 @@ type ReportPayload = {
     outline: string[];
     criteria: ReportCriterion[];
   };
-  suspectedBug?: {
-    title: string;
-    expected: string;
-    actual: string;
-    reproSteps: string[];
-  };
+  suspectedBug?: ReturnType<typeof reproductionInput>;
   actions: ReportAction[];
   grantDenials?: Array<{ tool: string; reasonCode: string }>;
   milestoneObservations?: MilestoneObservation[];
@@ -2634,12 +2643,7 @@ export function agentReportMessages(
     outline: [...definition.outline],
     criteria,
   };
-  const suspectedBug = work.finding && {
-    title: work.finding.title,
-    expected: work.finding.expected,
-    actual: work.finding.actual,
-    reproSteps: [...work.finding.reproSteps],
-  };
+  const suspectedBug = work.finding && reproductionInput(work.finding);
   const grantDenialSummary = grantDenials
     .slice(-20)
     .map(({ tool, reasonCode }) => ({
@@ -2960,6 +2964,7 @@ export function agentReportMessages(
             suspectedBug: {
               title: shorten(suspectedBug.title, 160),
               expected: shorten(suspectedBug.expected, 250),
+              expectedSource: suspectedBug.expectedSource,
               actual: shorten(suspectedBug.actual, 250),
               reproSteps: suspectedBug.reproSteps.map((item) =>
                 shorten(item, 96),
@@ -5368,14 +5373,7 @@ export class Worker {
         const dispatcher = createPolicyDispatcher(
           async (call) => execute(call) as unknown as JsonValue,
         );
-        const suspectedBug = work.finding
-          ? {
-              title: work.finding.title,
-              expected: work.finding.expected,
-              actual: work.finding.actual,
-              reproSteps: work.finding.reproSteps,
-            }
-          : null;
+        const suspectedBug = work.finding && reproductionInput(work.finding);
         let messages: ModelMessage[] = [
           {
             role: 'user',
@@ -5400,7 +5398,7 @@ export class Worker {
                         ...(suspectedBug ? { suspectedBug } : {}),
                         instruction: `${
                           suspectedBug
-                            ? '从头按这条用例的前提和步骤操作，独立确认 suspectedBug 描述的问题是否再次出现。通过页面上的链接、菜单和按钮进入目标页面，不要自己拼接或猜测网址。做完或无法继续时 done=true，之后会单独让你提交报告。'
+                            ? '先核实 suspectedBug 的验收依据和适用前提，再按冻结步骤独立操作，交叉检查能否推翻首次判断。通过页面上的链接、菜单和按钮进入目标页面，不要自己拼接或猜测网址。做完或无法继续时 done=true，之后会单独让你提交报告。'
                             : '按这条用例的前提和步骤在页面上操作并观察结果。通过页面上的链接、菜单和按钮进入目标页面，不要自己拼接或猜测网址。做完、确认了问题或无法继续时 done=true，之后会单独让你提交报告。'
                         }${namingInstruction ? ` ${namingInstruction}` : ''}`,
                       }

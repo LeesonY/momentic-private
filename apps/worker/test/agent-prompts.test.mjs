@@ -333,20 +333,54 @@ test('report prompt does not turn inferred security acceptance into a defect fin
   }
 });
 
-test('prompt version is mo.45 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.45');
+test('reproducer challenges the suspected expectation and the applicable branch before confirming it', () => {
+  const action = renderPrompt('reproducer').text;
+  const report = reportPrompt(true);
+  for (const prompt of [action, report]) {
+    assert.match(
+      prompt,
+      /suspectedBug.*assignedCase\.criteria.*sourceKind.*preconditions/,
+    );
+    assert.match(
+      prompt,
+      /expectedSource.*仅供定位.*inferred.*不能确认.*客观错误/,
+    );
+    assert.match(
+      prompt,
+      /user_spec.*若有则验证.*若无则记录未覆盖.*前提不满足.*unknown.*gaps.*独立核验/,
+    );
+  }
+  assert.match(
+    action,
+    /寻找反证.*收起的菜单.*hover 和 click.*visibilityChanges.*只读重查.*不得.*重复提交/,
+  );
+  assert.match(
+    report,
+    /本轮独立证据.*suspectedBug\.actual.*同一具体现象.*issue_found/,
+  );
+  assert.match(
+    report,
+    /其他异常均不能代替.*前提不满足.*inconclusive、bug=null.*gaps/,
+  );
+  assert.match(report, /原现象未出现且全部验收项通过才判 passed/);
+  for (const prompt of [renderPrompt('executor').text, reportPrompt(false)])
+    assert.doesNotMatch(prompt, /suspectedBug/);
+});
+
+test('prompt version is mo.46 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.46');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.45', `${role} version is mo.45`);
-    assert.match(rendered.text, /^promptVersion=mo\.45$/m);
+    assert.equal(rendered.version, 'mo.46', `${role} version is mo.46`);
+    assert.match(rendered.text, /^promptVersion=mo\.46$/m);
     assert.match(
       rendered.text,
       /:user-invalid.*invalid=true.*不能单独证明出现了可见提示文字/,
     );
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.45');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.45$/m);
+  assert.equal(assertionPrompt.version, 'mo.46');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.46$/m);
 });
 
 test('P57: browser agents verify suggested targets against the latest observation', () => {

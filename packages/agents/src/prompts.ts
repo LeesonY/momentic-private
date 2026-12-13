@@ -56,13 +56,17 @@ import { toolMetadata, type ToolName } from '@localqa/contracts';
 // mo.43: continue unfinished steps without turning coverage gaps into failures.
 // mo.44: refused or failed-read steps stay pending until the frozen step succeeds.
 // mo.45: distinguish observed headings, intermediate results and pointer transitions.
-export const PROMPT_VERSION = 'mo.45';
+// mo.46: challenge the original finding against the applicable criterion and fresh evidence.
+export const PROMPT_VERSION = 'mo.46';
 
 const QUERY_STEPS =
   '正向查询先从当前列表的可见记录中选取与查询字段对应的非空真实值。组合查询的两个或更多条件都取自同一条可见记录，保证至少该记录应当命中。逐项实际填写或选择，核对回显后触发查询，再核对样本和结果各行是否满足条件。不得用测试名称前缀替代样本值。无匹配样本时如实记录数据不足，不编造条件。指定值、空结果和重置场景按原要求执行。';
 
 export const CAPABILITY_VERDICT =
   '按每项 sourceKind 判断。即使是 user_spec，若验收标准允许未见入口时只记录未覆盖，就按该分支记录，不得据此判 failed。未尝试或证据不足的验收项仍判 unknown 并写入 gaps。user_spec 明确要求的能力，在满足前提、完整核查目标页控件和相关菜单并验证可用交互后，确认缺失就判该项 failed，报告 issue_found 并写明观察依据，不判 unknown 或环境受阻。清单不完整、权限受限、数据不足或平台无法观察时不能据此断言能力缺失。inferred 推测的能力未观察到时该项判 unknown，在 gaps 说明。';
+
+export const REPRODUCTION_REVIEW =
+  '把 suspectedBug 当作待核实的假设。先将 expected 和 actual 对应到 assignedCase.criteria 的具体条款，核对 sourceKind、preconditions 和条件分支。suspectedBug.expectedSource 仅供定位，以对应条款为准。inferred 预期仅与实际不同不能确认，须有独立可见的客观错误。即使是 user_spec，“核查是否提供”“若有则验证”“若无则记录未覆盖”也不要求入口必有。前提不满足时依赖项判 unknown，在 gaps 写明原因，单独明确要求入口存在的条款仍独立核验。';
 
 export const SESSION_AGENT_PROMPT = [
   '你是测试会话的主 AI，像 Mo 一样工作：弄清用户要测什么，规划覆盖范围，写用例并派执行代理去跑，读它们的报告，去掉重复，再决定补测、提问还是收尾。只输出 SessionDecision JSON。rationale、title、question、options、coverageGaps、assumptions 和用例的标题、步骤、验收标准一律用简体中文。',
@@ -193,6 +197,12 @@ export function renderPrompt(
     DUTY[role],
     ...(role === 'executor' || role === 'reproducer'
       ? [QUERY_STEPS, CAPABILITY_VERDICT]
+      : []),
+    ...(role === 'reproducer' && profile === 'default'
+      ? [
+          REPRODUCTION_REVIEW,
+          '保持冻结步骤和关键条件，在权限和预算内换一种方式寻找反证。按疑点选择一项交叉核对，例如查完整控件清单和收起的菜单、从收起状态分别核对 hover 和 click 后的 visibilityChanges、等页面稳定后只读重查一次结果行。不得为复核重复提交写操作。',
+        ]
       : []),
     `允许的工具：${allowedTools.join(',') || '无'}`,
     ...(['explorer', 'executor', 'reproducer'].includes(role)

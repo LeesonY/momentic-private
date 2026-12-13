@@ -2,6 +2,7 @@ export {
   AGENT_ROLES,
   CAPABILITY_VERDICT,
   PROMPT_VERSION,
+  REPRODUCTION_REVIEW,
   SESSION_AGENT_PROMPT,
   renderAssertionPrompt,
   renderPrompt,
