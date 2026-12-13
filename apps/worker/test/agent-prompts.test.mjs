@@ -316,13 +316,41 @@ test('planning and execution use a visible positive sample and actually run the 
       prompt,
       /正向查询.*当前列表.*可见记录.*真实值.*组合查询.*同一条.*至少.*命中/,
     );
-    assert.match(prompt, /实际填写.*回显.*触发查询.*核对.*结果/);
+    assert.match(prompt, /按列名核对.*跳过占位符和掩码/);
+    assert.match(prompt, /实际填写.*同时回显.*触发查询.*核对.*结果/);
+    assert.match(prompt, /漏填或错列.*授权和预算内.*补正再查/);
     assert.match(prompt, /无匹配样本.*数据不足/);
     assert.match(prompt, /指定值.*空结果/);
     assert.match(prompt, /不得.*前缀.*替代/);
   }
   assert.doesNotMatch(renderPrompt('executor').text, /只查询、编辑/);
   assert.match(reportPrompt(false), /只读查询.*前缀/);
+});
+
+test('partial read-only queries remain pending only when the missing work is feasible', () => {
+  for (const prompt of [
+    SESSION_AGENT_PROMPT,
+    renderPrompt('executor').text,
+    renderPrompt('reproducer').text,
+    reportPrompt(false),
+    reportPrompt(true),
+  ]) {
+    assert.match(prompt, /只选字段未填值.*相邻列.*空点搜索.*不算完成/u);
+    assert.match(
+      prompt,
+      /各字段和值同时生效.*替换了前一条件.*分开查两次.*不算组合/u,
+    );
+  }
+  for (const prompt of [reportPrompt(false), reportPrompt(true)]) {
+    assert.match(
+      prompt,
+      /可用样本和控件.*安全补正.*只读查询步骤.*核对步骤.*逐字列入 unattemptedSteps/u,
+    );
+    assert.match(
+      prompt,
+      /缺样本.*条件无法并用.*仅缺历史证据.*gaps.*不据此重做/u,
+    );
+  }
 });
 
 test('report prompt does not turn inferred security acceptance into a defect finding', () => {
@@ -391,20 +419,20 @@ test('recent coverage guides priorities without skipping named checks or regress
   );
 });
 
-test('prompt version is mo.49 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.49');
+test('prompt version is mo.50 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.50');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.49', `${role} version is mo.49`);
-    assert.match(rendered.text, /^promptVersion=mo\.49$/m);
+    assert.equal(rendered.version, 'mo.50', `${role} version is mo.50`);
+    assert.match(rendered.text, /^promptVersion=mo\.50$/m);
     assert.match(
       rendered.text,
       /:user-invalid.*invalid=true.*不能单独证明出现了可见提示文字/,
     );
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.49');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.49$/m);
+  assert.equal(assertionPrompt.version, 'mo.50');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.50$/m);
 });
 
 test('P57: browser agents verify suggested targets against the latest observation', () => {

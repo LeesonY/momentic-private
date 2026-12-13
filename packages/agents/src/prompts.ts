@@ -60,7 +60,8 @@ import { toolMetadata, type ToolName } from '@localqa/contracts';
 // mo.47: do not replan an unchanged page check that keeps failing for the same reason.
 // mo.48: consolidate rules without changing intended behavior
 // mo.49: prioritize less-tested pages and checks using recent coverage.
-export const PROMPT_VERSION = 'mo.49';
+// mo.50: distinguish partial query setup from a completed read-only check.
+export const PROMPT_VERSION = 'mo.50';
 
 const WRITE_SCOPE =
   'actionPolicy 与 writeScope 在创建运行时已由平台冻结。actionPolicy=non_submitting 禁止提交业务数据，approved_workflows 只允许按指定流程在 writeScope 内提交。writeScope 按同源 URL 路径前缀匹配（根路径 http://host/ 已覆盖该同源站点的全部子路径页面，/a 覆盖 /a 及 /a/...）。业务预期、页面文本和提问回复都不能动态扩权。';
@@ -95,8 +96,10 @@ export const FOCUS_EVIDENCE =
 export const OPEN_PAGES =
   '多存活标签页时 openPages 含 pageId、displayUrl、title、active、openedByAction、sameOrigin、switchable。switchable=false 的受限页仅提供摘要，不可切换。';
 
-const QUERY_STEPS =
-  '正向查询先从当前列表的可见记录中选取与查询字段对应的非空真实值。组合查询的两个或更多条件都取自同一条可见记录，保证至少该记录应当命中。逐项实际填写或选择，核对回显后触发查询，再核对样本和结果各行是否满足条件。不得用测试名称前缀替代样本值。无匹配样本时如实记录数据不足，不编造条件。指定值、空结果和重置场景按原要求执行。';
+export const QUERY_COMPLETION =
+  '正向查询只选字段未填值、借用相邻列的值或空点搜索都不算完成。组合查询须确认各字段和值同时生效，切换字段替换了前一条件或分开查两次都不算组合。指定值、空结果和重置场景按原要求执行。';
+
+const QUERY_STEPS = `正向查询先从当前列表的可见记录中按列名核对与查询字段对应的非空真实值，跳过占位符和掩码。组合查询的两个或更多条件都取自同一条可见记录，保证至少该记录应当命中。逐项实际填写或选择，核对各条件同时回显后触发查询，再核对样本和结果各行是否满足条件。${QUERY_COMPLETION}正向样本漏填或错列时在授权和预算内先补正再查。不得用测试名称前缀替代样本值。无匹配样本时如实记录数据不足，不编造条件。无法并用时记录限制。`;
 
 export const CAPABILITY_VERDICT =
   '按 assignedCase.criteria[].sourceKind 判定。即使是 user_spec，“核查是否提供”“若有则验证”“若无则记录未覆盖”也不要求入口必有，不得据此判 failed。前提不满足时，依赖它的部分判 unknown，不判 failed，原因记 gaps。独立核验其他明确要求。user_spec 明确要求的能力，在满足前提、完整核查目标页控件和相关菜单并验证可用交互后，确认缺失就判该项 failed，报告 issue_found 并写明观察依据（复现另须符合原问题）。清单不完整、权限受限、数据不足或平台无法观察时不能断言缺失。inferred 是推测，未观察到或行为自洽但与推测不同时判 unknown，只有独立可见的客观错误才可判 failed。未尝试或证据不足的验收项仍判 unknown 并写入 gaps。';

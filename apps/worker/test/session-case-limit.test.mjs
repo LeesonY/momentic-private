@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseContract } from '@localqa/contracts';
 import { DomainError } from '@localqa/domain';
+import { parseAgentReport } from '@localqa/orchestrator';
 import { StorageError } from '@localqa/storage';
 import {
   Worker,
@@ -332,6 +333,48 @@ const continuationReport = (overrides = {}) => ({
   ],
   bug: null,
   ...overrides,
+});
+
+test('an inconclusive combination query can resume only with pending frozen steps', () => {
+  const outline = ['填写第一个条件', '填写第二个条件', '触发查询', '核对结果'];
+  const criteria = [{ id: 'combined', description: '结果同时满足两个条件' }];
+  const canResume = (unattemptedSteps) => {
+    const report = parseAgentReport(
+      {
+        reportVersion: 2,
+        status: 'inconclusive',
+        blockerType: null,
+        blockedStep: null,
+        blockerEvidence: null,
+        summary: '只验证了单条件查询',
+        verified: ['第一个条件已回显'],
+        gaps: ['第二个字段未填值'],
+        criteria: [
+          {
+            criterionId: 'combined',
+            result: 'unknown',
+            reason: '组合查询未完成',
+          },
+        ],
+        bug: null,
+        unattemptedSteps,
+      },
+      { outline, criteria },
+    );
+    assert.ok(report);
+    return shouldContinueAgentCase({
+      report,
+      role: 'executor',
+      continuationCount: 0,
+      remainingActions: 4,
+      remainingRunActions: 8,
+      remainingActiveTimeMs: null,
+      hardStop: false,
+    });
+  };
+  assert.equal(canResume(outline.slice(1)), true);
+  assert.equal(canResume(['另建测试数据']), false);
+  assert.equal(canResume([]), false);
 });
 
 test('continuation gate requires an explicit pending frozen step and has two bounded attempts', () => {
