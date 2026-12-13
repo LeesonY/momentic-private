@@ -382,8 +382,10 @@ function finishFixture({
       if (sql.includes('UPDATE auth_execution_sessions')) return rows();
       if (sql.includes('UPDATE auth_profile_run_locks')) return rows();
       if (sql.includes('UPDATE run_model_outage_waits')) return rows();
-      if (sql.includes("UPDATE jobs SET status='succeeded'"))
+      if (sql.includes("UPDATE jobs SET status='succeeded'")) {
+        job.result = params[1];
         return rows([{ started_at: new Date(), finished_at: new Date() }]);
+      }
       if (sql.includes('UPDATE task_leases SET released_at')) return rows();
       if (
         sql.includes(
@@ -506,6 +508,37 @@ function finishFixture({
     },
   };
 }
+
+test('finish keeps server-owned prompt attribution alongside continuation results', async () => {
+  for (const [role, version, attempts] of [
+    ['executor', 'mo.50', 0],
+    ['executor', ['mo.49', 'mo.50'], 2],
+    ['reproducer', 'mo.50', 0],
+    ['executor', undefined, 0],
+  ]) {
+    const f = finishFixture({ role });
+    if (version) f.job.result.promptVersion = version;
+    const agentReport = f.report({
+      status: 'passed',
+      focusVisible: 'passed',
+      bug: null,
+    });
+    await f.coordinator.finish(
+      f.scope,
+      f.proof,
+      {
+        stage: f.job.result.stage,
+        oracle: 'agent_report',
+        agentReport,
+        promptVersion: 'worker-supplied',
+        ...(attempts ? { agentContinuation: { attempts } } : {}),
+      },
+      f.resultsFor(agentReport),
+    );
+    assert.deepEqual(f.job.result.promptVersion, version);
+    assert.equal(f.job.result.agentContinuation?.attempts ?? 0, attempts);
+  }
+});
 
 async function lateHeldReproductionFinish(mode) {
   const f = finishFixture({ role: 'reproducer' });

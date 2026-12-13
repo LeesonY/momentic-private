@@ -3882,6 +3882,8 @@ export class Coordinator {
       const supplied = result['failure'] as { detail?: unknown } | undefined;
       result = { ...result };
       delete result['failure'];
+      // Only the model reservation transaction can attribute a prompt to a job.
+      delete result['promptVersion'];
       if (job.role === 'reproducer') {
         delete result['findingId'];
         delete result['interruptionReason'];

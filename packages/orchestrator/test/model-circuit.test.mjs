@@ -15,6 +15,7 @@ import {
   observeProviderResponse,
   RuntimeClient,
 } from '../dist/index.js';
+import { PROMPT_VERSION } from '@localqa/agents';
 import { sessionFixture } from './fixtures/session.mjs';
 
 test('the final provider result controls the logical circuit verdict, including HTTP-200 embedded errors', () => {
@@ -250,6 +251,7 @@ function modelHarness({
   sseEmbeddedStatus,
   sseEmbeddedErrorAfterContent = false,
   jobRole = 'executor',
+  stage = 'execute',
   role = 'executor',
   purpose = 'decide',
   text = '观察当前页面。',
@@ -290,6 +292,11 @@ function modelHarness({
     async query(sql, params = []) {
       queryCalls.push({ sql, params });
       current?.push(sql);
+      if (sql.startsWith('UPDATE jobs SET result=')) {
+        assert.equal(params[0], taskId);
+        Object.assign(job.result, params[1]);
+        return { rows: [], rowCount: 1 };
+      }
       if (sql.includes('FROM model_profile_versions'))
         return { rows: [{ document: doc }], rowCount: 1 };
       if (sql.startsWith('SELECT clock_timestamp() AS admitted_at'))
@@ -340,20 +347,26 @@ function modelHarness({
     id: taskId,
     run_id: runId,
     role: jobRole,
+    document: { summary: stage },
+    result: { stage },
     case_id: null,
     lease_until: new Date(Date.now() + 45_000),
   };
   const run = {
     id: runId,
     projectId,
+    executionMode: 'smoke',
     effectiveConfig: {
       models: {
+        explorer: { profileId, version: 1 },
+        reproducer: { profileId, version: 1 },
         executor: { profileId, version: 1 },
         coordinator: { profileId, version: 1 },
       },
     },
   };
   const coordinator = {
+    sessions: { read: async () => ({}) },
     async tx(work) {
       const statements = [];
       txs.push(statements);
@@ -470,6 +483,15 @@ function modelHarness({
   };
   const all = () => txs.flat();
   return {
+    job,
+    recognize: () => model.callAuthRecognition(proof, payload),
+    complete: () =>
+      model.complete(proof, {
+        ...payload,
+        taskId,
+        profileId,
+        contextVersion: 1,
+      }),
     call: (signal) => model.call(proof, role, payload, undefined, signal),
     runtimeCall: (signal) =>
       runtime.model(proof, role, payload, undefined, signal),
@@ -481,6 +503,59 @@ function modelHarness({
     queryCalls,
   };
 }
+
+test('agent requests persist their rendered version once on execute, explore and reproduce jobs', async () => {
+  for (const [role, stage] of [
+    ['executor', 'execute'],
+    ['explorer', 'explore'],
+    ['reproducer', 'reproduce'],
+  ]) {
+    const h = modelHarness({ jobRole: role, role, stage, statuses: [200] });
+    const record = await h.runtimeCall();
+    assert.equal(record.promptVersion, PROMPT_VERSION);
+    assert.deepEqual(h.job.result, {
+      stage,
+      promptVersion: record.promptVersion,
+    });
+    await h.runtimeCall();
+    assert.equal(
+      h.all().filter((sql) => sql.startsWith('UPDATE jobs SET result=')).length,
+      1,
+    );
+    assert.ok(
+      h.txs.some(
+        (tx) =>
+          tx.some((sql) => sql.startsWith('UPDATE jobs SET result=')) &&
+          tx.some((sql) => sql.startsWith('INSERT INTO model_requests')),
+      ),
+    );
+  }
+});
+
+test('a resumed job retains earlier versions in first-use order and deduplicates retries', async () => {
+  for (const prior of ['mo.48', ['mo.47', 'mo.48']]) {
+    const h = modelHarness({ statuses: [503, 200] });
+    h.job.result.promptVersion = prior;
+    const record = await h.call();
+    assert.equal(record.providerCalls, 2);
+    await h.call();
+    assert.deepEqual(
+      h.job.result.promptVersion,
+      [prior, PROMPT_VERSION].flat(),
+    );
+  }
+});
+
+test('auth recognition and generic completion do not attribute their versions to session work', async () => {
+  const h = modelHarness({ statuses: [200] });
+  assert.equal((await h.recognize()).promptVersion, 'auth.ai.1');
+  assert.equal((await h.complete()).promptVersion, '1.0');
+  assert.equal(h.httpCalls(), 2);
+  assert.deepEqual(h.job.result, { stage: 'execute' });
+  await h.call();
+  await h.recognize();
+  assert.equal(h.job.result.promptVersion, PROMPT_VERSION);
+});
 
 test('BoundModel absorbs recovered transient retries and counts one final circuit verdict plus per-attempt budgets', async () => {
   const recovered = modelHarness({ statuses: [503, 200] });
@@ -732,6 +807,7 @@ test('BoundModel: an answer resets the streak inside the lease re-check; an open
   const blocked = await refused.call();
   assert.equal(blocked.errorCode, 'SERVICE_UNAVAILABLE');
   assert.equal(blocked.providerCalls, 0);
+  assert.equal(refused.job.result.promptVersion, undefined);
   assert.equal(refused.httpCalls(), 0);
   assert.ok(
     !refused.all().some((sql) => sql.includes('INSERT INTO model_requests')),

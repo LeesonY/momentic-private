@@ -479,6 +479,7 @@ export class BoundModel {
     timeoutMs = modelCallTimeoutMs('decide', profile.reasoningEffort),
     observation?: CircuitObservation,
     requestIds: string[] = [],
+    agentPromptVersion?: string,
   ): ProviderAdapter {
     const metadata = new WeakMap<
       object,
@@ -527,6 +528,31 @@ export class BoundModel {
                 scope,
                 proof,
               );
+              // validateLease locked this job. Persist once per version, including
+              // across resumed leases, only when an agent request reaches send.
+              const stage = job.result?.['stage'] ?? job.document?.summary;
+              if (
+                agentPromptVersion &&
+                (stage === 'execute' ||
+                  stage === 'reproduce' ||
+                  stage === 'explore')
+              ) {
+                const previous = job.result?.['promptVersion'];
+                const versions = Array.isArray(previous)
+                  ? previous
+                  : typeof previous === 'string'
+                    ? [previous]
+                    : [];
+                if (!versions.includes(agentPromptVersion)) {
+                  const promptVersion = versions.length
+                    ? [...versions, agentPromptVersion]
+                    : agentPromptVersion;
+                  await client.query(
+                    "UPDATE jobs SET result=COALESCE(result,'{}'::jsonb)||$2::jsonb WHERE id=$1",
+                    [job.id, { promptVersion }],
+                  );
+                }
+              }
               await client.query(
                 "INSERT INTO model_requests(request_id,project_id,run_id,task_id,fencing_token,reservation_id,status,redacted_diagnostic) VALUES($1,$2,$3,$4,$5,$6,'reserved',$7)",
                 [
@@ -903,6 +929,7 @@ export class BoundModel {
         modelCallTimeoutMs(payload.purpose, bound.profile.reasoningEffort),
         observation,
         requestIds,
+        prompt.version,
       ),
     });
     const input: CallInput = {
