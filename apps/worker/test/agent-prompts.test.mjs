@@ -328,20 +328,20 @@ test('report prompt does not turn inferred security acceptance into a defect fin
   }
 });
 
-test('prompt version is mo.40 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.40');
+test('prompt version is mo.41 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.41');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.40', `${role} version is mo.40`);
-    assert.match(rendered.text, /^promptVersion=mo\.40$/m);
+    assert.equal(rendered.version, 'mo.41', `${role} version is mo.41`);
+    assert.match(rendered.text, /^promptVersion=mo\.41$/m);
     assert.match(
       rendered.text,
       /:user-invalid.*invalid=true.*不能单独证明出现了可见提示文字/,
     );
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.40');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.40$/m);
+  assert.equal(assertionPrompt.version, 'mo.41');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.41$/m);
 });
 
 test('executor and reproducer prompts forbid premature blocked completion and repeated evidence', () => {
@@ -581,4 +581,17 @@ test('an inferred or conditional criterion fails only on objective errors', asyn
     /sourceKind=inferred 的验收项是规划者根据页面推测的预期/,
   );
   assert.match(prompt, /前提不满足时，依赖它的部分判 unknown，不判 failed/);
+});
+
+test('an observed fault is never planned or judged as the expected result', async () => {
+  const { reportPrompt } = await import('../dist/index.js');
+  assert.match(
+    reportPrompt(false),
+    /把观察到的故障状态本身写成预期.*不能仅因观察结果与该 criterion 字面相符就判 passed/,
+  );
+  assert.match(
+    String(SESSION_AGENT_PROMPT),
+    /探索时看到的错误状态.*不能写成验收预期/,
+  );
+  assert.doesNotMatch(reportPrompt(false), /FIX-09|fix-09/);
 });

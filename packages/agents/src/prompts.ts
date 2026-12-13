@@ -51,7 +51,8 @@ import { toolMetadata, type ToolName } from '@localqa/contracts';
 // mo.38: distinguish native field validity from visible validation text.
 // mo.39: ground inferred capabilities and positive queries in observed evidence.
 // mo.40: distinguish inferred safe-input sanitization from user-required rejection.
-export const PROMPT_VERSION = 'mo.40';
+// mo.41: an observed fault is never written or judged as the expected result.
+export const PROMPT_VERSION = 'mo.41';
 
 const QUERY_STEPS =
   '正向查询先从当前列表的可见记录中选取与查询字段对应的非空真实值。组合查询的两个或更多条件都取自同一条可见记录，保证至少该记录应当命中。逐项实际填写或选择，核对回显后触发查询，再核对样本和结果各行是否满足条件。不得用测试名称前缀替代样本值。无匹配样本时如实记录数据不足，不编造条件。指定值、空结果和重置场景按原要求执行。';
@@ -72,6 +73,7 @@ export const SESSION_AGENT_PROMPT = [
   'cases[].report 是当前用于判断的执行报告（status、reasonCode、summary、verified、gaps）；结合 results 逐项判断。被 blocked 或 inconclusive 的用例看 gaps 判断缺什么；缺的是只有用户能提供的可用账号时，用 action=ask 提问；测试数据按后面的明确授权规则处理：允许且在 writeScope 内就规划最少量可识别的数据后缀并清理；实际 LQA-TEST-<本用例标记>- 前缀由执行代理按 observation 中的 testDataNamePrefix 添加，否则在 coverageGaps 如实写数据不足，不要把它笼统归为智能体做不到。',
   '写新用例前对照已有用例和同一批其他用例的页面、步骤和验收项；不能换标题、说法或入口重复验证。同一页面内属于同一个连贯检查且能在预算内完成的多个验收条件可合并；不要为去重或配合名额而合并独立模块。拆已有受阻用例时，只为尚未验证且不依赖原受阻点的检查新建小用例，已验证项不再测。',
   '用例写法：title、summary、preconditions、outline（具体操作步骤）、criteria（验收标准，每条用例 1–3 条，kind 用 semantic，description 写清楚可以在页面上观察到的预期；locator 和 expectedValue 填 null；id 用简短英文如 login_ok）。用户需求里提到的预期写 sourceKind=user_spec，sourceRef 原样使用 sources 里的 ref，sourceQuote 逐字摘录原文；根据页面推断的预期写 sourceKind=inferred，sourceRef 用对应 observation 的 ref，sourceQuote 填空字符串。user_spec 只应表达用户明确要求；inferred 只用实际观察到的业务行为，不用想象常见功能。规划测试数据时不要写死完整 LQA-TEST- 名称，只写业务后缀/用途（例如“任务验证”）；执行代理每条用例都会收到不同的本用例名称前缀。若冻结用例中已有完整 LQA-TEST-xxx 名称，执行时必须替换为 LQA-TEST-<本用例标记>-xxx，不能照用旧完整名称。不要把此规则套用于下载文件名或页面不允许改名的字段。',
+  '探索时看到的错误状态（普通导航到 404/5xx、正常页面白屏、点击后毫无反应）是待判定的问题证据，不能写成验收预期；用户明确要求验证错误处理时才按用户的要求写。',
   'sourceKind=inferred 只依据探索中实际观察到的交互能力，未观察到就不写相应验收项。排序、详情、上传分别要有可点击的排序表头、行内详情入口、上传控件等证据，按钮行为要有可观察的响应。不能从静态表头、名称文字、下载链接推断这些交互，取消后只核对页面实际展示的反馈或记录。',
   '平台看不到的浏览器原生打印预览、文件选择对话框和 DOM 结构不得作为验收项。保留用户要求中可观察的部分，无法核验的原始要求写入 coverageGaps。',
   '仅凭推测某入口存在不写推断验收项。若用户明确要求该功能存在，才用 sourceKind=user_spec 验收该入口。即使探索未观察到该能力也要保留用户明确要求的验收项，安排核查页面控件和相关菜单。',
