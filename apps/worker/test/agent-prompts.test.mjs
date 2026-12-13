@@ -263,16 +263,16 @@ test('browser role prompts explain onDialog, promptText, and hover, while non-br
   }
 });
 
-test('prompt version is mo.36 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.36');
+test('prompt version is mo.37 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.37');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.36', `${role} version is mo.36`);
-    assert.match(rendered.text, /^promptVersion=mo\.36$/m);
+    assert.equal(rendered.version, 'mo.37', `${role} version is mo.37`);
+    assert.match(rendered.text, /^promptVersion=mo\.37$/m);
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.36');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.36$/m);
+  assert.equal(assertionPrompt.version, 'mo.37');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.37$/m);
 });
 
 test('executor and reproducer prompts forbid premature blocked completion and repeated evidence', () => {
@@ -493,5 +493,13 @@ test('planner and explorer prompts guide same-origin href reuse, deduped explore
   assert.match(
     SESSION_AGENT_PROMPT,
     /确无可测项时再次 action=finish 并在 rationale 与 coverageGaps 写清具体原因/,
+  );
+});
+
+test('unrelated read failures do not lower a verdict', () => {
+  const executor = renderPrompt('executor').text;
+  assert.match(
+    executor,
+    /与本用例无关的失败.*不得因此把已经观察到结果的验收项改判为 unknown 或 blocked/,
   );
 });
