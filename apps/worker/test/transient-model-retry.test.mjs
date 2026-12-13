@@ -151,9 +151,9 @@ function makeRun(projectId, runId, options = {}) {
     updatedAt: '2026-12-09T00:00:00.000Z',
     effectiveConfig: {
       allowedOrigins: ['http://fixture.local'],
-      actionPolicy: 'non_submitting',
+      actionPolicy: options.writeKind ? 'approved_workflows' : 'non_submitting',
       taskIntent: 'flow',
-      writeScope: [],
+      writeScope: options.writeKind ? ['http://fixture.local'] : [],
       authProfileVersion: null,
       environmentVersion: null,
       knowledgeVersionIds: [],
@@ -362,10 +362,22 @@ function createTaskHarness(t, config = {}) {
     role === 'explorer'
       ? undefined
       : makeCaseDefinition(projectId, runId, caseId);
+  const additionalCases =
+    typeof config.additionalCases === 'function'
+      ? config.additionalCases(projectId, runId)
+      : (config.additionalCases ?? []);
+  const taskCases = [
+    { id: taskId, definition },
+    ...additionalCases.map((caseDefinition) => ({
+      id: randomUUID(),
+      definition: caseDefinition,
+    })),
+  ];
+  let activeCase = taskCases[0];
+  let claimIndex = 0;
 
   let stateVersion = 1;
   let currentSnap = makeSnapshot(pageId, stateVersion);
-  let claimed = false;
   let stepSeq = 0;
 
   const events = {
@@ -383,10 +395,10 @@ function createTaskHarness(t, config = {}) {
 
   const runtime = {
     async claim() {
-      if (claimed) return null;
-      claimed = true;
+      if (claimIndex >= taskCases.length) return null;
+      activeCase = taskCases[claimIndex++];
       return {
-        task: { id: taskId, runId, role },
+        task: { id: activeCase.id, runId, role },
         fencingToken: 1,
         leaseToken: 'lease-tok',
         contextVersion: 1,
@@ -402,13 +414,13 @@ function createTaskHarness(t, config = {}) {
     async work() {
       return {
         stage,
-        task: { id: taskId, role },
+        task: { id: activeCase.id, role },
         run,
         targetUrl: run.targetUrl,
         contextId: randomUUID(),
         tlsPolicy: 'strict',
         withoutSignIn: true,
-        ...(definition ? { definition } : {}),
+        ...(activeCase.definition ? { definition: activeCase.definition } : {}),
         ...(role === 'reproducer'
           ? {
               finding: {
@@ -432,11 +444,14 @@ function createTaskHarness(t, config = {}) {
         id: randomUUID(),
         call,
         reservation: { id: randomUUID(), requestId: randomUUID(), amount: {} },
+        ...(config.writeKind && ['click', 'press'].includes(call.name)
+          ? { businessWriteKind: config.writeKind }
+          : {}),
         step: parseContract('Step', {
           id: randomUUID(),
           runId,
-          taskId,
-          caseId: definition?.id ?? null,
+          taskId: activeCase.id,
+          caseId: activeCase.definition?.id ?? null,
           seq: stepSeq,
           toolName: call.name,
           status: 'running',
@@ -500,8 +515,13 @@ function createTaskHarness(t, config = {}) {
       });
       return fallback;
     },
-    async finish(_proof, result, results, reasonCode) {
-      events.finishes.push({ result, results, reasonCode });
+    async finish(proof, result, results, reasonCode) {
+      events.finishes.push({
+        taskId: proof.taskId,
+        result,
+        results,
+        reasonCode,
+      });
     },
     async stop(_proof, reason, failure) {
       events.stops.push({ reason, failure });
@@ -522,7 +542,7 @@ function createTaskHarness(t, config = {}) {
           if (call.name === 'capture') {
             const file = join(
               scratch,
-              taskId,
+              activeCase.id,
               `shot-${events.toolCalls.length}.png`,
             );
             writeFileSync(file, Buffer.from([137, 80, 78, 71]));
@@ -541,9 +561,9 @@ function createTaskHarness(t, config = {}) {
                 redaction: 'not_needed',
                 error: null,
                 createdAt: '2026-12-09T00:00:00.000Z',
-                taskId,
+                taskId: activeCase.id,
                 stepId: null,
-                caseId: definition?.id ?? null,
+                caseId: activeCase.definition?.id ?? null,
                 snapshotId: null,
               },
             };
@@ -573,6 +593,60 @@ function createTaskHarness(t, config = {}) {
 
   return { worker, runtime, browser, events, scratch, pageId, taskId, run };
 }
+
+test('a completed business write is not replayed when the next model decision times out and recovers', async (t) => {
+  let clickCount = 0;
+  const h = createTaskHarness(t, {
+    role: 'executor',
+    writeKind: 'save',
+    onModel({ isReport, decideCall, currentSnapshot }) {
+      if (isReport) return okReportRecord('passed');
+      if (decideCall === 1) {
+        const snap = currentSnapshot();
+        return okDecisionRecord(false, [
+          {
+            name: 'click',
+            args: {
+              target: {
+                nodeId: 'main_btn_1',
+                frameId: 'main',
+                pageId: snap.pageId,
+                snapshotId: snap.snapshotId,
+              },
+            },
+          },
+        ]);
+      }
+      if (decideCall === 2) return timeoutRecord();
+      return okDecisionRecord(true, []);
+    },
+  });
+  const createSession = h.browser.createSession;
+  h.browser.createSession = async () => {
+    const session = await createSession();
+    const executeTool = session.executeTool;
+    session.executeTool = async (call, options) => {
+      if (call.name === 'click') {
+        clickCount++;
+        options.onWritePhase?.('pre_dispatch');
+        options.onWritePhase?.('dispatching');
+        options.onWriteEvidence?.({ mutationObserved: true });
+      }
+      return executeTool(call, options);
+    };
+    return session;
+  };
+  assert.equal(await h.worker.once(), true);
+  assert.equal(h.events.decideCalls, 3);
+  assert.equal(clickCount, 1);
+  assert.equal(
+    h.events.toolCalls.filter((call) => call.name === 'click').length,
+    1,
+  );
+  assert.equal(h.events.finishes.length, 1);
+  assert.equal(h.events.finishes[0].result.agentReport.status, 'passed');
+  assert.equal(h.events.stops.length, 0);
+});
 
 test('malformed executor decisions retry from the same snapshot before dispatch and never replay an earlier click', async (t) => {
   const payloads = [];
@@ -1195,7 +1269,7 @@ test('first MODEL_TIMEOUT retries and succeeds across executor, explorer, and re
   }
 });
 
-test('SSE 200 embedded SERVICE_UNAVAILABLE and RATE_LIMITED retry and succeed; gateway-retried HTTP 503/429 and ECONNRESET do not double-retry', async (t) => {
+test('SSE 200 embedded SERVICE_UNAVAILABLE and RATE_LIMITED retry and succeed; gateway-retried HTTP 503/429 and ECONNRESET are not retried again and end only the case', async (t) => {
   for (const [label, makeFailure] of [
     [
       'SSE 200 SERVICE_UNAVAILABLE (no status)',
@@ -1256,13 +1330,21 @@ test('SSE 200 embedded SERVICE_UNAVAILABLE and RATE_LIMITED retry and succeed; g
       1,
       `${label}: worker must not retry gateway-retried failure`,
     );
+    assert.equal(h.events.stops.length, 0, label);
     assert.equal(h.events.finishes.length, 1, label);
-    assert.equal(h.events.finishes[0].reasonCode, expectedCode, label);
+    const finish = h.events.finishes[0];
+    assert.equal(finish.result.agentReport.status, 'inconclusive', label);
+    assert.equal(finish.reasonCode, expectedCode, label);
+    assert.deepEqual(
+      finish.results.map((item) => item.result),
+      ['not_evaluated'],
+      label,
+    );
   }
 });
 
-test('exhausted retries preserve original error code and existing settlement semantics', async (t) => {
-  // 1. executor decide exhausted on MODEL_TIMEOUT -> reportBlocked with MODEL_TIMEOUT
+test('retry exhaustion is an inconclusive case result, not a run-level model failure', async (t) => {
+  // A timeout is retried once, then finishes only this case as inconclusive.
   {
     const h = createTaskHarness(t, {
       role: 'executor',
@@ -1271,14 +1353,97 @@ test('exhausted retries preserve original error code and existing settlement sem
       },
     });
     assert.equal(await h.worker.once(), true);
-    // A timed-out call is retried at most once (D2).
     assert.equal(h.events.decideCalls, 2);
     assert.equal(h.events.finishes.length, 1);
-    assert.equal(h.events.finishes[0].reasonCode, 'MODEL_TIMEOUT');
-    assert.equal(h.events.finishes[0].result.failure.code, 'MODEL_TIMEOUT');
+    assert.equal(h.events.stops.length, 0);
+    const finish = h.events.finishes[0];
+    assert.equal(finish.result.agentReport.status, 'inconclusive');
+    assert.equal(finish.reasonCode, 'MODEL_TIMEOUT');
+    assert.match(finish.result.agentReport.gaps[0], /已重试 1 次/);
+    assert.deepEqual(
+      finish.results.map((item) => item.result),
+      ['not_evaluated'],
+    );
   }
 
-  // 2. executor decide exhausted on SSE 200 SERVICE_UNAVAILABLE (breaker closed) -> reportBlocked with SERVICE_UNAVAILABLE
+  // After a completed write and screenshot capture, model exhaustion finishes
+  // from the existing evidence without replaying either browser action.
+  {
+    let clickCount = 0;
+    const h = createTaskHarness(t, {
+      role: 'executor',
+      writeKind: 'save',
+      onModel({ decideCall, currentSnapshot }) {
+        if (decideCall === 1) {
+          const snap = currentSnapshot();
+          return okDecisionRecord(false, [
+            {
+              name: 'click',
+              args: {
+                target: {
+                  nodeId: 'main_btn_1',
+                  frameId: 'main',
+                  pageId: snap.pageId,
+                  snapshotId: snap.snapshotId,
+                },
+              },
+            },
+          ]);
+        }
+        if (decideCall === 2) {
+          const snap = currentSnapshot();
+          return okDecisionRecord(false, [
+            {
+              name: 'capture',
+              args: { pageId: snap.pageId, reason: 'Keep case evidence' },
+            },
+          ]);
+        }
+        return sse200UnavailableRecord();
+      },
+    });
+    const createSession = h.browser.createSession;
+    h.browser.createSession = async () => {
+      const session = await createSession();
+      const executeTool = session.executeTool;
+      session.executeTool = async (call, options) => {
+        if (call.name === 'click') {
+          clickCount++;
+          options.onWritePhase?.('pre_dispatch');
+          options.onWritePhase?.('dispatching');
+          options.onWriteEvidence?.({ mutationObserved: true });
+        }
+        return executeTool(call, options);
+      };
+      return session;
+    };
+    assert.equal(await h.worker.once(), true);
+    assert.equal(h.events.decideCalls, 5);
+    assert.equal(clickCount, 1);
+    assert.equal(
+      h.events.toolCalls.filter((call) => call.name === 'click').length,
+      1,
+    );
+    assert.equal(
+      h.events.toolCalls.filter((call) => call.name === 'capture').length,
+      1,
+    );
+    assert.equal(h.events.finishes.length, 1);
+    assert.equal(h.events.finishes[0].reasonCode, 'SERVICE_UNAVAILABLE');
+    assert.equal(
+      h.events.finishes[0].result.agentReport.status,
+      'inconclusive',
+    );
+    assert.deepEqual(
+      h.events.finishes[0].results.map((item) => item.result),
+      ['not_evaluated'],
+    );
+    assert.equal(h.events.finishes[0].results[0].evidenceRefs.length, 1);
+    assert.equal(h.events.stops.length, 0);
+  }
+
+  // SERVICE_UNAVAILABLE allows two retries. No report call is made after a
+  // decision failure, and the original model reason is persisted.
   {
     const h = createTaskHarness(t, {
       role: 'executor',
@@ -1288,15 +1453,26 @@ test('exhausted retries preserve original error code and existing settlement sem
     });
     assert.equal(await h.worker.once(), true);
     assert.equal(h.events.decideCalls, 3);
+    assert.equal(h.events.reportCalls, 0);
     assert.equal(h.events.finishes.length, 1);
-    assert.equal(h.events.finishes[0].reasonCode, 'SERVICE_UNAVAILABLE');
+    assert.equal(h.events.stops.length, 0);
     assert.equal(
-      h.events.finishes[0].result.failure.code,
-      'SERVICE_UNAVAILABLE',
+      h.events.finishes[0].result.agentReport.status,
+      'inconclusive',
+    );
+    assert.equal(h.events.finishes[0].reasonCode, 'SERVICE_UNAVAILABLE');
+    assert.match(
+      h.events.finishes[0].result.agentReport.gaps[0],
+      /已重试 2 次/,
+    );
+    assert.deepEqual(
+      h.events.finishes[0].results.map((item) => item.result),
+      ['not_evaluated'],
     );
   }
 
-  // 3. executor agentReport exhausted on MODEL_TIMEOUT -> inconclusive with MODEL_TIMEOUT + screenshot evidence preserved
+  // Report exhaustion follows the same case-local inconclusive path and keeps
+  // the captured screenshot/evidence ref and not_evaluated criterion.
   {
     const h = createTaskHarness(t, {
       role: 'executor',
@@ -1308,33 +1484,204 @@ test('exhausted retries preserve original error code and existing settlement sem
     assert.equal(h.events.decideCalls, 1);
     assert.equal(h.events.reportCalls, 2);
     assert.equal(h.events.finishes.length, 1);
+    assert.equal(h.events.stops.length, 0);
+    assert.equal(
+      h.events.finishes[0].result.agentReport.status,
+      'inconclusive',
+    );
     assert.equal(h.events.finishes[0].reasonCode, 'MODEL_TIMEOUT');
-    assert.equal(h.events.finishes[0].result.agentReport, null);
-    assert.equal(h.events.finishes[0].result.failure.code, 'MODEL_TIMEOUT');
-    assert.equal(h.events.finishes[0].results[0].result, 'unknown');
-    assert.equal(h.events.finishes[0].results[0].evidenceRefs.length, 1);
+    assert.match(
+      h.events.finishes[0].result.agentReport.gaps[0],
+      /已重试 1 次/,
+    );
+    assert.deepEqual(
+      h.events.finishes[0].results.map((item) => item.result),
+      ['not_evaluated'],
+    );
+    assert.ok(h.events.finishes[0].results[0].evidenceRefs.length > 0);
   }
 
-  // 4. reproducer agentReport exhausted on SSE 200 RATE_LIMITED -> reportBlocked with RATE_LIMITED
+  // RATE_LIMITED exhaustion keeps the same reason/count semantics in both
+  // decision and report phases.
+  for (const phase of ['decision', 'report']) {
+    const h = createTaskHarness(t, {
+      role: 'executor',
+      onModel({ isReport }) {
+        if (phase === 'report' && !isReport) return okDecisionRecord(true, []);
+        return sse200RateLimitedRecord();
+      },
+    });
+    assert.equal(await h.worker.once(), true, phase);
+    assert.equal(h.events.finishes.length, 1, phase);
+    assert.equal(h.events.stops.length, 0, phase);
+    assert.equal(h.events.finishes[0].reasonCode, 'RATE_LIMITED', phase);
+    assert.equal(
+      h.events.finishes[0].result.agentReport.status,
+      'inconclusive',
+      phase,
+    );
+    assert.match(
+      h.events.finishes[0].result.agentReport.gaps[0],
+      /已重试 2 次/,
+      phase,
+    );
+    assert.deepEqual(
+      h.events.finishes[0].results.map((item) => item.result),
+      ['not_evaluated'],
+      phase,
+    );
+    assert.equal(h.events.decideCalls, phase === 'decision' ? 3 : 1, phase);
+    assert.equal(h.events.reportCalls, phase === 'report' ? 3 : 0, phase);
+  }
+
+  // If the breaker opens after actions, circuit-refused retry attempts still
+  // finish the current case as inconclusive rather than escaping as model_failure.
   {
     const h = createTaskHarness(t, {
-      role: 'reproducer',
-      onModel({ isReport }) {
-        return isReport
-          ? sse200RateLimitedRecord()
-          : okDecisionRecord(true, []);
+      role: 'executor',
+      onModel({ decideCall, currentSnapshot }) {
+        if (decideCall === 1 || decideCall === 2) {
+          const snap = currentSnapshot();
+          return okDecisionRecord(false, [
+            decideCall === 1
+              ? {
+                  name: 'click',
+                  args: {
+                    target: {
+                      nodeId: 'main_btn_1',
+                      frameId: 'main',
+                      pageId: snap.pageId,
+                      snapshotId: snap.snapshotId,
+                    },
+                  },
+                }
+              : {
+                  name: 'capture',
+                  args: { pageId: snap.pageId, reason: 'Keep evidence' },
+                },
+          ]);
+        }
+        if (decideCall === 3) return sse200UnavailableRecord();
+        return circuitBlockedMockRecord();
       },
     });
     assert.equal(await h.worker.once(), true);
-    assert.equal(h.events.decideCalls, 1);
+    assert.equal(h.events.decideCalls, 5);
+    assert.equal(h.events.finishes.length, 1);
+    assert.equal(h.events.stops.length, 0);
+    assert.equal(h.events.finishes[0].reasonCode, 'SERVICE_UNAVAILABLE');
+    assert.match(
+      h.events.finishes[0].result.agentReport.gaps[0],
+      /已重试 2 次/,
+    );
+    assert.deepEqual(
+      h.events.finishes[0].results.map((item) => item.result),
+      ['not_evaluated'],
+    );
+    assert.equal(h.events.finishes[0].results[0].evidenceRefs.length, 1);
+    assert.equal(
+      h.events.toolCalls.filter((call) => call.name === 'click').length,
+      1,
+    );
+    assert.equal(
+      h.events.toolCalls.filter((call) => call.name === 'capture').length,
+      1,
+    );
+  }
+
+  // A report that starts while the breaker is already open has no provider
+  // failure to preserve; exhausted circuit refusals still become inconclusive.
+  {
+    const h = createTaskHarness(t, {
+      role: 'executor',
+      onModel({ isReport, decideCall, currentSnapshot }) {
+        if (!isReport && decideCall === 1) {
+          const snap = currentSnapshot();
+          return okDecisionRecord(false, [
+            {
+              name: 'click',
+              args: {
+                target: {
+                  nodeId: 'main_btn_1',
+                  frameId: 'main',
+                  pageId: snap.pageId,
+                  snapshotId: snap.snapshotId,
+                },
+              },
+            },
+          ]);
+        }
+        if (!isReport) return okDecisionRecord(true, []);
+        return circuitBlockedMockRecord();
+      },
+    });
+    assert.equal(await h.worker.once(), true);
     assert.equal(h.events.reportCalls, 3);
     assert.equal(h.events.finishes.length, 1);
-    assert.equal(h.events.finishes[0].reasonCode, 'RATE_LIMITED');
-    assert.equal(h.events.finishes[0].result.failure.code, 'RATE_LIMITED');
+    assert.equal(h.events.stops.length, 0);
+    assert.equal(h.events.finishes[0].reasonCode, 'SERVICE_UNAVAILABLE');
+    assert.match(
+      h.events.finishes[0].result.agentReport.gaps[0],
+      /已重试 2 次/,
+    );
+    assert.deepEqual(
+      h.events.finishes[0].results.map((item) => item.result),
+      ['not_evaluated'],
+    );
+    assert.equal(h.events.finishes[0].results[0].evidenceRefs.length, 1);
+    assert.equal(
+      h.events.toolCalls.filter((call) => call.name === 'click').length,
+      1,
+    );
+  }
+
+  // Two cases in the same run: one outage exhaustion must not terminate the
+  // run or prevent the next case from completing normally.
+  {
+    const h = createTaskHarness(t, {
+      role: 'executor',
+      additionalCases: (projectId, runId) => {
+        const second = makeCaseDefinition(projectId, runId, randomUUID());
+        second.criteria[0].id = 'c_2';
+        return [second];
+      },
+      onModel({ proof, isReport }) {
+        if (proof.taskId === h.taskId)
+          return isReport
+            ? okReportRecord('passed')
+            : sse200UnavailableRecord();
+        if (isReport) {
+          const report = okReportRecord('passed');
+          report.data.criteria[0].criterionId = 'c_2';
+          return report;
+        }
+        return okDecisionRecord(true, []);
+      },
+    });
+    assert.equal(await h.worker.once(), true);
+    assert.equal(h.events.finishes.length, 1);
+    assert.equal(h.events.finishes[0].reasonCode, 'SERVICE_UNAVAILABLE');
+    assert.equal(
+      h.events.finishes[0].result.agentReport.status,
+      'inconclusive',
+    );
+    assert.deepEqual(
+      h.events.finishes[0].results.map((item) => item.result),
+      ['not_evaluated'],
+    );
+    assert.equal(h.events.stops.length, 0);
+    assert.equal(h.run.terminationReason, null);
+
+    assert.equal(await h.worker.once(), true);
+    assert.equal(h.events.finishes.length, 2);
+    assert.equal(h.events.finishes[1].result.agentReport.status, 'passed');
+    assert.equal(h.events.finishes[1].results[0].result, 'passed');
+    assert.equal(h.events.stops.length, 0);
+    assert.equal(h.run.terminationReason, null);
   }
 });
 
-test('P10: an open breaker defers the decide loop and a reproducer report without local retry; an executor report stays inconclusive with its original code and evidence (no deferral, no re-run); business-write non-defer falls back to read-only retry', async (t) => {
+test('P10: an open breaker defers untouched work; executor report retries locally and exhausted errors finish inconclusive; post-action calls do not replay actions', async (t) => {
   // 1. Already open breaker (providerCalls: 0) on decide -> deferred, single call
   {
     const startedAt = Date.now();
@@ -1356,13 +1703,12 @@ test('P10: an open breaker defers the decide loop and a reproducer report withou
     assert.equal(h.events.stops.length, 0);
   }
 
-  // 2. Already open breaker on the executor report -> inconclusive with
-  //    SERVICE_UNAVAILABLE, screenshot kept, no deferral and no retry.
+  // 2. A breaker-open report retries the exact frozen report input locally;
+  //    because it failed only at report stage, no earlier browser action exists.
   {
-    const startedAt = Date.now();
     const h = createTaskHarness(t, {
       role: 'executor',
-      delaysMs: [5_000, 15_000],
+      delaysMs: [0, 0],
       deferModelOutage: () => true,
       onModel({ isReport }) {
         return isReport
@@ -1371,15 +1717,10 @@ test('P10: an open breaker defers the decide loop and a reproducer report withou
       },
     });
     assert.equal(await h.worker.once(), true);
-    assert.ok(Date.now() - startedAt < 1000, 'report: must not sleep');
-    assert.equal(h.events.reportCalls, 1);
-    assert.equal(h.events.deferOutageCalls.length, 0, 'report: never deferred');
+    assert.equal(h.events.reportCalls, 3);
+    assert.equal(h.events.deferOutageCalls.length, 1);
     assert.equal(h.events.stops.length, 0);
-    assert.equal(h.events.finishes.length, 1);
-    assert.equal(h.events.finishes[0].reasonCode, 'SERVICE_UNAVAILABLE');
-    assert.equal(h.events.finishes[0].result.agentReport, null);
-    assert.equal(h.events.finishes[0].results[0].result, 'unknown');
-    assert.equal(h.events.finishes[0].results[0].evidenceRefs.length, 1);
+    assert.equal(h.events.finishes.length, 0);
   }
 
   // 3. First SSE 200 SERVICE_UNAVAILABLE on decide trips the breaker ->
@@ -1430,20 +1771,20 @@ test('P10: an open breaker defers the decide loop and a reproducer report withou
     assert.equal(h.events.stops.length, 0);
   }
 
-  // 5. The breaker opens after the executor report's first failure: the retry
-  //    is refused before sending, so the case ends inconclusive with the
-  //    original code (SSE SERVICE_UNAVAILABLE or MODEL_TIMEOUT) and its
-  //    evidence. Nothing is deferred and no browser action is repeated.
-  for (const [label, firstFailure, expectedCode] of [
+  // 5. Exhausted transient report failures either enter the bounded confirmed
+  //    outage wait before any action, or finish only the case as inconclusive.
+  for (const [label, firstFailure, expectedCode, expectedCalls] of [
     [
       'SSE 200 SERVICE_UNAVAILABLE',
       sse200UnavailableRecord,
       'SERVICE_UNAVAILABLE',
+      3,
     ],
-    ['MODEL_TIMEOUT', timeoutRecord, 'MODEL_TIMEOUT'],
+    ['MODEL_TIMEOUT', timeoutRecord, 'MODEL_TIMEOUT', 2],
   ]) {
     const h = createTaskHarness(t, {
       role: 'executor',
+      delaysMs: [0, 0],
       deferModelOutage: () => true,
       onModel({ isReport, reportCall }) {
         if (!isReport) return okDecisionRecord(true, []);
@@ -1451,22 +1792,34 @@ test('P10: an open breaker defers the decide loop and a reproducer report withou
       },
     });
     assert.equal(await h.worker.once(), true, label);
-    assert.equal(h.events.reportCalls, 2, label);
-    assert.equal(h.events.deferOutageCalls.length, 0, `${label}: not deferred`);
-    assert.equal(h.events.stops.length, 0, label);
-    assert.equal(h.events.finishes.length, 1, label);
-    assert.equal(h.events.finishes[0].reasonCode, expectedCode, label);
-    assert.equal(h.events.finishes[0].result.agentReport, null, label);
-    assert.equal(h.events.finishes[0].results[0].result, 'unknown', label);
+    assert.equal(h.events.reportCalls, expectedCalls, label);
     assert.equal(
-      h.events.finishes[0].results[0].evidenceRefs.length,
-      1,
-      `${label}: screenshot kept`,
+      h.events.deferOutageCalls.length,
+      expectedCode === 'SERVICE_UNAVAILABLE' ? 1 : 0,
+      `${label}: outage deferral policy`,
     );
+    if (expectedCode === 'SERVICE_UNAVAILABLE') {
+      assert.equal(h.events.stops.length, 0, label);
+      assert.equal(h.events.finishes.length, 0, label);
+    } else {
+      assert.equal(h.events.stops.length, 0, label);
+      assert.equal(h.events.finishes.length, 1, label);
+      assert.equal(
+        h.events.finishes[0].result.agentReport.status,
+        'inconclusive',
+        label,
+      );
+      assert.equal(h.events.finishes[0].reasonCode, expectedCode, label);
+      assert.deepEqual(
+        h.events.finishes[0].results.map((item) => item.result),
+        ['not_evaluated'],
+        label,
+      );
+    }
     assert.equal(
       h.events.toolCalls.filter((call) => call.name === 'capture').length,
       1,
-      `${label}: no re-run`,
+      `${label}: capture and prior work not replayed`,
     );
   }
 
@@ -1492,9 +1845,8 @@ test('P10: an open breaker defers the decide loop and a reproducer report withou
     assert.equal(h.events.stops.length, 0);
   }
 
-  // 7. Business write prevents P10 defer (deferModelOutage returns false) ->
-  //    decide is retried read-only after a write; the executor report never
-  //    asks to defer and retries read-only without replaying browser actions
+  // 7. Once any browser action is dispatched, the same task cannot be
+  //    requeued from the beginning; model retries continue from the call.
   {
     const h = createTaskHarness(t, {
       role: 'executor',
@@ -1526,7 +1878,11 @@ test('P10: an open breaker defers the decide loop and a reproducer report withou
       },
     });
     assert.equal(await h.worker.once(), true);
-    assert.equal(h.events.deferOutageCalls.length, 1, 'decide asked once');
+    assert.equal(
+      h.events.deferOutageCalls.length,
+      0,
+      'do not requeue after browser work',
+    );
     assert.equal(h.events.decideCalls, 3);
     assert.equal(h.events.reportCalls, 2);
     assert.equal(
@@ -1805,6 +2161,11 @@ test('independent budget reservation/settlement per retry, immediate stop on BUD
     );
     assert.equal(h.events.finishes.length, 1);
     assert.equal(h.events.finishes[0].reasonCode, 'MODEL_TIMEOUT');
+    assert.equal(
+      h.events.finishes[0].result.agentReport.status,
+      'inconclusive',
+    );
+    assert.equal(h.events.stops.length, 0);
   }
 });
 
@@ -2402,8 +2763,9 @@ test('D2: back-off plus retried attempts stay within the 180 s window per call',
   }
 });
 
-test('D2: a timed-out call is not retried when the run deadline cannot hold the back-off and another full attempt', async (t) => {
-  // Helper: remaining budget vs. call timeout + back-off (timeouts only).
+test('D2: exhausted retry active-time windows record the failure without over-waiting', async (t) => {
+  // Remaining run time gates the backoff for any transient error; timed-out
+  // calls additionally reserve a full retry attempt.
   for (const [remainingMs, expectedCalls] of [
     [null, 2],
     [65_000, 2],
@@ -2423,7 +2785,7 @@ test('D2: a timed-out call is not retried when the run deadline cannot hold the 
     });
     assert.equal(invoked, expectedCalls, `remaining ${remainingMs}`);
   }
-  // SSE failures are bounded by the window, not by this rule.
+  // SSE failures now respect the run budget for the wait itself.
   {
     let invoked = 0;
     await runWithTransientModelRetry({
@@ -2432,10 +2794,11 @@ test('D2: a timed-out call is not retried when the run deadline cannot hold the 
         return sse200UnavailableRecord();
       },
       signal: new AbortController().signal,
-      delaysMs: [0, 0],
-      runDeadlineRemainingMs: () => 0,
+      delaysMs: [5_000, 15_000],
+      sleep: async () => {},
+      runDeadlineRemainingMs: () => 4_999,
     });
-    assert.equal(invoked, 3);
+    assert.equal(invoked, 1, 'do not sleep past the run active-time limit');
   }
 
   // Estimate from the work snapshot minus the time since the lease claim.
@@ -2452,7 +2815,27 @@ test('D2: a timed-out call is not retried when the run deadline cannot hold the 
     70_000,
   );
 
-  // Worker: 10 s of run budget left -> a timed-out decide is not retried.
+  // The wait itself consumes run budget; after the first backoff there is no
+  // budget for another retry.
+  {
+    let invoked = 0;
+    let remainingMs = 5_000;
+    await runWithTransientModelRetry({
+      invoke: async () => {
+        invoked += 1;
+        return sse200UnavailableRecord();
+      },
+      signal: new AbortController().signal,
+      delaysMs: [5_000, 15_000],
+      sleep: async (ms) => {
+        remainingMs -= ms;
+      },
+      runDeadlineRemainingMs: () => remainingMs,
+    });
+    assert.equal(invoked, 2);
+    assert.equal(remainingMs, 0);
+  }
+
   {
     const h = createTaskHarness(t, {
       role: 'executor',
@@ -2465,6 +2848,11 @@ test('D2: a timed-out call is not retried when the run deadline cannot hold the 
     assert.equal(h.events.decideCalls, 1);
     assert.equal(h.events.finishes.length, 1);
     assert.equal(h.events.finishes[0].reasonCode, 'MODEL_TIMEOUT');
+    assert.equal(
+      h.events.finishes[0].result.agentReport.status,
+      'inconclusive',
+    );
+    assert.equal(h.events.stops.length, 0);
   }
   // Worker: ample budget -> the same timeout is retried once and recovers.
   {
@@ -2493,7 +2881,7 @@ test('keepProviderFailure: a retry the breaker refused before sending keeps the 
       delaysMs: [0, 0],
       keepProviderFailure: keep,
     });
-    assert.equal(invoked, 2);
+    assert.equal(invoked, 3);
     assert.equal(outcome.status, 'record');
     if (keep) assert.equal(outcome.record, first);
     else assert.equal(outcome.record.providerCalls, 0);

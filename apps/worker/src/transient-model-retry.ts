@@ -272,16 +272,22 @@ export async function runWithTransientModelRetry<
     if (options.signal.aborted) throw new DomainError('CANCELLED');
 
     const attempts = attempt + 1;
+    const breakerWait =
+      record.requestResult === 'unavailable' &&
+      record.errorCode === 'SERVICE_UNAVAILABLE' &&
+      record.providerCalls === 0;
     if (
       previous !== null &&
       options.keepProviderFailure &&
       record.providerCalls === 0 &&
       failed(record)
     )
-      return { status: 'record', record: previous, attempts };
-    if (attempt >= delays.length || !isRetryableTransientModelRecord(record)) {
+      record = previous;
+    if (
+      attempt >= delays.length ||
+      (!breakerWait && !isRetryableTransientModelRecord(record))
+    )
       return { status: 'record', record, attempts };
-    }
 
     const code = record.errorCode!;
     const timedOut = code === 'MODEL_TIMEOUT';
@@ -299,13 +305,12 @@ export async function runWithTransientModelRetry<
     // Back-off plus the next attempt must fit in the window.
     if (now() - windowStartedAt + delayMs + callTimeoutMs > windowMs)
       return { status: 'record', record, attempts };
-    // A timed-out call is not retried when the run's time budget cannot hold
-    // the back-off and another full attempt.
-    if (timedOut) {
-      const remainingMs = options.runDeadlineRemainingMs?.() ?? null;
-      if (remainingMs !== null && remainingMs < callTimeoutMs + delayMs)
-        return { status: 'record', record, attempts };
-    }
+    // The back-off counts against active run time for every transient error.
+    // A timeout also needs enough remaining budget for another full call.
+    const remainingMs = options.runDeadlineRemainingMs?.() ?? null;
+    const requiredMs = delayMs + (timedOut ? callTimeoutMs : 0);
+    if (remainingMs !== null && remainingMs < requiredMs)
+      return { status: 'record', record, attempts };
     if (options.canRetryWait && !options.canRetryWait(delayMs))
       return { status: 'record', record, attempts };
 

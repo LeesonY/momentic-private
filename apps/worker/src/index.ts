@@ -495,8 +495,9 @@ const RUN_LEVEL_STOPS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Model infrastructure codes a missing executor report names as its reason
- * instead of AGENT_REPORT_MISSING. The case stays inconclusive either way.
+ * Model infrastructure codes a missing executor report names instead of
+ * AGENT_REPORT_MISSING. Retryable transient exhaustion gets a case-local
+ * inconclusive report; other missing reports keep their original reason.
  */
 const MODEL_REPORT_INFRA_ERRORS: ReadonlySet<string> = new Set([
   'MODEL_TIMEOUT',
@@ -555,6 +556,34 @@ export function normalizeDocumentStatusOrigin(rawUrl: string): string | null {
 const MODEL_OUTAGE_DEFER_CODES: ReadonlySet<string> = new Set([
   'SERVICE_UNAVAILABLE',
 ]);
+const MODEL_RETRYABLE_PLATFORM_CODES: ReadonlySet<string> = new Set([
+  'MODEL_TIMEOUT',
+  'SERVICE_UNAVAILABLE',
+  'RATE_LIMITED',
+]);
+
+function transientModelInconclusiveReport(
+  work: Work,
+  code: string,
+  retryCount: number,
+): AgentReport {
+  if (!work.definition) throw new DomainError('MISSING_CASE');
+  const gap = `模型服务暂时不可用，已重试 ${retryCount} 次（${code}）。`;
+  return {
+    reportVersion: 2,
+    status: 'inconclusive',
+    summary: '模型服务暂时不可用，本用例无法完成结论判定。',
+    verified: [],
+    gaps: [gap],
+    criteria: work.definition.criteria.map((criterion) => ({
+      criterionId: criterion.id,
+      result: 'unknown',
+      reason: gap,
+    })),
+    bug: null,
+    unattemptedSteps: [],
+  };
+}
 
 function deterministicSessionConclusion(
   context: NonNullable<Work['session']>,
@@ -960,6 +989,7 @@ class ModelTaskFailure extends DomainError {
   constructor(
     code: string,
     readonly outcome: string,
+    readonly retryCount = 0,
   ) {
     super(code);
   }
@@ -3110,6 +3140,7 @@ export class Worker {
         return false;
       }
     };
+    let agentActionsDispatched = 0;
     try {
       const work = await this.runtime.work(proof);
       let agentContinuationAttempts = 0;
@@ -4953,7 +4984,8 @@ export class Worker {
               leaseMs - silentMs > Math.min(delayMs, this.heartbeatMs)
             );
           },
-          deferOutage,
+          deferOutage: async (failure) =>
+            agentActionsDispatched === 0 ? deferOutage(failure) : false,
           runDeadlineRemainingMs: () =>
             runActiveTimeRemainingMs(work.run, claimedAt),
           onRetryScheduled: ({ stage, attempt, delayMs, code }) => {
@@ -4976,6 +5008,7 @@ export class Worker {
           captured: Artifact | null;
           evidenceCaptureFailureCode: string | null;
           hardStopReasonCode: string | null;
+          platformFailureReasonCode?: string | null;
         };
         const prepareAgentReport = async (): Promise<AgentCaseReportPass> => {
           if (!work.definition) throw new DomainError('MISSING_CASE');
@@ -5060,7 +5093,10 @@ export class Worker {
                 }
               : null;
           // Mo-style: the agent that did the work submits the verdict.
-          const missing: { reason: string | null } = { reason: null };
+          const missing: {
+            reason: string | null;
+            platformFailureReasonCode?: string | null;
+          } = { reason: null };
           const report = await this.agentReport(
             proof,
             role === 'reproducer' ? 'reproducer' : 'executor',
@@ -5083,6 +5119,8 @@ export class Worker {
           return {
             report,
             missingReason: report ? null : missing.reason,
+            platformFailureReasonCode:
+              missing.platformFailureReasonCode ?? null,
             captured,
             evidenceCaptureFailureCode,
             hardStopReasonCode,
@@ -5216,7 +5254,7 @@ export class Worker {
           ];
           return true;
         };
-        for (let round = 0; round < maxCaseActions; round++) {
+        caseRounds: for (let round = 0; round < maxCaseActions; round++) {
           let decision: Awaited<ReturnType<Worker['decide']>>;
           for (;;) {
             try {
@@ -5236,6 +5274,36 @@ export class Worker {
               );
               break;
             } catch (error) {
+              if (
+                work.definition &&
+                work.task.role === 'executor' &&
+                error instanceof ModelTaskFailure &&
+                MODEL_RETRYABLE_PLATFORM_CODES.has(error.code)
+              ) {
+                // Before any action, a confirmed outage still pauses the task.
+                if (
+                  agentActionsDispatched === 0 &&
+                  MODEL_OUTAGE_DEFER_CODES.has(error.code) &&
+                  (await deferOutage({
+                    code: error.code,
+                    outcome: error.outcome,
+                  }))
+                )
+                  throw new TaskOutageDeferred();
+                finalReportPass = {
+                  report: transientModelInconclusiveReport(
+                    work,
+                    error.code,
+                    error.retryCount,
+                  ),
+                  missingReason: null,
+                  captured: lastCapturedArtifact,
+                  evidenceCaptureFailureCode: null,
+                  hardStopReasonCode: null,
+                  platformFailureReasonCode: error.code,
+                };
+                break caseRounds;
+              }
               if (
                 !work.definition ||
                 (work.task.role !== 'executor' &&
@@ -5557,6 +5625,7 @@ export class Worker {
                 : {}),
               ...(lastActionSeq === undefined ? {} : { seq: lastActionSeq }),
             };
+            if (executed && !recordedEntry.phase) agentActionsDispatched++;
             trail.push(recordedEntry);
             if (callIndex === 0 && typeof data.note === 'string' && data.note)
               actionNotes.set(recordedEntry, data.note);
@@ -5925,13 +5994,17 @@ export class Worker {
                 : taskRecording?.networkArtifactId
                   ? 'network'
                   : 'none';
+        const platformFailureReasonCode =
+          reportPass.platformFailureReasonCode ?? null;
         const results = work.definition.criteria.map((criterion) => {
           const judged = report?.criteria.find(
             (item) => item.criterionId === criterion.id,
           );
           return {
             criterionId: criterion.id,
-            result: judged?.result ?? ('unknown' as const),
+            result: platformFailureReasonCode
+              ? ('not_evaluated' as const)
+              : (judged?.result ?? ('unknown' as const)),
             reason:
               judged?.reason ||
               (report
@@ -5984,9 +6057,8 @@ export class Worker {
             contextId: session!.id,
           },
           results,
-          // The case stays inconclusive; the verdict names the model failure
-          // (MODEL_TIMEOUT, ...) instead of AGENT_REPORT_MISSING.
-          report ? undefined : (missingReason ?? undefined),
+          platformFailureReasonCode ??
+            (!report ? (missingReason ?? undefined) : undefined),
         );
         reported = true;
         recordAgentContinuationResult(
@@ -6499,6 +6571,11 @@ export class Worker {
       if (
         !signal.aborted &&
         MODEL_OUTAGE_DEFER_CODES.has(code) &&
+        !(
+          error instanceof ModelTaskFailure &&
+          agentActionsDispatched > 0 &&
+          MODEL_RETRYABLE_PLATFORM_CODES.has(error.code)
+        ) &&
         (await deferOutage({
           code,
           ...(error instanceof ModelTaskFailure
@@ -6837,7 +6914,10 @@ export class Worker {
     caseBudget: ReportCaseBudget | null = null,
     milestones: readonly MilestoneObservation[] = [],
     selectionSinceLastAction: SelectionChangeSummary | null = null,
-    missing?: { reason: string | null },
+    missing?: {
+      reason: string | null;
+      platformFailureReasonCode?: string | null;
+    },
     transientRetry?: TransientModelRetryContext,
     evidenceScreenshotMissing: ReportEvidenceScreenshotMissing | null = null,
   ): Promise<AgentReport | null> {
@@ -6855,16 +6935,17 @@ export class Worker {
       transientRetry,
       evidenceScreenshotMissing,
     );
-    if (missing) missing.reason = outcome.missingReason;
+    if (missing) {
+      missing.reason = outcome.missingReason;
+      missing.platformFailureReasonCode =
+        outcome.platformFailureReasonCode ?? null;
+    }
     return outcome.report;
   }
   /**
-   * The report and, when an executor has none, why. A model-infrastructure
-   * failure (timeout, unavailable, rate limit, context window, configuration)
-   * still leaves the case inconclusive, but its real code becomes the
-   * verdict's reason instead of AGENT_REPORT_MISSING; malformed output is
-   * named MODEL_FAILURE and refused output has no report-specific code. A reproducer's failure
-   * stays a task failure, as before.
+   * submitted. Exhausted retryable transient failures become case-local
+   * inconclusive reports; malformed output remains MODEL_FAILURE and a
+   * reproducer retains P10 handling.
    */
   private async agentReportOutcome(
     proof: LeaseProof,
@@ -6879,9 +6960,14 @@ export class Worker {
     selectionSinceLastAction: SelectionChangeSummary | null = null,
     transientRetry?: TransientModelRetryContext,
     evidenceScreenshotMissing: ReportEvidenceScreenshotMissing | null = null,
-  ): Promise<{ report: AgentReport | null; missingReason: string | null }> {
+  ): Promise<{
+    report: AgentReport | null;
+    missingReason: string | null;
+    platformFailureReasonCode?: string | null;
+  }> {
     let record;
     let input;
+    let modelRetryCount = 0;
     let parsedReport: AgentReport | null = null;
     try {
       input = agentReportMessages(
@@ -6931,6 +7017,16 @@ export class Worker {
             transientRetry.onRetryScheduled?.({ ...event, stage: 'report' }),
         });
         if (retryOutcome.status === 'deferred') throw new TaskOutageDeferred();
+        if (
+          role === 'executor' &&
+          modelFailureCode(retryOutcome.record) === 'SERVICE_UNAVAILABLE' &&
+          (await transientRetry.deferOutage({
+            code: 'SERVICE_UNAVAILABLE',
+            outcome: failureOutcome(retryOutcome.record),
+          }))
+        )
+          throw new TaskOutageDeferred();
+        modelRetryCount = Math.max(0, retryOutcome.attempts - 1);
         return retryOutcome.record;
       };
       const criteria = work.definition
@@ -6994,6 +7090,20 @@ export class Worker {
       }
     } catch (error) {
       if (error instanceof TaskOutageDeferred) throw error;
+      if (
+        role === 'executor' &&
+        error instanceof ModelTaskFailure &&
+        MODEL_RETRYABLE_PLATFORM_CODES.has(error.code)
+      )
+        return {
+          report: transientModelInconclusiveReport(
+            work,
+            error.code,
+            error.retryCount,
+          ),
+          missingReason: error.code,
+          platformFailureReasonCode: error.code,
+        };
       const code =
         error instanceof StorageError || error instanceof DomainError
           ? error.code
@@ -7005,6 +7115,16 @@ export class Worker {
       }
       if (role === 'reproducer')
         throw new DomainError(code ?? 'WORKER_FAILURE');
+      if (
+        role === 'executor' &&
+        code &&
+        MODEL_RETRYABLE_PLATFORM_CODES.has(code)
+      )
+        return {
+          report: transientModelInconclusiveReport(work, code, modelRetryCount),
+          missingReason: code,
+          platformFailureReasonCode: code,
+        };
       return {
         report: null,
         missingReason:
@@ -7015,6 +7135,12 @@ export class Worker {
       const code = modelFailureCode(record);
       const outcome = failureOutcome(record);
       if (role === 'reproducer') throw new ModelTaskFailure(code, outcome);
+      if (role === 'executor' && MODEL_RETRYABLE_PLATFORM_CODES.has(code))
+        return {
+          report: transientModelInconclusiveReport(work, code, modelRetryCount),
+          missingReason: code,
+          platformFailureReasonCode: code,
+        };
       const infrastructure =
         !['malformed', 'refused'].includes(outcome) ||
         (code !== 'MODEL_FAILURE' && MODEL_REPORT_INFRA_ERRORS.has(code));
@@ -7112,6 +7238,7 @@ export class Worker {
         attemptSignal,
       );
     let record;
+    let retryCount = 0;
     if (
       transientRetry &&
       !returnFailureRecord &&
@@ -7131,6 +7258,7 @@ export class Worker {
           transientRetry.onRetryScheduled?.({ ...event, stage: 'decide' }),
       });
       if (retryOutcome.status === 'deferred') throw new TaskOutageDeferred();
+      retryCount = Math.max(0, retryOutcome.attempts - 1);
       record = retryOutcome.record;
     } else {
       record = await invokeDecision();
@@ -7146,6 +7274,7 @@ export class Worker {
       throw new ModelTaskFailure(
         modelFailureCode(record),
         failureOutcome(record),
+        retryCount,
       );
     return record;
   }

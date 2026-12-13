@@ -342,7 +342,9 @@ async function executorOutageScenario(t, breakerOpen) {
   let closedSessions = 0;
   let profileADown = true;
   let reportBlockedCalls = 0;
+  let finishCalls = 0;
   let stopCalls = 0;
+  const stopFailures = [];
   const deferRequests = [];
 
   const makeCaseDef = (runId, caseId, title) =>
@@ -460,10 +462,9 @@ async function executorOutageScenario(t, breakerOpen) {
           data: null,
         };
       }
-      const isReport = Boolean(
-        payload.outputSchema?.properties &&
-        'status' in payload.outputSchema.properties,
-      );
+      const isReport = Array.isArray(payload.outputSchema?.required)
+        ? payload.outputSchema.required.includes('bug')
+        : false;
       if (isReport) {
         return {
           requestResult: 'ok',
@@ -502,13 +503,15 @@ async function executorOutageScenario(t, breakerOpen) {
     },
     async finish(proof, result, criterionResults) {
       const task = tasks.find((item) => item.id === proof.taskId);
+      finishCalls += 1;
       if (result?.agentReport?.status === 'blocked') reportBlockedCalls += 1;
       task.status = 'succeeded';
       task.verdictResults = criterionResults;
       activeBrowserSlots = Math.max(0, activeBrowserSlots - 1);
     },
-    async stop() {
+    async stop(_proof, reason, failure) {
       stopCalls += 1;
+      stopFailures.push({ reason, failure });
     },
   };
 
@@ -571,12 +574,12 @@ async function executorOutageScenario(t, breakerOpen) {
   });
 
   if (!breakerOpen) {
-    // A single 503 with the breaker closed keeps the ordinary smoke path:
-    // the case is reported blocked, nothing is paused or replayed.
+    // A gateway-retried HTTP 503 is not retried again. With the breaker
+    // closed nothing defers it, so only this case ends inconclusive.
     assert.equal(await worker.once(), true);
     assert.deepEqual(deferRequests, ['SERVICE_UNAVAILABLE']);
-    assert.equal(reportBlockedCalls, 1);
-    assert.equal(tasks[0].status, 'succeeded');
+    assert.equal(reportBlockedCalls, 0);
+    assert.equal(finishCalls, 1);
     assert.equal(closedSessions, 1);
     assert.equal(stopCalls, 0);
     return;
@@ -614,7 +617,7 @@ async function executorOutageScenario(t, breakerOpen) {
 test('in-flight browser executor hitting 503 after the breaker opened pauses, closes Chromium to free its slot, and resumes to passed after recovery', (t) =>
   executorOutageScenario(t, true));
 
-test('in-flight browser executor hitting a single 503 with the breaker closed keeps the ordinary blocked report', (t) =>
+test('in-flight browser executor with a gateway-retried HTTP 503 ends only its case inconclusive, not blocked and not the run', (t) =>
   executorOutageScenario(t, false));
 
 test('finalizer encountering continuous 503 defers up to cap and finishes cleanly with deterministic server-evidence conclusion', async (t) => {
