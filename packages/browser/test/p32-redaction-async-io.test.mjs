@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
+import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
@@ -515,7 +515,7 @@ test('maxRecordingBytes stops sliced intake, keeps prefix, and still redacts kep
   }
 });
 
-test('large DOM rrweb (>=5,000 nodes + multiple batches + 20 rotating secrets) keeps event-loop delay bounded with zero secret leakage', async () => {
+test('large DOM rrweb (>=5,000 nodes + multiple batches + 20 rotating secrets) keeps event-loop delay bounded with zero secret leakage', async (t) => {
   const { session, origin } = createRecordingSession();
   const initialSecrets = Array.from(
     { length: 12 },
@@ -565,48 +565,74 @@ test('large DOM rrweb (>=5,000 nodes + multiple batches + 20 rotating secrets) k
     })),
   );
 
-  const histogram = monitorEventLoopDelay({ resolution: 10 });
-  histogram.enable();
+  // This workload often yields fewer than ten timer samples, so p99 is
+  // effectively max. Bound every gap by main-thread CPU and report wall time
+  // separately: a descheduled process can miss ticks without doing any work.
+  function cpuMs() {
+    const { user, system } = process.threadCpuUsage();
+    return (user + system) / 1000;
+  }
+  let lastCpu = cpuMs();
+  let lastWall = performance.now();
+  let maxCpuMs = 0;
+  let maxWallMs = 0;
+  function sample() {
+    const cpu = cpuMs();
+    const wall = performance.now();
+    maxCpuMs = Math.max(maxCpuMs, cpu - lastCpu);
+    maxWallMs = Math.max(maxWallMs, wall - lastWall);
+    lastCpu = cpu;
+    lastWall = wall;
+  }
   let heartbeatTicks = 0;
   const heartbeat = setInterval(() => {
     heartbeatTicks += 1;
-  }, 15);
+    sample();
+  }, 10);
 
   try {
-    const tAddStart = performance.now();
+    const tAddStart = cpuMs();
     session.addRrwebEvents([fullSnapshot1]);
     session.addRrwebEvents([fullSnapshot2]);
     for (const batch of incrementalBatches) {
       session.addRrwebEvents(batch);
     }
-    const syncAddMs = performance.now() - tAddStart;
+    const syncAddMs = cpuMs() - tAddStart;
     assert.ok(
       syncAddMs < 25,
-      `synchronous addRrwebEvents took ${syncAddMs.toFixed(2)}ms, expected < 25ms`,
+      `synchronous addRrwebEvents used ${syncAddMs.toFixed(2)}ms CPU, expected < 25ms`,
+    );
+
+    // The first scheduled slice must let another callback run before draining
+    // the backlog. The rotation timers alone could tick after a synchronous drain.
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(
+      session.hasPendingRrwebWork(),
+      'expected rrweb to yield with work pending',
     );
 
     // Rotate 8 new sessionStorage secrets across multiple ticks, triggering incremental rescans
     let maxSyncRefreshMs = 0;
     for (let i = 0; i < rotatedSecrets.length; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 10));
-      const tRefresh = performance.now();
+      const tRefresh = cpuMs();
       session.rememberSessionStorageValues(origin, [
         { name: 'access_token', value: rotatedSecrets[i] },
       ]);
-      const elapsed = performance.now() - tRefresh;
+      const elapsed = cpuMs() - tRefresh;
       if (elapsed > maxSyncRefreshMs) maxSyncRefreshMs = elapsed;
     }
     assert.ok(
       maxSyncRefreshMs < 25,
-      `synchronous refreshAuthenticationValues took ${maxSyncRefreshMs.toFixed(2)}ms, expected < 25ms`,
+      `synchronous refreshAuthenticationValues used ${maxSyncRefreshMs.toFixed(2)}ms CPU, expected < 25ms`,
     );
 
     const recording = await session.getRecording();
-    histogram.disable();
-    clearInterval(heartbeat);
-
-    const p99Ms = histogram.percentile(99) / 1e6;
-    const maxMs = histogram.max / 1e6;
+    sample(); // Include the tail even if the drain blocked the last timer.
+    t.diagnostic(
+      `rrweb: ticks=${heartbeatTicks} max CPU gap=${maxCpuMs.toFixed(2)}ms ` +
+        `max wall gap=${maxWallMs.toFixed(2)}ms add CPU=${syncAddMs.toFixed(2)}ms refresh CPU=${maxSyncRefreshMs.toFixed(2)}ms`,
+    );
 
     assert.ok(recording);
     assert.equal(recording.events.length, 2 + 10 * 60);
@@ -615,12 +641,8 @@ test('large DOM rrweb (>=5,000 nodes + multiple batches + 20 rotating secrets) k
       `expected heartbeat timer to keep firing during processing, got ${heartbeatTicks}`,
     );
     assert.ok(
-      p99Ms < 80,
-      `event-loop p99 delay too high: ${p99Ms.toFixed(2)}ms (max=${maxMs.toFixed(2)}ms)`,
-    );
-    assert.ok(
-      maxMs < 150,
-      `event-loop max delay too high: ${maxMs.toFixed(2)}ms (p99=${p99Ms.toFixed(2)}ms)`,
+      maxCpuMs < 80,
+      `main-thread CPU gap too high: ${maxCpuMs.toFixed(2)}ms, expected < 80ms`,
     );
 
     // Hard privacy assertion: ZERO raw or URL-encoded secrets remain anywhere
@@ -633,7 +655,6 @@ test('large DOM rrweb (>=5,000 nodes + multiple batches + 20 rotating secrets) k
       }
     }
   } finally {
-    histogram.disable();
     clearInterval(heartbeat);
     await session.close();
   }
