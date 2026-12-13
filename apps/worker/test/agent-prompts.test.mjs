@@ -317,20 +317,31 @@ test('planning and execution use a visible positive sample and actually run the 
   assert.match(reportPrompt(false), /只读查询.*前缀/);
 });
 
-test('prompt version is mo.39 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.39');
+test('report prompt does not turn inferred security acceptance into a defect finding', () => {
+  for (const reproducing of [false, true]) {
+    const prompt = reportPrompt(reproducing);
+    assert.match(
+      prompt,
+      /HTTP 200 接受本身不构成缺陷.*转义.*不得仅因“接受”判 failed\/issue_found/u,
+    );
+    assert.match(prompt, /user_spec 明确要求拒绝时.*判定接受行为不符/u);
+  }
+});
+
+test('prompt version is mo.40 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.40');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.39', `${role} version is mo.39`);
-    assert.match(rendered.text, /^promptVersion=mo\.39$/m);
+    assert.equal(rendered.version, 'mo.40', `${role} version is mo.40`);
+    assert.match(rendered.text, /^promptVersion=mo\.40$/m);
     assert.match(
       rendered.text,
       /:user-invalid.*invalid=true.*不能单独证明出现了可见提示文字/,
     );
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.39');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.39$/m);
+  assert.equal(assertionPrompt.version, 'mo.40');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.40$/m);
 });
 
 test('executor and reproducer prompts forbid premature blocked completion and repeated evidence', () => {
@@ -560,4 +571,14 @@ test('unrelated read failures do not lower a verdict', () => {
     executor,
     /与本用例无关的失败.*不得因此把已经观察到结果的验收项改判为 unknown 或 blocked/,
   );
+});
+
+test('an inferred or conditional criterion fails only on objective errors', async () => {
+  const { reportPrompt } = await import('../dist/index.js');
+  const prompt = reportPrompt(false);
+  assert.match(
+    prompt,
+    /sourceKind=inferred 的验收项是规划者根据页面推测的预期/,
+  );
+  assert.match(prompt, /前提不满足时，依赖它的部分判 unknown，不判 failed/);
 });

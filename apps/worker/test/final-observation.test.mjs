@@ -1533,6 +1533,35 @@ test('each case gets a stable unique data-name prefix visible in execution obser
   assert.equal(action.testDataNamePrefix, prefix);
 });
 
+test('report prompt preserves inferred provenance when the fixture safely sanitizes injected text', () => {
+  const inferredCase = parseContract('CaseDefinition', {
+    ...definition,
+    criteria: [
+      {
+        ...definition.criteria[0],
+        id: 'inferred_security',
+        description: '页面拒绝注入字符串。',
+        sourceKind: 'inferred',
+      },
+    ],
+  });
+  const result = agentReportMessages(
+    'executor',
+    { definition: inferredCase },
+    snapshot([account]),
+    [],
+    null,
+    null,
+  );
+  const assigned = JSON.parse(result.messages[1].content[0].text).assignedCase;
+  assert.equal(assigned.criteria[0].sourceKind, 'inferred');
+  assert.match(
+    result.messages[0].content[0].text,
+    /sourceKind=inferred.*HTTP 200/,
+  );
+  assert.match(result.messages[0].content[0].text, /user_spec 明确要求拒绝时/);
+});
+
 test('download events flow into action observation and the report trail with status and safe source', async () => {
   const download = parseContract('DownloadNote', {
     suggestedFilename: '季度报表.csv',
