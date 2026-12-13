@@ -40,7 +40,7 @@ test('writeScope prompt examples match withinWriteScope runtime path-prefix sema
     false,
   );
 
-  assert.equal(PROMPT_VERSION, 'mo.47');
+  assert.equal(PROMPT_VERSION, 'mo.48');
   assert.match(SESSION_AGENT_PROMPT, /writeScope 按同源 URL 路径前缀匹配/);
   assert.match(SESSION_AGENT_PROMPT, /\/a 覆盖 \/a 及 \/a\/\.\.\./);
   assert.match(SESSION_AGENT_PROMPT, /BUSINESS_WRITE_REQUIRES_CASE/);
@@ -58,6 +58,9 @@ test('writeScope prompt examples match withinWriteScope runtime path-prefix sema
     renderPrompt('executor').text,
     /controlsOmitted、collapsedMenuItemsOmitted 与 unexpandedDropdownTriggersOmitted 均为 0（仅 controlsOmitted 缺省按 0 计）/,
   );
-  assert.match(renderPrompt('executor').text, /收起项只证明存在，不能直接点击/);
+  assert.match(
+    renderPrompt('executor').text,
+    /收起项只证明入口存在，不能直接点击/,
+  );
   assert.doesNotMatch(renderPrompt('executor').text, /dropdownInventory\./);
 });

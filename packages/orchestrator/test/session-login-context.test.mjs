@@ -28,7 +28,7 @@ test('session and model contexts have no run-level login, even with an old auth 
   );
   assert.match(SESSION_AGENT_PROMPT, /执行代理开工前由平台用该账号自动登录/);
   assert.match(SESSION_AGENT_PROMPT, /actionPolicy=non_submitting/);
-  assert.match(SESSION_AGENT_PROMPT, /requiresLogin 设为 false/);
+  assert.match(SESSION_AGENT_PROMPT, /检查未登录状态用 requiresLogin=false/u);
   assert.doesNotMatch(SESSION_AGENT_PROMPT, /不要同时安排多条需要登录的用例/);
   assert.doesNotMatch(SESSION_AGENT_PROMPT, /login 是本次账号的登录结果/);
   assert.match(SESSION_AGENT_PROMPT, /登录资源暂时占用等故障.*不触发账号提问/);

@@ -58,7 +58,7 @@ export interface AgentReportExpectation {
 export const AGENT_REPORT_SCHEMA: Record<string, unknown> = {
   type: 'object',
   description:
-    '每份新报告必须 reportVersion=2。操作阶段已经结束，只输出报告对象本身，不要输出 done/toolCalls 等操作决定。提交前逐条核对冻结步骤和验收标准；没有尝试过的验收项如实标 unknown 并写进 gaps。目标系统服务器错误、缺第三方配置或数据不足是环境/数据限制，不是产品缺陷；报告中不得建议提 Bug。',
+    '仅返回版本 2 的报告对象。依据冻结验收项与本轮观察填写，不得建议提 Bug。',
   additionalProperties: false,
   required: [
     'reportVersion',
@@ -80,23 +80,23 @@ export const AGENT_REPORT_SCHEMA: Record<string, unknown> = {
       type: 'string',
       enum: ['passed', 'issue_found', 'blocked', 'inconclusive'],
       description:
-        'inconclusive=存在验收项为 unknown，但没有有效证据证明是缺陷或明确阻断；用户未要求且未观察到的推测入口应保持 unknown，并在 gaps 说明不适用。有充分证据确认 user_spec 明确要求的能力缺失时，该项为 failed，报告 issue_found。blocked 表示有验收项没能完成验证，并能给出具体步骤和已观察到的证据。只因步骤尚未成功完成而剩余，且平台确认预算和时间允许继续时，blockerType 用 agent；若有证据表明目标服务报错、前置数据缺失、写操作不被授权且已无安全可做步骤，应选与证据匹配的 environment/data/platform，不得为这些正当限制标 agent。所有 criteria 均 passed 时也不得报告 blocked；空列表不能证明查询/排序/详情通过。',
+        '依报告指令区分执行与复现，按各项结果及证据选状态。blocked 须有未完成验收项及明确阻断证据，证据不足且无已确认问题或阻断用 inconclusive。',
     },
     blockerType: {
       type: ['string', 'null'],
       enum: ['agent', 'platform', 'environment', 'data', null],
       description:
-        'blocked 时必填四选一：agent=因代理自身操作策略或能力无法完成，或仍有待完成步骤且预算/时间允许有界续做；platform=平台工具/策略/权限限制（包括未授权写操作）；environment=目标服务错误、外部前置条件缺失；data=记录为空/不足且不允许或无法安全造数。正当的 platform/environment/data 原因必须附具体观察证据；若仍有不依赖该阻断的安全待完成步骤且预算允许，应先有界续做，不得整案提前 blocked。非 blocked 状态 blockerType 必须为 null。',
+        '仅 blocked 时按证据选阻断类别，否则 null。还有独立可安全完成的步骤且平台预算和时间允许续做时选 agent，勿将真实环境、数据或平台限制归为 agent。',
     },
     blockedStep: {
       type: ['string', 'null'],
       description:
-        'blocked 时必填：blockedStep 必须逐字引用某个结果为 unknown/failed 的冻结 criterion id 或 description；同时将该 criterion 标为 unknown 或 failed，不能只写“无法验证”；非 blocked 状态必须为 null。',
+        'blocked 时必填：blockedStep 必须逐字引用某个结果为 unknown/failed 的冻结 criterion id 或 description，否则 null。',
     },
     blockerEvidence: {
       type: ['string', 'null'],
       description:
-        'blocked 时必填：给出具体已执行尝试或页面观察到的阻断证据（如服务器错误、缺 SSCRA 提示、记录数/页数）；新报告必须有非空 gaps。不要建议提 Bug；非 blocked 状态必须为 null。',
+        'blocked 时必填：给出具体已执行尝试或页面观察到的阻断证据，gaps 非空。其他状态填 null。',
     },
     summary: { type: 'string' },
     verified: { type: 'array', items: { type: 'string' } },
@@ -106,7 +106,7 @@ export const AGENT_REPORT_SCHEMA: Record<string, unknown> = {
       maxItems: 30,
       items: { type: 'string', maxLength: 500 },
       description:
-        '列出尚未成功完成或验证的冻结 outline 步骤，逐字照录原步骤；没有则填 []。此字段供平台在预算充足时请求一次有限续做。可包括因 grant 阶段拒绝而未执行的步骤，或已尝试但只读请求失败且尚未同范围重读成功的步骤。不得列入已由后续成功动作完成的步骤，也不得把写操作结果未知/可能已生效的操作列为可重放步骤。',
+        '逐字列出尚未成功完成或验证的冻结 outline 步骤，无则 []。可含未派发的授权拒绝或已尝试但只读请求失败且尚未同范围重读成功、仍有重试预算的步骤。不得列入已由后续成功动作完成的步骤，也不得把写操作结果未知或可能生效的操作列为可重放步骤。',
     },
     criteria: {
       type: 'array',

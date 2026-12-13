@@ -12,7 +12,7 @@ import {
   parseReproStepActions,
 } from '../dist/reproduction-recording.js';
 import { cleanDecisionNote } from '../dist/decision-note.js';
-import { DECISION_SCHEMA } from '@localqa/agents';
+import { CAPABILITY_VERDICT, DECISION_SCHEMA } from '@localqa/agents';
 import { createRequire } from 'node:module';
 const Ajv = createRequire(
   new URL('../../model-gateway/package.json', import.meta.url),
@@ -254,8 +254,8 @@ test('new agent report schema requires versioned output and explicit blocker evi
     /blocked 时必填：给出具体已执行尝试或页面观察到的阻断证据/,
   );
   assert.match(
-    AGENT_REPORT_SCHEMA.properties.status.description,
-    /只因步骤尚未成功完成而剩余.*平台确认预算和时间允许继续时，blockerType 用 agent/,
+    AGENT_REPORT_SCHEMA.properties.blockerType.description,
+    /还有独立可安全完成的步骤.*平台预算和时间允许续做时选 agent.*勿将真实环境、数据或平台限制归为 agent/,
   );
   assert.match(
     AGENT_REPORT_SCHEMA.properties.unattemptedSteps.description,
@@ -263,7 +263,12 @@ test('new agent report schema requires versioned output and explicit blocker evi
   );
   assert.match(
     AGENT_REPORT_SCHEMA.properties.status.description,
-    /user_spec.*缺失.*failed.*issue_found/,
+    /依报告指令区分执行与复现.*明确阻断证据.*inconclusive/,
+  );
+  assert.match(CAPABILITY_VERDICT, /user_spec.*缺失.*failed.*issue_found/);
+  assert.doesNotMatch(
+    AGENT_REPORT_SCHEMA.properties.unattemptedSteps.description,
+    /一次有限续做/,
   );
   assert.doesNotMatch(
     AGENT_REPORT_SCHEMA.properties.blockerType.description,

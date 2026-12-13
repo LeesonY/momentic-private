@@ -1512,13 +1512,12 @@ test('each case gets a stable unique data-name prefix visible in execution obser
   assert.equal(initialInput.testDataNamePrefix, prefix);
   assert.equal(initialInput.observation.testDataNamePrefix, prefix);
   assert.ok(initialInput.instruction.includes(prefix));
+  const namingRules = result.modelPayloads[0].messages[0].content[0].text;
+  assert.match(namingRules, /只读查询按真实样本值，无需前缀/);
+  assert.match(namingRules, /不得用测试名称前缀替代样本值/);
   assert.match(
-    initialInput.instruction,
-    /只读查询.*真实样本值.*不能用前缀代替/,
-  );
-  assert.match(
-    initialInput.instruction,
-    /按完整带标记名称查询.*不得改动其它记录/,
+    namingRules,
+    /只编辑、删除或清理本用例新建且名称以本用例前缀开头的数据，按完整名称查询复查/,
   );
   assert.ok(
     initialInput.instruction.includes(

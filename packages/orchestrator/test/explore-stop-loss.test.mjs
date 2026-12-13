@@ -421,7 +421,7 @@ test('the planner sees non-credential sign-in failures and stopped targets, and 
   // Only a refused sign-in lets the planner ask for the account.
   assert.match(
     SESSION_AGENT_PROMPT,
-    /signIn\.configured=true 且 failed=0 时绝不要问用户要账号/u,
+    /signIn\.configured=true 时仅 signIn\.breakerOpen=false、signIn\.failed>0 且 signIn\.succeeded=0 才用 action=ask/u,
   );
 
   const quiet = sessionFixture({}, { authProfile: AUTH_PROFILE });

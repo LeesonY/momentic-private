@@ -530,7 +530,7 @@ test('one continuation reuses the case session and only the final report is comm
   const continuationRequest = result.modelPayloads.find((payload) =>
     payload.messages.some((message) =>
       message.content?.some((part) =>
-        part.text?.includes('仅在当前浏览器会话继续核验这里列出的'),
+        part.text?.includes('仅在当前浏览器继续核验所列尚未成功完成的步骤'),
       ),
     ),
   );
@@ -548,14 +548,17 @@ test('one continuation reuses the case session and only the final report is comm
     continuation.instruction,
     /续做只为补完步骤，无需强行给出结论。/u,
   );
+  const review = continuationRequest.messages[0].content[0].text;
   assert.match(
-    continuation.instruction,
-    /满足前提并完整核查后，有充分证据确认 user_spec 明确要求的能力缺失时才判该项 failed 并写明依据。/u,
+    review,
+    /user_spec 明确要求的能力.*满足前提、完整核查.*确认缺失就判该项 failed.*观察依据/u,
   );
+  assert.match(review, /未尝试或证据不足的验收项仍判 unknown 并写入 gaps/u);
   assert.match(
-    continuation.instruction,
-    /结案时未完成或证据不足的项仍判 unknown 并写入 gaps，不得据此判 failed 或报 issue_found。/u,
+    review,
+    /无已证实问题或明确阻断且有 unknown 时 status=inconclusive、bug=null/u,
   );
+  assert.match(continuation.instruction, /只读重读沿用剩余次数/);
   assert.doesNotMatch(continuation.instruction, /入口不存在用 environment/);
   assert.deepEqual(continuation.unattemptedSteps, ['检查菜单']);
   assert.ok(continuation.caseBudget.remainingActions > 0);
