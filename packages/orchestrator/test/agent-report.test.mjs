@@ -255,7 +255,7 @@ test('new agent report schema requires versioned output and explicit blocker evi
   );
   assert.match(
     AGENT_REPORT_SCHEMA.properties.status.description,
-    /有验收项没有尝试过时，blockerType 用 agent/,
+    /只因步骤尚未尝试而剩余，且平台确认预算和时间允许继续时，blockerType 用 agent/,
   );
   assert.match(AGENT_REPORT_SCHEMA.description, /不得建议提 Bug/);
   const validate = new Ajv({ strict: false }).compile(AGENT_REPORT_SCHEMA);

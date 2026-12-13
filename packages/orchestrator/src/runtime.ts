@@ -78,6 +78,9 @@ export class RuntimeClient {
   work(proof: LeaseProof): Promise<Work> {
     return this.#coordinator.work(this.#scope, proof);
   }
+  availableRunActions(proof: LeaseProof): Promise<number> {
+    return this.#coordinator.availableRunActions(this.#scope, proof);
+  }
   lookupRegressionLocator(
     proof: LeaseProof,
     source: import('@localqa/contracts').RegressionStepSource,

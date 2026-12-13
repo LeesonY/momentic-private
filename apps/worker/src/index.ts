@@ -1654,8 +1654,8 @@ export function reportPrompt(reproducing: boolean): string {
       : 'status：passed=页面表现符合全部验收标准；issue_found=已确认用户要求的验收项与目标页面不符；blocked=有具体步骤及观察证据证明无法继续；inconclusive=证据不足或验收项不适用，不能判缺陷。',
     '本报告必须 reportVersion=2。status 可为 passed、issue_found、blocked、inconclusive。blocked 时 blockerType 必须选 agent、platform、environment、data 之一；同时 blockedStep 必须逐字引用某个未完成 criterion 的 id 或 description；blockerEvidence 写出已观察到的证据，gaps 非空且说明未覆盖项；每个未完成 criterion 应为 unknown 或 failed，不得所有 criteria 都 passed。passed、issue_found、inconclusive 时 blockerType、blockedStep、blockerEvidence 必须为 null。',
     'unattemptedSteps 必须是数组，只填确实尚未尝试的冻结 outline 步骤原文，不能新增或改写步骤；没有未尝试步骤时填 []。没有触发查询时不要声称查询结果不符。',
-    'agent 表示执行代理自己没能完成（含有步骤没尝试）；platform 表示平台工具、权限或策略限制；environment 表示目标服务报错、第三方认证配置缺失等外部前置条件；data 表示记录为空/不足且不允许或无法安全造数。环境、数据、平台限制不是目标系统产品缺陷，不写 bug，也不得建议提 Bug。',
-    '结论前逐项对照冻结 outline、criteria 与 actions[]。操作阶段已经结束，现在只提交报告对象，不能再操作，不要输出 done/toolCalls。没有尝试过的步骤如实标 unknown、写进 gaps，blockerType 用 agent；只打开列表、点击名称文本、悬停表头或取消表单不算尝试过。确实缺数据且不允许造数时标 data。',
+    'agent 表示代理自身已按安全方式尝试仍无法执行，或步骤尚未尝试且平台仍有预算/时间可续做；platform 表示平台工具、策略或权限限制（包括未授权写操作）；environment 表示目标服务报错、第三方认证配置缺失，或重新观察并展开/滚动后确认入口确实不存在；data 表示前置记录缺失/不足且不允许或无法安全造数。正当的 platform/environment/data 原因必须给出具体观察证据，不能归为 agent。环境、数据、平台限制不是目标系统产品缺陷，不写 bug，也不得建议提 Bug。',
+    '结论前逐项对照冻结 outline、criteria 与 actions[]。操作阶段已经结束，现在只提交报告对象，不能再操作，不要输出 done/toolCalls。若有未尝试步骤且平台仍有预算/时间继续，正常流程应先执行续做；只有确有未尝试步骤的正当环境/数据/平台原因时才按证据选相应 blockerType，写明具体观察和 gaps；不能把这些原因标成 agent。只打开列表、点击名称文本、悬停表头或取消表单不算尝试过。',
     '验收入口是否存在必须看 assignedCase.criteria[].sourceKind：user_spec 表示用户明确要求；完整查看当前页面及相关可访问菜单/控件后仍缺少用户明确要求的新增/导出入口，可将对应标准标 failed 并 issue_found。inferred 是观察推断，不等于用户要求；推测新增/导出入口未观察到时，除非用户明确要求存在，否则标 unknown、status=inconclusive、bug=null，并在 gaps 说明不适用或待确认，不能当成产品问题。未完整查看可访问页面/菜单时，先按授权 outline 尝试，不能断言入口缺失。',
     'status=passed 只在每条验收标准都判为 passed 时使用；有标准没法判定就照实写 unknown 并写进 gaps，平台会按 inconclusive 记录，不要为了看起来完成而写 passed。',
     'summary：一两句话说明做了什么、看到了什么。verified：已经确认符合预期的点。gaps：没能确认的点和原因。',
@@ -1693,8 +1693,41 @@ type ReportCaseBudget = {
   limitReached: boolean;
 };
 
-export const MAX_CASE_CONTINUATIONS_PER_CASE = 1;
+type AgentContinuationRecord = {
+  attempts: number;
+  maxAttempts: number;
+  reasonCode: string | null;
+  stepsTaken: number;
+  outcome: string;
+  resultCode?: string;
+};
+
+export const MAX_CASE_CONTINUATIONS_PER_CASE = 2;
+export const CASE_CONTINUATION_DECISION_ROUNDS = 8;
 export const CASE_CONTINUATION_MIN_ACTIVE_TIME_MS = 15_000;
+const CASE_CONTINUATION_REFUSALS = new Set([
+  'VERSION_CONFLICT',
+  'TARGET_HIDDEN',
+  'TARGET_NOT_FOUND',
+  'TARGET_DISABLED',
+  'TARGET_AMBIGUOUS',
+]);
+
+export function caseContinuationRefusalAdvice(reasonCode: string): string {
+  switch (reasonCode) {
+    case 'VERSION_CONFLICT':
+      return '先重新 observe，再从最新观察中的 snapshotId/nodeId 选择目标；不要沿用旧 target。';
+    case 'TARGET_HIDDEN':
+      return '先展开当前可见的上级菜单/下拉，必要时滚动，再 observe 并选择新出现的可见目标。';
+    case 'TARGET_DISABLED':
+      return '不要重试 disabled 控件；重新 observe，找同一步骤内可用的启用目标，或说明仍不可用。';
+    case 'TARGET_AMBIGUOUS':
+      return '先重新 observe 并用当前可见行/区域缩小范围，只选唯一目标。';
+    case 'TARGET_NOT_FOUND':
+    default:
+      return '先重新 observe，滚动或展开相关菜单后再找当前可见目标，不要复用被拒绝的 target。';
+  }
+}
 const CASE_CONTINUATION_HARD_STOP_REASONS = new Set([
   'AUTH_FAILED',
   'AUTH_REQUIRED',
@@ -1765,15 +1798,13 @@ export function shouldContinueAgentCase(input: {
       input.remainingActiveTimeMs < CASE_CONTINUATION_MIN_ACTIVE_TIME_MS) ||
     !Array.isArray(report.unattemptedSteps) ||
     report.unattemptedSteps.length === 0 ||
-    (report.blockerType !== undefined && report.blockerType !== 'agent')
+    (report.status === 'blocked' &&
+      (report.blockerType === 'platform' ||
+        report.blockerType === 'environment' ||
+        report.blockerType === 'data'))
   )
     return false;
-  const isAgentBlocked =
-    report.status === 'blocked' && report.blockerType === 'agent';
-  const hasUnknownCriterion = report.criteria.some(
-    (criterion) => criterion.result === 'unknown',
-  );
-  return isAgentBlocked || hasUnknownCriterion;
+  return true;
 }
 
 export const REPORT_PART_LIMIT = 60_000; // ModelPart.text
@@ -3076,6 +3107,24 @@ export class Worker {
         throw error;
       }
     };
+    let agentContinuationAttempts = 0;
+    let agentContinuationReasonCode: string | null = null;
+    /** Steps the agent took after being asked to continue. */
+    let agentContinuationSteps = 0;
+    const agentContinuationSummary = (
+      outcome: string,
+      resultCode?: string,
+    ): AgentContinuationRecord | undefined =>
+      agentContinuationAttempts
+        ? {
+            attempts: agentContinuationAttempts,
+            maxAttempts: MAX_CASE_CONTINUATIONS_PER_CASE,
+            reasonCode: agentContinuationReasonCode,
+            stepsTaken: agentContinuationSteps,
+            outcome,
+            ...(resultCode ? { resultCode } : {}),
+          }
+        : undefined;
     const finishTask = (...args: Parameters<RuntimeClient['finish']>) =>
       settle(() => this.runtime.finish(...args));
     const finishBreakerSuppressedAsk = (decision: SessionDecision) =>
@@ -3143,11 +3192,7 @@ export class Worker {
     let agentActionsDispatched = 0;
     try {
       const work = await this.runtime.work(proof);
-      let agentContinuationAttempts = 0;
-      let agentContinuationReasonCode: string | null = null;
       let agentContinuationResultLogged = false;
-      /** Steps the agent took after being asked to continue. */
-      let agentContinuationSteps = 0;
       const recordAgentContinuationResult = (
         outcome: string,
         resultCode: string | null = null,
@@ -3810,6 +3855,7 @@ export class Worker {
         let caseLimitReached = false;
         let malformedDecisionRetries = 0;
         let exploreLimitReached = false;
+        let maxDecisionRounds = maxCaseActions;
         const caseActionBudget = () => ({
           remainingActions: Math.max(0, modelActionAllowance - actionsUsed),
           maxActions: maxCaseActions,
@@ -5129,18 +5175,21 @@ export class Worker {
         let finalReportPass: AgentCaseReportPass | null = null;
         let continuationTrailLength: number | null = null;
         let continuationReminded = false;
-        const requestAgentContinuation = (
+        const requestAgentContinuation = async (
           reportPass: AgentCaseReportPass,
-          remainingDecisionRounds: number,
-        ): boolean => {
-          if (!work.definition || remainingDecisionRounds <= 0) return false;
+        ): Promise<boolean> => {
+          if (
+            !work.definition ||
+            agentContinuationAttempts >= MAX_CASE_CONTINUATIONS_PER_CASE
+          )
+            return false;
           const continuationRole =
             role === 'reproducer' ? 'reproducer' : 'executor';
           const continuationRemainingActions = Math.max(
             0,
             modelActionAllowance - actionsUsed,
           );
-          const runActionRemaining = Math.max(
+          const estimatedRunActions = Math.max(
             0,
             work.run.effectiveConfig.budget.maxActions -
               (work.run.budgetUsed?.actions ?? 0) -
@@ -5176,12 +5225,29 @@ export class Worker {
               role: continuationRole,
               continuationCount: agentContinuationAttempts,
               remainingActions: continuationRemainingActions,
-              remainingRunActions: runActionRemaining,
+              remainingRunActions: estimatedRunActions,
               remainingActiveTimeMs: continuationActiveTimeMs,
               hardStop: continuationHardStop,
             })
           )
             return false;
+          const runActionRemaining =
+            await this.runtime.availableRunActions(proof);
+          if (runActionRemaining < 3) return false;
+          const rejectedActions = trail
+            .filter(
+              (entry) =>
+                !entry.executed &&
+                entry.reasonCode &&
+                CASE_CONTINUATION_REFUSALS.has(entry.reasonCode),
+            )
+            .slice(-5)
+            .map((entry) => ({
+              action: entry.action,
+              ...(entry.target ? { target: clip(entry.target, 100) } : {}),
+              reasonCode: entry.reasonCode!,
+              recovery: caseContinuationRefusalAdvice(entry.reasonCode!),
+            }));
           const unattemptedSteps = (report!.unattemptedSteps ?? []).filter(
             (step) => work.definition!.outline.includes(step),
           );
@@ -5197,10 +5263,13 @@ export class Worker {
                 : [],
           );
           agentContinuationAttempts += 1;
+          maxDecisionRounds += CASE_CONTINUATION_DECISION_ROUNDS;
           agentContinuationReasonCode =
             report!.status === 'blocked' && report!.blockerType === 'agent'
               ? 'AGENT_BLOCKED_UNATTEMPTED_STEPS'
-              : 'UNKNOWN_CRITERIA_UNATTEMPTED_STEPS';
+              : unknownCriteria.length
+                ? 'UNKNOWN_CRITERIA_UNATTEMPTED_STEPS'
+                : 'UNATTEMPTED_STEPS';
           console.info(
             JSON.stringify({
               event: 'worker.case.continuation',
@@ -5229,6 +5298,7 @@ export class Worker {
                       attempt: agentContinuationAttempts,
                       maxAttempts: MAX_CASE_CONTINUATIONS_PER_CASE,
                       unattemptedSteps,
+                      rejectedActions,
                       unknownCriteria,
                       observation: actionObservation(
                         snapshot,
@@ -5245,7 +5315,7 @@ export class Worker {
                       actionPolicy: work.run.effectiveConfig.actionPolicy,
                       writeScope: work.run.effectiveConfig.writeScope ?? [],
                       instruction:
-                        '仅在当前浏览器会话继续执行这里列出的、原样来自冻结用例的未尝试步骤，核验列出的未判定标准。下一轮就给出第一条能做的未尝试步骤的动作；之前某一步失败或页面上有一条报错提示，不等于后面的步骤不能做，某个入口打不开时改用步骤里写明的地址或其他入口。逐条试完，或剩下的步骤都试过仍做不了，才 done=true。不得新增/改写范围、步骤、验收标准、数据授权或 writeScope；遵守原 actionPolicy 与 writeScope。不要重复已尝试动作或已有充分证据的观察/capture。',
+                        '仅在当前浏览器会话继续执行这里列出的、原样来自冻结用例的未尝试步骤，核验列出的未判定标准。下一轮就给出第一条能做的未尝试步骤的动作；按 rejectedActions 中的 recovery 恢复，不得原样重试被拒动作。若确认余下步骤无法执行，在报告中写清证据和理由。重新观察并展开相关菜单、必要时滚动后确认入口不存在用 environment，前置数据缺失用 data，写操作未授权用 platform，均不可用 agent。否则继续尝试仍可做的冻结步骤；不得新增/改写范围、步骤、验收标准、数据授权或 writeScope；遵守原 actionPolicy 与 writeScope。',
                     },
                   }),
                 },
@@ -5254,7 +5324,7 @@ export class Worker {
           ];
           return true;
         };
-        caseRounds: for (let round = 0; round < maxCaseActions; round++) {
+        caseRounds: for (let round = 0; round < maxDecisionRounds; round++) {
           let decision: Awaited<ReturnType<Worker['decide']>>;
           for (;;) {
             try {
@@ -5347,10 +5417,15 @@ export class Worker {
           };
           if (data.done || !data.toolCalls.length) {
             if (work.stage === 'explore') break;
+            const noContinuationAction =
+              continuationTrailLength !== null &&
+              !trail
+                .slice(continuationTrailLength)
+                .some((entry) => !entry.phase);
             // Finishing again without trying a single listed step would only
             // repeat the report that asked for the continuation. Say so once.
             if (
-              continuationTrailLength === trail.length &&
+              noContinuationAction &&
               !continuationReminded &&
               !signal.aborted
             ) {
@@ -5369,11 +5444,12 @@ export class Worker {
               ];
               continue;
             }
+            if (noContinuationAction && continuationReminded) {
+              finalReportPass = await prepareAgentReport();
+              break;
+            }
             const reportPass = await prepareAgentReport();
-            if (
-              requestAgentContinuation(reportPass, maxCaseActions - round - 1)
-            )
-              continue;
+            if (await requestAgentContinuation(reportPass)) continue;
             finalReportPass = reportPass;
             break;
           }
@@ -5627,6 +5703,8 @@ export class Worker {
             };
             if (executed && !recordedEntry.phase) agentActionsDispatched++;
             trail.push(recordedEntry);
+            if (continuationTrailLength !== null && !recordedEntry.phase)
+              agentContinuationSteps += 1;
             if (callIndex === 0 && typeof data.note === 'string' && data.note)
               actionNotes.set(recordedEntry, data.note);
             if (fresh && work.definition) {
@@ -5901,10 +5979,6 @@ export class Worker {
           )
             break;
         }
-        if (continuationTrailLength !== null)
-          agentContinuationSteps = trail
-            .slice(continuationTrailLength)
-            .filter((entry) => !entry.phase).length;
         if (!snapshot) throw new DomainError('NO_OBSERVATION');
         if (work.stage === 'explore') {
           const taskRecording = await recordingForFinish();
@@ -6015,11 +6089,16 @@ export class Worker {
             evidenceRefs: fallbackEvidenceRef ? [fallbackEvidenceRef] : [],
           };
         });
+        const continuation = agentContinuationSummary(
+          report?.status ?? 'missing',
+          missingReason ?? undefined,
+        );
         await finishTask(
           proof,
           {
             stage: work.stage,
             oracle: 'agent_report',
+            ...(continuation ? { agentContinuation: continuation } : {}),
             agentReport: report as unknown as JsonValue,
             ...(!report
               ? {
@@ -6158,6 +6237,7 @@ export class Worker {
               error instanceof ModelTaskFailure && error.outcome === 'malformed'
                 ? [...malformedEvidenceRefs].slice(0, 30)
                 : [],
+              agentContinuationSummary('blocked', code),
             );
             reported = true;
             return true;
@@ -6180,16 +6260,24 @@ export class Worker {
               `浏览器操作失败（${error.reasonCode}），没能继续。`,
               undefined,
               blockedRecording,
+              undefined,
+              [],
+              agentContinuationSummary('blocked', error.reasonCode),
             );
             reported = true;
             return true;
           }
           reported = true;
           const taskRecording = await recordingForFinish();
+          const continuation = agentContinuationSummary(
+            'interrupted',
+            error.reasonCode,
+          );
           await finishTask(
             proof,
             {
               stage: work.stage,
+              ...(continuation ? { agentContinuation: continuation } : {}),
               browserFailureCode: error.reasonCode,
               warnings: [
                 'Browser action failed; remaining work was not verified',
@@ -6822,6 +6910,7 @@ export class Worker {
     taskRecording?: TaskRecording,
     failure?: { code: string; detail: string },
     preservedEvidenceRefs: readonly string[] = [],
+    continuation?: AgentContinuationRecord,
   ): Promise<void> {
     // Constant codes only: the next time a case is blocked, the real cause is
     // in the logs instead of only in the generic user-facing text.
@@ -6886,6 +6975,7 @@ export class Worker {
         },
         ...(signInFailure ? { signInFailure } : {}),
         ...(taskRecording ? { taskRecording } : {}),
+        ...(continuation ? { agentContinuation: continuation } : {}),
       },
       work.definition.criteria.map((criterion) => ({
         criterionId: criterion.id,

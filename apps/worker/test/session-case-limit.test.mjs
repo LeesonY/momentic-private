@@ -74,6 +74,7 @@ async function runCase({
   reports,
   activeTimeLimitSeconds,
   runActionsRemaining = 100,
+  reservedRunActions = 0,
   role = 'executor',
 }) {
   const ids = {
@@ -96,6 +97,12 @@ async function runCase({
   let round = 0;
   let reportRound = 0;
   const runtime = {
+    async availableRunActions() {
+      return Math.max(
+        0,
+        runActionsRemaining - records.length - reservedRunActions,
+      );
+    },
     async claim() {
       return {
         task: { id: ids.task, role },
@@ -327,7 +334,7 @@ const continuationReport = (overrides = {}) => ({
   ...overrides,
 });
 
-test('continuation gate requires an explicit unattempted frozen step and has one bounded attempt', () => {
+test('continuation gate requires an explicit unattempted frozen step and has two bounded attempts', () => {
   const eligible = {
     report: continuationReport(),
     role: 'executor',
@@ -342,7 +349,12 @@ test('continuation gate requires an explicit unattempted frozen step and has one
     shouldContinueAgentCase({ ...eligible, role: 'reproducer' }),
     true,
   );
-  assert.equal(MAX_CASE_CONTINUATIONS_PER_CASE, 1);
+  assert.equal(MAX_CASE_CONTINUATIONS_PER_CASE, 2);
+  assert.equal(
+    shouldContinueAgentCase({ ...eligible, continuationCount: 1 }),
+    true,
+    'one prior continuation still permits the final bounded attempt',
+  );
   const safe = {
     caseLimitReached: false,
     repeatedActionStalled: false,
@@ -401,30 +413,43 @@ test('continuation gate requires an explicit unattempted frozen step and has one
     ],
     ['active time insufficient', { remainingActiveTimeMs: 1 }],
     ['hard stop', { hardStop: true }],
-    ['already continued once', { continuationCount: 1 }],
-    [
-      'no unknown criteria and not agent-blocked',
-      {
-        report: continuationReport({
-          status: 'passed',
-          blockerType: null,
-          criteria: [
-            { criterionId: 'home_visible', result: 'passed', reason: 'ok' },
-            { criterionId: 'menus_checked', result: 'passed', reason: 'ok' },
-          ],
-        }),
-      },
-    ],
+    ['continuation cap reached', { continuationCount: 2 }],
   ])
     assert.equal(
       shouldContinueAgentCase({ ...eligible, ...change }),
       false,
       name,
     );
+  assert.equal(
+    shouldContinueAgentCase({
+      ...eligible,
+      report: continuationReport({
+        status: 'passed',
+        blockerType: null,
+        blockedStep: null,
+        blockerEvidence: null,
+        criteria: [
+          { criterionId: 'home_visible', result: 'passed', reason: 'ok' },
+          { criterionId: 'menus_checked', result: 'passed', reason: 'ok' },
+        ],
+      }),
+    }),
+    true,
+    'a reported done state does not override an unattempted frozen step',
+  );
 });
 
 test('one continuation reuses the case session and only the final report is committed', async () => {
-  const first = continuationReport();
+  const first = continuationReport({
+    status: 'passed',
+    blockerType: null,
+    blockedStep: null,
+    blockerEvidence: null,
+    criteria: [
+      { criterionId: 'home_visible', result: 'passed', reason: '首页可见' },
+      { criterionId: 'menus_checked', result: 'passed', reason: '菜单已查看' },
+    ],
+  });
   const final = continuationReport({
     status: 'passed',
     blockerType: null,
@@ -447,10 +472,22 @@ test('one continuation reuses the case session and only the final report is comm
     allowedActions: 8,
     maxActionsPerCase: 8,
     decisions: [
+      {
+        done: false,
+        toolCalls: [{ name: 'click', args: { target: target(snapshot(1)) } }],
+      },
       { done: true, toolCalls: [] },
       typeText(),
       { done: true, toolCalls: [] },
     ],
+    grant: (call) => {
+      if (call.name === 'click')
+        throw Object.assign(new Error('target not found'), {
+          code: 'TARGET_NOT_FOUND',
+        });
+      return { step: { id: randomUUID() } };
+    },
+    reservedRunActions: 93,
     reports: [first, final],
   });
   const reports = result.modelPayloads.filter((payload) =>
@@ -464,6 +501,13 @@ test('one continuation reuses the case session and only the final report is comm
     'each report is written from its own screenshot and fresh observation',
   );
   assert.equal(result.finishes[0].result.agentReport.summary, final.summary);
+  assert.deepEqual(result.finishes[0].result.agentContinuation, {
+    attempts: 1,
+    maxAttempts: MAX_CASE_CONTINUATIONS_PER_CASE,
+    reasonCode: 'UNATTEMPTED_STEPS',
+    stepsTaken: 1,
+    outcome: 'passed',
+  });
   assert.deepEqual(
     result.finishes[0].results.map((item) => [item.criterionId, item.result]),
     [
@@ -482,10 +526,27 @@ test('one continuation reuses the case session and only the final report is comm
     continuationRequest,
     'the same worker receives a scoped continuation',
   );
+  const continuationText = continuationRequest.messages
+    .flatMap((message) => message.content ?? [])
+    .map((part) => part.text)
+    .find((text) => text?.includes('"continuation"'));
+  assert.ok(continuationText);
+  const continuation = JSON.parse(continuationText).continuation;
+  assert.deepEqual(continuation.unattemptedSteps, ['检查菜单']);
+  assert.ok(continuation.caseBudget.remainingActions > 0);
+  assert.equal(continuation.runActionsRemaining, 3);
+  assert.deepEqual(
+    continuation.rejectedActions.map((item) => item.reasonCode),
+    ['TARGET_NOT_FOUND'],
+  );
+  assert.match(continuation.rejectedActions[0].recovery, /滚动或展开相关菜单/);
   const serialized = JSON.stringify(continuationRequest.messages);
   assert.match(serialized, /检查菜单/);
   assert.match(serialized, /remainingActions/);
   assert.match(serialized, /writeScope/);
+  assert.match(serialized, /TARGET_NOT_FOUND/);
+  assert.match(serialized, /先重新 observe/);
+  assert.match(serialized, /滚动或展开相关菜单/);
 });
 
 test('a reproducer can use the same bounded continuation path', async () => {
@@ -554,7 +615,31 @@ test('finishing a continuation without trying a step is questioned exactly once'
       allowedActions: 8,
       maxActionsPerCase: 8,
       decisions: [done, done, typeText(), done],
-      reports: [continuationReport(), continuationReport()],
+      reports: [
+        continuationReport(),
+        continuationReport({
+          status: 'passed',
+          blockerType: null,
+          blockedStep: null,
+          blockerEvidence: null,
+          unattemptedSteps: [],
+          summary: '菜单步骤已尝试并通过。',
+          verified: ['首页可见', '菜单可打开'],
+          gaps: [],
+          criteria: [
+            {
+              criterionId: 'home_visible',
+              result: 'passed',
+              reason: '首页可见',
+            },
+            {
+              criterionId: 'menus_checked',
+              result: 'passed',
+              reason: '菜单已检查',
+            },
+          ],
+        }),
+      ],
     });
     refused = await runCase({
       allowedActions: 8,
@@ -583,36 +668,114 @@ test('finishing a continuation without trying a step is questioned exactly once'
   );
 });
 
-test('a continuation attempt cannot recursively request a second continuation', async () => {
+test('continuations are allowed twice, remain bounded, and persist the final result', async () => {
   const stillBlocked = continuationReport({
-    summary: '续做后仍未完成菜单检查。',
+    summary: '首轮续做后仍未完成菜单检查。',
+  });
+  const final = continuationReport({
+    summary: '达到两次续做上限后仍有菜单步骤待核验。',
   });
   const result = await runCase({
     allowedActions: 8,
     maxActionsPerCase: 8,
     decisions: [
       { done: true, toolCalls: [] },
+      typeText(),
       { done: true, toolCalls: [] },
+      typeText(),
       { done: true, toolCalls: [] },
     ],
-    reports: [continuationReport(), stillBlocked],
+    reports: [continuationReport(), stillBlocked, final],
   });
   assert.equal(
     result.modelPayloads.filter((payload) =>
       isReportSchema(payload.outputSchema),
     ).length,
-    2,
+    3,
   );
-  assert.equal(
-    result.finishes[0].result.agentReport.summary,
-    stillBlocked.summary,
+  assert.equal(result.finishes[0].result.agentReport.summary, final.summary);
+  assert.deepEqual(result.finishes[0].result.agentContinuation, {
+    attempts: 2,
+    maxAttempts: MAX_CASE_CONTINUATIONS_PER_CASE,
+    reasonCode: 'AGENT_BLOCKED_UNATTEMPTED_STEPS',
+    stepsTaken: 2,
+    outcome: 'blocked',
+  });
+  const continuationPrompts = new Set(
+    result.modelPayloads
+      .flatMap((payload) => payload.messages)
+      .flatMap((message) => message.content ?? [])
+      .map((part) => part.text)
+      .filter((text) => text?.includes('"continuation"')),
   );
+  assert.equal(continuationPrompts.size, 2);
 });
 
-test('a continuation is skipped when active time or run action budget is exhausted', async () => {
+test('a blocked fallback keeps the continuation outcome and failure code', async () => {
+  const done = { done: true, toolCalls: [] };
+  const { finishes } = await runCase({
+    allowedActions: 8,
+    maxActionsPerCase: 8,
+    decisions: [done, typeText(), done],
+    reports: [
+      continuationReport(),
+      continuationReport({ unattemptedSteps: [] }),
+    ],
+    finishError: new StorageError('VALIDATION_ERROR'),
+  });
+  assert.equal(finishes.length, 1);
+  assert.deepEqual(finishes[0].result.agentContinuation, {
+    attempts: 1,
+    maxAttempts: 2,
+    reasonCode: 'AGENT_BLOCKED_UNATTEMPTED_STEPS',
+    stepsTaken: 1,
+    outcome: 'blocked',
+    resultCode: 'VALIDATION_ERROR',
+  });
+});
+
+test('confirmed non-agent blockers are reported without a forced continuation', async () => {
+  for (const [blockerType, blockerEvidence] of [
+    ['environment', '已展开菜单并滚动到底，重新观察后仍没有入口'],
+    ['data', '列表为空，没有可用的前置记录'],
+    ['platform', '当前授权不允许提交写操作'],
+  ]) {
+    const report = continuationReport({
+      blockerType,
+      blockerEvidence,
+      summary: blockerEvidence,
+      gaps: [blockerEvidence],
+    });
+    const result = await runCase({
+      allowedActions: 8,
+      maxActionsPerCase: 8,
+      decisions: [{ done: true, toolCalls: [] }],
+      report,
+    });
+    assert.equal(result.finishes.length, 1);
+    assert.equal(result.finishes[0].result.agentContinuation, undefined);
+    assert.equal(
+      result.finishes[0].result.agentReport.blockerEvidence,
+      blockerEvidence,
+    );
+    assert.equal(
+      result.finishes[0].result.agentReport.blockerType,
+      blockerType,
+    );
+    assert.equal(
+      result.modelPayloads.filter((payload) =>
+        isReportSchema(payload.outputSchema),
+      ).length,
+      1,
+    );
+  }
+});
+
+test('a continuation is skipped when active time or available run action budget is exhausted', async () => {
   for (const options of [
     { activeTimeLimitSeconds: 0.001 },
     { runActionsRemaining: 1 },
+    { runActionsRemaining: 100, reservedRunActions: 95 },
     // Entry, screenshot and closing observation are spent; two are left.
     { runActionsRemaining: 5 },
   ]) {
@@ -623,6 +786,9 @@ test('a continuation is skipped when active time or run action budget is exhaust
       report: continuationReport(),
       ...options,
     });
+    assert.equal(result.finishes.length, 1);
+    assert.equal(result.finishes[0].result.agentContinuation, undefined);
+    assert.equal(result.finishes[0].result.agentReport.blockerType, 'agent');
     assert.equal(
       result.modelPayloads.filter((payload) =>
         isReportSchema(payload.outputSchema),

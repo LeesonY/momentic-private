@@ -2448,6 +2448,39 @@ export class Coordinator {
     )
       throw new StorageError('LEASE_EXPIRED');
   }
+  async availableRunActions(
+    scope: WorkerScope,
+    proof: LeaseProof,
+  ): Promise<number> {
+    return this.tx(async (client) => {
+      // Advisory snapshot only. Each grant still reserves against the live ledger.
+      const { run } = await this.validateLease(
+        client,
+        scope,
+        proof,
+        false,
+        false,
+        'share',
+      );
+      const budget = (
+        await client.query<{
+          limits: BudgetLimits;
+          used: BudgetUsed;
+          reserved: Counters;
+        }>(
+          'SELECT limits,used,reserved FROM run_budgets WHERE project_id=$1 AND run_id=$2',
+          [scope.projectId, run.id],
+        )
+      ).rows[0];
+      if (!budget) return 0;
+      return Math.max(
+        0,
+        budget.limits.maxActions -
+          budget.used.actions -
+          (budget.reserved.actions ?? 0),
+      );
+    });
+  }
   async reserve(
     client: PoolClient,
     scope: WorkerScope,

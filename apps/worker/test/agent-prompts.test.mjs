@@ -233,16 +233,16 @@ test('browser role prompts explain onDialog, promptText, and hover, while non-br
   }
 });
 
-test('prompt version is mo.32 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.32');
+test('prompt version is mo.33 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.33');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.32', `${role} version is mo.32`);
-    assert.match(rendered.text, /^promptVersion=mo\.32$/m);
+    assert.equal(rendered.version, 'mo.33', `${role} version is mo.33`);
+    assert.match(rendered.text, /^promptVersion=mo\.33$/m);
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.32');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.32$/m);
+  assert.equal(assertionPrompt.version, 'mo.33');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.33$/m);
 });
 
 test('executor and reproducer prompts forbid premature blocked completion and repeated evidence', () => {
@@ -279,7 +279,10 @@ test('report prompt requires versioned blocker classification and a completed se
     assert.match(prompt, /status=inconclusive/);
     assert.match(prompt, /没有未尝试步骤时填 \[\]/);
     assert.match(prompt, /操作阶段已经结束，现在只提交报告对象/);
-    assert.match(prompt, /没有尝试过的步骤如实标 unknown/);
+    assert.match(
+      prompt,
+      /若有未尝试步骤且平台仍有预算\/时间继续.*按证据选相应 blockerType/,
+    );
     assert.match(
       prompt,
       /blockerType 必须选 agent、platform、environment、data 之一/,
@@ -297,7 +300,10 @@ test('report prompt requires versioned blocker classification and a completed se
       /操作阶段已经结束.*只提交报告对象.*不要输出 done\/toolCalls/,
     );
     assert.doesNotMatch(prompt, /继续操作/);
-    assert.match(prompt, /data 表示记录为空\/不足且不允许或无法安全造数/);
+    assert.match(
+      prompt,
+      /正当的 platform\/environment\/data 原因必须给出具体观察证据/,
+    );
     assert.match(prompt, /actions\[\]\.readFailures.*无查询串/);
     assert.match(prompt, /summary 写“环境偶发、已重试恢复”/);
     assert.match(prompt, /gaps 写“重试后仍失败”以及方法、路径、状态码/);
