@@ -3916,6 +3916,75 @@ test('a detail opened from a row menu names the row whose menu was opened', () =
   });
 });
 
+test('report actions retain redacted read failures for explicit transient-failure conclusions', () => {
+  const result = agentReportMessages(
+    'executor',
+    { definition, finding: null },
+    snapshot([]),
+    [
+      {
+        action: 'click',
+        target: 'button 查询',
+        executed: true,
+        seq: 12,
+        readFailures: [
+          { method: 'GET', path: '/api/list/[redacted]', status: 401 },
+          { method: 'POST', path: '/api/search', status: 502 },
+        ],
+        readFailuresOmitted: 2,
+      },
+    ],
+    null,
+    null,
+  );
+  const payload = JSON.parse(result.messages.at(-1).content[0].text);
+  assert.deepEqual(payload.actions[0].readFailures, [
+    { method: 'GET', path: '/api/list/[redacted]', status: 401 },
+    { method: 'POST', path: '/api/search', status: 502 },
+  ]);
+  assert.equal(payload.actions[0].readFailuresOmitted, 2);
+  assert.match(reportPrompt(false), /重试后仍失败/);
+});
+
+test('report keeps the retry step beside failed reads and signals omitted older failures', () => {
+  const trail = [];
+  for (let index = 0; index < 21; index++) {
+    trail.push({
+      action: 'click',
+      target: 'button 查询',
+      executed: true,
+      seq: index + 1,
+      readFailures: [
+        { method: 'POST', path: `/api/list/${index}`, status: 401 },
+      ],
+    });
+    trail.push({
+      action: 'observe',
+      executed: true,
+      seq: index + 50,
+    });
+    trail.push({
+      action: 'click',
+      target: 'button 再查询',
+      executed: true,
+      seq: index + 100,
+    });
+  }
+  const result = agentReportMessages(
+    'executor',
+    { definition, finding: null },
+    snapshot([]),
+    trail,
+    null,
+    null,
+  );
+  const payload = JSON.parse(result.messages.at(-1).content[0].text);
+  assert.equal(payload.readFailureTrailOmitted, 1);
+  assert.ok(payload.actions.some((action) => action.seq === 50));
+  assert.ok(payload.actions.some((action) => action.seq === 100));
+  assert.ok(payload.actions.some((action) => action.seq === 1));
+});
+
 test('the report lists every visible control so a missing entry can be stated', () => {
   const nodes = Array.from({ length: 180 }, (_, index) =>
     node(`text-${index}`, {

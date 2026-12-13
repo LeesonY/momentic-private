@@ -5,7 +5,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { observeWindow } from '../dist/observation-window.js';
-import { actionObservation, compactObservation } from '../dist/index.js';
+import {
+  actionLedger,
+  actionObservation,
+  actionReadFailuresForStep,
+  compactObservation,
+} from '../dist/index.js';
 import { DIALOG_REPLY_UNCONFIRMED_REASON } from '@localqa/browser';
 
 const node = (nodeId, role, name, extra = {}) => ({
@@ -34,6 +39,79 @@ function longForm() {
   }
   return nodes;
 }
+
+test('action observations and report ledger expose only bounded sanitized per-step read failures', () => {
+  const snapshot = {
+    snapshotId: 'snapshot-1',
+    pageId: 'page-1',
+    displayUrl: 'https://app.example/list',
+    title: '列表',
+    responseStatus: 200,
+    truncated: false,
+    settled: true,
+    nodes: [node('search', 'button', '查询')],
+    consoleSummary: [],
+  };
+  const observation = actionObservation(
+    snapshot,
+    null,
+    null,
+    true,
+    null,
+    null,
+    {
+      items: [
+        { method: 'GET', path: '/api/list/[redacted]', status: 401 },
+        { method: 'HEAD', path: '/api/detail', status: null },
+        { method: 'POST', path: '/api/search', status: 502 },
+      ],
+      omitted: 3,
+    },
+  );
+  assert.deepEqual(observation.readFailures, [
+    { method: 'GET', path: '/api/list/[redacted]', status: 401 },
+    { method: 'HEAD', path: '/api/detail', status: null },
+    { method: 'POST', path: '/api/search', status: 502 },
+  ]);
+  assert.equal(observation.readFailuresOmitted, 3);
+  assert.equal('readFailures' in actionObservation(snapshot), false);
+  assert.deepEqual(
+    actionLedger([
+      {
+        action: 'click',
+        executed: true,
+        readFailures: observation.readFailures,
+        readFailuresOmitted: observation.readFailuresOmitted,
+      },
+    ]),
+    [
+      '1. click；已执行；读取请求失败 GET /api/list/[redacted] → 401；读取请求失败 HEAD /api/detail → 网络错误；读取请求失败 POST /api/search → 502；另有 3 条读取请求失败已省略',
+    ],
+  );
+});
+
+test('writes never request or expose the read-failure retry evidence', () => {
+  let calls = 0;
+  const session = {
+    getActionReadFailures: () => {
+      calls++;
+      return {
+        items: [{ method: 'GET', path: '/api/list', status: 401 }],
+        omitted: 0,
+      };
+    },
+  };
+  assert.deepEqual(actionReadFailuresForStep(session, true, 10, 20), {
+    items: [],
+    omitted: 0,
+  });
+  assert.equal(calls, 0);
+  assert.deepEqual(actionReadFailuresForStep(session, false, 10, 20), {
+    items: [{ method: 'GET', path: '/api/list', status: 401 }],
+    omitted: 0,
+  });
+  assert.equal(calls, 1);
+});
 
 test('nameless iconHint appears as an explicitly non-name hint in action and report projections', () => {
   const snapshot = {

@@ -59,6 +59,17 @@ export interface ApprovedAuthState {
   }>;
 }
 
+export interface ActionReadFailure {
+  method: 'GET' | 'HEAD' | 'POST';
+  path: string;
+  status: number | null;
+}
+
+export interface ActionReadFailureSummary {
+  items: ActionReadFailure[];
+  omitted: number;
+}
+
 export interface BrowserSessionOptions {
   sessionId?: string | undefined;
   projectId: string;

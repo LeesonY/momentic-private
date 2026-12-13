@@ -6,7 +6,11 @@ import type {
   BrowserSnapshot,
   Artifact,
 } from '@localqa/contracts';
-import type { BrowserSessionOptions, SessionRecording } from './types.js';
+import type {
+  BrowserSessionOptions,
+  SessionRecording,
+  ActionReadFailureSummary,
+} from './types.js';
 
 export type BrowserWritePhase = 'pre_dispatch' | 'dispatching' | 'unconfirmed';
 
@@ -63,6 +67,12 @@ export interface BrowserSession {
    * Captures the current fresh BrowserSnapshot of the active page.
    */
   getSnapshot(options?: { forceFresh?: boolean }): Promise<BrowserSnapshot>;
+  /** Bounded failed GET/HEAD XHR/fetch requests initiated during this tool step. */
+  getActionReadFailures?(
+    sinceMs: number,
+    throughMs?: number,
+    pageIds?: readonly string[],
+  ): ActionReadFailureSummary;
   /**
    * Trusted read-only SPA readiness wait. Does not grant page/DOM mutation
    * capabilities to the model and never constitutes passing evidence.

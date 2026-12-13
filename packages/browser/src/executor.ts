@@ -25,6 +25,8 @@ import {
   type ActionTargetMetadata,
   type PolicyCheckResult,
   type StableReasonCode,
+  type ActionReadFailure,
+  type ActionReadFailureSummary,
 } from './types.js';
 import { PolicyInterceptor, isButtonLikeNode } from './policy.js';
 import { resolveTarget } from './resolver.js';
@@ -111,6 +113,7 @@ export function getPressNoEffectHint(
 
 const CACHE_BUST_QUERY_PARAMS = new Set([
   '_t',
+  '_ts',
   't',
   'ts',
   'timestamp',
@@ -203,11 +206,150 @@ export function isLikelyNoiseOrHeartbeatUrl(rawUrl: string): boolean {
   return NOISE_OR_HEARTBEAT_URL_REGEX.test(normalized);
 }
 
-/**
- * Builds the combined polling signature set from recent [REQ] initiation rows
- * in SessionRecorder history (last 60s, count >= 2) and idle-period XHR/fetch
- * signatures collected while no tool was executing.
- */
+/** Bounded action-scoped failed read evidence; paths are query-free and redacted. */
+export const ACTION_READ_FAILURE_LIMIT = 5;
+export const ACTION_READ_FAILURE_PATH_LIMIT = 160;
+
+function tokenLikePathSegment(segment: string): boolean {
+  let value = segment;
+  try {
+    value = decodeURIComponent(segment);
+  } catch {
+    // Keep malformed path encoding as displayed.
+  }
+  if (
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(
+      value,
+    ) ||
+    /^[0-9a-f]{32,}$/iu.test(value) ||
+    /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/u.test(value)
+  )
+    return true;
+  return value
+    .split(/[-_.~]/)
+    .some(
+      (part) =>
+        part.length >= 16 &&
+        /^[A-Za-z0-9+/=]+$/u.test(part) &&
+        /[A-Za-z]/u.test(part) &&
+        /[0-9]/u.test(part),
+    );
+}
+
+function pathSegmentContainsSecretAssignment(value: string): boolean {
+  return /^(?:access[-_]?tokens?|refresh[-_]?tokens?|tokens?|keys?|session(?:s|[-_]?ids?)?|signatures?|sigs?|auth(?:orization|orize|z)?|credentials?|secrets?|api[-_]?keys?|passwords?|passwds?|bearers?|jwts?|codes?|otps?|verification[-_]?codes?|csrf|xsrf|cookies?|ids?|uuids?|identifiers?)[-_.:=]+[^/]+$/iu.test(
+    value,
+  );
+}
+
+export function safeReadFailurePath(rawUrl: string): string {
+  try {
+    const pathname = new URL(sanitizeUrl(rawUrl)).pathname.replace(
+      /%2f|%5c/giu,
+      '/',
+    );
+    const segments = pathname.split('/');
+    let redactNext = false;
+    const path = segments
+      .map((segment) => {
+        let decoded = segment;
+        try {
+          decoded = decodeURIComponent(segment);
+        } catch {
+          // Keep the raw segment for matching below.
+        }
+        const secretMarker =
+          /^(?:access[-_]?tokens?|refresh[-_]?tokens?|tokens?|keys?|session(?:s|[-_]?ids?)?|signatures?|sigs?|auth(?:orization|orize|z)?|credentials?|secrets?|api[-_]?keys?|passwords?|passwds?|bearers?|jwts?|codes?|otps?|verification[-_]?codes?|csrf|xsrf|cookies?|ids?|uuids?|identifiers?)$/iu.test(
+            decoded,
+          );
+        const redacted =
+          (redactNext && !secretMarker) ||
+          tokenLikePathSegment(segment) ||
+          (!secretMarker && pathSegmentContainsSecretAssignment(decoded));
+        redactNext = secretMarker;
+        return redacted ? '[redacted]' : segment;
+      })
+      .join('/');
+    return path.slice(0, ACTION_READ_FAILURE_PATH_LIMIT) || '/';
+  } catch {
+    return '';
+  }
+}
+
+export function collectActionReadFailures(
+  rawNetwork: readonly (Pick<
+    NetworkEntry,
+    'at' | 'method' | 'url' | 'status' | 'failed' | 'resourceType'
+  > & { idlePolling?: boolean; requestId?: string })[],
+  sinceMs: number,
+  throughMs = Date.now(),
+): ActionReadFailureSummary {
+  const seen = new Set<string>();
+  const items: ActionReadFailure[] = [];
+  const requestStarts = new Map<
+    string,
+    Array<{ at: number; idlePolling: boolean }>
+  >();
+  let omitted = 0;
+  for (const entry of rawNetwork) {
+    const at = Date.parse(entry.at);
+    const method = entry.method.trim().toUpperCase();
+    const resourceType = entry.resourceType.toLowerCase();
+    const requestKey = entry.requestId ?? `${method} ${entry.url}`;
+    if (
+      Number.isFinite(at) &&
+      entry.status === null &&
+      !entry.failed &&
+      ['xhr', 'fetch'].includes(resourceType)
+    ) {
+      const starts = requestStarts.get(requestKey) ?? [];
+      starts.push({ at, idlePolling: entry.idlePolling === true });
+      requestStarts.set(requestKey, starts);
+      continue;
+    }
+    let requestStart: { at: number; idlePolling: boolean } | undefined;
+    if (entry.status !== null || entry.failed) {
+      const starts = requestStarts.get(requestKey);
+      const startIndex = starts?.findIndex((started) => started.at <= at) ?? -1;
+      if (startIndex >= 0) requestStart = starts?.splice(startIndex, 1)[0];
+    }
+    const failedRead =
+      (entry.failed && entry.status === null) ||
+      (typeof entry.status === 'number' &&
+        entry.status >= 400 &&
+        entry.status <= 599);
+    if (
+      !Number.isFinite(at) ||
+      at < sinceMs ||
+      at > throughMs ||
+      (method !== 'GET' && method !== 'HEAD' && method !== 'POST') ||
+      !['xhr', 'fetch'].includes(resourceType) ||
+      !failedRead ||
+      requestStart === undefined ||
+      requestStart.at < sinceMs ||
+      requestStart.at > throughMs ||
+      requestStart.idlePolling
+    )
+      continue;
+    const path = safeReadFailurePath(entry.url);
+    if (!path) continue;
+    const key = `${method} ${path} ${entry.status ?? 'network'}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (items.length >= ACTION_READ_FAILURE_LIMIT) {
+      omitted++;
+      continue;
+    }
+    items.push({
+      method,
+      path,
+      status: typeof entry.status === 'number' ? entry.status : null,
+    });
+  }
+  return { items, omitted };
+}
+
+/** Builds polling signatures from recent request starts and idle-period XHR/fetch. */
 export function collectPollingSignatures(
   rawNetwork: readonly Pick<
     NetworkEntry,

@@ -45,6 +45,7 @@ import { ReplayAssetCollector } from './replay-assets.js';
 import { WaitAndRecoveryManager } from './waiter.js';
 import { watchWriteEvidence } from './write-evidence.js';
 import {
+  collectActionReadFailures,
   ToolExecutor,
   getPressNoEffectHint,
   isPreDispatchVersionConflict,
@@ -199,6 +200,9 @@ const RRWEB_MIN_EVENT_BYTES = 16;
 const RRWEB_MAX_PENDING_BATCHES = 512;
 const RRWEB_MAX_PENDING_EVENTS = 50_000;
 const MAX_IDLE_POLLING_SIGNATURES = 200;
+const MAX_IDLE_POLLING_PAGES = 20;
+const IDLE_POLLING_REPEAT_WINDOW_MS = 60_000;
+const MAX_IDLE_POLLING_SIGNATURE_LENGTH = 512;
 
 interface PendingRrwebBatch {
   items: unknown[];
@@ -963,6 +967,19 @@ export class BrowserSessionImpl implements BrowserSession {
   private sessionStorageValueVersion = 0;
   private readonly screenshotMaskOrigins = new Set<string>();
   private readonly idlePollingSignatures = new Set<string>();
+  private readonly pageIdsByPage = new WeakMap<Page, string>();
+  private readonly idlePollingCountsByPage = new Map<
+    string,
+    Map<string, { count: number; lastAt: number; intervalMs?: number }>
+  >();
+  private readonly pendingIdleRequestsByPage = new Map<
+    string,
+    Map<string, Request[]>
+  >();
+  private readonly pendingActionPollRequestsByPage = new Map<
+    string,
+    Map<string, Request[]>
+  >();
   private toolExecutionInProgress = false;
   private recordingPublicationSynchronized = false;
   private recordingBarrierFailed = false;
@@ -1027,14 +1044,36 @@ export class BrowserSessionImpl implements BrowserSession {
     });
   }
 
+  private clearIdlePollingState(): void {
+    this.idlePollingSignatures.clear();
+    this.idlePollingCountsByPage.clear();
+    this.pendingIdleRequestsByPage.clear();
+    this.pendingActionPollRequestsByPage.clear();
+  }
+
+  public getActionReadFailures(
+    sinceMs: number,
+    throughMs = Date.now(),
+    pageIds: readonly string[] = [],
+  ) {
+    if (this.taskDataReleased || this.privateAuthentication) {
+      return { items: [], omitted: 0 };
+    }
+    const pages = pageIds.flatMap((pageId) => {
+      const page = this.tabs.getPageById(pageId);
+      return page ? [page] : [];
+    });
+    if (!pages.length) return { items: [], omitted: 0 };
+    return collectActionReadFailures(
+      this.recorder.getRawNetworkForPages(pages),
+      sinceMs,
+      throughMs,
+    );
+  }
+
   /** Records autonomous XHR/fetch requests emitted while idle between tools. */
   private recordIdlePollingRequest(page: Page, req: Request): void {
-    if (
-      this.taskDataReleased ||
-      this.isClosed ||
-      this.privateAuthentication ||
-      this.toolExecutionInProgress
-    ) {
+    if (this.taskDataReleased || this.isClosed || this.privateAuthentication) {
       return;
     }
     if (!this.policy.checkActivePageOrigin(safePageUrl(page)).allowed) {
@@ -1048,14 +1087,114 @@ export class BrowserSessionImpl implements BrowserSession {
       if (resourceType !== 'xhr' && resourceType !== 'fetch') return;
       const method =
         typeof req.method === 'function' ? req.method().toUpperCase() : '';
-      if (!method || method === 'OPTIONS' || method === 'HEAD') return;
+      if (!['GET', 'HEAD', 'POST'].includes(method)) return;
       const rawUrl = typeof req.url === 'function' ? req.url() : '';
       if (!rawUrl) return;
       const safeUrl = sanitizeUrl(
         this.recorder.redactAuthenticationText(rawUrl),
       );
       const signature = normalizePollingSignature(method, safeUrl);
-      if (!signature || this.idlePollingSignatures.has(signature)) return;
+      if (!signature || signature.length > MAX_IDLE_POLLING_SIGNATURE_LENGTH)
+        return;
+      const pageId = this.pageIdsByPage.get(page);
+      if (!pageId) return;
+      if (!this.idlePollingCountsByPage.has(pageId)) {
+        if (this.idlePollingCountsByPage.size >= MAX_IDLE_POLLING_PAGES) {
+          const oldest = this.idlePollingCountsByPage.keys().next().value;
+          if (oldest !== undefined) {
+            this.idlePollingCountsByPage.delete(oldest);
+            this.pendingIdleRequestsByPage.delete(oldest);
+            this.pendingActionPollRequestsByPage.delete(oldest);
+          }
+        }
+      }
+      const counts =
+        this.idlePollingCountsByPage.get(pageId) ??
+        new Map<
+          string,
+          {
+            count: number;
+            lastAt: number;
+            intervalMs?: number;
+          }
+        >();
+      const previous = counts.get(signature);
+      const now = Date.now();
+      const interval = previous ? now - previous.lastAt : undefined;
+      if (this.toolExecutionInProgress) {
+        const expected = previous?.intervalMs;
+        const matchesCadence = Boolean(
+          previous &&
+          previous.count >= 2 &&
+          expected !== undefined &&
+          interval !== undefined &&
+          interval >= Math.max(25, expected * 0.5) &&
+          interval <= expected * 1.5,
+        );
+        if (!matchesCadence) {
+          this.pendingActionPollRequestsByPage.get(pageId)?.delete(signature);
+          return;
+        }
+        const candidatesBySignature =
+          this.pendingActionPollRequestsByPage.get(pageId) ??
+          new Map<string, Request[]>();
+        const candidates = candidatesBySignature.get(signature) ?? [];
+        if (candidates.length >= 2) this.recorder.markIdlePollingRequest(req);
+        candidates.push(req);
+        if (candidates.length > 2) candidates.shift();
+        candidatesBySignature.set(signature, candidates);
+        this.pendingActionPollRequestsByPage.set(pageId, candidatesBySignature);
+        if (interval !== undefined && expected !== undefined)
+          counts.set(signature, {
+            count: previous!.count + 1,
+            lastAt: now,
+            intervalMs: Math.round((expected + interval) / 2),
+          });
+        return;
+      }
+      const withinWindow =
+        previous &&
+        interval !== undefined &&
+        interval <= IDLE_POLLING_REPEAT_WINDOW_MS;
+      const nextCount = previous && withinWindow ? previous.count + 1 : 1;
+      const intervalMs =
+        withinWindow && interval !== undefined
+          ? previous.intervalMs === undefined
+            ? interval
+            : Math.round((previous.intervalMs + interval) / 2)
+          : undefined;
+      const pendingBySignature =
+        this.pendingIdleRequestsByPage.get(pageId) ??
+        new Map<string, Request[]>();
+      const pending = withinWindow
+        ? (pendingBySignature.get(signature) ?? [])
+        : [];
+      if (withinWindow && nextCount >= 2) {
+        for (const idleRequest of pending)
+          this.recorder.markIdlePollingRequest(idleRequest);
+        this.recorder.markIdlePollingRequest(req);
+      }
+      pending.push(req);
+      if (pending.length > 2) pending.shift();
+      pendingBySignature.set(signature, pending);
+      this.pendingIdleRequestsByPage.set(pageId, pendingBySignature);
+      if (!previous && counts.size >= MAX_IDLE_POLLING_SIGNATURES) {
+        const oldest = counts.keys().next().value;
+        if (oldest !== undefined) {
+          counts.delete(oldest);
+          this.pendingIdleRequestsByPage.delete(oldest);
+          this.pendingActionPollRequestsByPage.get(pageId)?.delete(oldest);
+        }
+      }
+      counts.delete(signature);
+      counts.set(signature, {
+        count: nextCount,
+        lastAt: now,
+        ...(intervalMs === undefined ? {} : { intervalMs }),
+      });
+      this.idlePollingCountsByPage.set(pageId, counts);
+      if (method === 'HEAD' || this.idlePollingSignatures.has(signature))
+        return;
       if (this.idlePollingSignatures.size >= MAX_IDLE_POLLING_SIGNATURES) {
         const oldest = this.idlePollingSignatures.values().next().value;
         if (oldest !== undefined) this.idlePollingSignatures.delete(oldest);
@@ -1110,6 +1249,7 @@ export class BrowserSessionImpl implements BrowserSession {
     this.maxRecordingBytes = options.maxRecordingBytes ?? 20 * 1024 * 1024;
     this.recordingViewport = options.viewport ?? { width: 1280, height: 720 };
 
+    this.pageIdsByPage.set(page, pageId);
     trackContextMainDocumentResponses(context);
     this.recorder.attachToPage(page);
     trackPageMainDocumentResponses(page, (req) =>
@@ -1141,17 +1281,20 @@ export class BrowserSessionImpl implements BrowserSession {
       initialPageId: pageId,
       policy: this.policy,
       redactText: (value) => this.recorder.redactAuthenticationText(value),
-      onPageRegistered: (newPage) => {
+      onPageClosed: (closedPageId) => {
+        this.idlePollingCountsByPage.delete(closedPageId);
+        this.pendingIdleRequestsByPage.delete(closedPageId);
+        this.pendingActionPollRequestsByPage.delete(closedPageId);
+        if (this.currentSnapshot?.pageId === closedPageId)
+          this.currentSnapshot = null;
+      },
+      onPageRegistered: (newPage, newPageId) => {
+        this.pageIdsByPage.set(newPage, newPageId);
         this.recorder.attachToPage(newPage);
         trackPageMainDocumentResponses(newPage, (req) =>
           this.recordIdlePollingRequest(newPage, req),
         );
         this.trackSocketFrames(newPage);
-      },
-      onPageClosed: (closedPageId) => {
-        if (this.currentSnapshot?.pageId === closedPageId) {
-          this.currentSnapshot = null;
-        }
       },
     });
   }
@@ -1957,6 +2100,7 @@ export class BrowserSessionImpl implements BrowserSession {
         : undefined;
       // Subscribed before the first driver command. A watch that cannot start
       // gives no evidence, so the caller keeps its conservative settlement.
+      this.pendingActionPollRequestsByPage.clear();
       this.toolExecutionInProgress = true;
       const evidenceWatch =
         onWriteEvidence && !combinedController.signal.aborted
@@ -2084,6 +2228,7 @@ export class BrowserSessionImpl implements BrowserSession {
         sessionSignal.removeEventListener('abort', sessionAborted);
         callerSignal?.removeEventListener('abort', callerAborted);
         this.toolExecutionInProgress = false;
+        this.pendingActionPollRequestsByPage.clear();
       }
     });
   }
@@ -2246,7 +2391,7 @@ export class BrowserSessionImpl implements BrowserSession {
   public beginPrivateAuthentication(): void {
     if (this.taskDataReleased) return;
     this.privateAuthentication = true;
-    this.idlePollingSignatures.clear();
+    this.clearIdlePollingState();
     this.recorder.beginPrivateAuthentication();
     this.replayAssets?.clear();
     this.resetRrwebState();
@@ -2256,7 +2401,7 @@ export class BrowserSessionImpl implements BrowserSession {
 
   public endPrivateAuthentication(): void {
     this.privateAuthentication = false;
-    this.idlePollingSignatures.clear();
+    this.clearIdlePollingState();
     this.pauseRecordingAfterPrivateAuthentication = true;
     this.dropRrwebThroughTimestamp = Date.now();
     this.currentSnapshot = null;
@@ -2689,7 +2834,7 @@ export class BrowserSessionImpl implements BrowserSession {
     this.activeAuthValueSet.clear();
     this.authValuesRevision = 0;
     this.screenshotMaskOrigins.clear();
-    this.idlePollingSignatures.clear();
+    this.clearIdlePollingState();
     this.sessionStorageValueVersion = 0;
     this.privateAuthentication = false;
     this.dropRrwebThroughTimestamp = 0;

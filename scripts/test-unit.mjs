@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 
 const files = [
   'packages/browser/test/chromium-launch.test.mjs',
+  'packages/browser/test/action-read-failures.test.mjs',
   'packages/model-gateway/test/context-window.test.mjs',
   'packages/model-gateway/test/reasoning-effort.test.mjs',
   'packages/model-gateway/test/probe-image.test.mjs',

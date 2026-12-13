@@ -28,6 +28,11 @@ import { summarizeDownloadedFile } from './download-summary-worker.js';
 import { scrubCaptionAssignments } from './snapshot.js';
 import type { RecorderOptions } from './types.js';
 
+export type ActionNetworkEntry = NetworkEntry & {
+  idlePolling?: boolean;
+  requestId?: string;
+};
+
 export interface ActionAuditEntry {
   attemptId: string;
   tool: string;
@@ -193,6 +198,11 @@ export class SessionRecorder {
 
   private consoleLogs: string[] = [];
   private networkEntries: NetworkEntry[] = [];
+  private readonly networkEntryPages = new WeakMap<NetworkEntry, Page>();
+  private readonly networkEntryRequests = new WeakMap<NetworkEntry, Request>();
+  private readonly idlePollingRequests = new WeakSet<Request>();
+  private readonly networkRequestIds = new WeakMap<Request, string>();
+  private nextNetworkRequestId = 0;
   /** Timestamped, bounded evidence for TaskRecording (separate from the
    * human/model-facing summaries, which may keep more query detail). */
   private consoleEntries: ConsoleEntry[] = [];
@@ -982,16 +992,20 @@ export class SessionRecorder {
         this.requestStartedAt.set(req, Date.now());
         this.startRecordingNetworkEntry(req);
         // Record the human/model-facing summary entry.
-        this.appendNetworkEntry({
-          at: new Date().toISOString(),
-          url: sanitizedUrl.slice(0, 8192),
-          method: req.method().slice(0, 20),
-          status: null,
-          failed: false,
-          durationMs: null,
-          resourceType: req.resourceType().slice(0, 40),
-          summary: `[REQ] ${req.method()} ${sanitizedUrl}`.slice(0, 1000),
-        });
+        this.appendNetworkEntry(
+          {
+            at: new Date().toISOString(),
+            url: sanitizedUrl.slice(0, 8192),
+            method: req.method().slice(0, 20),
+            status: null,
+            failed: false,
+            durationMs: null,
+            resourceType: req.resourceType().slice(0, 40),
+            summary: `[REQ] ${req.method()} ${sanitizedUrl}`.slice(0, 1000),
+          },
+          page,
+          req,
+        );
       } catch {
         // Non-blocking
       }
@@ -1016,19 +1030,23 @@ export class SessionRecorder {
           failed: !res.ok(),
           durationMs,
         });
-        this.appendNetworkEntry({
-          at: new Date().toISOString(),
-          url: sanitizedUrl.slice(0, 8192),
-          method: req.method().slice(0, 20),
-          status: res.status(),
-          failed: !res.ok(),
-          durationMs,
-          resourceType: req.resourceType().slice(0, 40),
-          summary: `[${res.status()}] ${req.method()} ${sanitizedUrl}`.slice(
-            0,
-            1000,
-          ),
-        });
+        this.appendNetworkEntry(
+          {
+            at: new Date().toISOString(),
+            url: sanitizedUrl.slice(0, 8192),
+            method: req.method().slice(0, 20),
+            status: res.status(),
+            failed: !res.ok(),
+            durationMs,
+            resourceType: req.resourceType().slice(0, 40),
+            summary: `[${res.status()}] ${req.method()} ${sanitizedUrl}`.slice(
+              0,
+              1000,
+            ),
+          },
+          page,
+          req,
+        );
       } catch {
         // Non-blocking
       }
@@ -1056,32 +1074,51 @@ export class SessionRecorder {
           failed: true,
           durationMs,
         });
-        this.appendNetworkEntry({
-          at: new Date().toISOString(),
-          url: sanitizedUrl.slice(0, 8192),
-          method: req.method().slice(0, 20),
-          status: null,
-          failed: true,
-          durationMs,
-          resourceType: req.resourceType().slice(0, 40),
-          summary:
-            `[FAILED] ${req.method()} ${sanitizedUrl} - ${failure}`.slice(
-              0,
-              1000,
-            ),
-        });
+        this.appendNetworkEntry(
+          {
+            at: new Date().toISOString(),
+            url: sanitizedUrl.slice(0, 8192),
+            method: req.method().slice(0, 20),
+            status: null,
+            failed: true,
+            durationMs,
+            resourceType: req.resourceType().slice(0, 40),
+            summary:
+              `[FAILED] ${req.method()} ${sanitizedUrl} - ${failure}`.slice(
+                0,
+                1000,
+              ),
+          },
+          page,
+          req,
+        );
       } catch {
         // Non-blocking
       }
     });
   }
 
-  private appendNetworkEntry(entry: NetworkEntry): void {
+  private networkRequestId(req: Request): string {
+    let id = this.networkRequestIds.get(req);
+    if (!id) {
+      id = `request-${++this.nextNetworkRequestId}`;
+      this.networkRequestIds.set(req, id);
+    }
+    return id;
+  }
+
+  private appendNetworkEntry(
+    entry: NetworkEntry,
+    page: Page,
+    req: Request,
+  ): void {
     entry = {
       ...entry,
       url: this.redactAuthenticationText(entry.url),
       summary: this.redactAuthenticationText(entry.summary ?? ''),
     };
+    this.networkEntryPages.set(entry, page);
+    this.networkEntryRequests.set(entry, req);
     if (this.networkEntries.length >= this.maxNetworkBuffer) {
       this.networkEntries.shift();
       this.recordDegradation('Network buffer limit reached (1000 entries max)');
@@ -1608,5 +1645,27 @@ export class SessionRecorder {
 
   public getRawNetwork(): NetworkEntry[] {
     return [...this.networkEntries];
+  }
+
+  public markIdlePollingRequest(req: Request): void {
+    this.idlePollingRequests.add(req);
+  }
+
+  public getRawNetworkForPages(pages: readonly Page[]): ActionNetworkEntry[] {
+    const allowed = new Set(pages);
+    return this.networkEntries.flatMap((entry) => {
+      const page = this.networkEntryPages.get(entry);
+      if (!page || !allowed.has(page)) return [];
+      const request = this.networkEntryRequests.get(entry);
+      return [
+        {
+          ...entry,
+          ...(request ? { requestId: this.networkRequestId(request) } : {}),
+          ...(request && this.idlePollingRequests.has(request)
+            ? { idlePolling: true }
+            : {}),
+        },
+      ];
+    });
   }
 }

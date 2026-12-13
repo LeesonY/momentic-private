@@ -233,16 +233,16 @@ test('browser role prompts explain onDialog, promptText, and hover, while non-br
   }
 });
 
-test('prompt version is mo.29 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.29');
+test('prompt version is mo.30 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.30');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.29', `${role} version is mo.29`);
-    assert.match(rendered.text, /^promptVersion=mo\.29$/m);
+    assert.equal(rendered.version, 'mo.30', `${role} version is mo.30`);
+    assert.match(rendered.text, /^promptVersion=mo\.30$/m);
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.29');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.29$/m);
+  assert.equal(assertionPrompt.version, 'mo.30');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.30$/m);
 });
 
 test('executor and reproducer prompts forbid premature blocked completion and repeated evidence', () => {
@@ -298,6 +298,10 @@ test('report prompt requires versioned blocker classification and a completed se
     );
     assert.doesNotMatch(prompt, /继续操作/);
     assert.match(prompt, /data 表示记录为空\/不足且不允许或无法安全造数/);
+    assert.match(prompt, /actions\[\]\.readFailures.*无查询串/);
+    assert.match(prompt, /summary 写“环境偶发、已重试恢复”/);
+    assert.match(prompt, /gaps 写“重试后仍失败”以及方法、路径、状态码/);
+    assert.match(prompt, /写操作不可重复提交/);
     assert.match(prompt, /不得建议提 Bug/);
   }
 });
@@ -347,6 +351,22 @@ test('the session planner splits independent pages and budgets individual action
     /若用户明确要求该功能存在，才用 sourceKind=user_spec 验收该入口/,
   );
   assert.match(SESSION_AGENT_PROMPT, /推测该入口存在.*后续报告按不适用说明/);
+});
+
+test('read-only transient failures get one budgeted retry and clear report language; writes never replay', () => {
+  for (const role of ['executor', 'reproducer']) {
+    const prompt = renderPrompt(role).text;
+    assert.match(prompt, /readFailures.*XHR\/fetch/u);
+    assert.match(prompt, /只读操作.*最多做一次同范围的只读重读/u);
+    assert.match(prompt, /翻页失败后不要再次点“下一页”而跳到别页/u);
+    assert.match(prompt, /重读成功时在报告 summary 写“环境偶发、已重试恢复”/u);
+    assert.match(
+      prompt,
+      /重读后仍失败时.*gaps 写“重试后仍失败”及方法、脱敏路径、状态码/u,
+    );
+    assert.match(prompt, /写操作不适用此重试规则：绝不重复提交或重放/u);
+    assert.match(prompt, /动作预算、重复动作保护和刷新上限/u);
+  }
 });
 
 test('the planner distinguishes a repeated blocker from an actually changed precondition', () => {
