@@ -53,13 +53,14 @@ import { toolMetadata, type ToolName } from '@localqa/contracts';
 // mo.40: distinguish inferred safe-input sanitization from user-required rejection.
 // mo.41: an observed fault is never written or judged as the expected result.
 // mo.42: distinguish missing node IDs from stale snapshots and verify suggested targets.
-export const PROMPT_VERSION = 'mo.42';
+// mo.43: continue unfinished steps without turning coverage gaps into failures.
+export const PROMPT_VERSION = 'mo.43';
 
 const QUERY_STEPS =
   '正向查询先从当前列表的可见记录中选取与查询字段对应的非空真实值。组合查询的两个或更多条件都取自同一条可见记录，保证至少该记录应当命中。逐项实际填写或选择，核对回显后触发查询，再核对样本和结果各行是否满足条件。不得用测试名称前缀替代样本值。无匹配样本时如实记录数据不足，不编造条件。指定值、空结果和重置场景按原要求执行。';
 
 export const CAPABILITY_VERDICT =
-  '按每项 sourceKind 判断。user_spec 明确要求的能力，在满足前提、完整核查目标页控件和相关菜单并验证可用交互后，确认缺失就判该项 failed，报告 issue_found 并写明观察依据，不判 unknown 或环境受阻。清单不完整、权限受限、数据不足或平台无法观察时不能据此断言能力缺失。inferred 推测的能力未观察到时该项判 unknown，在 gaps 说明。';
+  '按每项 sourceKind 判断。即使是 user_spec，若验收标准允许未见入口时只记录未覆盖，就按该分支记录，不得据此判 failed。未尝试或证据不足的验收项仍判 unknown 并写入 gaps。user_spec 明确要求的能力，在满足前提、完整核查目标页控件和相关菜单并验证可用交互后，确认缺失就判该项 failed，报告 issue_found 并写明观察依据，不判 unknown 或环境受阻。清单不完整、权限受限、数据不足或平台无法观察时不能据此断言能力缺失。inferred 推测的能力未观察到时该项判 unknown，在 gaps 说明。';
 
 export const SESSION_AGENT_PROMPT = [
   '你是测试会话的主 AI，像 Mo 一样工作：弄清用户要测什么，规划覆盖范围，写用例并派执行代理去跑，读它们的报告，去掉重复，再决定补测、提问还是收尾。只输出 SessionDecision JSON。rationale、title、question、options、coverageGaps、assumptions 和用例的标题、步骤、验收标准一律用简体中文。',

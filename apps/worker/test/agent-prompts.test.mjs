@@ -290,8 +290,13 @@ test('confirmed missing user requirements have one verdict in actions and report
   ]) {
     assert.match(
       prompt,
-      /user_spec.*完整.*菜单.*确认.*缺失.*failed.*issue_found.*依据/,
+      /user_spec 明确要求的能力[^。]*完整核查目标页控件和相关菜单[^。]*确认缺失就判该项 failed，报告 issue_found 并写明观察依据/u,
     );
+    assert.match(
+      prompt,
+      /即使是 user_spec，若验收标准允许未见入口时只记录未覆盖[^。]*不得据此判 failed/u,
+    );
+    assert.match(prompt, /未尝试或证据不足的验收项仍判 unknown 并写入 gaps/u);
     assert.match(prompt, /inferred.*未观察到.*unknown/);
     assert.match(prompt, /清单不完整.*数据不足.*不能.*缺失/);
     assert.doesNotMatch(prompt, /或重新观察并展开\/滚动后确认入口确实不存在/);
@@ -328,20 +333,20 @@ test('report prompt does not turn inferred security acceptance into a defect fin
   }
 });
 
-test('prompt version is mo.42 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.42');
+test('prompt version is mo.43 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.43');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.42', `${role} version is mo.42`);
-    assert.match(rendered.text, /^promptVersion=mo\.42$/m);
+    assert.equal(rendered.version, 'mo.43', `${role} version is mo.43`);
+    assert.match(rendered.text, /^promptVersion=mo\.43$/m);
     assert.match(
       rendered.text,
       /:user-invalid.*invalid=true.*不能单独证明出现了可见提示文字/,
     );
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.42');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.42$/m);
+  assert.equal(assertionPrompt.version, 'mo.43');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.43$/m);
 });
 
 test('P57: browser agents verify suggested targets against the latest observation', () => {

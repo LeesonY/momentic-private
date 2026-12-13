@@ -543,9 +543,20 @@ test('one continuation reuses the case session and only the final report is comm
     .map((part) => part.text)
     .find((text) => text?.includes('"continuation"'));
   assert.ok(continuationText);
-  assert.match(continuationText, /user_spec.*缺失.*failed/);
-  assert.doesNotMatch(continuationText, /入口不存在用 environment/);
   const continuation = JSON.parse(continuationText).continuation;
+  assert.match(
+    continuation.instruction,
+    /续做只为补完步骤，无需强行给出结论。/u,
+  );
+  assert.match(
+    continuation.instruction,
+    /满足前提并完整核查后，有充分证据确认 user_spec 明确要求的能力缺失时才判该项 failed 并写明依据。/u,
+  );
+  assert.match(
+    continuation.instruction,
+    /结案时未尝试或证据不足的项仍判 unknown 并写入 gaps，不得据此判 failed 或报 issue_found。/u,
+  );
+  assert.doesNotMatch(continuation.instruction, /入口不存在用 environment/);
   assert.deepEqual(continuation.unattemptedSteps, ['检查菜单']);
   assert.ok(continuation.caseBudget.remainingActions > 0);
   assert.equal(continuation.runActionsRemaining, 3);

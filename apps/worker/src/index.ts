@@ -5515,7 +5515,7 @@ export class Worker {
                       actionPolicy: work.run.effectiveConfig.actionPolicy,
                       writeScope: work.run.effectiveConfig.writeScope ?? [],
                       instruction:
-                        '仅在当前浏览器会话继续执行这里列出的、原样来自冻结用例的未尝试步骤，核验列出的未判定标准。下一轮就给出第一条能做的未尝试步骤的动作；按 rejectedActions 中的 recovery 恢复，不得原样重试被拒动作。若确认余下步骤无法执行，在报告中写清证据和理由。确认 user_spec 明确要求的能力缺失按 failed 报告并写明依据。目标服务报错用 environment，前置数据缺失用 data，写操作未授权用 platform，均不可用 agent。否则继续尝试仍可做的冻结步骤；不得新增/改写范围、步骤、验收标准、数据授权或 writeScope；遵守原 actionPolicy 与 writeScope。',
+                        '仅在当前浏览器会话继续执行这里列出的、原样来自冻结用例的未尝试步骤，核验列出的未判定标准。续做只为补完步骤，无需强行给出结论。下一轮就给出第一条能做的未尝试步骤的动作。按 rejectedActions 中的 recovery 恢复，不得原样重试被拒动作。若确认余下步骤无法执行，在报告中写清证据和理由。满足前提并完整核查后，有充分证据确认 user_spec 明确要求的能力缺失时才判该项 failed 并写明依据。结案时未尝试或证据不足的项仍判 unknown 并写入 gaps，不得据此判 failed 或报 issue_found。目标服务报错用 environment，前置数据缺失用 data，写操作未授权用 platform，均不可用 agent。否则继续尝试仍可做的冻结步骤。不得新增/改写范围、步骤、验收标准、数据授权或 writeScope。遵守原 actionPolicy 与 writeScope。',
                     },
                   }),
                 },
