@@ -624,22 +624,40 @@ async function readSessionCases(
   );
 }
 
-/** v4 did not store a verdict ID. A copied-forward session.updated cannot
- * publish a later execution's verdict: its first matching publication must
- * postdate that verdict. Compare immutable event sequence numbers. */
-async function readPreviousPageHistory(
+// Terminal runs freeze updated_at at the transition. RunRepository stores
+// canonical display URLs, so the scheme and authority identify the origin.
+export async function readPreviousPageHistory(
   client: PoolClient,
   run: Run,
 ): Promise<{ snapshots: BrowserSnapshot[]; cases: CaseRecord[] }> {
   const previousRunId = run.effectiveConfig.previousRunId;
-  if (!previousRunId || previousRunId === run.id)
-    return { snapshots: [], cases: [] };
+  if (previousRunId === run.id) return { snapshots: [], cases: [] };
+  const now = Date.now();
   const prior = (
     await client.query<{ id: string }>(
-      `SELECT r.id FROM runs r
-       WHERE r.project_id=$1 AND r.id=$2 AND run_visible(r.project_id,r.id)
-         AND r.status IN ('completed','failed','cancelled')`,
-      [run.projectId, previousRunId],
+      previousRunId
+        ? `SELECT r.id FROM runs r
+           WHERE r.project_id=$1 AND r.id=$2 AND run_visible(r.project_id,r.id)
+             AND r.status IN ('completed','failed','cancelled')`
+        : `SELECT r.id FROM runs r
+           JOIN runs cur ON cur.project_id=r.project_id AND cur.id=$2
+           WHERE r.project_id=$1 AND r.id<>cur.id
+             AND r.status IN ('completed','failed','cancelled')
+             AND r.updated_at BETWEEN $3 AND $4
+             AND r.environment_id IS NOT DISTINCT FROM cur.environment_id
+             AND r.environment_version IS NOT DISTINCT FROM cur.environment_version
+             AND split_part(r.display_url,'/',1)=split_part(cur.display_url,'/',1)
+             AND split_part(r.display_url,'/',3)=split_part(cur.display_url,'/',3)
+             AND run_visible(r.project_id,r.id)
+           ORDER BY r.updated_at DESC,r.id DESC LIMIT 1`,
+      previousRunId
+        ? [run.projectId, previousRunId]
+        : [
+            run.projectId,
+            run.id,
+            new Date(now - KNOWN_PAGE_FACTS_TTL_MS),
+            new Date(now),
+          ],
     )
   ).rows[0];
   if (!prior) return { snapshots: [], cases: [] };
@@ -666,9 +684,21 @@ async function readPreviousPageHistory(
   ).rows.map((row) =>
     parseContract('CaseRecord', { ...row, verdict: row.verdict ?? null }),
   );
-  return { snapshots, cases };
+  if (previousRunId) return { snapshots, cases };
+  // A long run can finish recently with observations older than the facts TTL.
+  const fresh = (timestamp: string) => {
+    const at = Date.parse(timestamp);
+    return at >= now - KNOWN_PAGE_FACTS_TTL_MS && at <= now + 60_000;
+  };
+  return {
+    snapshots: snapshots.filter((s) => fresh(s.capturedAt)),
+    cases: cases.filter((c) => c.verdict && fresh(c.verdict.createdAt)),
+  };
 }
 
+/** v4 did not store a verdict ID. A copied-forward session.updated cannot
+ * publish a later execution's verdict: its first matching publication must
+ * postdate that verdict. Compare immutable event sequence numbers. */
 async function bindLegacyRetestVerdicts(
   client: PoolClient,
   run: Run,

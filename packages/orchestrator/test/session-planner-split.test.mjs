@@ -85,6 +85,44 @@ const userSpecCandidate = (title, sourceQuote = '用户明确要求新增功能'
   ],
 });
 
+test('planner context includes fresh history from the implicit previous run only', async () => {
+  const { agent, client, run } = sessionFixture();
+  const prior = randomUUID();
+  const query = client.query.bind(client);
+  const sources = [];
+  client.query = async (sql, params) => {
+    if (sql.includes('JOIN runs cur')) {
+      assert.deepEqual(params.slice(0, 2), [run.projectId, run.id]);
+      assert.equal(params[3] - params[2], 6 * 60 * 60 * 1000);
+      return { rows: [{ id: prior }] };
+    }
+    if (params?.[1] === prior) {
+      sources.push(sql);
+      if (sql.includes('FROM page_snapshots')) {
+        return {
+          rows: [
+            { document: snapshot(entry, [{ text: '共 1 条' }]) },
+            {
+              document: snapshot(`${entry}/old`, [], {
+                capturedAt: new Date(Date.now() - 7 * 3600_000).toISOString(),
+              }),
+            },
+          ],
+        };
+      }
+      return { rows: [] };
+    }
+    return query(sql, params);
+  };
+  const context = await agent.context(client, run);
+  const { knownPageFacts } = sessionModelContext(context);
+  assert.equal(knownPageFacts.length, 1);
+  assert.equal(knownPageFacts[0].listTotal, 1);
+  assert.equal(sources.length, 2);
+  assert.match(sources[0], /auth_session_id IS NULL[\s\S]*LIMIT 40/);
+  assert.match(sources[1], /run_case_records[\s\S]*LIMIT 100/);
+});
+
 test('platform page facts derive bounded counts, current visible entries, and ignore stale entry observations', () => {
   const old = snapshot(
     entry,
