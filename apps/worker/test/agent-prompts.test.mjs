@@ -367,20 +367,20 @@ test('reproducer challenges the suspected expectation and the applicable branch 
     assert.doesNotMatch(prompt, /suspectedBug/);
 });
 
-test('prompt version is mo.46 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.46');
+test('prompt version is mo.47 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.47');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.46', `${role} version is mo.46`);
-    assert.match(rendered.text, /^promptVersion=mo\.46$/m);
+    assert.equal(rendered.version, 'mo.47', `${role} version is mo.47`);
+    assert.match(rendered.text, /^promptVersion=mo\.47$/m);
     assert.match(
       rendered.text,
       /:user-invalid.*invalid=true.*不能单独证明出现了可见提示文字/,
     );
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.46');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.46$/m);
+  assert.equal(assertionPrompt.version, 'mo.47');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.47$/m);
 });
 
 test('P57: browser agents verify suggested targets against the latest observation', () => {
@@ -656,4 +656,11 @@ test('an observed fault is never planned or judged as the expected result', asyn
     /探索时看到的错误状态.*不能写成验收预期/,
   );
   assert.doesNotMatch(reportPrompt(false), /FIX-09|fix-09/);
+});
+
+test('the planner does not rename and replan a page check that keeps failing unchanged', () => {
+  assert.match(
+    String(SESSION_AGENT_PROMPT),
+    /同一非瞬时阻断连续失败.*跳过本轮重复派发并在 coverageGaps 写明原因.*不要仅换标题或改写步骤重试/,
+  );
 });

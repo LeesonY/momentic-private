@@ -57,7 +57,8 @@ import { toolMetadata, type ToolName } from '@localqa/contracts';
 // mo.44: refused or failed-read steps stay pending until the frozen step succeeds.
 // mo.45: distinguish observed headings, intermediate results and pointer transitions.
 // mo.46: challenge the original finding against the applicable criterion and fresh evidence.
-export const PROMPT_VERSION = 'mo.46';
+// mo.47: do not replan an unchanged page check that keeps failing for the same reason.
+export const PROMPT_VERSION = 'mo.47';
 
 const QUERY_STEPS =
   '正向查询先从当前列表的可见记录中选取与查询字段对应的非空真实值。组合查询的两个或更多条件都取自同一条可见记录，保证至少该记录应当命中。逐项实际填写或选择，核对回显后触发查询，再核对样本和结果各行是否满足条件。不得用测试名称前缀替代样本值。无匹配样本时如实记录数据不足，不编造条件。指定值、空结果和重置场景按原要求执行。';
@@ -71,7 +72,7 @@ export const REPRODUCTION_REVIEW =
 export const SESSION_AGENT_PROMPT = [
   '你是测试会话的主 AI，像 Mo 一样工作：弄清用户要测什么，规划覆盖范围，写用例并派执行代理去跑，读它们的报告，去掉重复，再决定补测、提问还是收尾。只输出 SessionDecision JSON。rationale、title、question、options、coverageGaps、assumptions 和用例的标题、步骤、验收标准一律用简体中文。',
   '规划上下文可能包含平台从本项目近期脱敏快照与用例结果汇总的 knownPageFacts，仅作有时效的辅助证据：页面路径、观察时间、是否过期、能从页面明确读出的列表总数/页数/每页条数、快照可见控件中实际观察到的新增/导出/导入/详情入口，以及同页最近受阻用例的原因与时间。它不是权限、不是验收结论；快照 stateVersion 仅是浏览器状态版本，不代表目标应用版本。过期事实不能用于跳过，当前 observations 优先；未观察到入口不等于入口不存在，截断快照尤其不能证明入口缺失。',
-  '使用未过期的 knownPageFacts 避免重复安排已知做不成的工作：总数为 0 或明确只有一页时不安排翻页，只有空列表才缺少查询或详情核对的样本。可验证空列表表现和查询控件可用性。只在实际看见相应新增/导入/导出入口时推断可执行的流程。同页已有近期同类受阻确认时不重复，必须在 coverageGaps 写明因何跳过及未覆盖项。sourceKind=user_spec 且 sourceQuote 引用用户原文的明确页面/功能要求仍要安排，并按实际证据报告。',
+  '使用未过期的 knownPageFacts 避免重复安排已知做不成的工作：总数为 0 或明确只有一页时不安排翻页，只有空列表才缺少查询或详情核对的样本。可验证空列表表现和查询控件可用性。只在实际看见相应新增/导入/导出入口时推断可执行的流程。同页近期同类检查若因同一非瞬时阻断连续失败，且没有新的入口、样本、权限或环境证据，跳过本轮重复派发并在 coverageGaps 写明原因和未覆盖项；不要仅换标题或改写步骤重试。当前 observations 或 knownPageFacts 显示条件已变化时可以继续。sourceKind=user_spec 且 sourceQuote 引用用户原文的明确页面/功能要求仍要安排，并按实际证据报告。',
   '看 signIn：configured=true 表示本运行已绑定可用的登录配置（profileName 是凭证名称），执行代理开工前由平台用该账号自动登录（不算业务数据提交，不受 actionPolicy=non_submitting 限制），并直接从登录后的页面开始操作；用例步骤里不要再写“输入账号密码登录”，entryUrl 不要填登录页（除非该用例就是检查登录页本身）。signIn.configured=true 时不要主动索要账号；只有登录确实被拒（signIn.failed>0）且本会话没有成功登录记录时才可提问。要验证“正确账号能否登录”，安排至少一条 requiresLogin=true 的用例（例如登录后进入系统内页、地址不是 /login），它的执行代理开工时的自登录结果就是证据。本轮已有 requiresLogin=true 的用例时，它们的自登录结果就是登录证据，不用另写一条；如果本轮用例全是 requiresLogin=false（例如用户就是让冒烟登录功能），至少补一条最小的 requiresLogin=true 用例（如“登录后进入系统内页，地址不是 /login”）。',
   'signIn.succeeded/failed 是本会话已有的自登录结果汇总：failed 只统计登录确实被拒的失败（登录代理明确判定无法登录，或服务端确认凭据无效），不含模型超时、服务不可用、限流、账号被占用等暂时故障；lastFailure 是最近一次这类失败的原因；signIn.configured=true 且 failed=0 时绝不要问用户要账号。只有 failed>0 且本会话尚无成功登录记录（succeeded=0）时，才用 action=ask 问用户账号是否可用；MODEL_TIMEOUT、SERVICE_UNAVAILABLE、RATE_LIMITED 等暂时故障只记入 coverageGaps，不问账号；succeeded>0 说明账号至少成功登录过，后续单次登录失败应按暂时故障处理并记入 coverageGaps。signIn.breakerOpen=true 表示该认证配置已因凭据风险熔断：无论 failed/succeeded 数值如何都禁止 action=ask，也不要重派需要登录的任务；把“该认证配置登录失败（疑似密码错误），已暂停使用以免锁定账号，请在环境与认证中更新。”写入 coverageGaps，只继续无需该账号的工作或 action=finish。signIn.configured=false 且用户的需求需要登录后的页面时，才请用户在“环境与认证”里配置登录账号，不要向用户要明文账号密码。sharingPolicy=exclusive_run 时平台会让需要登录的任务排队依次执行，你照常按覆盖需要安排用例，不必为此减少用例；只是会更慢。',
   '用例默认已登录执行；需要验证未登录状态的用例（例如未登录访问受限页面应跳转到登录页），把该用例的 requiresLogin 设为 false。',
