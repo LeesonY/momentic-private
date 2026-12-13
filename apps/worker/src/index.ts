@@ -183,19 +183,6 @@ type TargetedRebindableToolCall = Extract<
   }
 > & { args: { target: NodeTarget } };
 
-function urlOriginAndPathname(rawUrl: string): string | null {
-  if (!rawUrl) return null;
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
-    }
-    return `${parsed.origin}${parsed.pathname}`;
-  } catch {
-    return null;
-  }
-}
-
 function findUniqueSnapshotNode(
   snapshot: BrowserSnapshot,
   frameId: string,
@@ -310,7 +297,8 @@ function resolveStrictlyNonWriteOriginalNode(
     frameId,
     target.nodeId,
   );
-  if (!originalNode) return null;
+  if (!originalNode?.visible || !originalNode.enabled || originalNode.sensitive)
+    return null;
   if (!isStrictlyNonWriteCall(call, sourceSnapshot, originalNode)) {
     return null;
   }
@@ -318,78 +306,90 @@ function resolveStrictlyNonWriteOriginalNode(
 }
 
 function matchUniqueEquivalentNode(
-  originalNode: SnapshotNode,
-  nextSnapshot: BrowserSnapshot,
+  original: SnapshotNode,
+  snapshot: BrowserSnapshot,
 ): SnapshotNode | null {
-  if (originalNode.nodeId.startsWith('testid_')) {
-    const matches = nextSnapshot.nodes.filter(
-      (candidate) =>
-        candidate.frameId === originalNode.frameId &&
-        candidate.nodeId === originalNode.nodeId,
-    );
-    if (matches.length !== 1) return null;
-    const matched = matches[0]!;
-    if (Boolean(matched.sensitive) !== Boolean(originalNode.sensitive)) {
-      return null;
-    }
-    return matched;
-  }
-  const matches = nextSnapshot.nodes.filter(
-    (candidate) =>
-      candidate.frameId === originalNode.frameId &&
-      candidate.role === originalNode.role &&
-      candidate.name === originalNode.name &&
-      candidate.text === originalNode.text &&
-      (candidate.placeholder ?? undefined) ===
-        (originalNode.placeholder ?? undefined) &&
-      (candidate.inputType ?? undefined) ===
-        (originalNode.inputType ?? undefined) &&
-      (candidate.ariaPageNumber ?? undefined) ===
-        (originalNode.ariaPageNumber ?? undefined) &&
-      (candidate.href ?? undefined) === (originalNode.href ?? undefined) &&
-      Boolean(candidate.sensitive) === Boolean(originalNode.sensitive) &&
-      Boolean(candidate.isDangerousMutation) ===
-        Boolean(originalNode.isDangerousMutation) &&
-      (candidate.formActionEvidence ?? undefined) ===
-        (originalNode.formActionEvidence ?? undefined),
+  if (snapshot.truncated || !original.name.trim()) return null;
+  // Count names before checking operability or test IDs. A hidden duplicate
+  // or two controls differing only in their placeholder are still ambiguous.
+  const matches = snapshot.nodes.filter(
+    (node) =>
+      node.frameId === original.frameId &&
+      node.role === original.role &&
+      node.name === original.name,
   );
-  return matches.length === 1 ? matches[0]! : null;
+  const node = matches[0];
+  if (
+    matches.length !== 1 ||
+    !node?.visible ||
+    !node.enabled ||
+    node.sensitive ||
+    !findUniqueSnapshotNode(snapshot, node.frameId, node.nodeId) ||
+    (original.nodeId.startsWith('testid_') &&
+      original.nodeId !== node.nodeId) ||
+    node.inputType !== original.inputType ||
+    node.href !== original.href ||
+    node.ariaPageNumber !== original.ariaPageNumber ||
+    node.selected !== original.selected ||
+    node.placeholder !== original.placeholder ||
+    node.text !== original.text
+  )
+    return null;
+  return node;
 }
 
-function rebindNonWriteToolCall(
+async function relocatedTarget(
+  session: BrowserSession,
+  target: NodeTarget,
+  source: BrowserSnapshot,
+  current: BrowserSnapshot,
+): Promise<NodeTarget | null> {
+  if (
+    target.snapshotId !== source.snapshotId ||
+    target.pageId !== source.pageId ||
+    source.pageId !== current.pageId ||
+    source.displayUrl !== current.displayUrl ||
+    !/^https?:\/\//iu.test(source.displayUrl)
+  )
+    return null;
+  const original = findUniqueSnapshotNode(
+    source,
+    target.frameId ?? 'main',
+    target.nodeId,
+  );
+  if (!original || !matchUniqueEquivalentNode(original, source)) return null;
+  const node = matchUniqueEquivalentNode(original, current);
+  if (!node) return null;
+  const next = {
+    snapshotId: current.snapshotId,
+    pageId: current.pageId,
+    frameId: node.frameId,
+    nodeId: node.nodeId,
+  };
+  return (await session.sameTargetLocation?.(target, next)) ? next : null;
+}
+
+async function rebindNonWriteToolCall(
+  session: BrowserSession,
   call: TargetedRebindableToolCall,
   sourceSnapshot: BrowserSnapshot,
   nextSnapshot: BrowserSnapshot,
-): TargetedRebindableToolCall | null {
-  if (sourceSnapshot.pageId !== nextSnapshot.pageId) return null;
-  const sourcePath = urlOriginAndPathname(sourceSnapshot.displayUrl);
-  const nextPath = urlOriginAndPathname(nextSnapshot.displayUrl);
-  if (sourcePath === null || sourcePath !== nextPath) return null;
-  const originalNode = resolveStrictlyNonWriteOriginalNode(
-    call,
+): Promise<TargetedRebindableToolCall | null> {
+  if (!resolveStrictlyNonWriteOriginalNode(call, sourceSnapshot)) return null;
+  const target = await relocatedTarget(
+    session,
+    call.args.target,
     sourceSnapshot,
+    nextSnapshot,
   );
-  if (!originalNode) return null;
-  const nextNode = matchUniqueEquivalentNode(originalNode, nextSnapshot);
-  if (!nextNode) return null;
-  if (!nextNode.visible || !nextNode.enabled) return null;
-  if (!isStrictlyNonWriteNode(nextNode)) return null;
+  if (!target) return null;
   const rebound = {
     ...call,
-    args: {
-      ...call.args,
-      target: {
-        snapshotId: nextSnapshot.snapshotId,
-        pageId: nextSnapshot.pageId,
-        frameId: nextNode.frameId,
-        nodeId: nextNode.nodeId,
-      },
-    },
+    args: { ...call.args, target },
   } as TargetedRebindableToolCall;
-  if (!isStrictlyNonWriteCall(rebound, nextSnapshot, nextNode)) {
-    return null;
-  }
-  return rebound;
+  return resolveStrictlyNonWriteOriginalNode(rebound, nextSnapshot)
+    ? rebound
+    : null;
 }
 
 function extractResultSnapshot(data: unknown): BrowserSnapshot | null {
@@ -816,7 +816,7 @@ export function denialGuidance(
   if (reasonCode === 'TARGET_NOT_FOUND' && isSwitchPageCall(rejectedCall))
     return '目标标签页不存在或已关闭，动作没有执行。不要重复切换到该 pageId；平台已重新观察，请仅使用最新观察 openPages 里仍存活且 switchable=true 的 pageId。';
   if (reasonCode === 'VERSION_CONFLICT' || reasonCode === 'TARGET_NOT_FOUND')
-    return '快照已过期：页面在你引用的快照之后发生了变化，这个动作没有执行。不要重复提交同一个目标；平台已重新观察，请只使用最新观察里的 nodeId 重试。';
+    return '快照已过期。不要重复提交同一个目标。先核对动作是否已生效，若未附最新观察，请先调用 observe。确需重试时只用最新观察里的 nodeId。';
   if (reasonCode === 'TARGET_NOT_ALLOWED') {
     return isSwitchPageCall(rejectedCall)
       ? '目标标签页超出 allowedOrigins 或属于受限页面（switchable=false），禁止切换，动作没有执行。跨源或受限标签页仅提供摘要，不要重复切换；如需说明无法访问请写入 gaps。'
@@ -3803,6 +3803,12 @@ export class Worker {
           omitted: 0,
         };
         let lastPressNoEffectHint: PressNoEffectHint | null;
+        const recentSnapshots = new Map<string, BrowserSnapshot>();
+        const relocatedCalls = new WeakMap<
+          ToolCall,
+          [NodeTarget, NodeTarget]
+        >();
+        const staleGrants = new WeakSet<ToolCall>();
         const grantDenials: GrantDenial[] = [];
         const exploreWriteRefusals = new Map<string, ExplorerWriteRefusal>();
         const execute = async (
@@ -3861,6 +3867,9 @@ export class Worker {
             lastActionSeq = grant.step?.seq;
           } catch (error) {
             const code = (error as { code?: unknown } | null)?.code;
+            // Only the grant proves nothing ran. A record() conflict can also
+            // surface as 'denied' after the browser has already acted.
+            if (code === 'VERSION_CONFLICT') staleGrants.add(call);
             if (isActionDenialCode(code)) {
               const denial = (
                 error as {
@@ -3985,6 +3994,21 @@ export class Worker {
               code,
               write && dispatch.phase === 'pre_dispatch' ? true : undefined,
             );
+          // Grant may classify a write or the page may navigate while we wait.
+          const relocation = relocatedCalls.get(call);
+          if (
+            relocation &&
+            (write || !(await session!.sameTargetLocation?.(...relocation)))
+          ) {
+            dispatch.phase = 'pre_dispatch';
+            await recordNonSuccess('failed', 'VERSION_CONFLICT');
+            throw new ScopedBrowserActionFailure(
+              'VERSION_CONFLICT',
+              null,
+              false,
+              write,
+            );
+          }
           const targetPageIdBefore = session!.activePageId;
           const requestedPageId =
             (
@@ -5286,17 +5310,6 @@ export class Worker {
             break;
           }
           pendingDecisionNote = data.note;
-          const roundSnapshotsById = new Map<string, BrowserSnapshot>();
-          const initialRoundSnapshot = snapshot as BrowserSnapshot | null;
-          if (initialRoundSnapshot) {
-            roundSnapshotsById.set(
-              initialRoundSnapshot.snapshotId,
-              initialRoundSnapshot,
-            );
-          }
-          const roundInitialSnapshotId =
-            initialRoundSnapshot?.snapshotId ?? null;
-          let advancedInThisRound = false;
           for (
             let callIndex = 0;
             callIndex < data.toolCalls.length;
@@ -5314,30 +5327,37 @@ export class Worker {
             let effectiveCall: unknown = rawCall;
             const currentSnapshotBeforeCall =
               snapshot as BrowserSnapshot | null;
+            // Keep only observations available to this task. A model may use
+            // the previous turn's target even in the first call of a round.
+            if (currentSnapshotBeforeCall) {
+              recentSnapshots.set(
+                currentSnapshotBeforeCall.snapshotId,
+                currentSnapshotBeforeCall,
+              );
+              if (recentSnapshots.size > 4)
+                recentSnapshots.delete(recentSnapshots.keys().next().value!);
+            }
+            const parsed = parseTargetedRebindableToolCall(rawCall);
+            const source =
+              parsed && recentSnapshots.get(parsed.args.target.snapshotId);
             if (
-              callIndex > 0 &&
-              advancedInThisRound &&
-              currentSnapshotBeforeCall
+              parsed &&
+              source &&
+              currentSnapshotBeforeCall &&
+              source !== currentSnapshotBeforeCall
             ) {
-              const parsedInRound = parseTargetedRebindableToolCall(rawCall);
-              if (
-                parsedInRound &&
-                parsedInRound.args.target.snapshotId !==
-                  currentSnapshotBeforeCall.snapshotId
-              ) {
-                const sourceSnapshot = roundSnapshotsById.get(
-                  parsedInRound.args.target.snapshotId,
-                );
-                if (sourceSnapshot) {
-                  const rebound = rebindNonWriteToolCall(
-                    parsedInRound,
-                    sourceSnapshot,
-                    currentSnapshotBeforeCall,
-                  );
-                  if (rebound) {
-                    effectiveCall = rebound;
-                  }
-                }
+              const rebound = await rebindNonWriteToolCall(
+                session!,
+                parsed,
+                source,
+                currentSnapshotBeforeCall,
+              );
+              if (rebound) {
+                relocatedCalls.set(rebound, [
+                  parsed.args.target,
+                  rebound.args.target,
+                ]);
+                effectiveCall = rebound;
               }
             }
             let before = currentSnapshotBeforeCall;
@@ -5390,9 +5410,10 @@ export class Worker {
             let preFetchedRecoveryObservation: BrowserSnapshot | null = null;
             let recoveryObserveAttempted = false;
             const parsedRecoverable =
-              dispatch.status === 'failed' &&
               dispatch.reasonCode === 'VERSION_CONFLICT' &&
-              preDispatchVersionConflict &&
+              ((dispatch.status === 'failed' && preDispatchVersionConflict) ||
+                (dispatch.status === 'denied' &&
+                  staleGrants.has(effectiveCall as ToolCall))) &&
               !grantWasWrite &&
               !caseLimitReached &&
               actionsUsed < modelActionAllowance &&
@@ -5437,10 +5458,6 @@ export class Worker {
                 if (code === 'CASE_ACTION_LIMIT') caseLimitReached = true;
               }
               if (refreshedObservation) {
-                roundSnapshotsById.set(
-                  refreshedObservation.snapshotId,
-                  refreshedObservation,
-                );
                 preFetchedRecoveryObservation = refreshedObservation;
                 const retryLimit = work.definition
                   ? modelActionAllowance
@@ -5452,13 +5469,18 @@ export class Worker {
                   !authResponseDenied &&
                   !taskBrowserGone(session);
                 const rebound = retryBudgetAvailable
-                  ? rebindNonWriteToolCall(
+                  ? await rebindNonWriteToolCall(
+                      session!,
                       parsedRecoverable,
                       before,
                       refreshedObservation,
                     )
                   : null;
                 if (rebound) {
+                  relocatedCalls.set(rebound, [
+                    parsedRecoverable.args.target,
+                    rebound.args.target,
+                  ]);
                   effectiveCall = rebound;
                   before = refreshedObservation;
                   failedSnapshot = null;
@@ -5501,16 +5523,6 @@ export class Worker {
               executed &&
               after !== null &&
               after.snapshotId !== before?.snapshotId;
-            if (executed && after) {
-              roundSnapshotsById.set(after.snapshotId, after);
-              if (
-                fresh ||
-                (roundInitialSnapshotId !== null &&
-                  after.snapshotId !== roundInitialSnapshotId)
-              ) {
-                advancedInThisRound = true;
-              }
-            }
             // Derive events only from a new, redacted observation. The step's
             // own line stays short; the milestone keeps the longer list.
             const changes = fresh ? textChanges(before, after) : null;
@@ -5693,9 +5705,22 @@ export class Worker {
                 }
                 latestObservation = refreshedObservation ?? failedSnapshot;
                 if (latestObservation) {
+                  const retryTarget =
+                    reasonCode === 'VERSION_CONFLICT' &&
+                    parsed &&
+                    source &&
+                    refreshedObservation
+                      ? await relocatedTarget(
+                          session!,
+                          parsed.args.target,
+                          source,
+                          refreshedObservation,
+                        )
+                      : null;
                   content.push({
                     type: 'text',
                     text: JSON.stringify({
+                      ...(retryTarget ? { retryTarget } : {}),
                       observation: actionObservation(
                         latestObservation,
                         null,
@@ -5770,7 +5795,7 @@ export class Worker {
                 content: [
                   {
                     type: 'text',
-                    text: `DISPATCHED ${JSON.stringify({ executed: true, action: (effectiveCall as ToolCall).name })}`,
+                    text: `DISPATCHED ${JSON.stringify({ executed: true, action: (effectiveCall as ToolCall).name, ...(effectiveCall !== rawCall ? { targetNotice: '目标已按当前页面重新定位' } : {}) })}`,
                   },
                   {
                     type: 'text',

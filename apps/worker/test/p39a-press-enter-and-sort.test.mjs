@@ -217,6 +217,9 @@ async function runExecutor({ proposedRounds, executeTool }) {
         getPageById() {
           return undefined;
         },
+        async sameTargetLocation() {
+          return true;
+        },
         executeTool(call) {
           dispatchedCalls.push(call);
           if (call.name === 'capture') return captureResult(ids, scratch);
@@ -434,7 +437,7 @@ test('Worker falls back to generic Enter hint when searchButtonNodeId is missing
   );
   assert.equal(
     toolMsg.content[0].text,
-    'DISPATCHED {"executed":true,"action":"press"}',
+    'DISPATCHED {"executed":true,"action":"press","targetNotice":"目标已按当前页面重新定位"}',
   );
   const payload = JSON.parse(toolMsg.content[1].text);
   assert.equal(

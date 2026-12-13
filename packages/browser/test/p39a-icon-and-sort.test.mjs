@@ -8,6 +8,7 @@ import {
   STABLE_REASON_CODES,
   captureBrowserSnapshot,
   resolveTarget,
+  sameSnapshotTargetLocation,
   snapshotIsPinnedIconButton,
 } from '../dist/index.js';
 
@@ -231,6 +232,7 @@ function createMinimalSnapshotDouble(buildTree) {
   buildTree(h, body);
 
   const document = {
+    URL: 'https://fixture.test/p39a',
     baseURI: 'https://fixture.test/p39a',
     documentElement: html,
     body,
@@ -253,11 +255,20 @@ function createMinimalSnapshotDouble(buildTree) {
   const mainFrame = {
     url: () => 'https://fixture.test/p39a',
     name: () => '',
+    replaceDocument(value = { ...document }) {
+      dom.document = value;
+    },
     async evaluateHandle(fn, args) {
       const value = runInContext(`(${fn})`, dom)(args);
       return {
         value,
-        evaluate: async (inspect, handle) => inspect(value, handle?.value),
+        evaluate: async (inspect, handle) =>
+          handle?.old
+            ? runInContext(`(${inspect})`, dom)(value, {
+                ...handle,
+                old: handle.old.value,
+              })
+            : inspect(value, handle?.value),
         dispose: async () => {},
       };
     },
@@ -271,6 +282,91 @@ function createMinimalSnapshotDouble(buildTree) {
     isClosed: () => false,
   };
 }
+
+test('P50: a reused test ID cannot hide a changed accessible name', async () => {
+  let field;
+  const page = createMinimalSnapshotDouble((h, body) => {
+    field = h('input', {
+      type: 'text',
+      attrs: { 'data-testid': 'field', 'aria-label': '编号' },
+    });
+    body.append(field);
+  });
+  const pageId = randomUUID();
+  const capture = async () => {
+    const snapshot = await captureBrowserSnapshot(page, { pageId });
+    assert.ok(snapshot.nodes.some((n) => n.nodeId === 'testid_field'));
+    return {
+      pageId,
+      snapshotId: snapshot.snapshotId,
+      frameId: 'main',
+      nodeId: 'testid_field',
+    };
+  };
+  const original = await capture();
+  assert.equal(
+    await sameSnapshotTargetLocation(page, original, await capture()),
+    true,
+  );
+  field.attributes['aria-label'] = '备注';
+  assert.equal(
+    await sameSnapshotTargetLocation(page, original, await capture()),
+    false,
+  );
+});
+
+test('P50: compare captured form positions in the page, rejecting an old document even at the same URL', async () => {
+  let form, field, createField;
+  const page = createMinimalSnapshotDouble((h, body) => {
+    createField = () =>
+      h('input', { type: 'text', attrs: { 'aria-label': '编号' } });
+    field = createField();
+    form = h('form', {}, field);
+    field.form = form;
+    form.elements = form.children;
+    body.append(form);
+  });
+  const pageId = randomUUID();
+  const capture = async () => {
+    const snap = await captureBrowserSnapshot(page, { pageId });
+    const node = snap.nodes.find((n) => n.name === '编号');
+    assert.ok(node);
+    return {
+      snapshotId: snap.snapshotId,
+      pageId,
+      frameId: node.frameId,
+      nodeId: node.nodeId,
+    };
+  };
+  const before = await capture();
+  field.isConnected = false;
+  form.children.length = form.childNodes.length = 0;
+  field = createField();
+  field.form = form;
+  form.append(field);
+  const current = await capture();
+  assert.equal(await sameSnapshotTargetLocation(page, before, current), true);
+  const doc = field.getRootNode();
+  doc.URL += '#new';
+  assert.equal(await sameSnapshotTargetLocation(page, before, current), false);
+  doc.URL = page.url();
+  const documentBefore = doc;
+  page.mainFrame().replaceDocument();
+  assert.equal(await sameSnapshotTargetLocation(page, before, current), false);
+  page.mainFrame().replaceDocument(documentBefore);
+  field.isConnected = false;
+  form.children.length = form.childNodes.length = 0;
+  const other = createField();
+  other.attributes['aria-label'] = '备注';
+  form.append(other);
+  field = createField();
+  field.form = form;
+  form.append(field);
+  assert.equal(
+    await sameSnapshotTargetLocation(page, current, await capture()),
+    false,
+  );
+});
 
 test('P39a: strict icon whitelist derives 搜索/清除/刷新/筛选/关闭 via CSS/DOM/Vue/React and rejects denylist + decorative icons', async () => {
   const page = createMinimalSnapshotDouble((h, body) => {

@@ -10,6 +10,7 @@ import type {
 import { createHash, randomUUID } from 'node:crypto';
 import type {
   BrowserSnapshot,
+  NodeTarget,
   OpenPageSummary,
   SnapshotNode,
   SnapshotTable,
@@ -1110,6 +1111,13 @@ export interface SnapshotOptions {
   }) => Promise<OpenPageSummary[] | undefined>;
 }
 
+type TargetRegistry = {
+  byNodeId: Map<string, Element>;
+  document: Document;
+  url: string;
+  positions: Map<string, { owner: Element; slot: number; key: string }>;
+};
+
 type DomWitness = {
   frame: Frame;
   handle: JSHandle<{
@@ -1125,7 +1133,7 @@ type DomWitness = {
    * to prove that an action is bound to the very element the snapshot
    * recorded, not to a lookalike a locator rebound to.
    */
-  registry?: JSHandle<{ byNodeId: Map<string, Element> }>;
+  registry?: JSHandle<TargetRegistry>;
 };
 // Process-local only: never persisted, serialized into model messages or
 // exposed to page JS. Old handles invalidate on frame document navigation.
@@ -1149,6 +1157,72 @@ function discardWitnesses(witnesses: Map<string, DomWitness>) {
     void handle.evaluate((w) => w.stop()).catch(() => undefined);
     void handle.dispose().catch(() => undefined);
     void registry?.dispose().catch(() => undefined);
+  }
+}
+
+// Compare private handles in their original execution context. A reload (even
+// at the same URL), detached frame or eviction invalidates this proof. Neither
+// raw URLs nor form/DOM identifiers are copied into the contract or model input.
+export async function sameSnapshotTargetLocation(
+  page: Page,
+  original: NodeTarget,
+  current: NodeTarget,
+): Promise<boolean> {
+  const frameId = original.frameId ?? 'main';
+  if (
+    original.pageId !== current.pageId ||
+    frameId !== (current.frameId ?? 'main')
+  )
+    return false;
+  const records = pageWitnesses.get(page);
+  const previous = records?.get(original.snapshotId);
+  const latest = records?.get(current.snapshotId);
+  try {
+    for (const id of new Set(['main', frameId])) {
+      const a = previous?.get(id);
+      const b = latest?.get(id);
+      if (!a?.registry || !b?.registry || a.frame !== b.frame) return false;
+      const same = await b.registry.evaluate(
+        (next, { old, from, to, targetFrame }) => {
+          if (old.document !== document || next.document !== document)
+            return false;
+          // The very same connected element is the same control even after a
+          // client-side route change; a remount must also keep the URL.
+          const sameUrl = old.url === document.URL && next.url === document.URL;
+          if (!targetFrame) return true;
+          const before = old.byNodeId.get(from);
+          const after = next.byNodeId.get(to);
+          const left = old.positions.get(from);
+          const right = next.positions.get(to);
+          if (
+            !before ||
+            !after?.isConnected ||
+            !left ||
+            !right ||
+            left.key !== right.key
+          )
+            return false;
+          // Never switch to a lookalike revealed while the original is hidden.
+          if (left.owner !== right.owner) return false;
+          if (before.isConnected) return before === after;
+          return (
+            sameUrl &&
+            (left.slot === right.slot ||
+              (from.startsWith('testid_') && from === to))
+          );
+        },
+        {
+          old: a.registry,
+          from: original.nodeId,
+          to: current.nodeId,
+          targetFrame: id === frameId,
+        },
+      );
+      if (!same) return false;
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -2115,7 +2189,7 @@ async function extractNodesFromFrame(
   pinnedIconNodeIds?: string[];
   tables: SnapshotTable[];
   tablesOmitted: number;
-  registry: JSHandle<{ byNodeId: Map<string, Element> }>;
+  registry: JSHandle<TargetRegistry>;
 }> {
   const args = {
     fId: frameId,
@@ -3774,6 +3848,7 @@ async function extractNodesFromFrame(
       elements.push(focusedElement);
     const results: ExtractedNode[] = [];
     const byNodeId = new Map<string, Element>();
+    const controlLabels = new Map<Element, string>();
     const nodeIdByElement = new Map<Element, string>();
     const pinnedIconNodeIds: string[] = [];
     // id referenced by a control through ARIA -> that control.
@@ -4355,6 +4430,14 @@ async function extractNodesFromFrame(
           ? href
           : undefined;
 
+      // Snapshot names prefer test IDs. Keep the underlying labels private
+      // so reusing a test ID cannot disguise a different field.
+      if (!isSensitive) {
+        controlLabels.set(
+          el,
+          JSON.stringify([testId, ariaLabel, fieldLabels, titleAttr]),
+        );
+      }
       let name =
         testId ||
         ariaLabel ||
@@ -5279,7 +5362,47 @@ async function extractNodesFromFrame(
     } catch {
       // Supplementary evidence: an odd DOM must not fail the snapshot.
     }
+    // Record the slot at observation time, before a remount can detach the
+    // old element. Native fields use their form's order, other controls use
+    // their immediate parent. Cache indices to keep wide forms linear.
+    const positions: TargetRegistry['positions'] = new Map();
+    const slots = new Map<ArrayLike<Element>, Map<Element, number>>();
+    for (const [id, el] of byNodeId) {
+      const form =
+        el instanceof HTMLInputElement ||
+        el instanceof HTMLTextAreaElement ||
+        el instanceof HTMLSelectElement ||
+        el instanceof HTMLButtonElement
+          ? el.form
+          : null;
+      const owner = form ?? el.parentElement;
+      const siblings = form?.elements ?? owner?.children;
+      if (!owner || !siblings || el.getAttribute('aria-labelledby')) continue;
+      let indices = slots.get(siblings);
+      if (!indices) {
+        indices = new Map(Array.from(siblings, (child, i) => [child, i]));
+        slots.set(siblings, indices);
+      }
+      const slot = indices.get(el);
+      if (slot === undefined) continue;
+      positions.set(id, {
+        owner,
+        slot,
+        key: JSON.stringify([
+          el.tagName,
+          controlLabels.get(el),
+          el.getAttribute('name'),
+          el.getAttribute('href'),
+          el.getAttribute('aria-checked'),
+          el.getAttribute('aria-pressed'),
+          el instanceof HTMLInputElement && el.checked,
+        ]),
+      });
+    }
     return {
+      document,
+      url: document.URL,
+      positions,
       results,
       truncated:
         scanned >= MAX_SCAN ||

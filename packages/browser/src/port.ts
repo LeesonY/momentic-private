@@ -78,6 +78,11 @@ export interface BrowserSession {
    * capabilities to the model and never constitutes passing evidence.
    */
   waitForReadableBody?(timeoutMs?: number): Promise<boolean>;
+  /** Confirm a proposed non-write relocation using private DOM witnesses. */
+  sameTargetLocation?(
+    original: NodeTarget,
+    current: NodeTarget,
+  ): Promise<boolean>;
   resolveRegressionLocator?(
     locator: Locator,
     signal?: AbortSignal,

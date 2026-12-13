@@ -58,6 +58,7 @@ import {
   captureBrowserSnapshot,
   clearTrackedMainDocumentStatus,
   resolveFallbackMainDocumentStatus,
+  sameSnapshotTargetLocation,
   scrubSnapshotNodeCaptions,
   trackContextMainDocumentResponses,
   trackPageMainDocumentResponses,
@@ -2012,6 +2013,18 @@ export class BrowserSessionImpl implements BrowserSession {
         viewport: { ...this.recordingViewport },
       };
     });
+  }
+
+  public async sameTargetLocation(original: NodeTarget, current: NodeTarget) {
+    if (
+      current.pageId !== this.activePageId ||
+      current.snapshotId !== this.currentSnapshot?.snapshotId
+    )
+      return false;
+    return withBoundedTimeout(
+      sameSnapshotTargetLocation(this.page, original, current),
+      1500,
+    ).catch(() => false);
   }
 
   public getPageById(id: string): Page | undefined {

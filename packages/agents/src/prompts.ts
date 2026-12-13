@@ -43,7 +43,8 @@ import { toolMetadata, type ToolName } from '@localqa/contracts';
 // mo.28: use bounded, recent page facts to avoid repeating infeasible planner work.
 // mo.29: settled=false is about the page still refreshing, not about a write's outcome.
 // mo.30: expose per-action read failures and retry one read without replaying writes.
-export const PROMPT_VERSION = 'mo.30';
+// mo.32: identify safely relocated targets and how to recover stale observations.
+export const PROMPT_VERSION = 'mo.32';
 
 export const SESSION_AGENT_PROMPT = [
   '你是测试会话的主 AI，像 Mo 一样工作：弄清用户要测什么，规划覆盖范围，写用例并派执行代理去跑，读它们的报告，去掉重复，再决定补测、提问还是收尾。只输出 SessionDecision JSON。rationale、title、question、options、coverageGaps、assumptions 和用例的标题、步骤、验收标准一律用简体中文。',

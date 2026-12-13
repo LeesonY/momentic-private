@@ -60,6 +60,8 @@ async function runWorkerScenario({
   decisions,
   executeTool,
   grant,
+  sameTargetLocation = async () => true,
+  onRecord,
   actionPolicy = 'approved_workflows',
   maxActionsPerCase = 10,
 }) {
@@ -131,6 +133,7 @@ async function runWorkerScenario({
       return { step: { id: randomUUID(), seq: grants.length } };
     },
     async record(_proof, _grant, status, recorded, evidence, reasonCode) {
+      onRecord?.(status, recorded);
       if (status === 'succeeded' && recorded) {
         latestSnapshotId = recorded.snapshotId;
       }
@@ -164,6 +167,7 @@ async function runWorkerScenario({
         getPageById() {
           return undefined;
         },
+        sameTargetLocation,
         executeTool(call, options) {
           options?.onWritePhase?.('pre_dispatch');
           browserCalls.push(call);
@@ -322,6 +326,7 @@ test('P36 3b: pre_dispatch VERSION_CONFLICT on read-only click/hover/press/type_
     const secondPrompt = modelPayloads[1].messages
       .flatMap((m) => m.content.map((p) => p.text ?? ''))
       .join('\n');
+    assert.match(secondPrompt, /目标已按当前页面重新定位/);
     assert.match(
       secondPrompt,
       new RegExp(`"executed":true.*"action":"${tc.name}"`),
@@ -862,6 +867,234 @@ test('P36 3b: at most 1 retry when retry also fails with pre_dispatch VERSION_CO
       'press(Enter) targeting write enterButton must not retry',
     );
     assert.equal(finishes[0].modelActionDenials, 1);
+  }
+});
+
+// Start with an observed field, then let a separate decision advance the
+// snapshot. Grant rejects old IDs before the browser can possibly see them.
+async function staleTurn({
+  old = {},
+  fresh = {},
+  extra = [],
+  page = {},
+  proof = true,
+  grant,
+  missing = false,
+} = {}) {
+  const field = makeNode('main_node_1', {
+    role: 'textbox',
+    name: '编号',
+    text: '',
+    inputType: 'text',
+    ...old,
+  });
+  const current = { ...field, nodeId: 'main_node_6', ...fresh };
+  const first = makeSnapshot(1, [field]);
+  const refreshed = makeSnapshot(2, missing ? [] : [current, ...extra], page);
+  const latest = { ...refreshed, snapshotId: randomUUID(), stateVersion: 3 };
+  const target = targetOf(first, field);
+  const call =
+    field.role === 'button'
+      ? { name: 'click', args: { target } }
+      : { name: 'type_text', args: { target, text: '123' } };
+  let observed = 0;
+  const result = await runWorkerScenario({
+    first,
+    refreshed,
+    grant,
+    sameTargetLocation: async (from, to) => {
+      assert.deepEqual(from, target);
+      assert.equal(to.nodeId, current.nodeId);
+      return typeof proof === 'function' ? proof() : proof;
+    },
+    decisions: () => [
+      { done: false, toolCalls: [{ name: 'observe', args: {} }] },
+      { done: false, toolCalls: [call] },
+    ],
+    executeTool: (tool) => {
+      if (tool.name === 'navigate')
+        return { status: 'succeeded', reasonCode: null, data: first };
+      if (tool.name === 'observe')
+        return {
+          status: 'succeeded',
+          reasonCode: null,
+          data: ++observed === 1 ? refreshed : latest,
+        };
+      assert.deepEqual(tool.args.target, targetOf(refreshed, current));
+      return { status: 'succeeded', reasonCode: null, data: latest };
+    },
+  });
+  const feedback = result.modelPayloads
+    .at(-1)
+    .messages.at(-1)
+    .content.map((p) => p.text)
+    .join('\n');
+  return { ...result, feedback, latest, current };
+}
+
+test('P50: previous-turn field remount goes through grant once with the new target and returns a notice', async () => {
+  const { grants, browserCalls, feedback, finishes } = await staleTurn();
+  assert.deepEqual(
+    grants.map((g) => g.call.name),
+    ['navigate', 'observe', 'type_text'],
+  );
+  assert.deepEqual(browserCalls.at(-1), grants.at(-1).call);
+  assert.equal(browserCalls.at(-1).args.text, '123');
+  assert.equal(finishes[0].modelActionDenials, 0);
+  assert.match(feedback, /目标已按当前页面重新定位/);
+});
+
+test('P50: ambiguous, missing, disabled, hidden, inaccessible and moved targets stay denied', async () => {
+  for (const scenario of [
+    {
+      extra: [
+        makeNode('other', {
+          role: 'textbox',
+          name: '编号',
+          placeholder: '不同',
+        }),
+      ],
+    },
+    { missing: true },
+    { fresh: { enabled: false } },
+    { fresh: { visible: false } },
+    { fresh: { frameId: 'child' } },
+    { fresh: { sensitive: true } },
+    { proof: false },
+    { page: { truncated: true } },
+    { page: { pageId: randomUUID() } },
+    { page: { displayUrl: 'http://fixture.local/orders?tab=detail' } },
+    { page: { displayUrl: 'http://fixture.local/orders#detail' } },
+    {
+      old: { nodeId: 'testid_input' },
+      fresh: { nodeId: 'testid_input', name: '另一字段' },
+    },
+    {
+      old: { nodeId: 'testid_input' },
+      fresh: { nodeId: 'testid_input', role: 'combobox' },
+    },
+  ]) {
+    const { browserCalls, feedback, latest } = await staleTurn(scenario);
+    assert.deepEqual(
+      browserCalls.map((c) => c.name),
+      ['navigate', 'observe', 'observe'],
+      JSON.stringify(scenario),
+    );
+    assert.match(feedback, /VERSION_CONFLICT/);
+    assert.match(feedback, new RegExp(latest.snapshotId));
+    assert.doesNotMatch(feedback, /retryTarget|目标已按当前页面重新定位/);
+  }
+});
+
+test('P50: a classified write stays denied with the exact new retryTarget for review', async () => {
+  const { browserCalls, feedback, latest, current } = await staleTurn({
+    old: { role: 'button', inputType: 'button', name: '保存', text: '保存' },
+  });
+  assert.deepEqual(
+    browserCalls.map((c) => c.name),
+    ['navigate', 'observe', 'observe'],
+  );
+  assert.match(feedback, /VERSION_CONFLICT/);
+  assert.ok(
+    feedback.includes(
+      `"retryTarget":${JSON.stringify(targetOf(latest, current))}`,
+    ),
+  );
+});
+
+test('P50: a URL change during grant invalidates a previously proven relocation', async () => {
+  let navigated = false;
+  const { browserCalls, records, feedback } = await staleTurn({
+    proof: () => !navigated,
+    grant: (call, { seq }) => {
+      if (call.name === 'type_text') navigated = true;
+      return { step: { id: randomUUID(), seq } };
+    },
+  });
+  assert.equal(navigated, true);
+  assert.deepEqual(
+    browserCalls.map((c) => c.name),
+    ['navigate', 'observe', 'observe'],
+  );
+  assert.equal(records[2].reasonCode, 'VERSION_CONFLICT');
+  assert.doesNotMatch(feedback, /retryTarget|目标已按当前页面重新定位/);
+});
+
+test('P50: final write grant vetoes even an apparently read-only relocation', async () => {
+  const { browserCalls, records, feedback } = await staleTurn({
+    old: { role: 'button', inputType: 'button', name: '查看', text: '查看' },
+    grant: (call, { seq }) => ({
+      step: { id: randomUUID(), seq },
+      ...(call.name === 'click' ? { businessWriteKind: 'save' } : {}),
+    }),
+  });
+  assert.deepEqual(
+    browserCalls.map((c) => c.name),
+    ['navigate', 'observe', 'observe'],
+  );
+  assert.equal(records[2].reasonCode, 'VERSION_CONFLICT');
+  assert.match(feedback, /VERSION_CONFLICT/);
+});
+
+test('P50: a stale grant can recover, but a conflict recording a completed effect cannot replay it', async () => {
+  for (const conflictAt of ['grant', 'record']) {
+    const first = makeSnapshot(1, [makeNode('old')]);
+    const refreshed = makeSnapshot(2, [makeNode('new')]);
+    const conflict = () => {
+      throw Object.assign(new Error('stale'), { code: 'VERSION_CONFLICT' });
+    };
+    const { browserCalls, modelPayloads } = await runWorkerScenario({
+      first,
+      refreshed,
+      decisions: () => [
+        {
+          done: false,
+          toolCalls: [
+            {
+              name: 'click',
+              args: { target: targetOf(first, first.nodes[0]) },
+            },
+          ],
+        },
+      ],
+      grant: (call, { seq }) => {
+        if (conflictAt === 'grant' && call.args.target?.nodeId === 'old')
+          conflict();
+        return { step: { id: randomUUID(), seq } };
+      },
+      onRecord: (status, snap) => {
+        if (
+          conflictAt === 'record' &&
+          status === 'succeeded' &&
+          snap?.stateVersion === 3
+        )
+          conflict();
+      },
+      executeTool: (call) => ({
+        status: 'succeeded',
+        reasonCode: null,
+        data:
+          call.name === 'navigate'
+            ? first
+            : call.name === 'observe'
+              ? refreshed
+              : makeSnapshot(3, [makeNode('after')]),
+      }),
+    });
+    const clicks = browserCalls.filter((c) => c.name === 'click');
+    assert.deepEqual(
+      clicks.map((c) => c.args.target.nodeId),
+      [conflictAt === 'grant' ? 'new' : 'old'],
+    );
+    const content = modelPayloads.at(-1).messages.at(-1).content;
+    if (conflictAt === 'record') {
+      assert.match(content[1].text, /先核对动作是否已生效/);
+      assert.match(content[1].text, /请先调用 observe/);
+    }
+    assert.match(
+      content[0].text,
+      conflictAt === 'grant' ? /目标已按当前页面重新定位/ : /VERSION_CONFLICT/,
+    );
   }
 });
 

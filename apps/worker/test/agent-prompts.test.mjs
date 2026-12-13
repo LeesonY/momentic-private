@@ -233,16 +233,16 @@ test('browser role prompts explain onDialog, promptText, and hover, while non-br
   }
 });
 
-test('prompt version is mo.30 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.30');
+test('prompt version is mo.32 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.32');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.30', `${role} version is mo.30`);
-    assert.match(rendered.text, /^promptVersion=mo\.30$/m);
+    assert.equal(rendered.version, 'mo.32', `${role} version is mo.32`);
+    assert.match(rendered.text, /^promptVersion=mo\.32$/m);
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.30');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.30$/m);
+  assert.equal(assertionPrompt.version, 'mo.32');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.32$/m);
 });
 
 test('executor and reproducer prompts forbid premature blocked completion and repeated evidence', () => {
