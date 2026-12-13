@@ -4056,6 +4056,45 @@ test('a detail opened from a row menu names the row whose menu was opened', () =
   });
 });
 
+test('report retains value-free grant denials omitted from the bounded action trail', () => {
+  const trail = Array.from({ length: 40 }, (_, index) => ({
+    action: index === 0 ? 'click' : 'observe',
+    ...(index === 0 ? { target: 'button private-control-label' } : {}),
+    executed: index !== 0,
+    ...(index === 0 ? { reasonCode: 'VERSION_CONFLICT' } : {}),
+    seq: index + 1,
+  }));
+  const result = agentReportMessages(
+    'executor',
+    { definition, finding: null },
+    snapshot([]),
+    trail,
+    null,
+    null,
+    [],
+    null,
+    null,
+    [
+      {
+        tool: 'click',
+        reasonCode: 'VERSION_CONFLICT',
+        role: 'button',
+        name: 'private-control-label',
+      },
+    ],
+  );
+  const payload = JSON.parse(result.messages.at(-1).content[0].text);
+  assert.equal(
+    payload.actions.some((action) => action.seq === 1),
+    false,
+  );
+  assert.deepEqual(payload.grantDenials, [
+    { tool: 'click', reasonCode: 'VERSION_CONFLICT' },
+  ]);
+  assert.doesNotMatch(JSON.stringify(payload), /private-control-label/);
+  assert.match(reportPrompt(false), /grantDenials 是平台记录的授权拒绝摘要/);
+});
+
 test('report actions retain redacted read failures for explicit transient-failure conclusions', () => {
   const result = agentReportMessages(
     'executor',

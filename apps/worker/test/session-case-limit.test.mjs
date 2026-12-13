@@ -334,7 +334,7 @@ const continuationReport = (overrides = {}) => ({
   ...overrides,
 });
 
-test('continuation gate requires an explicit unattempted frozen step and has two bounded attempts', () => {
+test('continuation gate requires an explicit pending frozen step and has two bounded attempts', () => {
   const eligible = {
     report: continuationReport(),
     role: 'executor',
@@ -394,7 +394,7 @@ test('continuation gate requires an explicit unattempted frozen step and has two
   for (const [name, change] of [
     ['no report', { report: null }],
     [
-      'no unattempted steps',
+      'no pending steps',
       { report: continuationReport({ unattemptedSteps: [] }) },
     ],
     [
@@ -435,7 +435,7 @@ test('continuation gate requires an explicit unattempted frozen step and has two
       }),
     }),
     true,
-    'a reported done state does not override an unattempted frozen step',
+    'a reported done state does not override a pending frozen step',
   );
 });
 
@@ -530,7 +530,7 @@ test('one continuation reuses the case session and only the final report is comm
   const continuationRequest = result.modelPayloads.find((payload) =>
     payload.messages.some((message) =>
       message.content?.some((part) =>
-        part.text?.includes('仅在当前浏览器会话继续执行这里列出的'),
+        part.text?.includes('仅在当前浏览器会话继续核验这里列出的'),
       ),
     ),
   );
@@ -554,7 +554,7 @@ test('one continuation reuses the case session and only the final report is comm
   );
   assert.match(
     continuation.instruction,
-    /结案时未尝试或证据不足的项仍判 unknown 并写入 gaps，不得据此判 failed 或报 issue_found。/u,
+    /结案时未完成或证据不足的项仍判 unknown 并写入 gaps，不得据此判 failed 或报 issue_found。/u,
   );
   assert.doesNotMatch(continuation.instruction, /入口不存在用 environment/);
   assert.deepEqual(continuation.unattemptedSteps, ['检查菜单']);
@@ -565,6 +565,10 @@ test('one continuation reuses the case session and only the final report is comm
     ['TARGET_NOT_FOUND'],
   );
   assert.match(continuation.rejectedActions[0].recovery, /滚动或展开相关菜单/);
+  assert.match(
+    continuation.instruction,
+    /尚未成功完成的步骤.*写结果未知的动作/,
+  );
   const serialized = JSON.stringify(continuationRequest.messages);
   assert.match(serialized, /检查菜单/);
   assert.match(serialized, /remainingActions/);

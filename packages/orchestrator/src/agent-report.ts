@@ -42,7 +42,7 @@ export interface AgentReport {
     /** Minimal steps the agent actually took; absent in older reports. */
     steps?: string[];
   } | null;
-  /** Frozen outline steps the agent explicitly did not attempt. */
+  /** Frozen outline steps not yet successfully completed or verified. */
   unattemptedSteps?: string[];
   /** Optional reproducer anchors; absence never invalidates a case report. */
   reproStepActions?: ReproStepAction[];
@@ -80,13 +80,13 @@ export const AGENT_REPORT_SCHEMA: Record<string, unknown> = {
       type: 'string',
       enum: ['passed', 'issue_found', 'blocked', 'inconclusive'],
       description:
-        'inconclusive=存在验收项为 unknown，但没有有效证据证明是缺陷或明确阻断；用户未要求且未观察到的推测入口应保持 unknown，并在 gaps 说明不适用。有充分证据确认 user_spec 明确要求的能力缺失时，该项为 failed，报告 issue_found。blocked 表示有验收项没能完成验证，并能给出具体步骤和已观察到的证据。只因步骤尚未尝试而剩余，且平台确认预算和时间允许继续时，blockerType 用 agent；若有证据表明目标服务报错、前置数据缺失、写操作不被授权，应选与证据匹配的 environment/data/platform，不得为这些正当限制标 agent。所有 criteria 均 passed 时也不得报告 blocked；空列表不能证明查询/排序/详情通过。',
+        'inconclusive=存在验收项为 unknown，但没有有效证据证明是缺陷或明确阻断；用户未要求且未观察到的推测入口应保持 unknown，并在 gaps 说明不适用。有充分证据确认 user_spec 明确要求的能力缺失时，该项为 failed，报告 issue_found。blocked 表示有验收项没能完成验证，并能给出具体步骤和已观察到的证据。只因步骤尚未成功完成而剩余，且平台确认预算和时间允许继续时，blockerType 用 agent；若有证据表明目标服务报错、前置数据缺失、写操作不被授权且已无安全可做步骤，应选与证据匹配的 environment/data/platform，不得为这些正当限制标 agent。所有 criteria 均 passed 时也不得报告 blocked；空列表不能证明查询/排序/详情通过。',
     },
     blockerType: {
       type: ['string', 'null'],
       enum: ['agent', 'platform', 'environment', 'data', null],
       description:
-        'blocked 时必填四选一：agent=因代理自身操作策略或能力无法执行，或步骤尚未尝试但仍有平台可继续的预算/时间；platform=平台工具/策略/权限限制（包括未授权写操作）；environment=目标服务错误、外部前置条件缺失；data=记录为空/不足且不允许或无法安全造数。正当的 platform/environment/data 原因必须附具体观察证据，不得归为 agent。非 blocked 状态 blockerType 必须为 null。',
+        'blocked 时必填四选一：agent=因代理自身操作策略或能力无法完成，或仍有待完成步骤且预算/时间允许有界续做；platform=平台工具/策略/权限限制（包括未授权写操作）；environment=目标服务错误、外部前置条件缺失；data=记录为空/不足且不允许或无法安全造数。正当的 platform/environment/data 原因必须附具体观察证据；若仍有不依赖该阻断的安全待完成步骤且预算允许，应先有界续做，不得整案提前 blocked。非 blocked 状态 blockerType 必须为 null。',
     },
     blockedStep: {
       type: ['string', 'null'],
@@ -106,7 +106,7 @@ export const AGENT_REPORT_SCHEMA: Record<string, unknown> = {
       maxItems: 30,
       items: { type: 'string', maxLength: 500 },
       description:
-        '列出确实尚未尝试的冻结 outline 步骤，逐字照录原步骤；没有则填 []。不要把已尝试但结果 unknown 的步骤列在这里。此字段用于平台在预算充足时请求一次有限续做。',
+        '列出尚未成功完成或验证的冻结 outline 步骤，逐字照录原步骤；没有则填 []。此字段供平台在预算充足时请求一次有限续做。可包括因 grant 阶段拒绝而未执行的步骤，或已尝试但只读请求失败且尚未同范围重读成功的步骤。不得列入已由后续成功动作完成的步骤，也不得把写操作结果未知/可能已生效的操作列为可重放步骤。',
     },
     criteria: {
       type: 'array',

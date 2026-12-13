@@ -1732,9 +1732,10 @@ export function reportPrompt(reproducing: boolean): string {
       ? 'status：issue_found=问题再次出现（复现成功）；passed=按步骤操作后没有出现这个问题；blocked=有具体步骤及观察证据证明无法继续；inconclusive=证据不足或验收项不适用，不能判缺陷。'
       : 'status：passed=页面表现符合全部验收标准；issue_found=已确认用户要求的验收项与目标页面不符；blocked=有具体步骤及观察证据证明无法继续；inconclusive=证据不足或验收项不适用，不能判缺陷。',
     '本报告必须 reportVersion=2。status 可为 passed、issue_found、blocked、inconclusive。blocked 时 blockerType 必须选 agent、platform、environment、data 之一；同时 blockedStep 必须逐字引用某个未完成 criterion 的 id 或 description；blockerEvidence 写出已观察到的证据，gaps 非空且说明未覆盖项；每个未完成 criterion 应为 unknown 或 failed，不得所有 criteria 都 passed。passed、issue_found、inconclusive 时 blockerType、blockedStep、blockerEvidence 必须为 null。',
-    'unattemptedSteps 必须是数组，只填确实尚未尝试的冻结 outline 步骤原文，不能新增或改写步骤；没有未尝试步骤时填 []。没有触发查询时不要声称查询结果不符。',
-    'agent 表示代理自身已按安全方式尝试仍无法执行，或步骤尚未尝试且平台仍有预算/时间可续做；platform 表示平台工具、策略或权限限制（包括未授权写操作）；environment 表示目标服务报错、第三方认证配置缺失等外部限制；data 表示前置记录缺失/不足且不允许或无法安全造数。正当的 platform/environment/data 原因必须给出具体观察证据，不能归为 agent。环境、数据、平台限制不是目标系统产品缺陷，不写 bug，也不得建议提 Bug。',
-    '结论前逐项对照冻结 outline、criteria 与 actions[]。操作阶段已经结束，现在只提交报告对象，不能再操作，不要输出 done/toolCalls。若有未尝试步骤且平台仍有预算/时间继续，正常流程应先执行续做；只有确有未尝试步骤的正当环境/数据/平台原因时才按证据选相应 blockerType，写明具体观察和 gaps；不能把这些原因标成 agent。只打开列表、点击名称文本、悬停表头或取消表单不算尝试过。',
+    'unattemptedSteps 必须是数组，只填尚未成功完成或验证的冻结 outline 步骤原文，不能新增或改写步骤；没有待完成步骤时填 []。授权阶段拒绝代表动作未派发，可将对应步骤列入待完成步骤供有界续做。actions[].executed=false 本身不能证明动作从未执行或写入副作用没有发生；写操作结果未知时不可列为可重放步骤，按现有结果未知规则处理。只读动作的 actions[].readFailures 若影响本用例数据、之后没有同范围成功重读且仍有既有重试预算，将对应步骤列入待完成步骤；重试已用尽时按 environment/unknown 如实结案。没有触发查询时不要声称查询结果不符。',
+    'grantDenials 是平台记录的授权拒绝摘要，仅含 tool 和 reasonCode；不能据此断言页面入口或功能不存在，也不能当作验收步骤已成功完成。readFailures 表示只读请求读取失败，不证明数据不存在；同范围重读成功则写“环境偶发、已重试恢复”，重试后仍失败才按环境原因报告。结论前对照动作记录检查是否有后续成功动作完成同一步骤；否则按上一条规则保留待完成步骤，或依据拒绝/失败本身的具体原因如实分类。',
+    'agent 表示代理自身按安全方式尝试后仍无法完成，或仍有待完成步骤且平台有预算/时间可续做；platform 表示平台工具、策略或权限限制（包括未授权写操作）；environment 表示目标服务报错、第三方认证配置缺失等外部限制；data 表示前置记录缺失/不足且不允许或无法安全造数。正当的 platform/environment/data 原因必须给出具体观察证据，不能归为 agent。环境、数据、平台限制不是目标系统产品缺陷，不写 bug，也不得建议提 Bug。',
+    '结论前逐项对照冻结 outline、criteria 与 actions[]。操作阶段已经结束，现在只提交报告对象，不能再操作，不要输出 done/toolCalls。若有待完成步骤且平台仍有预算/时间继续，正常流程应先执行续做；只有确有待完成步骤的正当环境/数据/平台原因时才按证据选相应 blockerType，写明具体观察和 gaps；不能把这些原因标成 agent。只打开列表、点击名称文本、悬停表头或取消表单不算完成验证。',
     `查看 assignedCase.criteria[].sourceKind。${CAPABILITY_VERDICT}仅有推断项未确认且无明确阻断时，status=inconclusive、bug=null。`,
     'sourceKind=inferred 的验收项是规划者根据页面推测的预期，不是用户要求：只有页面出现客观错误（报错提示、崩溃或白屏、数据前后不一致、操作结果与页面自己的提示矛盾）时才可判 failed；页面行为只是与推测不同、但本身自洽时判 unknown 并在 gaps 说明，不报 issue_found。带前提的验收项（例如“若有新增入口/若创建成功，则……”）前提不满足时，依赖它的部分判 unknown，不判 failed。',
     '若 sourceKind=inferred 的 criterion 把观察到的故障状态本身写成预期（如普通导航到 404/5xx、正常页面白屏或执行操作后无响应），不能仅因观察结果与该 criterion 字面相符就判 passed；这些现象是待判定的错误证据，不是页面文本提供的成功标准。仅当 user_spec 明确要求验证该错误处理结果时，才可按该明确要求判 passed；否则若正常页面/操作预期清楚，标 failed，预期无法确定则标 unknown。',
@@ -2420,6 +2421,7 @@ type ReportPayload = {
     reproSteps: string[];
   };
   actions: ReportAction[];
+  grantDenials?: Array<{ tool: string; reasonCode: string }>;
   milestoneObservations?: MilestoneObservation[];
   milestoneTrailOmitted?: number;
   downloadTrailOmitted?: number;
@@ -2444,6 +2446,7 @@ export function agentReportMessages(
   milestones: readonly MilestoneObservation[] = [],
   selectionSinceLastAction: SelectionChangeSummary | null = null,
   evidenceScreenshotMissing: ReportEvidenceScreenshotMissing | null = null,
+  grantDenials: readonly GrantDenial[] = [],
 ): { messages: ModelMessage[]; clippedCriteria: ReadonlySet<string> } {
   const definition = work.definition!;
   const testDataNamePrefix = testDataNamePrefixForCase(definition.id);
@@ -2463,6 +2466,12 @@ export function agentReportMessages(
     actual: work.finding.actual,
     reproSteps: [...work.finding.reproSteps],
   };
+  const grantDenialSummary = grantDenials
+    .slice(-20)
+    .map(({ tool, reasonCode }) => ({
+      tool: clip(tool, 32),
+      reasonCode: clip(reasonCode, 64),
+    }));
   const dialogEvents = trail.flatMap((entry, entryIndex) =>
     (entry.dialogs ?? []).map((dialog, dialogIndex) => ({
       entryIndex,
@@ -2565,6 +2574,7 @@ export function agentReportMessages(
     testDataNamePrefix,
     ...(suspectedBug ? { suspectedBug } : {}),
     actions,
+    ...(grantDenialSummary.length ? { grantDenials: grantDenialSummary } : {}),
     ...(reportMilestones.length
       ? { milestoneObservations: reportMilestones }
       : {}),
@@ -2676,6 +2686,9 @@ export function agentReportMessages(
         assignedCase,
         ...(suspectedBug ? { suspectedBug } : {}),
         actions,
+        ...(grantDenialSummary.length
+          ? { grantDenials: grantDenialSummary }
+          : {}),
         ...(working.length ? { milestoneObservations: working } : {}),
         ...(finalPageTables.length ? { finalPageTables } : {}),
         ...(omitted > 0 ? { milestoneTrailOmitted: omitted } : {}),
@@ -2746,6 +2759,9 @@ export function agentReportMessages(
               ),
             },
           }
+        : {}),
+      ...(grantDenialSummary.length
+        ? { grantDenials: grantDenialSummary }
         : {}),
       actions: actions.map(
         (
@@ -5360,6 +5376,7 @@ export class Worker {
             missing,
             transientModelRetry,
             evidenceScreenshotMissing,
+            grantDenials,
           );
           return {
             report,
@@ -5515,7 +5532,7 @@ export class Worker {
                       actionPolicy: work.run.effectiveConfig.actionPolicy,
                       writeScope: work.run.effectiveConfig.writeScope ?? [],
                       instruction:
-                        '仅在当前浏览器会话继续执行这里列出的、原样来自冻结用例的未尝试步骤，核验列出的未判定标准。续做只为补完步骤，无需强行给出结论。下一轮就给出第一条能做的未尝试步骤的动作。按 rejectedActions 中的 recovery 恢复，不得原样重试被拒动作。若确认余下步骤无法执行，在报告中写清证据和理由。满足前提并完整核查后，有充分证据确认 user_spec 明确要求的能力缺失时才判该项 failed 并写明依据。结案时未尝试或证据不足的项仍判 unknown 并写入 gaps，不得据此判 failed 或报 issue_found。目标服务报错用 environment，前置数据缺失用 data，写操作未授权用 platform，均不可用 agent。否则继续尝试仍可做的冻结步骤。不得新增/改写范围、步骤、验收标准、数据授权或 writeScope。遵守原 actionPolicy 与 writeScope。',
+                        '仅在当前浏览器会话继续核验这里列出的、原样来自冻结用例且尚未成功完成的步骤，核验列出的未判定标准。续做只为补完步骤，无需强行给出结论。下一轮执行第一条仍可安全完成的待完成步骤；重读失败时仅对只读数据按预算重试一次，不得重放已成功操作或写结果未知的动作。按 rejectedActions 中的 recovery 恢复，不得原样重试被拒动作；若确认余下步骤无法在原授权内完成，在报告中写清证据和理由。满足前提并完整核查后，有充分证据确认 user_spec 明确要求的能力缺失时才判该项 failed 并写明依据。结案时未完成或证据不足的项仍判 unknown 并写入 gaps，不得据此判 failed 或报 issue_found。目标服务报错用 environment，前置数据缺失用 data，写操作未授权用 platform，均不可用 agent。不得新增/改写范围、步骤、验收标准、数据授权或 writeScope；遵守原 actionPolicy 与 writeScope。',
                     },
                   }),
                 },
@@ -5638,7 +5655,7 @@ export class Worker {
                   content: [
                     {
                       type: 'text',
-                      text: '续做后还没有执行任何动作。请现在给出第一条未尝试步骤的动作（done=false）；只有所有未尝试步骤都无法在原授权内执行时才 done=true，并在 note 里说明原因。',
+                      text: '续做后还没有执行任何动作。请现在执行第一条仍可安全完成的待完成步骤（done=false）；只有所有待完成步骤都无法在原授权内执行时才 done=true，并在 note 里说明原因。',
                     },
                   ],
                 },
@@ -7249,6 +7266,7 @@ export class Worker {
     },
     transientRetry?: TransientModelRetryContext,
     evidenceScreenshotMissing: ReportEvidenceScreenshotMissing | null = null,
+    grantDenials: readonly GrantDenial[] = [],
   ): Promise<AgentReport | null> {
     const outcome = await this.agentReportOutcome(
       proof,
@@ -7263,6 +7281,7 @@ export class Worker {
       selectionSinceLastAction,
       transientRetry,
       evidenceScreenshotMissing,
+      grantDenials,
     );
     if (missing) {
       missing.reason = outcome.missingReason;
@@ -7289,6 +7308,7 @@ export class Worker {
     selectionSinceLastAction: SelectionChangeSummary | null = null,
     transientRetry?: TransientModelRetryContext,
     evidenceScreenshotMissing: ReportEvidenceScreenshotMissing | null = null,
+    grantDenials: readonly GrantDenial[] = [],
   ): Promise<{
     report: AgentReport | null;
     missingReason: string | null;
@@ -7309,6 +7329,7 @@ export class Worker {
         milestones,
         selectionSinceLastAction,
         evidenceScreenshotMissing,
+        grantDenials,
       );
       const invokeReport = (
         _attempt = 0,

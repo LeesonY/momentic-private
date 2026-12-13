@@ -255,7 +255,11 @@ test('new agent report schema requires versioned output and explicit blocker evi
   );
   assert.match(
     AGENT_REPORT_SCHEMA.properties.status.description,
-    /只因步骤尚未尝试而剩余，且平台确认预算和时间允许继续时，blockerType 用 agent/,
+    /只因步骤尚未成功完成而剩余.*平台确认预算和时间允许继续时，blockerType 用 agent/,
+  );
+  assert.match(
+    AGENT_REPORT_SCHEMA.properties.unattemptedSteps.description,
+    /尚未成功完成或验证.*已尝试但只读请求失败且尚未同范围重读成功.*不得列入已由后续成功动作.*也不得把写操作结果未知.*列为可重放步骤/,
   );
   assert.match(
     AGENT_REPORT_SCHEMA.properties.status.description,
@@ -487,7 +491,7 @@ test('incomplete environment, data, and platform reports retain non-agent classi
   assert.equal(verdictFromReport(agentReport).reasonCode, 'AGENT_INCONCLUSIVE');
 });
 
-test('parser only retains unattempted steps verbatim from the frozen outline', () => {
+test('parser only retains pending steps verbatim from the frozen outline', () => {
   const outline = ['打开首页', '点击搜索', '查看结果'];
   const report = parseAgentReport(
     { ...blocked, unattemptedSteps: ['查看结果', '伪造的下一步', '查看结果'] },

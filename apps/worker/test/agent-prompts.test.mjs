@@ -333,20 +333,20 @@ test('report prompt does not turn inferred security acceptance into a defect fin
   }
 });
 
-test('prompt version is mo.43 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.43');
+test('prompt version is mo.44 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.44');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.43', `${role} version is mo.43`);
-    assert.match(rendered.text, /^promptVersion=mo\.43$/m);
+    assert.equal(rendered.version, 'mo.44', `${role} version is mo.44`);
+    assert.match(rendered.text, /^promptVersion=mo\.44$/m);
     assert.match(
       rendered.text,
       /:user-invalid.*invalid=true.*不能单独证明出现了可见提示文字/,
     );
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.43');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.43$/m);
+  assert.equal(assertionPrompt.version, 'mo.44');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.44$/m);
 });
 
 test('P57: browser agents verify suggested targets against the latest observation', () => {
@@ -396,7 +396,19 @@ test('executor and reproducer prompts forbid premature blocked completion and re
 test('report prompt requires versioned blocker classification and a completed self-check', () => {
   for (const reproducing of [false, true]) {
     const prompt = reportPrompt(reproducing);
-    assert.match(prompt, /unattemptedSteps 必须是数组/);
+    assert.match(
+      prompt,
+      /unattemptedSteps 必须是数组.*尚未成功完成或验证.*授权阶段拒绝.*对应步骤列入待完成步骤/,
+    );
+    assert.match(
+      prompt,
+      /actions\[\]\.executed=false 本身不能证明动作从未执行.*写操作结果未知.*不可列为可重放步骤/,
+    );
+    assert.match(
+      prompt,
+      /只读动作的 actions\[\]\.readFailures.*没有同范围成功重读.*列入待完成步骤.*重试已用尽时按 environment\/unknown 如实结案/,
+    );
+    assert.match(prompt, /grantDenials 是平台记录的授权拒绝摘要/);
     assert.match(
       prompt,
       /status 可为 passed、issue_found、blocked、inconclusive/,
@@ -408,11 +420,11 @@ test('report prompt requires versioned blocker classification and a completed se
     assert.match(prompt, /assignedCase\.criteria\[\]\.sourceKind/);
     assert.match(prompt, /inferred.*未观察到.*unknown/);
     assert.match(prompt, /status=inconclusive/);
-    assert.match(prompt, /没有未尝试步骤时填 \[\]/);
+    assert.match(prompt, /没有待完成步骤时填 \[\]/);
     assert.match(prompt, /操作阶段已经结束，现在只提交报告对象/);
     assert.match(
       prompt,
-      /若有未尝试步骤且平台仍有预算\/时间继续.*按证据选相应 blockerType/,
+      /若有待完成步骤且平台仍有预算\/时间继续.*按证据选相应 blockerType/,
     );
     assert.match(
       prompt,
