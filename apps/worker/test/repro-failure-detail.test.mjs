@@ -71,6 +71,7 @@ test('failed final report is a transient reproduction failure rather than an une
   });
   const work = {
     definition: {
+      id: randomUUID(),
       title: 'Fixture',
       summary: '',
       preconditions: [],
@@ -128,6 +129,7 @@ test('executor agentReport names the real model infrastructure code; a timeout, 
   };
   const work = {
     definition: {
+      id: randomUUID(),
       title: 'Fixture',
       summary: '',
       preconditions: [],
@@ -281,6 +283,7 @@ test('executor agentReport names the real model infrastructure code; a timeout, 
 test('reproducer report: an unknown thrown code stays the retryable WORKER_FAILURE', async () => {
   const work = {
     definition: {
+      id: randomUUID(),
       title: 'Fixture',
       summary: '',
       preconditions: [],

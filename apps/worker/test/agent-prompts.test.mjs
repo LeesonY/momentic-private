@@ -13,7 +13,7 @@ import {
   toolsForRole,
   toolSchemasForRole,
 } from '../../../packages/agents/dist/index.js';
-import { reportPrompt } from '../dist/index.js';
+import { reportPrompt, testDataNamePrefixForCase } from '../dist/index.js';
 
 test('every browser role is told the note is mandatory and shown to the user', () => {
   for (const role of ['explorer', 'executor', 'reproducer']) {
@@ -105,6 +105,36 @@ test('session planner limits LQA-TEST naming to page-editable names, not downloa
   assert.match(text, /LQA-TEST- 前缀只用于页面上可填写的新建数据或报告名称/u);
   assert.match(text, /下载到本机的文件名由目标系统决定/u);
   assert.match(text, /不得因此判为受阻或生成相应验收标准/u);
+});
+
+test('session planner and execution agents use a per-case test-data name prefix', () => {
+  const firstId = 'abcdef01-1111-4111-8111-111111111111';
+  const secondId = 'abcdef01-2222-4222-8222-222222222222';
+  const firstPrefix = testDataNamePrefixForCase(firstId);
+  const secondPrefix = testDataNamePrefixForCase(secondId);
+  assert.match(firstPrefix, /^LQA-TEST-[0-9A-V]{8}-$/u);
+  assert.notEqual(
+    firstPrefix,
+    secondPrefix,
+    'cases with the same leading UUID segment still get different markers',
+  );
+
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /规划测试数据时不要写死完整 LQA-TEST- 名称/u,
+  );
+  assert.match(SESSION_AGENT_PROMPT, /LQA-TEST-<本用例标记>-xxx/u);
+
+  const executorPrompt = renderPrompt('executor').text;
+  assert.match(executorPrompt, /observation 提供 testDataNamePrefix/u);
+  assert.match(
+    executorPrompt,
+    /只查询、编辑、删除或清理名称以本用例前缀开头的数据/u,
+  );
+  assert.match(executorPrompt, /结案报告写出实际完整名称/u);
+
+  const report = reportPrompt(false);
+  assert.match(report, /summary 或 verified 写出每个实际完整名称/u);
 });
 
 test('session browser tools include hover for explorer, executor, and reproducer, but not planner', () => {
@@ -233,16 +263,16 @@ test('browser role prompts explain onDialog, promptText, and hover, while non-br
   }
 });
 
-test('prompt version is mo.33 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.33');
+test('prompt version is mo.35 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.35');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.33', `${role} version is mo.33`);
-    assert.match(rendered.text, /^promptVersion=mo\.33$/m);
+    assert.equal(rendered.version, 'mo.35', `${role} version is mo.35`);
+    assert.match(rendered.text, /^promptVersion=mo\.35$/m);
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.33');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.33$/m);
+  assert.equal(assertionPrompt.version, 'mo.35');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.35$/m);
 });
 
 test('executor and reproducer prompts forbid premature blocked completion and repeated evidence', () => {

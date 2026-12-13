@@ -34,6 +34,7 @@ import {
   REPORT_MILESTONE_LIMIT,
   REPORT_PART_LIMIT,
   reportPrompt,
+  testDataNamePrefixForCase,
   TRAIL_TEXT_CHANGE_ITEMS,
   trailEntry,
   Worker,
@@ -1468,6 +1469,60 @@ test('a dialog-heavy trail is bounded and still produces a report with an omissi
   );
   assert.equal(packed.actions[0].seq, 1);
   assert.equal(packed.actions.at(-1).seq, 50);
+});
+
+test('each case gets a stable unique data-name prefix visible in execution observations and reports', async () => {
+  const runId = randomUUID();
+  const firstCase = parseContract('CaseDefinition', {
+    ...definition,
+    id: 'abcdef01-1111-4111-8111-111111111111',
+    runId,
+  });
+  const secondCase = parseContract('CaseDefinition', {
+    ...definition,
+    id: 'abcdef01-2222-4222-8222-222222222222',
+    runId,
+  });
+  const firstPrefix = testDataNamePrefixForCase(firstCase.id);
+  const secondPrefix = testDataNamePrefixForCase(secondCase.id);
+  assert.match(firstPrefix, /^LQA-TEST-[0-9A-V]{8}-$/u);
+  assert.notEqual(
+    firstPrefix,
+    secondPrefix,
+    'same-run cases with colliding leading UUID segments still differ',
+  );
+
+  const result = await runExecutor({
+    proposedCalls: [],
+    executeTool: () => success(snapshot([account, password])),
+  });
+  const initialInput = JSON.parse(
+    result.modelPayloads[0].messages.at(-1).content[0].text,
+  );
+  const prefix = testDataNamePrefixForCase(definition.id);
+  assert.equal(initialInput.testDataNamePrefix, prefix);
+  assert.equal(initialInput.observation.testDataNamePrefix, prefix);
+  assert.ok(initialInput.instruction.includes(prefix));
+  assert.ok(
+    initialInput.instruction.includes(
+      `LQA-TEST-任务验证 改为 ${prefix}任务验证`,
+    ),
+  );
+
+  const report = reportInput(result);
+  assert.equal(report.testDataNamePrefix, prefix);
+  assert.equal(report.finalObservation.testDataNamePrefix, prefix);
+  const action = actionObservation(
+    snapshot([account]),
+    null,
+    null,
+    true,
+    null,
+    null,
+    null,
+    prefix,
+  );
+  assert.equal(action.testDataNamePrefix, prefix);
 });
 
 test('download events flow into action observation and the report trail with status and safe source', async () => {

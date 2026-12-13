@@ -16,6 +16,7 @@ import {
   Worker,
   isRetryableTransientModelRecord,
   runWithTransientModelRetry,
+  testDataNamePrefixForCase,
 } from '../dist/index.js';
 import {
   MAX_MODEL_TIMEOUT_RETRIES,
@@ -80,7 +81,7 @@ function makeGatewayCallInput(profileId, timeoutMs = 30_000) {
   };
 }
 
-function makeSnapshot(pageId, stateVersion = 1) {
+function makeSnapshot(pageId, stateVersion = 1, includeNameField = false) {
   return parseContract('BrowserSnapshot', {
     snapshotId: randomUUID(),
     pageId,
@@ -96,12 +97,28 @@ function makeSnapshot(pageId, stateVersion = 1) {
         nodeId: 'main_btn_1',
         frameId: 'main',
         role: 'button',
-        name: '查询',
-        text: '查询',
+        name: includeNameField ? '保存' : '查询',
+        text: includeNameField ? '保存' : '查询',
         visible: true,
         enabled: true,
         bounds: { left: 10, top: 10, width: 80, height: 32 },
       },
+      ...(includeNameField
+        ? [
+            {
+              nodeId: 'main_input_1',
+              frameId: 'main',
+              role: 'textbox',
+              inputType: 'text',
+              name: '名称',
+              text: '',
+              placeholder: '名称',
+              visible: true,
+              enabled: true,
+              bounds: { left: 10, top: 60, width: 220, height: 32 },
+            },
+          ]
+        : []),
     ],
     screenshotRef: null,
     networkSummary: [],
@@ -377,7 +394,11 @@ function createTaskHarness(t, config = {}) {
   let claimIndex = 0;
 
   let stateVersion = 1;
-  let currentSnap = makeSnapshot(pageId, stateVersion);
+  let currentSnap = makeSnapshot(
+    pageId,
+    stateVersion,
+    config.includeNameField ?? false,
+  );
   let stepSeq = 0;
 
   const events = {
@@ -569,7 +590,11 @@ function createTaskHarness(t, config = {}) {
             };
           }
           stateVersion += 1;
-          currentSnap = makeSnapshot(pageId, stateVersion);
+          currentSnap = makeSnapshot(
+            pageId,
+            stateVersion,
+            config.includeNameField ?? false,
+          );
           return {
             status: 'succeeded',
             reasonCode: null,
@@ -591,7 +616,17 @@ function createTaskHarness(t, config = {}) {
     transientModelRetryDelaysMs: config.delaysMs ?? [0, 0],
   });
 
-  return { worker, runtime, browser, events, scratch, pageId, taskId, run };
+  return {
+    worker,
+    runtime,
+    browser,
+    events,
+    scratch,
+    pageId,
+    taskId,
+    run,
+    definition,
+  };
 }
 
 test('a completed business write is not replayed when the next model decision times out and recovers', async (t) => {
@@ -1679,6 +1714,93 @@ test('retry exhaustion is an inconclusive case result, not a run-level model fai
     assert.equal(h.events.stops.length, 0);
     assert.equal(h.run.terminationReason, null);
   }
+});
+
+test('P51: an inconclusive fallback reports entered test-data names and leaves cleanup status unknown', async (t) => {
+  let dataName = '';
+  const h = createTaskHarness(t, {
+    role: 'executor',
+    writeKind: 'save',
+    includeNameField: true,
+    onModel({ isReport, decideCall, currentSnapshot }) {
+      if (isReport) return okReportRecord('passed');
+      const snap = currentSnapshot();
+      if (decideCall === 1)
+        return okDecisionRecord(false, [
+          {
+            name: 'type_text',
+            args: {
+              target: {
+                nodeId: 'main_input_1',
+                frameId: 'main',
+                pageId: snap.pageId,
+                snapshotId: snap.snapshotId,
+              },
+              text: dataName,
+            },
+          },
+        ]);
+      if (decideCall === 2)
+        return okDecisionRecord(false, [
+          {
+            name: 'click',
+            args: {
+              target: {
+                nodeId: 'main_btn_1',
+                frameId: 'main',
+                pageId: snap.pageId,
+                snapshotId: snap.snapshotId,
+              },
+            },
+          },
+        ]);
+      return sse200UnavailableRecord();
+    },
+  });
+  dataName = `${testDataNamePrefixForCase(h.definition.id)}任务验证`;
+  const createSession = h.browser.createSession;
+  h.browser.createSession = async () => {
+    const session = await createSession();
+    const executeTool = session.executeTool;
+    session.executeTool = async (call, options) => {
+      if (call.name === 'click') {
+        options.onWritePhase?.('pre_dispatch');
+        options.onWritePhase?.('dispatching');
+        options.onWriteEvidence?.({ mutationObserved: true });
+      }
+      return executeTool(call, options);
+    };
+    return session;
+  };
+
+  assert.equal(await h.worker.once(), true);
+  assert.equal(h.events.decideCalls, 5);
+  assert.equal(h.events.reportCalls, 0);
+  assert.equal(
+    h.events.toolCalls.filter((call) => call.name === 'type_text').length,
+    1,
+  );
+  assert.equal(
+    h.events.toolCalls.filter((call) => call.name === 'click').length,
+    1,
+  );
+  assert.equal(h.events.finishes.length, 1);
+  const finish = h.events.finishes[0];
+  assert.equal(finish.reasonCode, 'SERVICE_UNAVAILABLE');
+  assert.equal(finish.result.agentReport.status, 'inconclusive');
+  assert.ok(
+    finish.result.agentReport.gaps.some((gap) => gap.includes(dataName)),
+  );
+  assert.ok(
+    finish.result.agentReport.gaps.some((gap) =>
+      gap.includes('清理复查状态未知'),
+    ),
+  );
+  assert.deepEqual(
+    finish.results.map((item) => item.result),
+    ['not_evaluated'],
+  );
+  assert.equal(h.events.stops.length, 0);
 });
 
 test('P10: an open breaker defers untouched work; executor report retries locally and exhausted errors finish inconclusive; post-action calls do not replay actions', async (t) => {
