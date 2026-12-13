@@ -531,6 +531,43 @@ test("a long form's labels cannot crowd out its validation message", async () =>
   }
 });
 
+test('native required fields become invalid only after interactive validation', async (t) => {
+  const manager = new BrowserManager();
+  t.after(() => manager.close());
+  const browser = await session(manager, 'http://fixture.test');
+  t.after(() => browser.close());
+  const page = browser.getPage();
+  await page.setContent(`<!doctype html><meta charset="utf-8">
+    <form><input data-testid="account" required placeholder="账号">
+      <input type="password" data-testid="private" required>
+      <textarea data-testid="note" required></textarea>
+      <select data-testid="choice" required><option value="">请选择</option></select>
+      <input data-testid="optional"><input data-testid="disabled" disabled required>
+      <button type="submit">Sign In</button></form>`);
+  const invalid = (snap) =>
+    snap.nodes.filter((n) => n.invalid).map((n) => n.name);
+  const observe = () => browser.getSnapshot({ forceFresh: true });
+  assert.deepEqual(invalid(await observe()), []);
+  await page.locator('input').first().focus();
+  assert.deepEqual(invalid(await observe()), [], 'focus alone is insufficient');
+  await page.locator('button').click();
+  const submitted = await observe();
+  assert.deepEqual(invalid(submitted), [
+    'account',
+    'private',
+    'note',
+    'choice',
+  ]);
+  assert.equal(
+    submitted.nodes.find((n) => n.name === 'private').sensitive,
+    true,
+  );
+  await page.locator('input').first().fill('示例');
+  assert.deepEqual(invalid(await observe()), ['private', 'note', 'choice']);
+  await page.locator('form').evaluate((form) => form.reset());
+  assert.deepEqual(invalid(await observe()), []);
+});
+
 test('a placeholder stays its own field and an invalid control says so', async () => {
   // The 114 shape: the validation message repeats the placeholder word for word,
   // so only `placeholder` vs a rendered text node tells them apart.

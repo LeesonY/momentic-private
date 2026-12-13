@@ -2068,6 +2068,54 @@ test('milestoneObservations preserve detail drawer fields and pagination 1 -> 2 
   }
 });
 
+test('an invalid-only submit survives later edits in the milestone trail without private field contents', () => {
+  const fields = [
+    node('user', { name: '账号', value: '' }),
+    node('private', {
+      role: 'password',
+      sensitive: true,
+      name: 'private-label',
+    }),
+    node('hidden', { name: '隐藏', visible: false }),
+  ];
+  const before = snapshot(fields);
+  const submitted = snapshot(fields.map((n) => ({ ...n, invalid: true })));
+  const click = { seq: 2, action: 'click', target: 'Sign In', executed: true };
+  const milestone = buildMilestoneObservation(
+    click,
+    before,
+    submitted,
+    null,
+    null,
+  );
+  assert.deepEqual(milestone?.highlights, [
+    '账号 invalid=true',
+    'password invalid=true',
+  ]);
+  assert.equal(milestone.seq, 2);
+  assert.equal(
+    buildMilestoneObservation(
+      click,
+      submitted,
+      snapshot(submitted.nodes.slice(1)),
+      null,
+      null,
+    ),
+    null,
+  );
+  assert.equal(
+    buildMilestoneObservation(
+      click,
+      before,
+      snapshot(fields.map((n) => ({ ...n, focused: true }))),
+      null,
+      null,
+    ),
+    null,
+  );
+  assert.match(reportPrompt(false), /invalid=true.*提示文字/);
+});
+
 test('milestone budget enforces per-milestone caps (8 keyframes / 16 items / 1200 chars) and evicts earliest milestones before clipping criteria', async () => {
   assert.equal(REPORT_MILESTONE_LIMIT, 8);
   assert.equal(REPORT_MILESTONE_ITEM_LIMIT, 16);

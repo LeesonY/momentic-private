@@ -263,16 +263,20 @@ test('browser role prompts explain onDialog, promptText, and hover, while non-br
   }
 });
 
-test('prompt version is mo.37 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.37');
+test('prompt version is mo.38 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.38');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.37', `${role} version is mo.37`);
-    assert.match(rendered.text, /^promptVersion=mo\.37$/m);
+    assert.equal(rendered.version, 'mo.38', `${role} version is mo.38`);
+    assert.match(rendered.text, /^promptVersion=mo\.38$/m);
+    assert.match(
+      rendered.text,
+      /:user-invalid.*invalid=true.*不能单独证明出现了可见提示文字/,
+    );
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.37');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.37$/m);
+  assert.equal(assertionPrompt.version, 'mo.38');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.38$/m);
 });
 
 test('executor and reproducer prompts forbid premature blocked completion and repeated evidence', () => {

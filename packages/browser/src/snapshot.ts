@@ -4717,8 +4717,10 @@ async function extractNodesFromFrame(
         ...(placeholder
           ? { placeholder: placeholder.slice(0, VALUE_LIMIT) }
           : {}),
-        // Only the standard attribute counts; a class name is not an API.
-        ...(el.getAttribute('aria-invalid') === 'true'
+        // :invalid also matches untouched required fields. :user-invalid
+        // reflects interactive validation without exposing validationMessage.
+        ...(el.getAttribute('aria-invalid') === 'true' ||
+        matchesSafe(el, ':is(input,textarea,select):user-invalid')
           ? { invalid: true }
           : {}),
         ...(el === focusedElement ||
