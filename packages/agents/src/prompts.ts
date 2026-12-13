@@ -55,7 +55,8 @@ import { toolMetadata, type ToolName } from '@localqa/contracts';
 // mo.42: distinguish missing node IDs from stale snapshots and verify suggested targets.
 // mo.43: continue unfinished steps without turning coverage gaps into failures.
 // mo.44: refused or failed-read steps stay pending until the frozen step succeeds.
-export const PROMPT_VERSION = 'mo.44';
+// mo.45: distinguish observed headings, intermediate results and pointer transitions.
+export const PROMPT_VERSION = 'mo.45';
 
 const QUERY_STEPS =
   '正向查询先从当前列表的可见记录中选取与查询字段对应的非空真实值。组合查询的两个或更多条件都取自同一条可见记录，保证至少该记录应当命中。逐项实际填写或选择，核对回显后触发查询，再核对样本和结果各行是否满足条件。不得用测试名称前缀替代样本值。无匹配样本时如实记录数据不足，不编造条件。指定值、空结果和重置场景按原要求执行。';

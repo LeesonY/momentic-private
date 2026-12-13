@@ -39,6 +39,9 @@ const TEXT_ROLES = new Set([
   'status',
   'log',
   'tooltip',
+  'heading',
+  'h1',
+  'definition',
 ]);
 
 /** Container/hidden roles that never represent an individual selectable item. */
@@ -100,9 +103,15 @@ function textKeys(snapshot: BrowserSnapshot | null): Map<string, string> {
     snapshot.nodes.map((node) => [node.nodeId, node] as const),
   );
   for (const node of snapshot.nodes) {
-    if (!node.visible) continue;
-    if (!TEXT_ROLES.has(node.role)) continue;
-    const text = clip(node.name || node.text, TEXT_LIMIT);
+    if (!node.visible || node.sensitive || !TEXT_ROLES.has(node.role)) continue;
+    const text = clip(
+      node.role === 'definition'
+        ? `${node.name}=${node.text}`
+        : node.role === 'heading' || node.role === 'h1'
+          ? node.text
+          : node.name || node.text,
+      TEXT_LIMIT,
+    );
     if (!text) continue;
     const owner = node.relatedNodeId
       ? byNodeId.get(node.relatedNodeId)?.name.trim()
@@ -155,6 +164,52 @@ export function textChanges(
   ).items;
   if (!appeared.length && !disappeared.length) return null;
   return { appeared, disappeared };
+}
+
+// CSS flyouts often contain plain buttons or links, absent from textKeys.
+// Compare visible occurrences, including duplicate names, before clipping.
+const POINTER_ROLES =
+  /^(?:menu(?:item(?:radio|checkbox)?)?|option|listbox|dialog|alertdialog|tooltip|button|link|listitem)$/;
+export function visibilityChanges(
+  action: string,
+  before: BrowserSnapshot | null,
+  after: BrowserSnapshot | null,
+) {
+  if (!before || !after || (action !== 'hover' && action !== 'click'))
+    return undefined;
+  const visible = (snapshot: BrowserSnapshot) => {
+    const keys = new Map<string, string>();
+    const counts = new Map<string, number>();
+    for (const node of snapshot.nodes) {
+      if (!node.visible || node.sensitive || !POINTER_ROLES.test(node.role))
+        continue;
+      const label = `${node.role} ${node.name || node.text}`
+        .replace(/\s+/g, ' ')
+        .trim();
+      const key = `${node.frameId}\0${label}`;
+      const count = (counts.get(key) ?? 0) + 1;
+      counts.set(key, count);
+      keys.set(`${key}\0${count}`, clip(label, TEXT_LIMIT));
+    }
+    return keys;
+  };
+  const previous = visible(before);
+  const next = visible(after);
+  const delta = (a: Map<string, string>, b: Map<string, string>) =>
+    collect(
+      [...a].filter(([key]) => !b.has(key)),
+      TRAIL_TEXT_CHANGE_ITEMS,
+    ).items;
+  return {
+    appeared: delta(next, previous),
+    disappeared: delta(previous, next),
+    ...(before.truncated ||
+    after.truncated ||
+    before.settled === false ||
+    after.settled === false
+      ? { incomplete: true }
+      : {}),
+  };
 }
 
 interface SelectionEntry {

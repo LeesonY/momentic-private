@@ -333,20 +333,20 @@ test('report prompt does not turn inferred security acceptance into a defect fin
   }
 });
 
-test('prompt version is mo.44 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.44');
+test('prompt version is mo.45 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.45');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.44', `${role} version is mo.44`);
-    assert.match(rendered.text, /^promptVersion=mo\.44$/m);
+    assert.equal(rendered.version, 'mo.45', `${role} version is mo.45`);
+    assert.match(rendered.text, /^promptVersion=mo\.45$/m);
     assert.match(
       rendered.text,
       /:user-invalid.*invalid=true.*不能单独证明出现了可见提示文字/,
     );
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.44');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.44$/m);
+  assert.equal(assertionPrompt.version, 'mo.45');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.45$/m);
 });
 
 test('P57: browser agents verify suggested targets against the latest observation', () => {

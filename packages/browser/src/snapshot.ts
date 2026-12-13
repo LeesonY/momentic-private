@@ -2267,8 +2267,10 @@ async function extractNodesFromFrame(
     ant: ANT_SELECT_TRIGGER,
     elPlus: ELEMENT_PLUS_SELECT_TRIGGER,
     elOpt: ELEMENT_PLUS_DROPDOWN_OPTION,
+    credentialPattern: CAPTION_CREDENTIAL.source,
   };
-  const handle = await frame.evaluateHandle(({ fId, ant, elPlus, elOpt }) => {
+  const handle = await frame.evaluateHandle((params) => {
+    const { fId, ant, elPlus, elOpt, credentialPattern } = params;
     const DROPDOWN_MENU_ITEM_SELECTOR =
       '[role="menuitem"],[role="menuitemcheckbox"],[role="menuitemradio"],.el-dropdown-menu__item,.ant-dropdown-menu-item,.ant-dropdown-menu-submenu-title';
     const DROPDOWN_MENU_ROOT_SELECTOR =
@@ -3688,8 +3690,27 @@ async function extractNodesFromFrame(
       isAffix: boolean;
       order: number;
     }> = [];
+    const DETAIL_VALUE =
+      'dd,.el-descriptions__content,.ant-descriptions-item-content';
+    const credential = new RegExp(credentialPattern, 'iu');
+    const privateDetails = new Set<Element>();
+    const detailContainers = new Set<Element>();
     const visitElement = (el: Element, root: Document | ShadowRoot): void => {
       if (scanned++ >= MAX_SCAN || elements.length >= MAX_CONTROLS) return;
+      // A split credential also appears in table cells and container captions.
+      // Mask it before collecting the parallel views of this DOM.
+      if (
+        el.matches(DETAIL_VALUE) &&
+        credential.test(`${el.previousElementSibling?.textContent?.trim()}:`)
+      ) {
+        privateDetails.add(el);
+        for (
+          let parent = el.parentElement;
+          parent && !detailContainers.has(parent);
+          parent = parent.parentElement
+        )
+          detailContainers.add(parent);
+      }
       const orderSeq = scanned;
       const id = el.getAttribute('id');
       if (id) {
@@ -4128,6 +4149,43 @@ async function extractNodesFromFrame(
       );
     };
 
+    // Headings and description labels need the same visible, public inline
+    // text as table cells, including text split across nested spans.
+    const visible = (el: Element) =>
+      checkVisibility(el) && el.getClientRects().length > 0;
+
+    const rawText = (el: Element, skip?: string): string => {
+      if (el.matches(PRIVATE_CONTROL) || !visible(el)) return '';
+      if (privateDetails.has(el)) return '[redacted]';
+      if (el.matches('.el-switch,.ant-switch,[role="switch"]')) {
+        const on =
+          el.matches('.is-checked,.ant-switch-checked,[aria-checked="true"]') ||
+          el.querySelector('[aria-checked="true"]') !== null;
+        return on ? ' 开 ' : ' 关 ';
+      }
+      if (el.matches('input,select,textarea,svg,script,style')) return '';
+      if (skip && el.matches(skip)) return '';
+      if (el.tagName === 'BR') return ' ';
+      const inner = Array.from(el.childNodes)
+        .map((child) =>
+          child.nodeType === 3
+            ? (child.nodeValue ?? '')
+            : child.nodeType === 1
+              ? rawText(child as Element, skip)
+              : '',
+        )
+        .join('');
+      // Inline runs (a highlighted keyword) are one word; blocks are not.
+      return getComputedStyle(el).display === 'inline' ? inner : ` ${inner} `;
+    };
+    const textOf = (el: Element, skip?: string) =>
+      rawText(el, skip).replace(/\s+/g, ' ').trim().slice(0, 10000);
+
+    const inPrivateDetail = (el: Element) =>
+      privateDetails.size > 0 &&
+      privateDetails.has(el.closest(DETAIL_VALUE) ?? el);
+    let nativeHeading: ExtractedNode | undefined;
+    let levelOneHeading: ExtractedNode | undefined;
     let counter = 0;
 
     for (const el of elements) {
@@ -4177,6 +4235,9 @@ async function extractNodesFromFrame(
         el instanceof HTMLInputElement ? el.type.toLowerCase() : '';
       const isPassword = inputType === 'password';
       const isHiddenInput = inputType === 'hidden';
+      const heading =
+        el.getAttribute('role') === 'heading' ||
+        (tag === 'h1' && !el.getAttribute('role'));
       const isElementDropdownPopperTooltip = isDropdownPopperTooltip(el);
       if (isElementDropdownPopperTooltip) continue;
 
@@ -4245,6 +4306,7 @@ async function extractNodesFromFrame(
         : !isHiddenInput &&
           !el.closest('.ant-select-dropdown-hidden') &&
           (!(
+            heading ||
             antSelect ||
             elPlusControl ||
             elPlusOptionItem ||
@@ -4291,7 +4353,9 @@ async function extractNodesFromFrame(
               ? 'link'
               : tag === 'input'
                 ? inputType || 'textbox'
-                : tag);
+                : tag === 'h1'
+                  ? 'heading'
+                  : tag);
 
       const testId =
         el.getAttribute('data-testid') ||
@@ -4349,7 +4413,11 @@ async function extractNodesFromFrame(
 
       // Text and Name calculation
       let text: string;
-      if (!isSensitive) {
+      if (inPrivateDetail(el)) {
+        text = '[redacted]';
+      } else if ((heading || detailContainers.has(el)) && !isSensitive) {
+        text = isVisible && !el.closest(PRIVATE_CONTROL) ? textOf(el) : '';
+      } else if (!isSensitive) {
         const rawText =
           elPlusControl && !elPlusWrapper && el.querySelector('.el-popper')
             ? (el.querySelector<HTMLElement>(
@@ -4742,9 +4810,25 @@ async function extractNodesFromFrame(
         isSensitive,
       });
       if (needsRowName) unnamedCheckables.set(el, results.at(-1)!);
+      if (heading && isVisible && !isSensitive && text) {
+        if (tag === 'h1') nativeHeading ??= results.at(-1);
+        else if (el.getAttribute('aria-level') === '1')
+          levelOneHeading ??= results.at(-1);
+      }
 
       counter++;
     }
+
+    // Disambiguate the main heading without changing DOM order or node IDs.
+    const primaryHeading = nativeHeading ?? levelOneHeading;
+    if (
+      primaryHeading &&
+      results.some(
+        (node) =>
+          node !== primaryHeading && node.visible && node.role === 'heading',
+      )
+    )
+      primaryHeading.role = 'h1';
 
     // Phase 2: bind `relatedNodeId` for input-affix icon buttons after every
     // control has its nodeId (handles prefix icons placed before <input>).
@@ -4849,6 +4933,34 @@ async function extractNodesFromFrame(
       }
       return null;
     };
+    const detailLabel = (value: Element): Element | null => {
+      const label = value.previousElementSibling;
+      if (!label) return null;
+      if (value.tagName === 'DD')
+        return label.tagName === 'DT' &&
+          !label.previousElementSibling?.matches('dt') &&
+          !value.nextElementSibling?.matches('dd')
+          ? label
+          : null;
+      return (value.matches('.el-descriptions__content') &&
+        label.matches('.el-descriptions__label')) ||
+        (value.matches('.ant-descriptions-item-content') &&
+          label.matches('.ant-descriptions-item-label'))
+        ? label
+        : null;
+    };
+    const readOnlyDetail = (el: Element) =>
+      visible(el) &&
+      el.getBoundingClientRect().width > 0 &&
+      el.getBoundingClientRect().height > 0 &&
+      !el.closest(`${PRIVATE_CONTROL},[onclick]`) &&
+      !hasExistingInteractiveAncestor(el) &&
+      !isEditableElement(el) &&
+      !hasDirectClickBinding(el) &&
+      !el.querySelector(
+        `${selector},${PRIVATE_CONTROL},${DETAIL_VALUE},[contenteditable],[onclick]`,
+      );
+    const described = new Set<Element>();
     type TextItem = {
       el: Element;
       name: string;
@@ -4866,6 +4978,7 @@ async function extractNodesFromFrame(
     const critical: TextItem[] = []; // live region / ARIA-referenced message
     const messages: TextItem[] = []; // field hint that is not just a label
     const labels: TextItem[] = []; // a field's label (its text is the name too)
+    const definitions: TextItem[] = [];
     const ordinary: TextItem[] = []; // body copy
     const bgCritical: TextItem[] = [];
     const bgLabels: TextItem[] = [];
@@ -4876,7 +4989,8 @@ async function extractNodesFromFrame(
       // A focused element pushed in above is reported as a control, once.
       if (nodeIdByElement.has(el)) continue;
       if (isInsideElementSet(el, admittedIconSurfaceSet)) continue;
-      if (el.closest(CONTROL_TEXT_OWNER)) continue;
+      if (el.closest(CONTROL_TEXT_OWNER) || el.closest(PRIVATE_CONTROL))
+        continue;
       if (el.closest('svg')) continue;
       const liveRegion = el.closest(LIVE_REGION);
       if (
@@ -4921,6 +5035,34 @@ async function extractNodesFromFrame(
           ? { explicitRole: candidate.explicitRole }
           : {}),
       };
+      // Reuse an existing text slot, never create a new control for a pair.
+      const value = !candidate.background && el.closest(DETAIL_VALUE);
+      if (value && !referenceOwner.has(el.id) && !nodeIdByElement.has(value)) {
+        if (described.has(value)) continue;
+        const term = detailLabel(value);
+        if (
+          term &&
+          readOnlyDetail(term) &&
+          readOnlyDetail(value) &&
+          !hasDirectClickBinding(el) &&
+          getComputedStyle(el).cursor !== 'pointer'
+        ) {
+          const caption = textOf(term);
+          const content = textOf(value);
+          if (caption && content) {
+            described.add(value);
+            definitions.push({
+              ...item,
+              explicitRole: 'definition',
+              related: null,
+              name: caption.slice(0, 1000),
+              text: content,
+            });
+            continue;
+          }
+        }
+      }
+      if (inPrivateDetail(el)) continue;
       if (candidate.background) {
         if (
           el.closest('[aria-live]') ||
@@ -4941,6 +5083,7 @@ async function extractNodesFromFrame(
     const textBuckets = [
       critical,
       messages,
+      definitions,
       labels,
       ordinary,
       bgCritical,
@@ -4975,7 +5118,8 @@ async function extractNodesFromFrame(
                 ? 'label'
                 : 'statictext');
       const nodeId = `${fId}_text_${textCounter++}`.slice(0, 120);
-      if (!item.background) byNodeId.set(nodeId, item.el);
+      const enabled = !item.background && role !== 'definition';
+      if (enabled) byNodeId.set(nodeId, item.el);
       const sortHeader = closestSafe(item.el, 'th,[role="columnheader"]');
       const sortState =
         sortHeader && !isSortDecorationElement(item.el, sortHeader)
@@ -4989,7 +5133,7 @@ async function extractNodesFromFrame(
         text: item.text.slice(0, TEXT_LIMIT),
         ...(sortState ? { value: sortState } : {}),
         visible: true,
-        enabled: !item.background,
+        enabled,
         bounds: {
           left: Math.round(item.rect.left),
           top: Math.round(item.rect.top),
@@ -5020,36 +5164,6 @@ async function extractNodesFromFrame(
       const PAGER =
         '.el-pagination,.ant-pagination,[aria-label*="pagination" i]';
       const CONTROL = 'button,a,[role="button"],[role="link"]';
-      const visible = (el: Element) =>
-        checkVisibility(el) && el.getClientRects().length > 0;
-
-      const rawText = (el: Element, skip?: string): string => {
-        if (el.matches(PRIVATE_CONTROL) || !visible(el)) return '';
-        if (el.matches('.el-switch,.ant-switch,[role="switch"]')) {
-          const on =
-            el.matches(
-              '.is-checked,.ant-switch-checked,[aria-checked="true"]',
-            ) || el.querySelector('[aria-checked="true"]') !== null;
-          return on ? ' 开 ' : ' 关 ';
-        }
-        if (el.matches('input,select,textarea,svg,script,style')) return '';
-        if (skip && el.matches(skip)) return '';
-        if (el.tagName === 'BR') return ' ';
-        const inner = Array.from(el.childNodes)
-          .map((child) =>
-            child.nodeType === 3
-              ? (child.nodeValue ?? '')
-              : child.nodeType === 1
-                ? rawText(child as Element, skip)
-                : '',
-          )
-          .join('');
-        // Inline runs (a highlighted keyword) are one word; blocks are not.
-        return getComputedStyle(el).display === 'inline' ? inner : ` ${inner} `;
-      };
-      const textOf = (el: Element, skip?: string) =>
-        rawText(el, skip).replace(/\s+/g, ' ').trim().slice(0, 10000);
-
       const cellsOf = (row: Element) =>
         Array.from(row.children).filter(
           (cell) =>
@@ -5936,6 +6050,14 @@ async function extractNodesFromFrame(
               redact,
             })
           : undefined;
+      // A credential label and its value may be in separate sibling elements.
+      if (
+        node.role === 'definition' &&
+        new RegExp(CAPTION_CREDENTIAL).test(`${node.name}:`)
+      ) {
+        node.text = '[redacted]';
+        isSensitive = true;
+      }
       const clean = scrubSnapshotNodeCaptions(
         {
           ...node,

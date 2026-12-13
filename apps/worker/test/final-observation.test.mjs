@@ -2054,7 +2054,8 @@ test('milestoneObservations preserve detail drawer fields and pagination 1 -> 2 
     // Milestone 0: opened detail drawer — retains modal name, readonly input value, and all 14 detail fields!
     const drawerMilestone = payload.milestoneObservations[0];
     assert.equal(drawerMilestone.activeModal, '事件详情抽屉');
-    assert.deepEqual(drawerMilestone.fieldValues, ['事件编号=EVT-001']);
+    assert.equal(drawerMilestone.fieldValues[0], '事件编号=EVT-001');
+    assert.ok(drawerMilestone.fieldValues.includes('详情字段13：正常'));
     assert.ok(drawerMilestone.highlights.includes('详情字段13：正常'));
     assert.deepEqual(drawerMilestone.sourceRow, {
       headers: ['资产IP', '资产信息'],
@@ -3715,6 +3716,300 @@ test('P28 F3: worker does NOT treat an allowed-origin failedSnapshot on TARGET_N
     /当前活动页面已超出 allowedOrigins/,
   );
   assert.match(recoveryPayload.instruction, /平台重新采集的最新观察/);
+});
+
+test('unchanged query, page, Enter and clear each retain their immediate table, even before a later sort', () => {
+  const table = resultTable();
+  const before = snapshot([], undefined, undefined, [table]);
+  const after = snapshot([], undefined, undefined, [table]);
+  for (const [target, action, value] of [
+    ['button 查询', 'click'],
+    ['button 下一页', 'click'],
+    ['button 清除条件', 'click'],
+    ['searchbox 名称', 'press', 'Enter'],
+  ]) {
+    const entry = { seq: 4, action, target, value, executed: true };
+    const milestone = buildMilestoneObservation(
+      entry,
+      before,
+      after,
+      null,
+      null,
+    );
+    assert.equal(milestone.resultStep, true);
+    assert.equal(milestone.tableEvidence[0].pagination, table.pagination);
+    assert.deepEqual(milestone.tableEvidence[0].rows[0], table.rows[0].cells);
+    assert.equal(
+      buildMilestoneObservation(
+        { ...entry, executed: false },
+        before,
+        after,
+        null,
+        null,
+      ),
+      null,
+    );
+  }
+  const sorted = snapshot([], undefined, undefined, [
+    resultTable('ascending', 55),
+  ]);
+  const milestone = buildMilestoneObservation(
+    { seq: 5, action: 'click', target: 'cell 金额', executed: true },
+    after,
+    sorted,
+    null,
+    null,
+  );
+  const series = milestone.tableEvidence[0].sortValues[0];
+  assert.equal(series.column, '金额');
+  assert.deepEqual(
+    series.values,
+    Array.from({ length: 50 }, (_, i) => String(i)),
+  );
+  assert.equal(series.truncated, true);
+  const ambiguous = resultTable('ascending');
+  ambiguous.headers[0] = '金额';
+  assert.equal(
+    buildMilestoneObservation(
+      { seq: 6, action: 'click', target: 'cell 金额', executed: true },
+      after,
+      snapshot([], undefined, undefined, [ambiguous]),
+      null,
+      null,
+    ).tableEvidence[0].sortValues,
+    undefined,
+  );
+});
+
+function resultTable(direction, count = 10) {
+  return {
+    headers: ['编号', '状态', '分组', '来源', '地区', '金额'],
+    pagination: `共 ${count} 条，当前页 1`,
+    sort: direction ? [{ column: '金额', direction }] : [],
+    rows: Array.from({ length: count }, (_, i) => ({
+      cells: [
+        `A${i}`,
+        '可用',
+        '第一组',
+        '录入',
+        '东区',
+        String(direction === 'descending' ? count - i - 1 : i),
+      ],
+      controlNodeIds: [],
+    })),
+    totalRows: count,
+    rowsOmitted: 0,
+    cellsTruncated: 0,
+    cellsOmitted: 0,
+  };
+}
+
+test('early detail and intermediate results survive sampling, row removal and compact report budgets', () => {
+  const list = snapshot(
+    Array.from({ length: 20 }, (_, i) =>
+      node(`filter${i}`, { name: `筛选${i}`, value: `条件${i}` }),
+    ),
+  );
+  const detail = snapshot([
+    ...list.nodes.slice(1),
+    node('record', {
+      role: 'definition',
+      name: '编号',
+      text: 'A01',
+      enabled: false,
+    }),
+    node('hidden', {
+      role: 'definition',
+      name: '隐藏',
+      text: '不应出现',
+      visible: false,
+    }),
+    node('private', {
+      role: 'definition',
+      name: '私密',
+      text: '不应出现',
+      sensitive: true,
+    }),
+    node('text', { role: 'statictext', text: '来源：录入' }),
+  ]);
+  const click = (seq, target, after, before = list) =>
+    buildMilestoneObservation(
+      { seq, action: 'click', target, executed: true },
+      before,
+      after,
+      null,
+      null,
+    );
+  const opened = click(3, 'button 详情', detail);
+  const page = (direction) => {
+    const table = resultTable(direction, 30);
+    for (const row of table.rows) row.cells[3] = '数据'.repeat(100);
+    return snapshot([], undefined, undefined, [table]);
+  };
+  const query = click(4, 'button 搜索', page(), page());
+  const asc = click(5, 'cell 金额', page('ascending'), page());
+  const desc = click(6, 'cell 金额', page('descending'), page('ascending'));
+  const clear = click(7, 'button 清除', page(), page('descending'));
+  const ordinary = (seq) => ({
+    seq,
+    step: 'click · 展开',
+    url: 'http://fixture.local/',
+    activeModal: '窗口',
+    selectionChanges: { selected: ['项目'], deselected: [] },
+  });
+  const milestones = [
+    ordinary(1),
+    ordinary(2),
+    opened,
+    query,
+    asc,
+    desc,
+    clear,
+    ...Array.from({ length: 15 }, (_, i) => ordinary(i + 8)),
+  ];
+  const final = snapshot([
+    node('sub', { role: 'heading', text: '导航' }),
+    node('hidden', { role: 'h1', text: '隐藏', visible: false }),
+    node('primary', { role: 'h1', name: '别名', text: '可见主标题' }),
+  ]);
+  for (const compact of [false, true]) {
+    const { messages } = agentReportMessages(
+      'executor',
+      {
+        definition: compact
+          ? { ...definition, outline: Array(20).fill('长步骤'.repeat(1000)) }
+          : definition,
+      },
+      final,
+      [],
+      null,
+      null,
+      milestones,
+    );
+    const input = JSON.parse(messages.at(-1).content[0].text);
+    if (compact) assert.equal(input.inputTruncated, true);
+    assert.equal(input.finalObservation.title, final.title);
+    assert.equal(input.finalObservation.visibleHeading, '可见主标题');
+    const step = (seq) =>
+      input.milestoneObservations.find((item) => item.seq === seq);
+    assert.deepEqual(step(3).fieldValues.slice(0, 2), [
+      '编号=A01',
+      '来源：录入',
+    ]);
+    assert.doesNotMatch(JSON.stringify(step(3)), /不应出现/);
+    for (const seq of [4, 5, 6, 7]) {
+      const table = step(seq).tableEvidence[0];
+      const resolved = table.sameAsSeq
+        ? step(table.sameAsSeq).tableEvidence[0]
+        : table;
+      assert.equal(resolved.pagination, '共 30 条，当前页 1');
+      assert.equal(resolved.rows[0][0], 'A0');
+      assert.ok(resolved.rows.length >= 3);
+    }
+    for (const seq of [5, 6])
+      assert.deepEqual(
+        step(seq).tableEvidence[0].sortValues[0].values,
+        Array.from({ length: 30 }, (_, i) => String(seq === 5 ? i : 29 - i)),
+      );
+    assert.ok(estimateTokens(JSON.stringify(messages)) <= REPORT_INPUT_TOKENS);
+  }
+  assert.match(reportPrompt(false), /visibleHeading.*以可见文字为准/);
+});
+
+test('CSS flyout control changes are tied to hover, unchanged click and dismissal in both model views', async () => {
+  const trigger = node('more', { role: 'button', name: '更多' });
+  const option = node('action', { role: 'menuitem', name: '明细' });
+  const nodes = [
+    trigger,
+    node('other', { role: 'link', name: '明细' }),
+    node('private', { role: 'button', name: '不可见', sensitive: true }),
+  ];
+  const closed = snapshot([trigger]);
+  const opened = snapshot([...nodes, option]);
+  const clicked = snapshot([...nodes, option]);
+  const dismissed = snapshot([
+    trigger,
+    node('next', { role: 'tooltip', text: '已收起' }),
+  ]);
+  const call = (name, before) => [
+    {
+      name,
+      args: {
+        target: {
+          snapshotId: before.snapshotId,
+          pageId,
+          frameId: 'main',
+          nodeId: 'more',
+        },
+      },
+    },
+  ];
+  const rounds = [opened, clicked, dismissed];
+  const result = await runExecutor({
+    proposedRounds: [
+      call('hover', closed),
+      call('click', opened),
+      call('hover', clicked),
+    ],
+    executeTool(action) {
+      if (action.name === 'navigate') return success(closed);
+      if (action.name === 'observe') return success(dismissed);
+      return success(rounds.shift());
+    },
+  });
+  const actions = reportInput(result).actions;
+  const expected = [
+    { appeared: ['link 明细', 'menuitem 明细'], disappeared: [] },
+    { appeared: [], disappeared: [] },
+    {
+      appeared: ['tooltip 已收起'],
+      disappeared: ['link 明细', 'menuitem 明细'],
+    },
+  ];
+  assert.deepEqual(
+    actions.map((a) => a.action),
+    ['hover', 'click', 'hover'],
+  );
+  assert.deepEqual(
+    actions.map((a) => a.visibilityChanges),
+    expected,
+  );
+  for (const [index, delta] of expected.entries()) {
+    const message = result.modelPayloads[index + 1].messages.findLast(
+      (m) => m.role === 'tool',
+    );
+    assert.deepEqual(
+      JSON.parse(message.content[1].text).observation.visibilityChanges,
+      delta,
+    );
+  }
+  const longTrail = [
+    ...actions,
+    ...Array.from({ length: 40 }, (_, i) => ({
+      action: 'observe',
+      executed: true,
+      seq: i + 10,
+    })),
+  ];
+  const { messages } = agentReportMessages(
+    'executor',
+    {
+      definition: {
+        ...definition,
+        outline: Array(20).fill('说明'.repeat(2000)),
+      },
+    },
+    dismissed,
+    longTrail,
+    null,
+    null,
+  );
+  const compact = JSON.parse(messages.at(-1).content[0].text);
+  assert.equal(compact.inputTruncated, true);
+  assert.deepEqual(
+    compact.actions.slice(0, 3).map((a) => a.visibilityChanges),
+    expected,
+  );
 });
 
 test('table milestone keeps rows, pagination, sort, effective filters, and the clicked source row', () => {

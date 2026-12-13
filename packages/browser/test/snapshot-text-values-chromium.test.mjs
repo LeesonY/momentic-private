@@ -651,3 +651,123 @@ test('a placeholder stays its own field and an invalid control says so', async (
     await host.close();
   }
 });
+
+test('visible primary headings keep rendered text distinct from the document title', async (t) => {
+  const manager = new BrowserManager();
+  t.after(() => manager.close());
+  const browser = await session(manager, 'http://fixture.test');
+  t.after(() => browser.close());
+  const page = browser.getPage();
+  const observe = () => browser.getSnapshot({ forceFresh: true });
+  await page.setContent(`<title>页面标题</title>
+    <h1 hidden>隐藏标题</h1><div style="opacity:0"><h1>透明标题</h1></div>
+    <h1 data-testid="title"><span>订单</span><span aria-hidden="true">图标</span>详情<span hidden>隐藏</span><span data-sensitive="true">私密标题</span></h1>`);
+  const first = await observe();
+  assert.equal(first.title, '页面标题');
+  const heading = first.nodes.find((n) => n.visible && n.role === 'heading');
+  assert.equal(heading.nodeId, 'testid_title');
+  assert.equal(heading.text, '订单详情');
+  assert.doesNotMatch(JSON.stringify(first.nodes), /隐藏|透明标题|私密标题/);
+
+  await page.setContent(
+    `<div role="heading" aria-level="1"><span>当前</span>记录</div>`,
+  );
+  assert.equal(
+    (await observe()).nodes.find((n) => n.role === 'heading').text,
+    '当前记录',
+  );
+  await page.setContent(`<div role="heading" aria-level="2">导航</div>
+    <div role="heading" aria-level="1">应用</div>
+    <h1>记录<span>详情</span></h1><h1 role="button">返回</h1>`);
+  const multiple = await observe();
+  assert.equal(multiple.nodes.find((n) => n.role === 'h1').text, '记录详情');
+  assert.equal(multiple.nodes.find((n) => n.role === 'button').text, '返回');
+  await page
+    .locator('h1')
+    .first()
+    .evaluate((el) => el.remove());
+  assert.equal(
+    (await observe()).nodes.find((n) => n.role === 'h1').text,
+    '应用',
+  );
+});
+
+test('only adjacent visible read-only descriptions become labelled, redacted definitions', async (t) => {
+  const manager = new BrowserManager();
+  t.after(() => manager.close());
+  const browser = await session(manager, 'http://fixture.test');
+  t.after(() => browser.close());
+  const page = browser.getPage();
+  await page.setContent(`<dl>
+    <dt>订<span>单号</span></dt><dd><span>A-</span><span>123</span><span hidden>隐藏片段</span></dd>
+    <dt hidden>隐藏标签</dt><dd>无可见标签</dd><dt>联系人</dt><dd hidden>隐藏值</dd>
+    <dt>令牌</dt><dd><span>私密内容</span></dd>
+    <dt>备注</dt><dd>token=示例标记</dd>
+    <dt>内部</dt><dd data-sensitive="true"><span>私密字段</span></dd>
+    <dt>其他</dt><dd><span data-sensitive="true">私密子项</span></dd>
+    <dt>别名一</dt><dt>别名二</dt><dd>多个标签</dd>
+    <dt>选项</dt><dd>第一项</dd><dd>第二项</dd>
+    <dt>操作</dt><dd>原文<button data-testid="edit" onclick="this.textContent='已点击'">编辑</button></dd>
+    <dt>跳转</dt><dd onclick="void 0">可点击值</dd>
+    <dt>修改</dt><dd>编辑中<input data-testid="field" value="原值"></dd>
+    <dt>链接</dt><dd><span style="cursor:pointer">带操作的文本</span></dd>
+  </dl>
+  <table><tr><td class="el-descriptions__label">状态</td><td class="el-descriptions__content"><span>已完成</span></td></tr>
+    <tr><td class="el-descriptions__label">访问凭证</td><td class="el-descriptions__content"><span>私密标记</span></td></tr></table>
+  <div><span class="ant-descriptions-item-label">负责人</span><span class="ant-descriptions-item-content">王五</span></div>
+  <div><span class="el-descriptions__label">错配</span><span class="ant-descriptions-item-content">跨组件</span></div>
+  <div><span class="ant-descriptions-item-label">上一行</span></div><div><span class="ant-descriptions-item-content">下一行</span></div>
+  <table><tr><th>普通列</th><td>普通值</td></tr></table>`);
+  const snapshot = await browser.getSnapshot({ forceFresh: true });
+  const definitions = snapshot.nodes.filter((n) => n.role === 'definition');
+  assert.deepEqual(
+    definitions.map((n) => [n.name, n.text]),
+    [
+      ['订单号', 'A-123'],
+      ['令牌', '[redacted]'],
+      ['备注', 'token=[redacted]'],
+      ['状态', '已完成'],
+      ['访问凭证', '[redacted]'],
+      ['负责人', '王五'],
+    ],
+  );
+  assert.ok(
+    definitions.every((n) => n.visible && !n.enabled && !n.relatedNodeId),
+  );
+  assert.ok(
+    snapshot.tables.some((table) =>
+      table.rows.some((row) => row.cells.includes('[redacted]')),
+    ),
+  );
+  assert.doesNotMatch(JSON.stringify(snapshot), /隐藏|私密|示例标记/);
+  assert.equal(snapshot.nodes.find((n) => n.text === '普通值').role, 'cell');
+  assert.equal(
+    snapshot.nodes.find((n) => n.nodeId === 'testid_field').value,
+    '原值',
+  );
+  const edit = snapshot.nodes.find((n) => n.nodeId === 'testid_edit');
+  assert.equal(edit.role, 'button');
+  assert.equal(edit.enabled, true);
+  const clicked = await browser.executeTool({
+    name: 'click',
+    args: { target: target(snapshot, edit) },
+  });
+  assert.equal(clicked.status, 'succeeded');
+  assert.equal(await page.locator('button').innerText(), '已点击');
+});
+
+test('description values survive body copy within the existing text budget', async (t) => {
+  const manager = new BrowserManager();
+  t.after(() => manager.close());
+  const browser = await session(manager, 'http://fixture.test');
+  t.after(() => browser.close());
+  await browser
+    .getPage()
+    .setContent(
+      `${'<p>正文</p>'.repeat(450)}<dl><dt>编号</dt><dd>42</dd></dl>`,
+    );
+  const snapshot = await browser.getSnapshot({ forceFresh: true });
+  assert.equal(snapshot.nodes.find((n) => n.role === 'definition').text, '42');
+  assert.equal(snapshot.nodes.length, 400);
+  assert.equal(snapshot.truncated, true);
+});
