@@ -16,12 +16,12 @@ const { Client } = createRequire(
 const connection = process.env.LOCALQA_TEST_DATABASE_URL;
 if (!connection || new URL(connection).pathname !== '/localqa_p54')
   throw new Error('Requires a disposable localqa_p54 database');
-const sample = JSON.parse(
+const samples = JSON.parse(
   readFileSync(
     new URL('../../../docs/examples/report.sample.json', import.meta.url),
     'utf8',
   ),
-).cases.find((c) => c.outcome === 'blocked');
+).cases;
 const origin = 'https://history.test:8443';
 const ago = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
 const empty = { snapshots: [], cases: [] };
@@ -96,13 +96,15 @@ test('page history respects visible terminal runs, environment, origin, TTL and 
     );
     return id;
   }
-  async function seed(runId, age = 2) {
+  async function seed(runId, age = 2, status = 'blocked') {
     const id = randomUUID(),
       task = randomUUID(),
       attemptId = randomUUID(),
       verdictId = randomUUID();
+    const sample = samples.find((c) => c.outcome === status);
     const definition = {
       ...sample.definition,
+      title: `检查 ${status}`,
       id,
       runId,
       projectId,
@@ -128,10 +130,36 @@ test('page history respects visible terminal runs, environment, origin, TTL and 
       `INSERT INTO case_attempts(id,project_id,run_id,case_id,task_id,attempt_number,status,context_id) VALUES($1,$2,$3,$4,$5,1,'completed',gen_random_uuid())`,
       [attemptId, projectId, runId, id, task],
     );
+    if (status === 'passed') {
+      const artifact = randomUUID();
+      await db.query(
+        `INSERT INTO artifacts(id,project_id,run_id,task_id,document,retain_until)
+         VALUES($1,$2,$3,$4,$5,now()+interval '1 day')`,
+        [
+          artifact,
+          projectId,
+          runId,
+          task,
+          {
+            id: artifact,
+            projectId,
+            runId,
+            taskId: task,
+            status: 'available',
+            redaction: 'applied',
+          },
+        ],
+      );
+      verdict.criterionResults = verdict.criterionResults.map((result) => ({
+        ...result,
+        evidenceRefs: [artifact],
+      }));
+    }
     await db.query(
       `INSERT INTO verdicts(id,project_id,case_id,attempt_id,document,payload_hash,fencing_token) VALUES($1,$2,$3,$4,$5,repeat('b',64),1)`,
       [verdictId, projectId, id, attemptId, verdict],
     );
+    if (status !== 'blocked') return;
     const snapshot = {
       snapshotId: randomUUID(),
       displayUrl: origin + '/list',
@@ -161,6 +189,9 @@ test('page history respects visible terminal runs, environment, origin, TTL and 
   const latest = await run({ status: 'running', created: 500 });
   const { snapshot, task } = await seed(latest, 25);
   await seed(latest, 400);
+  await seed(latest, 23, 'issue_found');
+  await seed(latest, 24, 'passed');
+  await seed(latest, 401, 'passed');
   const deleted = await run();
   await db.query(
     'INSERT INTO run_deletions(project_id,run_id,deleted_by) VALUES($1,$2,$3)',
@@ -240,7 +271,11 @@ test('page history respects visible terminal runs, environment, origin, TTL and 
   assert.deepEqual(history.snapshots, [snapshot]);
   assert.deepEqual(
     history.cases.map((c) => c.definition.runId),
-    [latest],
+    [latest, latest, latest],
+  );
+  assert.deepEqual(
+    history.cases.map((c) => c.outcome),
+    ['issue_found', 'passed', 'blocked'],
   );
   const [fact] = buildKnownPageFacts(
     history.snapshots,
@@ -249,7 +284,11 @@ test('page history respects visible terminal runs, environment, origin, TTL and 
     origin,
   );
   assert.equal(fact.listTotal, 1);
-  assert.equal(fact.lastBlocked.reasonCode, sample.verdict.reasonCode);
+  assert.equal(
+    fact.lastBlocked.reasonCode,
+    samples.find((c) => c.outcome === 'blocked').verdict.reasonCode,
+  );
+  assert.deepEqual(fact.recentCoverage, { tested: 3, passed: ['检查 passed'] });
   const plan = (
     await db.query(
       'EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) ' + lookup.sql,
@@ -301,9 +340,16 @@ test('page history respects visible terminal runs, environment, origin, TTL and 
     status: 'running',
     created: 10,
   });
-  await seed(cancelled, 6);
+  await seed(cancelled, 9);
+  for (let i = 0; i < 101; i++) await seed(cancelled, 6, 'passed');
   await finish(cancelled, 'cancelled', 5);
   await asViewer();
-  assert.equal((await read(noEnv)).cases[0].definition.runId, cancelled);
+  const saturated = await read(noEnv);
+  assert.equal(saturated.cases[0].definition.runId, cancelled);
+  assert.equal(
+    saturated.cases.filter((item) => item.outcome === 'passed').length,
+    100,
+  );
+  assert.equal(saturated.cases.at(-1).outcome, 'blocked');
   assert.equal((await read(current)).cases[0].definition.runId, latest);
 });

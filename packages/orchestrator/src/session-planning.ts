@@ -21,8 +21,9 @@ export type PlannedSessionCase = CandidateCase & {
 };
 export type PlannerEntryPoint = 'create' | 'export' | 'import' | 'detail';
 export const KNOWN_PAGE_FACTS_MAX = 8;
-// Reserve 20 bytes for the Planner JSON property name and separator.
-export const KNOWN_PAGE_FACTS_MAX_BYTES = 2_180;
+// Keep the original page budget, with a small allowance for coverage hints.
+export const KNOWN_PAGE_FACTS_BASE_BYTES = 2_180;
+export const KNOWN_PAGE_FACTS_MAX_BYTES = KNOWN_PAGE_FACTS_BASE_BYTES + 512;
 export const KNOWN_PAGE_FACTS_TTL_MS = 6 * 60 * 60 * 1000;
 export interface PlannerPageFact {
   pageKey: string;
@@ -35,6 +36,7 @@ export interface PlannerPageFact {
   pageSize?: number;
   entryPointsObserved: PlannerEntryPoint[];
   observationTruncated: boolean;
+  recentCoverage?: { tested: number; passed: string[] };
   lastBlocked?: {
     title: string;
     reasonCode: string;

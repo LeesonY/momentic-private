@@ -16,6 +16,7 @@ import type { Coordinator, JobRow } from './core.js';
 import { AUTH_PROFILE_BREAKER_MESSAGE } from './auth-execution.js';
 import {
   exploreStopLossFinishGap,
+  KNOWN_PAGE_FACTS_BASE_BYTES,
   KNOWN_PAGE_FACTS_MAX,
   KNOWN_PAGE_FACTS_MAX_BYTES,
   KNOWN_PAGE_FACTS_TTL_MS,
@@ -676,9 +677,16 @@ export async function readPreviousPageHistory(
       verdict: unknown;
       outcome: string;
     }>(
-      `SELECT definition,verdict,outcome FROM public.run_case_records($1,$2)
-       WHERE outcome IN ('blocked','inconclusive')
-       ORDER BY verdict->>'createdAt' DESC NULLS LAST LIMIT 100`,
+      // Keep the existing history of blockers even after a long string of passes.
+      `SELECT definition,verdict,outcome FROM (
+         SELECT definition,verdict,outcome,row_number() OVER (
+           PARTITION BY outcome IN ('passed','issue_found')
+           ORDER BY verdict->>'createdAt' DESC NULLS LAST,id DESC
+         ) AS position
+         FROM public.run_case_records($1,$2)
+         WHERE outcome IN ('blocked','inconclusive','passed','issue_found')
+       ) recent WHERE position <= 100
+       ORDER BY verdict->>'createdAt' DESC NULLS LAST`,
       [run.projectId, prior.id],
     )
   ).rows.map((row) =>
@@ -1482,31 +1490,51 @@ export function buildKnownPageFacts(
   const facts = [...pageFacts.values()]
     .sort((a, b) => b.at - a.at)
     .slice(0, KNOWN_PAGE_FACTS_MAX);
-  const blocked = cases
+  const recent = cases
     .filter(
       (item) =>
         item.verdict &&
-        Number.isFinite(Date.parse(item.verdict.createdAt)) &&
+        item.verdict.status === item.outcome &&
         now - Date.parse(item.verdict.createdAt) <= KNOWN_PAGE_FACTS_TTL_MS &&
-        Date.parse(item.verdict.createdAt) <= now + 60_000 &&
-        (item.outcome === 'blocked' || item.outcome === 'inconclusive'),
+        Date.parse(item.verdict.createdAt) <= now + 60_000,
     )
     .sort(
       (a, b) =>
         Date.parse(b.verdict!.createdAt) - Date.parse(a.verdict!.createdAt),
     );
   const latestBlocked = new Map<string, CaseRecord>();
-  for (const item of blocked) {
+  const maxTitles = 3;
+  const coverage = new Map<
+    string,
+    { tested: number; passed: string[]; seen: Set<string> }
+  >();
+  for (const item of recent) {
     const step = item.definition.outline[0] ?? '';
-    const url = step.startsWith('Navigate ')
-      ? step.slice('Navigate '.length)
-      : fallbackUrl;
-    const key = keyFor(url);
+    const hasEntry = step.startsWith('Navigate ');
+    const key = keyFor(hasEntry ? step.slice('Navigate '.length) : fallbackUrl);
+    if (!facts.some((fact) => fact.pageKey === key && !fact.stale)) continue;
     if (
-      facts.some((fact) => fact.pageKey === key && !fact.stale) &&
+      (item.outcome === 'blocked' || item.outcome === 'inconclusive') &&
       !latestBlocked.has(key)
     )
       latestBlocked.set(key, item);
+    // A shared fallback URL cannot establish which page the case tested.
+    if (!hasEntry) continue;
+    let page = coverage.get(key);
+    if (!page) {
+      page = { tested: 0, passed: [], seen: new Set() };
+      coverage.set(key, page);
+    }
+    page.tested++;
+    // Latest result per exact title wins. Never infer operations from keywords.
+    const title = item.definition.title.trim();
+    if (!title || page.seen.has(title) || page.passed.length >= maxTitles)
+      continue;
+    page.seen.add(title);
+    if (item.outcome === 'passed') {
+      const label = safeWriteText(title, 32).trim();
+      if (label && !page.passed.includes(label)) page.passed.push(label);
+    }
   }
   for (const fact of facts) {
     const item = latestBlocked.get(fact.pageKey);
@@ -1530,9 +1558,28 @@ export function buildKnownPageFacts(
   while (
     output.length &&
     Buffer.byteLength(JSON.stringify(output), 'utf8') >
-      KNOWN_PAGE_FACTS_MAX_BYTES
+      KNOWN_PAGE_FACTS_BASE_BYTES
   )
     output.pop();
+  // Add counts to all retained pages before spending spare bytes on titles.
+  for (const fact of output) {
+    const page = coverage.get(fact.pageKey);
+    if (page) fact.recentCoverage = { tested: page.tested, passed: [] };
+  }
+  let remaining =
+    KNOWN_PAGE_FACTS_MAX_BYTES - Buffer.byteLength(JSON.stringify(output));
+  for (let i = 0; i < maxTitles; i++) {
+    for (const fact of output) {
+      const title = coverage.get(fact.pageKey)?.passed[i];
+      if (!title || !fact.recentCoverage) continue;
+      const { passed } = fact.recentCoverage;
+      const bytes =
+        Buffer.byteLength(JSON.stringify(title)) + (passed.length ? 1 : 0);
+      if (bytes > remaining) continue;
+      passed.push(title);
+      remaining -= bytes;
+    }
+  }
   return output;
 }
 

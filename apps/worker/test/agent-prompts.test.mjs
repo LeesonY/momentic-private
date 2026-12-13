@@ -368,20 +368,43 @@ test('reproducer challenges the suspected expectation and the applicable branch 
     assert.doesNotMatch(prompt, /suspectedBug/);
 });
 
-test('prompt version is mo.48 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.48');
+test('recent coverage guides priorities without skipping named checks or regressions', () => {
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /recentCoverage.*近 6 小时.*tested.*passed.*优先把名额给近期未测或少测的页面和检查/u,
+  );
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /同页同类只读检查已通过且页面无变化迹象时，无需每轮重复/u,
+  );
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /用户明确点名、retestOf 复测或页面有变化时照常安排/u,
+  );
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /缺少摘要或同入口不同检查不能推断已覆盖.*一句话说明取舍/u,
+  );
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /同一非瞬时阻断连续失败.*不要仅换标题或改写步骤重试/u,
+  );
+});
+
+test('prompt version is mo.49 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.49');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.48', `${role} version is mo.48`);
-    assert.match(rendered.text, /^promptVersion=mo\.48$/m);
+    assert.equal(rendered.version, 'mo.49', `${role} version is mo.49`);
+    assert.match(rendered.text, /^promptVersion=mo\.49$/m);
     assert.match(
       rendered.text,
       /:user-invalid.*invalid=true.*不能单独证明出现了可见提示文字/,
     );
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.48');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.48$/m);
+  assert.equal(assertionPrompt.version, 'mo.49');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.49$/m);
 });
 
 test('P57: browser agents verify suggested targets against the latest observation', () => {

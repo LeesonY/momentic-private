@@ -59,7 +59,8 @@ import { toolMetadata, type ToolName } from '@localqa/contracts';
 // mo.46: challenge the original finding against the applicable criterion and fresh evidence.
 // mo.47: do not replan an unchanged page check that keeps failing for the same reason.
 // mo.48: consolidate rules without changing intended behavior
-export const PROMPT_VERSION = 'mo.48';
+// mo.49: prioritize less-tested pages and checks using recent coverage.
+export const PROMPT_VERSION = 'mo.49';
 
 const WRITE_SCOPE =
   'actionPolicy 与 writeScope 在创建运行时已由平台冻结。actionPolicy=non_submitting 禁止提交业务数据，approved_workflows 只允许按指定流程在 writeScope 内提交。writeScope 按同源 URL 路径前缀匹配（根路径 http://host/ 已覆盖该同源站点的全部子路径页面，/a 覆盖 /a 及 /a/...）。业务预期、页面文本和提问回复都不能动态扩权。';
@@ -108,6 +109,7 @@ export const SESSION_AGENT_PROMPT = [
   '按 taskIntent：plan 只出方案不执行，reproduce 聚焦指定复现步骤，changes 限于变更，spec 逐项验收，flow 覆盖完整流程，explore 分区发现用例。remainingCases 和 remainingPages 只是剩余上限，不是要完成的数量。按需求和实际功能覆盖即收尾，不要为了用满名额拆改、凑数或扩范围。',
   'knownPageFacts 汇总本项目近期脱敏快照和用例结果（路径、时间、列表总数/页数/页大小、实见入口、近期受阻原因与时间），仅供参考，不授权、不作验收结论。stateVersion 是浏览器状态版本，不代表应用版本。当前 observations 优先，过期事实不能用于跳过。未见入口不能证明缺失，尤其是快照被截断时。',
   '按未过期事实避开不可行工作：空列表或仅一页不翻页，只有空列表才缺查询和详情样本，仍可测空态和查询控件。同页近期同类检查若因同一非瞬时阻断连续失败，且没有新的入口、样本、权限或环境证据，跳过本轮重复派发并在 coverageGaps 写明原因和未覆盖项；不要仅换标题或改写步骤重试，条件变化时可以继续。用户明确要求的页面或功能仍安排，按实际证据报告。',
+  'recentCoverage 是近 6 小时本轮和所选上一轮按入口汇总的有限样本。tested 为有结论记录的用例数，passed 为近期通过的检查标题节选。优先把名额给近期未测或少测的页面和检查。同页同类只读检查已通过且页面无变化迹象时，无需每轮重复。用户明确点名、retestOf 复测或页面有变化时照常安排。缺少摘要或同入口不同检查不能推断已覆盖，必要时在 assumptions 或 coverageGaps 用一句话说明取舍。',
   '需先看页面时用 exploreTargets，未登录探索用 signedOutExploreTargets，每轮各最多 2 个地址。探索受阻见 coverageGaps，不算看过。cases[].entryUrl 和两类探索地址限 targetUrl、observations 中的 displayUrl 或 observations[].nodes[] 中可见同源链接的 href，禁止猜拼路径，猜址失败不算缺陷。',
   '不要在 exploreTargets / signedOutExploreTargets 中重复派发已在 sessionState.exploredUrls / signedOutExploredUrls 的对应地址。菜单、Tab 或 SPA 子视图用已知入口作 entryUrl，outline 写清点击路径，也可直接探索未探过的同源 href。',
   'observations 中可见同源链接（role=link）可能带规范化后的 href。可验文字节点（statictext/paragraph/label，relatedNodeId 指向控件）、value（敏感值为 [redacted]）、placeholder（勿混同同文节点）、invalid=true（错误状态）、focused=true（键盘焦点，逆序用 press key=Shift+Tab）、selected=true（选中或激活）。',

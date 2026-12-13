@@ -3,7 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { taskKey } from '@localqa/domain';
-import { reviewSessionProposal } from '../dist/session-planning.js';
+import {
+  KNOWN_PAGE_FACTS_MAX_BYTES,
+  reviewSessionProposal,
+} from '../dist/session-planning.js';
 import { buildKnownPageFacts } from '../dist/session-agent.js';
 import { retrySessionCases } from '../dist/session-retries.js';
 import { sessionModelContext } from '../dist/session-schemas.js';
@@ -88,6 +91,11 @@ const userSpecCandidate = (title, sourceQuote = '用户明确要求新增功能'
 test('planner context includes fresh history from the implicit previous run only', async () => {
   const { agent, client, run } = sessionFixture();
   const prior = randomUUID();
+  const passed = sessionFixture().addCase('passed', {
+    runId: prior,
+    title: '查看列表',
+    outline: [`Navigate ${entry}`],
+  });
   const query = client.query.bind(client);
   const sources = [];
   client.query = async (sql, params) => {
@@ -110,7 +118,8 @@ test('planner context includes fresh history from the implicit previous run only
           ],
         };
       }
-      return { rows: [] };
+      assert.match(sql, /'passed','issue_found'/);
+      return { rows: [passed] };
     }
     return query(sql, params);
   };
@@ -118,9 +127,163 @@ test('planner context includes fresh history from the implicit previous run only
   const { knownPageFacts } = sessionModelContext(context);
   assert.equal(knownPageFacts.length, 1);
   assert.equal(knownPageFacts[0].listTotal, 1);
+  assert.deepEqual(knownPageFacts[0].recentCoverage, {
+    tested: 1,
+    passed: ['查看列表'],
+  });
+  assert.equal(
+    'knownPageFacts' in sessionModelContext(context, 'summarize'),
+    false,
+  );
+  const large = {
+    ...context,
+    sources: Array.from({ length: 8 }, (_, i) => ({
+      kind: 'user_spec',
+      ref: `brief:${i}`,
+      text: '字'.repeat(2000),
+    })),
+    knownPageFacts: Array.from({ length: 8 }, (_, i) => ({
+      ...knownPageFacts[0],
+      pageKey: `${entry}/${i}`,
+    })),
+  };
+  assert.deepEqual(
+    sessionModelContext(large).knownPageFacts,
+    large.knownPageFacts.slice(0, 4),
+  );
+  assert.equal(
+    'knownPageFacts' in sessionModelContext(large, 'summarize'),
+    false,
+  );
   assert.equal(sources.length, 2);
   assert.match(sources[0], /auth_session_id IS NULL[\s\S]*LIMIT 40/);
-  assert.match(sources[1], /run_case_records[\s\S]*LIMIT 100/);
+  assert.match(
+    sources[1],
+    /PARTITION BY[\s\S]*run_case_records[\s\S]*position <= 100/,
+  );
+});
+
+test('coverage uses only fresh matching page verdicts and respects newer outcomes', () => {
+  const f = sessionFixture();
+  const now = Date.now();
+  const ttl = 6 * 3600_000;
+  const dated = (outcome, title, age, url = entry) => {
+    const record = f.addCase(outcome, { title, outline: [`Navigate ${url}`] });
+    if (record.verdict)
+      record.verdict.createdAt = new Date(now - age).toISOString();
+    return record;
+  };
+  const pages = [
+    snapshot(entry),
+    snapshot(`${entry}/empty`),
+    snapshot(`${entry}/stale`, [], {
+      capturedAt: new Date(now - ttl - 1).toISOString(),
+    }),
+  ];
+  const facts = buildKnownPageFacts(
+    pages,
+    [
+      dated('passed', '分页', 100),
+      dated('passed', '排序', 200),
+      dated('issue_found', '排序', 5),
+      dated('passed', '分页', 10),
+      dated('passed', '查看详情', ttl, `${entry}?ignored=hidden#ignored`),
+      dated('inconclusive', '条件查询', 3),
+      dated('blocked', '导出', 2),
+      dated('passed', '过期', ttl + 1),
+      dated('passed', '未来', -60_001),
+      dated('passed', '跨域', 0, 'https://outside.test/dashboard'),
+      dated('passed', '旧页面', 0, `${entry}/stale`),
+      dated('not_run', '未执行', 0),
+      f.addCase('passed', { title: '无入口', outline: ['只看页面'] }),
+    ],
+    context.allowedOrigins,
+    entry,
+    now,
+  );
+  const fact = facts.find((row) => row.pageKey === entry);
+  assert.deepEqual(fact.recentCoverage, {
+    tested: 7,
+    passed: ['分页', '查看详情'],
+  });
+  assert.equal(fact.lastBlocked.title, '导出');
+  for (const other of facts.filter((row) => row !== fact))
+    assert.equal('recentCoverage' in other, false);
+  assert.doesNotMatch(
+    JSON.stringify(facts),
+    /ignored|hidden|跨域|过期|未来|无入口/u,
+  );
+  assert.deepEqual(
+    buildKnownPageFacts(
+      [],
+      [dated('passed', '分页', 0)],
+      context.allowedOrigins,
+      entry,
+    ),
+    [],
+  );
+});
+
+test('coverage bounds multibyte labels and preserves the pages and blockers already in budget', () => {
+  const f = sessionFixture();
+  const pages = Array.from({ length: 10 }, (_, i) =>
+    snapshot(`${entry}/${i}`, [], {
+      capturedAt: new Date(Date.now() - i * 1000).toISOString(),
+    }),
+  );
+  const make = (outcome, url, title) =>
+    f.addCase(outcome, { title, outline: [`Navigate ${url}`] });
+  const records = pages.flatMap(({ displayUrl }) =>
+    Array.from({ length: 5 }, (_, i) =>
+      make('passed', displayUrl, `${i}核对${'结果'.repeat(23)}`),
+    ),
+  );
+  const build = (cases) =>
+    buildKnownPageFacts(pages, cases, context.allowedOrigins, entry);
+  const [one] = build(records.slice(0, 5));
+  assert.equal(one.recentCoverage.passed.length, 3);
+  assert.ok(
+    one.recentCoverage.passed.every((text) => Array.from(text).length === 32),
+  );
+  const blocked = [make('blocked', pages[0].displayUrl, '新增')];
+  const facts = build([...blocked, ...records]);
+  const baseFact = ({ recentCoverage: _coverage, ...rest }) => rest;
+  assert.deepEqual(facts.map(baseFact), build(blocked).map(baseFact));
+  assert.equal(facts.length, 8);
+  assert.ok(facts.every(({ recentCoverage }) => recentCoverage.tested >= 5));
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(facts)) <= KNOWN_PAGE_FACTS_MAX_BYTES,
+  );
+  assert.ok(
+    facts.some(({ recentCoverage }) => recentCoverage.passed.length < 3),
+  );
+});
+
+test('coverage is advisory for named checks and does not change proposals without history', async () => {
+  const f = sessionFixture();
+  assert.equal(
+    'knownPageFacts' in
+      sessionModelContext(await f.agent.context(f.client, f.run)),
+    false,
+  );
+  const title = '核对列表显示';
+  const wanted = userSpecCandidate(title, title);
+  const request = proposal({ cases: [wanted] });
+  const base = {
+    ...context,
+    sources: [{ kind: 'user_spec', ref: 'brief:explicit', text: title }],
+  };
+  const reviewed = reviewSessionProposal(request, base);
+  assert.equal(reviewed.cases.length, 1);
+  assert.deepEqual(
+    reviewSessionProposal(request, {
+      ...base,
+      knownPageFacts: [
+        pageFact({ recentCoverage: { tested: 12, passed: [title] } }),
+      ],
+    }),
+    reviewed,
+  );
 });
 
 test('platform page facts derive bounded counts, current visible entries, and ignore stale entry observations', () => {

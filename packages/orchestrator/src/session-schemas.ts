@@ -718,11 +718,8 @@ export function sessionModelContext(
   if (size() > 24000) result['observations'] = observationsFor(20, 4);
   if (size() > 24000) result['observations'] = observationsFor(12, 4);
   if (size() > 24000) result['observations'] = observationsFor(8, 2);
-  if (size() > 24000 && context.knownPageFacts?.length) {
-    const facts = context.knownPageFacts;
-    delete result['knownPageFacts'];
-    result['knownPageFacts'] = facts.slice(0, 4);
-  }
+  if (purpose === 'plan' && size() > 24000 && context.knownPageFacts?.length)
+    result['knownPageFacts'] = context.knownPageFacts.slice(0, 4);
   if (size() > 24000 && known.length)
     result['knownFindings'] = known
       .slice(0, 15)
