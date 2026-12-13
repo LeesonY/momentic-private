@@ -57,6 +57,7 @@ import {
   buildOriginSummarySnapshot,
   captureBrowserSnapshot,
   clearTrackedMainDocumentStatus,
+  cleanDropdownInventory,
   resolveFallbackMainDocumentStatus,
   sameSnapshotTargetLocation,
   scrubSnapshotNodeCaptions,
@@ -2527,6 +2528,14 @@ export class BrowserSessionImpl implements BrowserSession {
               displayUrl: text(entry.displayUrl),
               title: entry.switchable ? sanitizeText(text(entry.title)) : '',
             })),
+          }
+        : {}),
+      ...(snapshot.dropdownInventory
+        ? {
+            dropdownInventory: cleanDropdownInventory(
+              snapshot.dropdownInventory,
+              dialogText,
+            ),
           }
         : {}),
     };

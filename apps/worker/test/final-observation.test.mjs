@@ -4040,7 +4040,7 @@ test('report keeps the retry step beside failed reads and signals omitted older 
   assert.ok(payload.actions.some((action) => action.seq === 1));
 });
 
-test('the report lists every visible control so a missing entry can be stated', () => {
+test('the report inventories visible controls and collapsed dropdown entries separately', () => {
   const nodes = Array.from({ length: 180 }, (_, index) =>
     node(`text-${index}`, {
       role: 'statictext',
@@ -4048,14 +4048,160 @@ test('the report lists every visible control so a missing entry can be stated', 
       text: `说明${index}`,
     }),
   );
-  const page = snapshot([
-    ...nodes,
-    node('search', { role: 'button', name: '搜索' }),
-    node('create', { role: 'button', name: '新建任务' }),
-    node('create-again', { role: 'button', name: '新建任务' }),
-    node('hidden-export', { role: 'button', name: '导出', visible: false }),
-  ]);
-  assert.deepEqual(controlInventory(page), { controls: ['搜索', '新建任务'] });
+  const page = {
+    ...snapshot([
+      ...nodes,
+      node('search', { role: 'button', name: '搜索' }),
+      node('create', { role: 'button', name: '新建任务' }),
+      node('create-again', { role: 'button', name: '新建任务' }),
+      node('hidden-export', { role: 'button', name: '导出', visible: false }),
+    ]),
+    dropdownInventory: {
+      collapsedItems: [
+        { name: '导出', triggerName: '更多' },
+        { name: '查看详情' },
+      ],
+      collapsedItemsOmitted: 2,
+      unexpandedTriggers: ['操作'],
+      unexpandedTriggersOmitted: 0,
+      scanIncomplete: false,
+    },
+  };
+  assert.deepEqual(controlInventory(page), {
+    controls: ['搜索', '新建任务'],
+    collapsedMenuItems: [
+      { name: '导出', triggerName: '更多' },
+      { name: '查看详情' },
+    ],
+    collapsedMenuItemsOmitted: 2,
+    unexpandedDropdownTriggers: ['操作'],
+    unexpandedDropdownTriggersOmitted: 0,
+    dropdownInventoryIncomplete: false,
+  });
+  const action = actionObservation(page);
+  // Visible controls are already in the step's nodes; only the report repeats them.
+  assert.equal('controls' in action, false);
+  const { controls: _controls, ...dropdownOnly } = controlInventory(page);
+  assert.deepEqual(
+    {
+      collapsedMenuItems: action.collapsedMenuItems,
+      collapsedMenuItemsOmitted: action.collapsedMenuItemsOmitted,
+      unexpandedDropdownTriggers: action.unexpandedDropdownTriggers,
+      unexpandedDropdownTriggersOmitted:
+        action.unexpandedDropdownTriggersOmitted,
+      dropdownInventoryIncomplete: action.dropdownInventoryIncomplete,
+    },
+    dropdownOnly,
+  );
+  const legacyAction = actionObservation(snapshot([]));
+  assert.equal('collapsedMenuItems' in legacyAction, false);
+  assert.equal('unexpandedDropdownTriggers' in legacyAction, false);
   assert.equal(compactObservation(page).truncated, true);
-  assert.match(reportPrompt(false), /以 controls 为准/);
+  const prompt = reportPrompt(false);
+  assert.match(prompt, /collapsedMenuItemsOmitted/);
+  assert.match(prompt, /unexpandedDropdownTriggersOmitted/);
+  assert.match(prompt, /truncated=true 只表示 nodes 不完整/);
+  assert.match(prompt, /controls 与 collapsedMenuItems 都没有目标/);
+  assert.match(prompt, /unexpandedDropdownTriggers.*没有未核验/);
+  assert.match(prompt, /dropdownInventoryIncomplete=false/);
+  assert.match(
+    prompt,
+    /controlsOmitted、collapsedMenuItemsOmitted 与 unexpandedDropdownTriggersOmitted 均为 0（仅 controlsOmitted 缺省按 0 计）/,
+  );
+  assert.match(prompt, /收起项只证明入口存在，不能直接点击/);
+  assert.doesNotMatch(
+    prompt,
+    /dropdownInventory\.(?:collapsedItems|unexpandedTriggers)/,
+  );
+  assert.doesNotMatch(prompt, /visible=true|enabled=true/);
+  const report = agentReportMessages(
+    'executor',
+    { definition, finding: null },
+    page,
+    [],
+    null,
+    null,
+  );
+  const payload = JSON.parse(report.messages.at(-1).content[0].text);
+  assert.deepEqual(payload.finalObservation.collapsedMenuItems, [
+    { name: '导出', triggerName: '更多' },
+    { name: '查看详情' },
+  ]);
+  assert.equal(payload.finalObservation.collapsedMenuItemsOmitted, 2);
+  assert.deepEqual(payload.finalObservation.unexpandedDropdownTriggers, [
+    '操作',
+  ]);
+  assert.equal(payload.finalObservation.unexpandedDropdownTriggersOmitted, 0);
+  assert.equal(payload.finalObservation.dropdownInventoryIncomplete, false);
+  const legacyReport = agentReportMessages(
+    'executor',
+    { definition, finding: null },
+    snapshot([]),
+    [],
+    null,
+    null,
+  );
+  const legacyFinal = JSON.parse(
+    legacyReport.messages.at(-1).content[0].text,
+  ).finalObservation;
+  assert.equal('collapsedMenuItems' in legacyFinal, false);
+  assert.equal('dropdownInventoryIncomplete' in legacyFinal, false);
+});
+
+test('report budget trimming accounts for omitted dropdown inventory entries', () => {
+  const repeated = (prefix, fill) =>
+    Array.from(
+      { length: 100 },
+      (_, index) =>
+        `${prefix}${String(index).padStart(3, '0')}${fill.repeat(40 - prefix.length - 3)}`,
+    );
+  const itemNames = repeated('收起菜单项', '项');
+  const triggerNames = repeated('触发控件', '器');
+  const dropdownInventory = {
+    collapsedItems: itemNames.map((name, index) => ({
+      name,
+      triggerName: triggerNames[index],
+    })),
+    collapsedItemsOmitted: 7,
+    unexpandedTriggers: repeated('未展开触发器', '钮'),
+    unexpandedTriggersOmitted: 5,
+    scanIncomplete: false,
+  };
+  const longDefinition = {
+    ...definition,
+    title: '菜单预算用例'.repeat(200),
+    summary: '验证收起菜单入口及触发器清单。'.repeat(400),
+    preconditions: Array.from({ length: 20 }, () => '前置条件'.repeat(100)),
+    outline: Array.from({ length: 30 }, () => '检查菜单入口'.repeat(80)),
+    criteria: Array.from({ length: 20 }, (_, index) => ({
+      ...definition.criteria[0],
+      id: `dropdown_criterion_${index}`,
+      description: '确认入口与菜单内容'.repeat(120),
+    })),
+  };
+  const result = agentReportMessages(
+    'executor',
+    { definition: longDefinition, finding: null },
+    { ...snapshot([]), dropdownInventory },
+    [],
+    null,
+    null,
+  );
+  const payload = JSON.parse(result.messages.at(-1).content[0].text);
+  assert.equal(payload.inputTruncated, true);
+  assert.ok(
+    estimateTokens(JSON.stringify(result.messages)) <= REPORT_INPUT_TOKENS,
+  );
+  const final = payload.finalObservation;
+  assert.equal(
+    final.collapsedMenuItems.length + final.collapsedMenuItemsOmitted,
+    107,
+  );
+  assert.equal(
+    final.unexpandedDropdownTriggers.length +
+      final.unexpandedDropdownTriggersOmitted,
+    105,
+  );
+  assert.ok(final.collapsedMenuItemsOmitted > 7);
+  assert.equal(final.dropdownInventoryIncomplete, false);
 });

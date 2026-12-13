@@ -783,6 +783,24 @@ export interface BrowserSnapshot {
    */
   tables?: SnapshotTable[];
   tablesOmitted?: number;
+  dropdownInventory?: {
+    /**
+     * @minItems 0
+     * @maxItems 100
+     */
+    collapsedItems: {
+      name: string;
+      triggerName?: string;
+    }[];
+    collapsedItemsOmitted: number;
+    /**
+     * @minItems 0
+     * @maxItems 100
+     */
+    unexpandedTriggers: string[];
+    unexpandedTriggersOmitted: number;
+    scanIncomplete: boolean;
+  };
 }
 export interface SnapshotNode {
   nodeId: string;

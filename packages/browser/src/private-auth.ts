@@ -1,6 +1,10 @@
 import type { BrowserSnapshot, NodeTarget } from '@localqa/contracts';
 import { AuthStateError, validateApprovedAuthState } from './auth-state.js';
-import { scrubSnapshotNodeCaptions } from './snapshot.js';
+import {
+  cleanDropdownInventory,
+  scrubSnapshotNodeCaptions,
+} from './snapshot.js';
+import { sanitizeText } from './redaction.js';
 import type { ApprovedAuthState } from './types.js';
 
 export type AuthSessionStatus = 'allocated' | 'active' | 'ended' | 'revoked';
@@ -449,6 +453,14 @@ function redactSnapshot(
           : {}),
       };
     }),
+    ...(snapshot.dropdownInventory
+      ? {
+          dropdownInventory: cleanDropdownInventory(
+            snapshot.dropdownInventory,
+            (value) => sanitizeText(text(value)),
+          ),
+        }
+      : {}),
   };
   return redacted;
 }

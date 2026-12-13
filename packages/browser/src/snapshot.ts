@@ -73,6 +73,21 @@ export function scrubCaptionAssignments(value: string): string {
   return clean + sanitizeText(value.slice(from));
 }
 
+/** Apply the same caption scrub to text carried outside SnapshotNode. */
+function cleanSnapshotCaption(
+  value: string,
+  max: number,
+  redact: (value: string) => string,
+): string {
+  return Array.from(
+    scrubCaptionAssignments(redact(value))
+      .replaceAll('\0', '\uFFFD')
+      .replace(/[\uD800-\uDFFF]/gu, '\uFFFD'),
+  )
+    .slice(0, max)
+    .join('');
+}
+
 /** Apply the same policy at capture, in-place sign-in, and private auth.
  * No caption can bypass remembered-value redaction by using a new field. */
 export function scrubSnapshotNodeCaptions(
@@ -101,13 +116,7 @@ export function scrubSnapshotNodeCaptions(
       ? undefined
       : normalizeSameOriginHref(oldHref, { redact });
   const clean = (value: string, max: number) =>
-    Array.from(
-      scrubCaptionAssignments(redact(value))
-        .replaceAll('\0', '\uFFFD')
-        .replace(/[\uD800-\uDFFF]/gu, '\uFFFD'),
-    )
-      .slice(0, max)
-      .join('');
+    cleanSnapshotCaption(value, max, redact);
   const primary =
     activationLabel === undefined ? '' : clean(activationLabel, 200).trim();
   const labels = activationLabels
@@ -1747,6 +1756,13 @@ export async function captureBrowserSnapshot(
   const frameIds: string[] = ['main'];
   const allNodes: SnapshotNode[] = [];
   const allTables: SnapshotTable[] = [];
+  const allCollapsedMenuItems: NonNullable<
+    BrowserSnapshot['dropdownInventory']
+  >['collapsedItems'] = [];
+  const allUnexpandedDropdownTriggers: string[] = [];
+  let collapsedMenuItemsOmitted = 0;
+  let unexpandedDropdownTriggersOmitted = 0;
+  let dropdownInventoryScanIncomplete = false;
   let tablesOmitted = 0;
   const frameStateDigests: string[] = [];
   const pinnedIconNodeKeys = new Set<string>();
@@ -1839,6 +1855,21 @@ export async function captureBrowserSnapshot(
       if (frameExtract.stateDigest) {
         frameStateDigests.push(`${frameId}:${frameExtract.stateDigest}`);
       }
+      const dropdownInventory = frameExtract.dropdownInventory;
+      dropdownInventoryScanIncomplete ||= dropdownInventory.scanIncomplete;
+      collapsedMenuItemsOmitted += dropdownInventory.collapsedItemsOmitted;
+      unexpandedDropdownTriggersOmitted +=
+        dropdownInventory.unexpandedTriggersOmitted;
+      for (const item of dropdownInventory.collapsedItems) {
+        if (allCollapsedMenuItems.length < 100)
+          allCollapsedMenuItems.push(item);
+        else collapsedMenuItemsOmitted++;
+      }
+      for (const trigger of dropdownInventory.unexpandedTriggers) {
+        if (allUnexpandedDropdownTriggers.length < 100)
+          allUnexpandedDropdownTriggers.push(trigger);
+        else unexpandedDropdownTriggersOmitted++;
+      }
       if (frameExtract.truncated) isTruncated = true;
       // Record which button a plain Enter in each text control would activate.
       // The witness runs the same rule live, so the grant and the executor
@@ -1905,6 +1936,7 @@ export async function captureBrowserSnapshot(
         throw error;
       }
       // Inaccessible frame (cross-origin or detached)
+      dropdownInventoryScanIncomplete = true;
       if (!isMain && !frameIds.includes(frameId)) {
         frameIds.push(frameId);
       }
@@ -1924,6 +1956,7 @@ export async function captureBrowserSnapshot(
 
     if (allNodes.length >= 1000) {
       isTruncated = true;
+      dropdownInventoryScanIncomplete = true;
       break;
     }
   }
@@ -2009,6 +2042,13 @@ export async function captureBrowserSnapshot(
       height: Math.max(100, Math.min(10000, viewportSize.height)),
     },
     nodes: allNodes.slice(0, 1000),
+    dropdownInventory: {
+      collapsedItems: allCollapsedMenuItems,
+      collapsedItemsOmitted: collapsedMenuItemsOmitted,
+      unexpandedTriggers: allUnexpandedDropdownTriggers,
+      unexpandedTriggersOmitted: unexpandedDropdownTriggersOmitted,
+      scanIncomplete: dropdownInventoryScanIncomplete,
+    },
     ...(allTables.length ? { tables: allTables } : {}),
     ...(tablesOmitted ? { tablesOmitted } : {}),
     screenshotRef: options.screenshotRef || null,
@@ -2125,6 +2165,32 @@ type ExtractedNode = Omit<SnapshotNode, 'sensitive' | 'href'> & {
 const MAX_SNAPSHOT_TABLES = 20;
 const MAX_SNAPSHOT_TABLE_CELL_TEXT = 300;
 
+export function cleanDropdownInventory(
+  inventory: NonNullable<BrowserSnapshot['dropdownInventory']>,
+  redact: (value: string) => string = (value) => value,
+): NonNullable<BrowserSnapshot['dropdownInventory']> {
+  const clean = (value: string) =>
+    Array.from(
+      sanitizeText(cleanSnapshotCaption(value, 200, redact))
+        .replace(/\s+/gu, ' ')
+        .trim(),
+    )
+      .slice(0, 40)
+      .join('');
+  return {
+    collapsedItems: inventory.collapsedItems.flatMap((item) => {
+      const name = clean(item.name);
+      if (!name) return [];
+      const triggerName = item.triggerName ? clean(item.triggerName) : '';
+      return [{ name, ...(triggerName ? { triggerName } : {}) }];
+    }),
+    collapsedItemsOmitted: inventory.collapsedItemsOmitted,
+    unexpandedTriggers: inventory.unexpandedTriggers.map(clean).filter(Boolean),
+    unexpandedTriggersOmitted: inventory.unexpandedTriggersOmitted,
+    scanIncomplete: inventory.scanIncomplete,
+  };
+}
+
 /** Table text leaves the page through the same redaction as node captions. */
 function cleanSnapshotTable(
   table: SnapshotTable,
@@ -2193,6 +2259,7 @@ async function extractNodesFromFrame(
   pinnedIconNodeIds?: string[];
   tables: SnapshotTable[];
   tablesOmitted: number;
+  dropdownInventory: NonNullable<BrowserSnapshot['dropdownInventory']>;
   registry: JSHandle<TargetRegistry>;
 }> {
   const args = {
@@ -2202,6 +2269,14 @@ async function extractNodesFromFrame(
     elOpt: ELEMENT_PLUS_DROPDOWN_OPTION,
   };
   const handle = await frame.evaluateHandle(({ fId, ant, elPlus, elOpt }) => {
+    const DROPDOWN_MENU_ITEM_SELECTOR =
+      '[role="menuitem"],[role="menuitemcheckbox"],[role="menuitemradio"],.el-dropdown-menu__item,.ant-dropdown-menu-item,.ant-dropdown-menu-submenu-title';
+    const DROPDOWN_MENU_ROOT_SELECTOR =
+      '[role="menu"],.el-dropdown-menu,.ant-dropdown-menu';
+    const DROPDOWN_TRIGGER_CLASS_SELECTOR =
+      '.el-dropdown-link,.ant-dropdown-trigger,.ant-dropdown-link';
+    const DROPDOWN_SELECT_SURFACE_SELECTOR =
+      'select,[role="combobox"],.el-select,.el-select-v2,.el-cascader,.ant-select,[role="listbox"],.el-select__popper,.el-select-dropdown,.el-cascader__dropdown,.el-cascader-panel,.ant-select-dropdown,.ant-cascader-dropdown,.ant-picker-dropdown';
     const selector = [
       'button',
       'a[href]',
@@ -2331,6 +2406,12 @@ async function extractNodesFromFrame(
     // Traverse open roots only, with a hard shared work cap. Closed roots
     // remain opaque; there is no shadow-root piercing or instrumentation.
     const elements: Element[] = [];
+    const dropdownMenuRoots: Element[] = [];
+    const dropdownMenuItems: Element[] = [];
+    const dropdownTriggers: Element[] = [];
+    const dropdownReferenceTriggers: Element[] = [];
+    const dropdownElementsById = new Map<string, Element>();
+    const dropdownDuplicateIds = new Set<string>();
     // Visible text candidates. A hidden element must never take a candidate
     // slot: a collapsed menu or an unexpanded select can hold hundreds of
     // invisible strings ahead of the one visible notice appended to the body.
@@ -2875,6 +2956,29 @@ async function extractNodesFromFrame(
         return el.closest(css);
       } catch {
         return null;
+      }
+    };
+    const isDropdownSelectSurface = (el: Element): boolean =>
+      el.tagName.toLowerCase() === 'select' ||
+      el.getAttribute('role') === 'combobox' ||
+      Boolean(closestSafe(el, DROPDOWN_SELECT_SURFACE_SELECTOR));
+    const hasDropdownReferences = (el: Element): boolean =>
+      Boolean(
+        (el.getAttribute('aria-controls') || '').trim() ||
+        (el.getAttribute('aria-owns') || '').trim(),
+      );
+    const isSensitiveDropdownCaption = (el: Element): boolean => {
+      if (
+        el.getAttribute('data-sensitive') === 'true' ||
+        matchesSafe(el, PRIVATE_CONTROL) ||
+        Boolean(closestSafe(el, PRIVATE_CONTROL))
+      ) {
+        return true;
+      }
+      try {
+        return Boolean(el.querySelector(PRIVATE_CONTROL));
+      } catch {
+        return true;
       }
     };
     const getClassTokens = (el: Element | null): string[] => {
@@ -3587,6 +3691,26 @@ async function extractNodesFromFrame(
     const visitElement = (el: Element, root: Document | ShadowRoot): void => {
       if (scanned++ >= MAX_SCAN || elements.length >= MAX_CONTROLS) return;
       const orderSeq = scanned;
+      const id = el.getAttribute('id');
+      if (id) {
+        if (dropdownElementsById.has(id)) dropdownDuplicateIds.add(id);
+        else dropdownElementsById.set(id, el);
+      }
+      if (matchesSafe(el, DROPDOWN_MENU_ROOT_SELECTOR))
+        dropdownMenuRoots.push(el);
+      if (matchesSafe(el, DROPDOWN_MENU_ITEM_SELECTOR))
+        dropdownMenuItems.push(el);
+      const popup = (el.getAttribute('aria-haspopup') || '').toLowerCase();
+      const triggerClass = matchesSafe(el, DROPDOWN_TRIGGER_CLASS_SELECTOR);
+      const references = hasDropdownReferences(el);
+      if (
+        (popup === 'menu' || popup === 'true' || triggerClass || references) &&
+        !isDropdownSelectSurface(el)
+      ) {
+        if (popup === 'menu' || popup === 'true' || triggerClass)
+          dropdownTriggers.push(el);
+        if (references) dropdownReferenceTriggers.push(el);
+      }
       if (
         el.matches(selector) ||
         (el.matches(elOpt) &&
@@ -5461,6 +5585,251 @@ async function extractNodesFromFrame(
         ]),
       });
     }
+    const dropdownInventory = (() => {
+      const items: Array<{ el: Element; root: Element; name: string }> = [];
+      const roots = new Set(dropdownMenuRoots);
+      for (const el of dropdownMenuItems) {
+        if (
+          isSensitiveDropdownCaption(el) ||
+          closestSafe(el, DROPDOWN_SELECT_SURFACE_SELECTOR)
+        ) {
+          continue;
+        }
+        let root = closestSafe(el, DROPDOWN_MENU_ROOT_SELECTOR);
+        if (!root) {
+          for (
+            let cur = el.parentElement;
+            cur && cur !== document.body;
+            cur = cur.parentElement
+          ) {
+            if (!isModalSurfaceVisible(cur)) {
+              root = cur;
+              break;
+            }
+          }
+          root ??= el;
+        }
+        if (isModalSurfaceVisible(el) || isModalSurfaceVisible(root)) continue;
+        const name = String(
+          el.getAttribute('aria-label') ||
+            (el as HTMLElement).innerText ||
+            el.textContent ||
+            el.getAttribute('title') ||
+            '',
+        )
+          .replace(/\s+/gu, ' ')
+          .trim()
+          .slice(0, 200);
+        if (!name) continue;
+        roots.add(root);
+        items.push({ el, root, name });
+      }
+
+      const add = <T>(map: Map<string, Set<T>>, key: string, value: T) => {
+        let values = map.get(key);
+        if (!values) map.set(key, (values = new Set()));
+        values.add(value);
+      };
+      const addRelation = (
+        map: Map<Element, Set<Element>>,
+        key: Element,
+        value: Element,
+      ) => {
+        let values = map.get(key);
+        if (!values) map.set(key, (values = new Set()));
+        values.add(value);
+      };
+      const triggers = new Set(dropdownTriggers);
+      const rootsByComponent = new Map<Element, Set<Element>>();
+      const triggersByComponent = new Map<Element, Set<Element>>();
+      const triggersByRoot = new Map<Element, Set<Element>>();
+      const rootsByTrigger = new Map<Element, Set<Element>>();
+      const link = (root: Element, trigger: Element) => {
+        addRelation(triggersByRoot, root, trigger);
+        addRelation(rootsByTrigger, trigger, root);
+      };
+      const componentOf = (el: Element) =>
+        closestSafe(el, '.el-dropdown,.ant-dropdown');
+      const itemCount = new Map<Element, number>();
+      for (const item of items) {
+        itemCount.set(item.root, (itemCount.get(item.root) ?? 0) + 1);
+      }
+
+      const containerIds = new Set<string>();
+      const referencesById = new Map<string, Set<Element>>();
+      for (const root of roots) {
+        const component = componentOf(root);
+        if (component) addRelation(rootsByComponent, component, root);
+        for (
+          let cur: Element | null = root;
+          cur && cur !== document.body;
+          cur = cur.parentElement
+        ) {
+          const id = cur.getAttribute('id');
+          if (id && !dropdownDuplicateIds.has(id)) containerIds.add(id);
+          for (const id of (cur.getAttribute('aria-labelledby') || '').split(
+            /\s+/u,
+          )) {
+            const trigger = dropdownDuplicateIds.has(id)
+              ? undefined
+              : dropdownElementsById.get(id);
+            if (
+              trigger &&
+              !isDropdownSelectSurface(trigger) &&
+              (dropdownTriggers.includes(trigger) ||
+                ['button', 'a'].includes(trigger.tagName.toLowerCase()) ||
+                ['button', 'link', 'tab'].includes(
+                  trigger.getAttribute('role') || '',
+                ) ||
+                trigger.hasAttribute('tabindex'))
+            ) {
+              triggers.add(trigger);
+            }
+          }
+        }
+      }
+      for (const trigger of dropdownReferenceTriggers) {
+        for (const attribute of ['aria-controls', 'aria-owns']) {
+          for (const id of (trigger.getAttribute(attribute) || '').split(
+            /\s+/u,
+          )) {
+            if (!containerIds.has(id)) continue;
+            triggers.add(trigger);
+            add(referencesById, id, trigger);
+          }
+        }
+      }
+      for (const trigger of triggers) {
+        const component = componentOf(trigger);
+        if (component) addRelation(triggersByComponent, component, trigger);
+      }
+
+      for (const root of roots) {
+        const explicit = new Set<Element>();
+        for (
+          let cur: Element | null = root;
+          cur && cur !== document.body;
+          cur = cur.parentElement
+        ) {
+          const id = cur.getAttribute('id');
+          if (id) {
+            for (const trigger of referencesById.get(id) ?? [])
+              explicit.add(trigger);
+          }
+          for (const labelId of (
+            cur.getAttribute('aria-labelledby') || ''
+          ).split(/\s+/u)) {
+            const trigger = dropdownDuplicateIds.has(labelId)
+              ? undefined
+              : dropdownElementsById.get(labelId);
+            if (trigger && triggers.has(trigger)) explicit.add(trigger);
+          }
+        }
+        if (explicit.size) {
+          for (const trigger of explicit) link(root, trigger);
+          continue;
+        }
+        const component = componentOf(root);
+        const componentRoots = component
+          ? rootsByComponent.get(component)
+          : undefined;
+        const componentTriggers = component
+          ? triggersByComponent.get(component)
+          : undefined;
+        if (componentRoots?.size === 1 && componentTriggers?.size === 1) {
+          link(root, componentTriggers.values().next().value!);
+          continue;
+        }
+        const siblings = root.parentElement
+          ? Array.from(root.parentElement.children)
+          : [];
+        const index = siblings.indexOf(root);
+        const previous = index > 0 ? siblings[index - 1] : undefined;
+        if (
+          previous &&
+          triggers.has(previous) &&
+          dropdownTriggers.includes(previous) &&
+          !hasDropdownReferences(previous)
+        ) {
+          link(root, previous);
+        }
+      }
+
+      const resultByElement = new Map<Element, ExtractedNode>();
+      for (const node of results) {
+        const el = byNodeId.get(node.nodeId);
+        if (el) resultByElement.set(el, node);
+      }
+      const triggerNames = new Map<Element, string>();
+      for (const trigger of triggers) {
+        if (isSensitiveDropdownCaption(trigger)) {
+          triggerNames.set(trigger, '');
+          continue;
+        }
+        const node = resultByElement.get(trigger);
+        const synthetic = node?.name.startsWith(`${node.role}_`)
+          ? node.name.slice(node.role.length + 1)
+          : '';
+        const name =
+          trigger.getAttribute('aria-label') ||
+          (node?.visible && !node.isSensitive && !/^\d+$/u.test(synthetic)
+            ? node.name
+            : '') ||
+          trigger.getAttribute('title') ||
+          (trigger as HTMLElement).innerText ||
+          trigger.textContent ||
+          '';
+        triggerNames.set(trigger, String(name).replace(/\s+/gu, ' ').trim());
+      }
+      const collapsedItems: Array<{ name: string; triggerName?: string }> = [];
+      let collapsedItemsOmitted = 0;
+      for (const item of items) {
+        const linked = triggersByRoot.get(item.root);
+        const trigger =
+          linked?.size === 1 ? linked.values().next().value : undefined;
+        const triggerName = trigger ? triggerNames.get(trigger) || '' : '';
+        if (collapsedItems.length < 100) {
+          collapsedItems.push({
+            name: item.name,
+            ...(triggerName ? { triggerName } : {}),
+          });
+        } else {
+          collapsedItemsOmitted++;
+        }
+      }
+      const unexpandedTriggers: string[] = [];
+      let unexpandedTriggersOmitted = 0;
+      for (const trigger of triggers) {
+        if (
+          !isModalSurfaceVisible(trigger) ||
+          trigger.getAttribute('aria-expanded') === 'true'
+        ) {
+          continue;
+        }
+        const associated = rootsByTrigger.get(trigger);
+        if (
+          associated?.size &&
+          [...associated].some(
+            (root) => isModalSurfaceVisible(root) || itemCount.has(root),
+          )
+        ) {
+          continue;
+        }
+        if (unexpandedTriggers.length < 100)
+          unexpandedTriggers.push(
+            triggerNames.get(trigger) || '未命名下拉触发器',
+          );
+        else unexpandedTriggersOmitted++;
+      }
+      return {
+        collapsedItems,
+        collapsedItemsOmitted,
+        unexpandedTriggers,
+        unexpandedTriggersOmitted,
+        scanIncomplete: scanned >= MAX_SCAN || hitControlCap,
+      };
+    })();
+
     return {
       document,
       url: document.URL,
@@ -5476,6 +5845,7 @@ async function extractNodesFromFrame(
       pinnedIconNodeIds,
       tables: domTables?.tables,
       tablesOmitted: domTables?.tablesOmitted,
+      dropdownInventory,
       byNodeId,
       // Only the exact observed surface, still associated with this native input.
       checkableSurface: (id: string) => {
@@ -5498,6 +5868,7 @@ async function extractNodesFromFrame(
     pinnedIconNodeIds?: string[] | undefined;
     tables?: SnapshotTable[] | undefined;
     tablesOmitted?: number | undefined;
+    dropdownInventory: NonNullable<BrowserSnapshot['dropdownInventory']>;
     baseUri?: string | undefined;
   };
   try {
@@ -5510,6 +5881,7 @@ async function extractNodesFromFrame(
       pinnedIconNodeIds: value.pinnedIconNodeIds,
       tables: value.tables,
       tablesOmitted: value.tablesOmitted,
+      dropdownInventory: value.dropdownInventory,
       baseUri: value.baseUri,
     }));
     assertActive?.();
@@ -5585,6 +5957,16 @@ async function extractNodesFromFrame(
     ...(stateDigest ? { stateDigest } : {}),
     tables: rawNodes.tables ?? [],
     tablesOmitted: rawNodes.tablesOmitted ?? 0,
+    dropdownInventory: cleanDropdownInventory(
+      rawNodes.dropdownInventory ?? {
+        collapsedItems: [],
+        collapsedItemsOmitted: 0,
+        unexpandedTriggers: [],
+        unexpandedTriggersOmitted: 0,
+        scanIncomplete: true,
+      },
+      redact,
+    ),
     ...(Array.isArray(rawNodes.pinnedIconNodeIds) &&
     rawNodes.pinnedIconNodeIds.length > 0
       ? { pinnedIconNodeIds: rawNodes.pinnedIconNodeIds }

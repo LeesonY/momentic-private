@@ -7226,6 +7226,64 @@
           "tablesOmitted": {
             "type": "integer",
             "minimum": 0
+          },
+          "dropdownInventory": {
+            "type": "object",
+            "properties": {
+              "collapsedItems": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "maxLength": 40,
+                      "minLength": 1
+                    },
+                    "triggerName": {
+                      "type": "string",
+                      "maxLength": 40,
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "name"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 100,
+                "minItems": 0
+              },
+              "collapsedItemsOmitted": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "unexpandedTriggers": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 40,
+                  "minLength": 1
+                },
+                "maxItems": 100,
+                "minItems": 0
+              },
+              "unexpandedTriggersOmitted": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "scanIncomplete": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "collapsedItems",
+              "collapsedItemsOmitted",
+              "unexpandedTriggers",
+              "unexpandedTriggersOmitted",
+              "scanIncomplete"
+            ],
+            "additionalProperties": false
           }
         },
         "required": [
@@ -27661,6 +27719,64 @@
             "tablesOmitted": {
               "type": "integer",
               "minimum": 0
+            },
+            "dropdownInventory": {
+              "type": "object",
+              "properties": {
+                "collapsedItems": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "maxLength": 40,
+                        "minLength": 1
+                      },
+                      "triggerName": {
+                        "type": "string",
+                        "maxLength": 40,
+                        "minLength": 1
+                      }
+                    },
+                    "required": [
+                      "name"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "maxItems": 100,
+                  "minItems": 0
+                },
+                "collapsedItemsOmitted": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "unexpandedTriggers": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 40,
+                    "minLength": 1
+                  },
+                  "maxItems": 100,
+                  "minItems": 0
+                },
+                "unexpandedTriggersOmitted": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "scanIncomplete": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "collapsedItems",
+                "collapsedItemsOmitted",
+                "unexpandedTriggers",
+                "unexpandedTriggersOmitted",
+                "scanIncomplete"
+              ],
+              "additionalProperties": false
             }
           },
           "required": [
@@ -35130,6 +35246,64 @@
           "tablesOmitted": {
             "type": "integer",
             "minimum": 0
+          },
+          "dropdownInventory": {
+            "type": "object",
+            "properties": {
+              "collapsedItems": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "maxLength": 40,
+                      "minLength": 1
+                    },
+                    "triggerName": {
+                      "type": "string",
+                      "maxLength": 40,
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "name"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 100,
+                "minItems": 0
+              },
+              "collapsedItemsOmitted": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "unexpandedTriggers": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 40,
+                  "minLength": 1
+                },
+                "maxItems": 100,
+                "minItems": 0
+              },
+              "unexpandedTriggersOmitted": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "scanIncomplete": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "collapsedItems",
+              "collapsedItemsOmitted",
+              "unexpandedTriggers",
+              "unexpandedTriggersOmitted",
+              "scanIncomplete"
+            ],
+            "additionalProperties": false
           }
         },
         "required": [

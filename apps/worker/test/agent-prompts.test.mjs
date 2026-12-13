@@ -263,16 +263,16 @@ test('browser role prompts explain onDialog, promptText, and hover, while non-br
   }
 });
 
-test('prompt version is mo.35 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.35');
+test('prompt version is mo.36 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.36');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.35', `${role} version is mo.35`);
-    assert.match(rendered.text, /^promptVersion=mo\.35$/m);
+    assert.equal(rendered.version, 'mo.36', `${role} version is mo.36`);
+    assert.match(rendered.text, /^promptVersion=mo\.36$/m);
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.35');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.35$/m);
+  assert.equal(assertionPrompt.version, 'mo.36');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.36$/m);
 });
 
 test('executor and reproducer prompts forbid premature blocked completion and repeated evidence', () => {
@@ -286,6 +286,22 @@ test('executor and reproducer prompts forbid premature blocked completion and re
     assert.match(prompt, /一次直接有效的页面证据就足够/);
     assert.match(prompt, /不要反复 capture\/observe/);
     assert.match(prompt, /没有触发证据.*先找搜索按钮.*unknown/);
+    assert.match(prompt, /controls/);
+    assert.match(prompt, /collapsedMenuItems/);
+    assert.match(prompt, /unexpandedDropdownTriggers/);
+    assert.match(prompt, /dropdownInventoryIncomplete/);
+    assert.match(prompt, /truncated=true 只表示 nodes 不完整/);
+    assert.match(prompt, /controls 与 collapsedMenuItems 都没有目标/);
+    assert.match(
+      prompt,
+      /controlsOmitted、collapsedMenuItemsOmitted 与 unexpandedDropdownTriggersOmitted 均为 0（仅 controlsOmitted 缺省按 0 计）/,
+    );
+    assert.match(prompt, /已展开检查/);
+    assert.match(prompt, /收起项只证明存在，不能直接点击/);
+    assert.match(prompt, /dropdownInventoryIncomplete=false/);
+    assert.match(prompt, /enabled=false 禁止操作/);
+    assert.doesNotMatch(prompt, /dropdownInventory\./);
+    assert.doesNotMatch(prompt, /visible=true|enabled=true/);
     if (role === 'executor')
       assert.match(prompt, /新增流程不能只打开表单或点取消就报告完成/);
     else assert.match(prompt, /取消表单不算完成验证/);

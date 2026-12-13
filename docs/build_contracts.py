@@ -394,6 +394,15 @@ D["BrowserSnapshot"]["properties"]["openPages"] = arr(ref("OpenPageSummary"), 20
 # remain valid; executor/explorer model projections intentionally omit these.
 D["BrowserSnapshot"]["properties"]["tables"] = arr(ref("SnapshotTable"), 20)
 D["BrowserSnapshot"]["properties"]["tablesOmitted"] = integer()
+# Inventory of DOM-resident dropdown entries that are not currently visible.
+# It is evidence only: actions still target freshly observed visible nodes.
+D["BrowserSnapshot"]["properties"]["dropdownInventory"] = obj({
+    "collapsedItems": arr(obj({"name": text(40, minLength=1), "triggerName": text(40, minLength=1)}, ["name"]), 100),
+    "collapsedItemsOmitted": integer(),
+    "unexpandedTriggers": arr(text(40, minLength=1), 100),
+    "unexpandedTriggersOmitted": integer(),
+    "scanIncomplete": BOOL,
+}, ["collapsedItems", "collapsedItemsOmitted", "unexpandedTriggers", "unexpandedTriggersOmitted", "scanIncomplete"])
 D["ToolResult"] = obj({"requestId": UUID, "actionId": nullable(UUID), "status": enum("succeeded", "failed", "denied", "blocked", "cancelled"), "data": ref("JsonValue"), "reasonCode": nullable(text(80)), "evidenceRefs": arr(UUID, 30)})
 D["Criterion"]["allOf"] = [
     {"if": {"properties": {"kind": {"enum": ["element_visible", "text_equals"]}}, "required": ["kind"]}, "then": {"required": ["locator"]}},

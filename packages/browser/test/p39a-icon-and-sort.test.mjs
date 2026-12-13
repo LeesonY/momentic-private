@@ -283,6 +283,234 @@ function createMinimalSnapshotDouble(buildTree) {
   };
 }
 
+test('P52: Element UI collapsed menus are inventoried without consuming action targets', async () => {
+  const longLabel = (index) =>
+    `${'超过四十字符限制的隐藏菜单项名称'.repeat(3)}-${index}`;
+  assert.ok(Array.from(longLabel(0)).length > 40);
+  const page = createMinimalSnapshotDouble((h, body) => {
+    const trigger = h('button', {
+      attrs: { id: 'more' },
+      classes: 'el-dropdown-link',
+      text: '更多操作',
+    });
+    const menu = h('ul', {
+      attrs: { id: 'more-menu' },
+      classes: 'el-dropdown-menu',
+      style: { display: 'none' },
+    });
+    for (let index = 0; index < 105; index++) {
+      menu.append(
+        h('li', {
+          attrs: { role: 'menuitem' },
+          classes: 'el-dropdown-menu__item',
+          text: longLabel(index),
+        }),
+      );
+    }
+    body.append(h('div', { classes: 'el-dropdown' }, trigger, menu));
+    body.append(
+      h('button', {
+        attrs: {
+          'aria-haspopup': 'menu',
+          'aria-expanded': 'false',
+          'aria-label': '尚未展开',
+        },
+      }),
+    );
+    body.append(
+      h('button', {
+        attrs: { 'aria-haspopup': 'menu', 'aria-expanded': 'false' },
+      }),
+    );
+    body.append(
+      h('button', {
+        style: { display: 'none' },
+        text: '普通隐藏按钮',
+      }),
+    );
+    const selectPopup = h(
+      'div',
+      { attrs: { id: 'select-popup' }, style: { display: 'none' } },
+      h(
+        'div',
+        { attrs: { role: 'listbox' } },
+        h('div', { attrs: { role: 'menuitem' }, text: '选择框选项' }),
+      ),
+    );
+    body.append(
+      h(
+        'select',
+        { attrs: { 'aria-owns': 'select-popup' } },
+        h('option', { text: '原生选择项' }),
+      ),
+    );
+    body.append(selectPopup);
+  });
+  const snapshot = await captureBrowserSnapshot(page, { pageId: randomUUID() });
+  const inventory = snapshot.dropdownInventory;
+  assert.ok(inventory);
+  assert.equal(inventory.collapsedItems.length, 100);
+  assert.equal(inventory.collapsedItemsOmitted, 5);
+  assert.equal(inventory.collapsedItems[0].triggerName, '更多操作');
+  assert.equal(Array.from(inventory.collapsedItems[0].name).length, 40);
+  assert.ok(
+    inventory.collapsedItems.every(
+      (item) => Array.from(item.name).length <= 40,
+    ),
+  );
+  assert.deepEqual(inventory.unexpandedTriggers, [
+    '尚未展开',
+    '未命名下拉触发器',
+  ]);
+  assert.equal(inventory.scanIncomplete, false);
+  assert.ok(!JSON.stringify(inventory).includes('普通隐藏按钮'));
+  assert.ok(!JSON.stringify(inventory).includes('选择框选项'));
+  const hiddenItem = snapshot.nodes.find((node) => node.name === longLabel(0));
+  assert.ok(hiddenItem);
+});
+
+test('P52: dropdown absence is inconclusive when the DOM scan hits its control cap', async () => {
+  const page = createMinimalSnapshotDouble((h, body) => {
+    for (let index = 0; index < 1000; index++) {
+      body.append(h('button', { text: `按钮${index}` }));
+    }
+    body.append(
+      h('button', {
+        attrs: { 'aria-haspopup': 'menu', 'aria-expanded': 'false' },
+        text: '未扫描触发器',
+      }),
+    );
+  });
+  const snapshot = await captureBrowserSnapshot(page, { pageId: randomUUID() });
+  assert.equal(snapshot.dropdownInventory?.scanIncomplete, true);
+  assert.deepEqual(snapshot.dropdownInventory?.collapsedItems, []);
+});
+
+test('P52: ARIA ownership and labels associate only proven menus, retaining ambiguous and unlinked names', async () => {
+  const page = createMinimalSnapshotDouble((h, body) => {
+    const ownedTrigger = h('button', {
+      attrs: { 'aria-owns': 'owned-portal' },
+      text: '所属菜单',
+    });
+    const ownedMenu = h(
+      'div',
+      { attrs: { id: 'owned-portal' }, style: { display: 'none' } },
+      h(
+        'ul',
+        { classes: 'el-dropdown-menu' },
+        h('li', {
+          attrs: { role: 'menuitem', 'aria-label': '只有 aria 标签的菜单项' },
+          classes: 'el-dropdown-menu__item',
+        }),
+      ),
+    );
+    const labelledTrigger = h('button', {
+      attrs: { id: 'labelled-trigger' },
+      text: '反向标签菜单',
+    });
+    const labelledMenu = h(
+      'div',
+      {
+        classes: 'ant-dropdown',
+        attrs: { 'aria-labelledby': 'labelled-trigger' },
+        style: { display: 'none' },
+      },
+      h(
+        'ul',
+        { classes: 'ant-dropdown-menu' },
+        h('li', { attrs: { role: 'menuitem' }, text: '反向关联项' }),
+      ),
+    );
+    const ambiguousA = h('button', {
+      attrs: { 'aria-owns': 'shared-menu' },
+      text: '候选操作甲',
+    });
+    const ambiguousB = h('button', {
+      attrs: { 'aria-owns': 'shared-menu' },
+      text: '候选操作乙',
+    });
+    const ambiguousMenu = h(
+      'div',
+      { attrs: { id: 'shared-menu' }, style: { display: 'none' } },
+      h('li', {
+        attrs: { role: 'menuitem', 'aria-label': '归属不唯一' },
+      }),
+    );
+    const orphanMenu = h(
+      'ul',
+      { attrs: { role: 'menu' }, style: { display: 'none' } },
+      h('li', { attrs: { role: 'menuitem' }, text: '未关联菜单项' }),
+    );
+    body.append(ownedTrigger);
+    body.append(ownedMenu);
+    body.append(labelledTrigger);
+    body.append(labelledMenu);
+    body.append(ambiguousA);
+    body.append(ambiguousB);
+    body.append(ambiguousMenu);
+    body.append(orphanMenu);
+    body.append(
+      h('button', {
+        attrs: {
+          'aria-haspopup': 'menu',
+          'aria-controls': 'not-rendered',
+          'aria-expanded': 'false',
+        },
+        text: '未渲染菜单入口',
+      }),
+    );
+    body.append(
+      h('button', {
+        attrs: { 'aria-haspopup': 'menu', 'aria-expanded': 'false' },
+      }),
+    );
+    body.append(
+      h('button', {
+        style: { display: 'none' },
+        text: '隐藏普通按钮',
+      }),
+    );
+    body.append(
+      h(
+        'div',
+        { attrs: { role: 'listbox' }, style: { display: 'none' } },
+        h('div', { attrs: { role: 'menuitem' }, text: '选择控件选项' }),
+      ),
+    );
+  });
+  const snapshot = await captureBrowserSnapshot(page, { pageId: randomUUID() });
+  const inventory = snapshot.dropdownInventory;
+  assert.ok(inventory);
+  assert.ok(
+    inventory.collapsedItems.some(
+      (item) =>
+        item.name === '只有 aria 标签的菜单项' &&
+        item.triggerName === '所属菜单',
+    ),
+  );
+  assert.ok(
+    inventory.collapsedItems.some(
+      (item) =>
+        item.name === '反向关联项' && item.triggerName === '反向标签菜单',
+    ),
+  );
+  assert.ok(
+    inventory.collapsedItems.some(
+      (item) => item.name === '归属不唯一' && item.triggerName === undefined,
+    ),
+  );
+  assert.ok(
+    inventory.collapsedItems.some(
+      (item) => item.name === '未关联菜单项' && item.triggerName === undefined,
+    ),
+  );
+  assert.ok(inventory.unexpandedTriggers.includes('未渲染菜单入口'));
+  assert.ok(inventory.unexpandedTriggers.includes('未命名下拉触发器'));
+  assert.ok(!JSON.stringify(inventory).includes('隐藏普通按钮'));
+  assert.ok(!JSON.stringify(inventory).includes('选择控件选项'));
+  assert.equal(inventory.scanIncomplete, false);
+});
+
 test('P50: a reused test ID cannot hide a changed accessible name', async () => {
   let field;
   const page = createMinimalSnapshotDouble((h, body) => {
