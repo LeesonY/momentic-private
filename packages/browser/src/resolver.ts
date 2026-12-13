@@ -22,6 +22,8 @@ export interface ResolveTargetSuccess {
   locator: Locator;
   /** Pins the original DOM object, without Locator auto-rebinding. */
   elementHandle: ElementHandle<SVGElement | HTMLElement>;
+  /** Optional separately owned click/hover surface. Policy still inspects the input. */
+  pointerHandle?: ElementHandle<SVGElement | HTMLElement>;
   node: SnapshotNode;
   frame: Frame;
 }
@@ -37,6 +39,7 @@ export type ResolveTargetResult = ResolveTargetSuccess | ResolveTargetFailure;
 
 export interface ResolveTargetOptions {
   allowHiddenForWait?: boolean;
+  pointerAction?: boolean;
 }
 
 /**
@@ -176,8 +179,39 @@ export async function resolveTarget(
     }
   }
 
+  let pointerHandle: ResolveTargetSuccess['pointerHandle'];
+  if (options.pointerAction && isCheckable(node)) {
+    const surface = await snapshotRegistryElement(
+      page,
+      currentSnapshot.snapshotId,
+      node.frameId,
+      frame,
+      node.nodeId,
+      true,
+    );
+    if (
+      !surface ||
+      !(await snapshotTargetUnchanged(
+        page,
+        currentSnapshot.snapshotId,
+        node.frameId,
+        frame,
+        surface,
+      ))
+    ) {
+      await bound.elementHandle.dispose().catch(() => undefined);
+      await surface?.dispose().catch(() => undefined);
+      return {
+        status: 'rejected',
+        reasonCode: STABLE_REASON_CODES.VERSION_CONFLICT,
+        message: 'The observed selection control or its click surface changed.',
+      };
+    }
+    pointerHandle = surface;
+  }
   return {
     status: 'resolved',
+    ...(pointerHandle ? { pointerHandle } : {}),
     locator: bound.locator,
     elementHandle: bound.elementHandle,
     node,
@@ -362,12 +396,9 @@ type PinnedBinding =
   /** No usable registry entry, or it is hidden: let the locator path decide. */
   | { status: 'unusable' };
 
-/**
- * A locator that names exactly the pinned element: the first candidate strategy
- * that matches it, narrowed to its position among the matches (a list page has
- * one per row). Null when no strategy describes it any more, which means the
- * element no longer looks like what the snapshot recorded.
- */
+const isCheckable = (node: SnapshotNode) =>
+  node.inputType === 'checkbox' || node.inputType === 'radio';
+
 /**
  * The snapshot names an element with no accessible name and no text
  * `${role}_${counter}` (an icon-only button, a pager arrow). No role/name or
@@ -401,6 +432,12 @@ async function pinnedLocatorFor(
     if (index < 0) continue;
     const count = await locator.count().catch(() => 0);
     return count === 1 ? locator : locator.nth(index);
+  }
+  // A row caption is a snapshot hint, not the input's accessible name.
+  if (isCheckable(node)) {
+    const locator = frame.locator(`input[type="${node.inputType}" i]`);
+    const index = await indexIn(locator);
+    if (index >= 0) return locator.nth(index);
   }
   // The visible Ant/Element surface inherits combobox semantics in the snapshot,
   // while its actual DOM role/label is on an often transparent child input.
@@ -483,7 +520,15 @@ async function bindPinnedTarget(
     // Gone: the caller decides between "not found" (nothing similar left) and
     // "stale observation" (look-alikes remain).
     if (!connected) return { status: 'gone' };
-    const visible = await elementHandle.isVisible().catch(() => false);
+    if (isCheckable(node) && !options.allowHiddenForWait && !node.visible)
+      return {
+        status: 'rejected',
+        reasonCode: STABLE_REASON_CODES.TARGET_HIDDEN,
+        message: 'The selection control has no visible click surface.',
+      };
+    const visible =
+      (options.pointerAction && isCheckable(node)) ||
+      (await elementHandle.isVisible().catch(() => false));
     // A hidden pinned element defers to the locator path: it knows how to tell
     // TARGET_HIDDEN from "another element was revealed" (VERSION_CONFLICT).
     if (!visible && !options.allowHiddenForWait) return { status: 'unusable' };
@@ -569,7 +614,7 @@ async function bindPinnedTarget(
           }, isPinnedIcon)
           .catch(() => false)
       : false;
-    if (!enabled || nonNativeDisabled)
+    if (!enabled || nonNativeDisabled || (isCheckable(node) && !node.enabled))
       return {
         status: 'rejected',
         reasonCode: STABLE_REASON_CODES.TARGET_DISABLED,

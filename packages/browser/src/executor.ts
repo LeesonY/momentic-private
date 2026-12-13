@@ -2031,6 +2031,7 @@ export class ToolExecutor {
             targetPage,
             target,
             ctx.currentSnapshot!,
+            { pointerAction: true },
           );
           if (resolved.status === 'rejected') {
             return this.finalizeResult(
@@ -2064,6 +2065,7 @@ export class ToolExecutor {
           );
 
           if (!policyCheck.allowed) {
+            await resolved.pointerHandle?.dispose().catch(() => undefined);
             await resolved.elementHandle.dispose().catch(() => undefined);
             return this.finalizeResult(
               {
@@ -2118,7 +2120,9 @@ export class ToolExecutor {
                   );
               }
               const clickHandle =
-                cascaderCheckboxHandle ?? resolved.elementHandle;
+                cascaderCheckboxHandle ??
+                resolved.pointerHandle ??
+                resolved.elementHandle;
               const position = ['combobox', 'text'].includes(resolved.node.role)
                 ? await fieldClickPosition(clickHandle)
                 : null;
@@ -2162,6 +2166,7 @@ export class ToolExecutor {
               if (cascaderCheckboxHandle) {
                 await cascaderCheckboxHandle.dispose().catch(() => undefined);
               }
+              await resolved.pointerHandle?.dispose().catch(() => undefined);
               await resolved.elementHandle.dispose().catch(() => undefined);
             }
             if (!closedWithFallback && isPageClosed(targetPage)) {
@@ -2376,7 +2381,9 @@ export class ToolExecutor {
             }
           }
           const resolved = targetPage
-            ? await resolveTarget(targetPage, target, ctx.currentSnapshot!)
+            ? await resolveTarget(targetPage, target, ctx.currentSnapshot!, {
+                pointerAction: true,
+              })
             : null;
           if (!targetPage || !resolved || resolved.status === 'rejected') {
             return this.finalizeResult(
@@ -2416,8 +2423,11 @@ export class ToolExecutor {
                 );
               if (ctx.signal?.aborted)
                 throw new Error(STABLE_REASON_CODES.USER_CANCELLED);
-              await resolved.elementHandle.hover({ timeout: 15000 });
+              await (resolved.pointerHandle ?? resolved.elementHandle).hover({
+                timeout: 15000,
+              });
             } finally {
+              await resolved.pointerHandle?.dispose().catch(() => undefined);
               await resolved.elementHandle.dispose().catch(() => undefined);
             }
             settled = await domSettle.settle(ctx.signal);

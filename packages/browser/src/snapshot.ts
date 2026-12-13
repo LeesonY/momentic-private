@@ -1113,6 +1113,7 @@ export interface SnapshotOptions {
 
 type TargetRegistry = {
   byNodeId: Map<string, Element>;
+  checkableSurface: (id: string) => Element | null;
   document: Document;
   url: string;
   positions: Map<string, { owner: Element; slot: number; key: string }>;
@@ -1285,13 +1286,16 @@ export async function snapshotRegistryElement(
   frameId: string,
   frame: Frame,
   nodeId: string,
+  pointerSurface = false,
 ): Promise<ElementHandle<SVGElement | HTMLElement> | null> {
   const record = pageWitnesses.get(page)?.get(snapshotId)?.get(frameId);
   if (!record || record.frame !== frame || !record.registry) return null;
   let handle: JSHandle<unknown>;
   try {
     handle = await record.registry.evaluateHandle(
-      (registry, id) => registry.byNodeId.get(id) ?? null,
+      pointerSurface
+        ? (registry, id) => registry.checkableSurface(id)
+        : (registry, id) => registry.byNodeId.get(id) ?? null,
       nodeId,
     );
   } catch {
@@ -2443,34 +2447,12 @@ async function extractNodesFromFrame(
       );
     };
     const isSelected = (el: Element): boolean => {
-      // Native checkbox/radio: real `checked` property or owning Element Plus
-      // wrapper `.is-checked` wins over hardcoded `aria-checked="false"` in
-      // Element Plus 2.1.10.
+      // Read native state even when a component's decoration is out of sync.
       if (
         el instanceof HTMLInputElement &&
         (el.type === 'checkbox' || el.type === 'radio')
-      ) {
-        if (el.checked || el.getAttribute('aria-checked') === 'true') {
-          return true;
-        }
-        if (
-          hasClass(el, 'el-checkbox__original') ||
-          hasClass(el, 'el-radio__original') ||
-          hasClass(el, 'el-switch__input')
-        ) {
-          return (
-            hasClass(
-              el.closest('.el-checkbox,.el-radio,.el-switch'),
-              'is-checked',
-            ) ||
-            hasClass(
-              el.closest('.el-checkbox__input,.el-radio__input'),
-              'is-checked',
-            )
-          );
-        }
-        return false;
-      }
+      )
+        return el.checked;
       // Element Plus 2.1.10 hardcodes aria-checked="false" on .el-checkbox__input
       // even when checked; prefer real input.checked and .is-checked classes.
       if (
@@ -3982,6 +3964,46 @@ async function extractNodesFromFrame(
       return true;
     };
 
+    const checkableSurfaces = new Map<HTMLInputElement, Element>();
+    const rowCaptions = new Map<Element, () => boolean>();
+    const unnamedCheckables = new Map<Element, ExtractedNode>();
+    const pointerVisible = (el: Element) => {
+      const rect = el.getBoundingClientRect();
+      const style = window.getComputedStyle(el);
+      return (
+        checkVisibility(el) &&
+        rect.width > 0 &&
+        rect.height > 0 &&
+        rect.right + window.scrollX > 0 &&
+        rect.bottom + window.scrollY > 0 &&
+        style.pointerEvents !== 'none' &&
+        style.clip === 'auto' &&
+        !el.closest('[inert],.ant-select-dropdown-hidden')
+      );
+    };
+    const surfaceFor = (input: HTMLInputElement): Element | null => {
+      if (pointerVisible(input)) return input;
+      if (input.closest(PRIVATE_CONTROL)) return null;
+      const parent = input.parentElement;
+      const candidates: Element[] = Array.from(input.labels ?? []);
+      if (parent?.matches(CHECKABLE_ANY_SELECTOR) && !parent.closest('label'))
+        candidates.push(parent);
+      const unrelated =
+        'a[href],button,select,textarea,[role="button"],[role="link"],[contenteditable="true"]';
+      return (
+        candidates.find(
+          (surface) =>
+            (!allowedModalRoots || isInAllowedModalRoots(surface)) &&
+            pointerVisible(surface) &&
+            !surface.closest(`${unrelated},${PRIVATE_CONTROL}`) &&
+            !surface.querySelector(`${unrelated},label,${PRIVATE_CONTROL}`) &&
+            Array.from(surface.querySelectorAll('input')).every(
+              (other) => other === input,
+            ),
+        ) ?? null
+      );
+    };
+
     let counter = 0;
 
     for (const el of elements) {
@@ -4085,25 +4107,41 @@ async function extractNodesFromFrame(
         );
       const isSensitive = isPassword || isHiddenInput || isSensitiveAttr;
 
-      const rect = el.getBoundingClientRect();
+      const checkable =
+        el instanceof HTMLInputElement &&
+        (el.type === 'checkbox' || el.type === 'radio')
+          ? el
+          : null;
+      const surface = checkable && surfaceFor(checkable);
+      if (checkable && surface) checkableSurfaces.set(checkable, surface);
+      const rect = (surface ?? el).getBoundingClientRect();
       const style = window.getComputedStyle(el);
-      const isVisible =
-        !isHiddenInput &&
-        !el.closest('.ant-select-dropdown-hidden') &&
-        (!(
-          antSelect ||
-          elPlusControl ||
-          elPlusOptionItem ||
-          elPlusHiddenInput
-        ) ||
-          checkVisibility(el)) &&
-        style.display !== 'none' &&
-        style.visibility !== 'hidden' &&
-        style.opacity !== '0' &&
-        rect.width > 0 &&
-        rect.height > 0;
+      const isVisible = checkable
+        ? !!surface
+        : !isHiddenInput &&
+          !el.closest('.ant-select-dropdown-hidden') &&
+          (!(
+            antSelect ||
+            elPlusControl ||
+            elPlusOptionItem ||
+            elPlusHiddenInput
+          ) ||
+            checkVisibility(el)) &&
+          style.display !== 'none' &&
+          style.visibility !== 'hidden' &&
+          style.opacity !== '0' &&
+          rect.width > 0 &&
+          rect.height > 0;
 
       const isEnabled =
+        !(
+          checkable &&
+          (checkable.matches(':disabled') ||
+            checkable.closest(
+              '.is-disabled,.ant-checkbox-disabled,.ant-radio-disabled,[aria-disabled="true"]',
+            ) ||
+            surface?.closest('[aria-disabled="true"],.is-disabled'))
+        ) &&
         !(el as HTMLButtonElement).disabled &&
         el.getAttribute('aria-disabled') !== 'true' &&
         !el.matches(
@@ -4448,6 +4486,8 @@ async function extractNodesFromFrame(
       if (!name && text) {
         name = text.slice(0, 100);
       }
+      const needsRowName =
+        checkable && role !== 'switch' && !name && !el.closest(PRIVATE_CONTROL);
       if (!name) {
         name = `${role}_${counter}`;
       }
@@ -4575,6 +4615,7 @@ async function extractNodesFromFrame(
         },
         isSensitive,
       });
+      if (needsRowName) unnamedCheckables.set(el, results.at(-1)!);
 
       counter++;
     }
@@ -4898,6 +4939,27 @@ async function extractNodesFromFrame(
             cell.tagName === 'TH' ||
             cell.getAttribute('role') === 'columnheader',
         );
+      const rowName = (row: Element) => {
+        for (const cell of cellsOf(row)) {
+          const caption = textOf(cell);
+          if (caption)
+            return `选择行：${Array.from(caption).slice(0, 30).join('')}`;
+        }
+        return '';
+      };
+      for (const [input, node] of unnamedCheckables) {
+        const row = input.closest('tr,[role="row"]');
+        if (!row) continue;
+        if (isHeaderRow(row)) {
+          if (node.inputType === 'checkbox') node.name = '全选';
+          continue;
+        }
+        const caption = rowName(row);
+        if (caption) {
+          node.name = caption;
+          rowCaptions.set(input, () => rowName(row) === caption);
+        }
+      }
       /** Cells by visual column; a merged cell fills every slot it covers. */
       const layout = (rows: Element[]): Element[][] => {
         const grid: Element[][] = rows.map(() => []);
@@ -5415,6 +5477,15 @@ async function extractNodesFromFrame(
       tables: domTables?.tables,
       tablesOmitted: domTables?.tablesOmitted,
       byNodeId,
+      // Only the exact observed surface, still associated with this native input.
+      checkableSurface: (id: string) => {
+        const input = byNodeId.get(id);
+        if (!(input instanceof HTMLInputElement) || !input.isConnected)
+          return null;
+        if (rowCaptions.get(input)?.() === false) return null;
+        const surface = checkableSurfaces.get(input);
+        return surface && surface === surfaceFor(input) ? surface : null;
+      },
       baseUri,
     };
   }, args);

@@ -38,6 +38,10 @@ function fakePage(displayUrl, links, baseUri = displayUrl) {
       return this.getAttribute(key) !== null;
     }
     closest(selector) {
+      if (selector === 'tr,[role="row"]') return this.row ?? null;
+      if (selector === 'thead') return this.header ? this : null;
+      if (selector.includes('.is-disabled') && this.attributes.blocked)
+        return this;
       if (
         selector === '[aria-hidden="true"]' &&
         this.getAttribute('aria-hidden') === 'true'
@@ -60,6 +64,10 @@ function fakePage(displayUrl, links, baseUri = displayUrl) {
             const item = part.trim();
             return (
               item === this.tagName ||
+              (item.startsWith('.') &&
+                this.classList.includes(item.slice(1))) ||
+              (item === '[data-sensitive="true"]' &&
+                this.attributes['data-sensitive'] === 'true') ||
               (item === 'a[href]' &&
                 this.tagName === 'a' &&
                 this.hasAttribute('href')) ||
@@ -68,31 +76,62 @@ function fakePage(displayUrl, links, baseUri = displayUrl) {
             );
           });
     }
+    getClientRects() {
+      return this.hasAttribute('hidden') ? [] : [this.getBoundingClientRect()];
+    }
     getBoundingClientRect() {
       return this.attributes.hidden
-        ? { left: 0, top: 0, width: 0, height: 0 }
-        : { left: 0, top: 0, width: 100, height: 28 };
+        ? { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 }
+        : { left: 0, top: 0, width: 100, height: 28, right: 100, bottom: 28 };
     }
   }
-  const elements = links.map(
-    ({ tag = 'a', text = '链接', ...attrs }) => new Element(tag, attrs, text),
+  class HTMLInputElement extends Element {
+    constructor({ parent, label, cells, header, ...attrs }) {
+      super('input', attrs);
+      this.type = attrs.type;
+      this.checked = !!attrs.checked;
+      this.disabled = !!attrs.disabled;
+      this.labels = [];
+      if (parent || label) {
+        const outer = new Element(label ? 'label' : 'span', label || {});
+        outer.classList = parent ? [parent] : [];
+        outer.querySelector = () => null;
+        outer.querySelectorAll = () => [this];
+        if (label) this.labels.push(outer);
+        this.parentElement = outer;
+      }
+      if (cells) {
+        this.row = new Element('TR');
+        this.row.header = header;
+        this.row.children = cells.map(
+          (text) => new Element(header ? 'TH' : 'TD', {}, text),
+        );
+      }
+    }
+  }
+  const elements = links.map(({ tag = 'a', text = '链接', ...attrs }) =>
+    tag === 'input'
+      ? new HTMLInputElement(attrs)
+      : new Element(tag, attrs, text),
   );
   const document = {
     baseURI: baseUri,
     querySelectorAll: () => elements,
   };
+  const getComputedStyle = (el) => ({
+    display: el.hasAttribute('hidden') ? 'none' : 'block',
+    visibility: 'visible',
+    opacity: '1',
+    clip: 'auto',
+    pointerEvents: 'auto',
+  });
   const dom = createContext({
     document,
-    window: {
-      getComputedStyle: (el) => ({
-        display: el.hasAttribute('hidden') ? 'none' : 'block',
-        visibility: 'visible',
-        opacity: '1',
-      }),
-    },
+    getComputedStyle,
+    window: { getComputedStyle, scrollX: 0, scrollY: 0 },
     Element,
     HTMLButtonElement: class extends Element {},
-    HTMLInputElement: class extends Element {},
+    HTMLInputElement,
     HTMLSelectElement: class extends Element {},
     HTMLTextAreaElement: class extends Element {},
     MutationObserver: class {
@@ -119,6 +158,54 @@ function fakePage(displayUrl, links, baseUri = displayUrl) {
     mainFrame: () => frame,
   };
 }
+
+test('checkable visibility requires a visible label or a known direct parent, keeping native state', async () => {
+  const snapshot = await captureBrowserSnapshot(
+    fakePage(
+      'https://fixture.test/',
+      [
+        { label: {}, checked: true },
+        { label: { hidden: true } },
+        { parent: 'el-checkbox__input', disabled: true },
+        { parent: 'ant-radio', type: 'radio' },
+        { parent: 'unrelated' },
+        {},
+      ].map((attrs) => ({
+        tag: 'input',
+        type: 'checkbox',
+        hidden: true,
+        ...attrs,
+      })),
+    ),
+  );
+  assert.deepEqual(
+    snapshot.nodes.map((n) => n.visible),
+    [true, false, true, true, false, false],
+  );
+  assert.equal(snapshot.nodes[0].selected, true);
+  assert.equal(snapshot.nodes[0].bounds.width, 100);
+  assert.equal(snapshot.nodes[2].enabled, false);
+});
+
+test('anonymous selection names use the first nonempty cell, preserve explicit names and cap Unicode text', async () => {
+  const caption = '行'.repeat(29) + '😀';
+  const snapshot = await captureBrowserSnapshot(
+    fakePage(
+      'https://fixture.test/',
+      [
+        { header: true, cells: ['', '列'] },
+        { cells: ['', '  ', `  ${caption}后缀`, '下一列'] },
+        { cells: ['', '示例'], 'aria-label': '原名' },
+        { cells: ['', ''] },
+      ].map((attrs) => ({ tag: 'input', type: 'checkbox', ...attrs })),
+    ),
+  );
+  assert.deepEqual(
+    snapshot.nodes.slice(0, 3).map((n) => n.name),
+    ['全选', `选择行：${caption}`, '原名'],
+  );
+  assert.match(snapshot.nodes[3].name, /^checkbox_\d+$/);
+});
 
 test('SnapshotNode.href contract accepts bounded HTTP(S) URLs and rejects invalid values', () => {
   for (const [fields, ok] of [
