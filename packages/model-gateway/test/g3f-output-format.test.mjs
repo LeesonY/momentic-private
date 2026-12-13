@@ -304,7 +304,10 @@ test('json_schema and native_tools keep their request shapes and the same format
   }
 });
 
-test('canonical ToolCall check still rejects a non-uuid after a schema without formats', async () => {
+test('canonical ToolCall check still rejects a non-uuid after a schema without formats', async (t) => {
+  // The in-memory provider replies immediately. Keep schema compilation and
+  // scheduler delays out of the shared deadline across validation repairs.
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   const call = {
     done: false,
     toolCalls: [

@@ -393,7 +393,27 @@ test('a storage check failure discards only that screenshot and the next capture
   }
 });
 
-test('a hung screenshot without known secrets is bounded and releases the session lock', async () => {
+// Let the lock, timeout and cleanup promise chains settle between clock ticks.
+async function checkCaptureTimeout(t, session, stages) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let failure;
+  const capture = session.captureScreenshot().catch((error) => {
+    failure = error;
+  });
+  await new Promise(setImmediate);
+  for (const ms of stages) {
+    t.mock.timers.tick(ms - 1);
+    await new Promise(setImmediate);
+    assert.equal(failure, undefined);
+    t.mock.timers.tick(1);
+    await new Promise(setImmediate);
+  }
+  assert.equal(failure?.message, 'CAPTURE_FAILED');
+  await capture;
+  t.mock.timers.reset();
+}
+
+test('a hung screenshot without known secrets is bounded and releases the session lock', async (t) => {
   const session = new BrowserSessionImpl(
     randomUUID(),
     { ...ids(), allowedOrigins: ['https://app.example.test'] },
@@ -423,12 +443,7 @@ test('a hung screenshot without known secrets is bounded and releases the sessio
   session.recorder.captureScreenshot = async () =>
     hang ? new Promise(() => {}) : artifact;
   try {
-    const started = Date.now();
-    await assert.rejects(
-      session.captureScreenshot(),
-      (error) => error.message === 'CAPTURE_FAILED',
-    );
-    assert.ok(Date.now() - started < 12000);
+    await checkCaptureTimeout(t, session, [10_000]);
     hang = false;
     assert.equal((await session.captureScreenshot()).id, artifact.id);
   } finally {
@@ -724,7 +739,7 @@ test('screenshot masking covers the main frame and child frames and restores the
   }
 });
 
-test('a hung screenshot frame rejects only that capture and does not retain the session lock', async () => {
+test('a hung screenshot frame rejects only that capture and does not retain the session lock', async (t) => {
   const token = 'frame-timeout-session-secret-2b83';
   const origin = 'https://app.example.test';
   const context = new EventEmitter();
@@ -823,12 +838,8 @@ test('a hung screenshot frame rejects only that capture and does not retain the 
   };
   session.recorder.captureScreenshot = async () => artifact;
   try {
-    const started = Date.now();
-    await assert.rejects(
-      session.captureScreenshot(),
-      (error) => error.message === 'CAPTURE_FAILED',
-    );
-    assert.ok(Date.now() - started < 5000);
+    // Mask and restore each have a separate deadline.
+    await checkCaptureTimeout(t, session, [2_000, 2_000]);
     hangScreenshotScripts = false;
     assert.equal((await session.captureScreenshot()).id, artifact.id);
   } finally {

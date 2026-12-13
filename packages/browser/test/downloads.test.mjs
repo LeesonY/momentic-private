@@ -55,6 +55,25 @@ function fakeDownload({
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
+// Exercise the real summary worker and wait for cleanup before observing its
+// result. A default observation may legitimately return 'started' under load.
+async function completedDownload(recorder, source, download, filePath) {
+  const deleted = deferred();
+  download.path = async () => filePath;
+  const remove = download.delete;
+  download.delete = async () => {
+    await rm(filePath, { force: true });
+    await remove();
+    deleted.resolve();
+  };
+  source.emit('download', download);
+  await deleted.promise;
+  // Let the recorder finish its post-delete queue update before draining.
+  const [note] = await recorder.takeDownloads(source);
+  assert.equal(note.status, 'completed');
+  return note;
+}
+
 test('records a sanitized content summary before deleting the temporary download', async () => {
   const recorder = new SessionRecorder(identity());
   const source = page();
@@ -64,16 +83,8 @@ test('records a sanitized content summary before deleting the temporary download
   const filePath = path.join(dir, 'report.csv');
   await writeFile(filePath, 'name,status\nAlice,active\nnote,Secret_Abc\n');
   const download = fakeDownload();
-  download.path = async () => filePath;
-  const remove = download.delete;
-  download.delete = async () => {
-    await rm(filePath, { force: true });
-    await remove();
-  };
-  source.emit('download', download);
   try {
-    const [note] = await recorder.takeDownloads(source);
-    assert.equal(note.status, 'completed');
+    const note = await completedDownload(recorder, source, download, filePath);
     assert.match(note.contentSummary, /report\.csv/u);
     assert.match(note.contentSummary, /识别格式：csv（扩展名匹配）/u);
     assert.match(
@@ -98,16 +109,8 @@ test('credential assignments inside downloaded JSON are redacted with page-capti
   const filePath = path.join(dir, 'users.json');
   await writeFile(filePath, '{"password":"Local_Secret_123","ok":true}');
   const download = fakeDownload({ filename: 'users.json' });
-  download.path = async () => filePath;
-  const remove = download.delete;
-  download.delete = async () => {
-    await rm(filePath, { force: true });
-    await remove();
-  };
-  source.emit('download', download);
   try {
-    const [note] = await recorder.takeDownloads(source);
-    assert.equal(note.status, 'completed');
+    const note = await completedDownload(recorder, source, download, filePath);
     assert.equal(note.contentSummary.includes('Local_Secret_123'), false);
     assert.match(note.contentSummary, /\[redacted\]/u);
   } finally {
@@ -115,7 +118,8 @@ test('credential assignments inside downloaded JSON are redacted with page-capti
   }
 });
 
-test('reports a started download once and emits its terminal completion on a later observation', async () => {
+test('reports a started download once and emits its terminal completion on a later observation', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const recorder = new SessionRecorder(identity());
   const source = page();
   recorder.attachToPage(source);
@@ -123,8 +127,17 @@ test('reports a started download once and emits its terminal completion on a lat
   const download = fakeDownload({ failure: transfer.promise });
   source.emit('download', download);
 
-  const [started] = await recorder.takeDownloads(source, 0);
-  assert.equal(started.status, 'started');
+  let observed;
+  const observation = recorder.takeDownloads(source).then((notes) => {
+    observed = notes;
+  });
+  t.mock.timers.tick(1_499);
+  await flush();
+  assert.equal(observed, undefined);
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(observed?.[0].status, 'started');
+  await observation;
   assert.deepEqual(await recorder.takeDownloads(source, 0), []);
 
   transfer.resolve(null);

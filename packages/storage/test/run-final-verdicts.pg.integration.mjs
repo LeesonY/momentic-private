@@ -390,30 +390,26 @@ async function compareRun(runId, actor = viewer) {
   return newRows.rows;
 }
 
-// Read cumulative table + index scan counters on the dedicated single root
-// connection after clearing its stats snapshot so before/after deltas observe
-// flushed counters immediately without cross-connection lag.
-async function statSnapshot(tables = STAT_TABLES) {
-  await mainClient.query('SELECT pg_stat_clear_snapshot()');
-  const [tableRes, indexRes] = await Promise.all([
-    mainClient.query(
-      `SELECT relname,
+// Read only the measuring transaction's scans. Flushing one backend does not
+// isolate database-wide counters from other connections or autovacuum.
+async function statSnapshot(client, tables) {
+  const tableRes = await client.query(
+    `SELECT relname,
               COALESCE(seq_scan, 0)::bigint AS seq_scan,
               COALESCE(idx_scan, 0)::bigint AS idx_scan
-         FROM pg_stat_user_tables
+         FROM pg_stat_xact_user_tables
         WHERE schemaname = 'public'
           AND relname = ANY($1::text[])`,
-      [tables],
-    ),
-    mainClient.query(
-      `SELECT indexrelname,
-              COALESCE(idx_scan, 0)::bigint AS idx_scan
+    [tables],
+  );
+  const indexRes = await client.query(
+    `SELECT indexrelname,
+              pg_stat_get_xact_numscans(indexrelid) AS idx_scan
          FROM pg_stat_user_indexes
         WHERE schemaname = 'public'
           AND relname = ANY($1::text[])`,
-      [tables],
-    ),
-  ]);
+    [tables],
+  );
   const byTable = Object.fromEntries(
     tableRes.rows.map((row) => [
       row.relname,
@@ -470,40 +466,32 @@ function parseExplainMetrics(explainText) {
   };
 }
 
-// Run a target query on a dedicated single-connection pool and flush that exact
-// backend's cumulative stats before commit, yielding exact before/after deltas
-// and warm EXPLAIN (ANALYZE, BUFFERS) metrics.
 async function measureQuery(runTx, sql, params, tables = STAT_TABLES) {
-  // Warm up caches and flush warmup stats on the same backend.
-  await runTx(async (client) => {
-    await client.query(sql, params);
-    await client.query('SELECT pg_stat_force_next_flush()');
+  await runTx((client) => client.query(sql, params)); // Warm caches separately.
+  const { rows, beforeStats, afterStats } = await runTx(async (client) => {
+    const beforeStats = await statSnapshot(client, tables);
+    const { rows } = await client.query(sql, params);
+    const afterStats = await statSnapshot(client, tables);
+    return { rows, beforeStats, afterStats };
   });
 
-  const beforeStats = await statSnapshot(tables);
-  const result = await runTx(async (client) => {
-    const res = await client.query(sql, params);
-    await client.query('SELECT pg_stat_force_next_flush()');
-    return res;
-  });
-  const afterStats = await statSnapshot(tables);
-
-  const explain = await runTx(async (client) => {
-    const res = await client.query(
-      'EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) ' + sql,
-      params,
+  // Compare warm median execution times so a single deschedule cannot decide
+  // the speed comparison. Keep the matching plan and buffer counters together.
+  const samples = [];
+  for (let i = 0; i < 3; i++) {
+    const res = await runTx((client) =>
+      client.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) ' + sql, params),
     );
-    await client.query('SELECT pg_stat_force_next_flush()');
-    return res.rows.map((row) => row['QUERY PLAN']).join('\n');
-  });
-
+    const explain = res.rows.map((row) => row['QUERY PLAN']).join('\n');
+    samples.push({ explain, metrics: parseExplainMetrics(explain) });
+  }
+  samples.sort((a, b) => a.metrics.executionMs - b.metrics.executionMs);
   return {
-    rows: result.rows,
+    rows,
     beforeStats,
     afterStats,
     probes: tableProbes(beforeStats, afterStats, 'run_deletions'),
-    explain,
-    metrics: parseExplainMetrics(explain),
+    ...samples[1],
   };
 }
 
@@ -817,9 +805,7 @@ test(
     assert.ok((tombstones.rowCount ?? 0) >= 1500);
     await mainClient.query('ANALYZE runs, run_deletions');
 
-    // Dedicated 1-connection pool guarantees every measurement flushes its own
-    // backend's stats cleanly via pg_stat_force_next_flush() without picking up
-    // unflushed counters from earlier tests.
+    // Reuse one backend across warmup, measurement and EXPLAIN.
     const measureDb = new Database(connection, { poolMax: 1 });
     try {
       const asViewerTx = (fn) => measureDb.actor(asActor(viewer), fn);

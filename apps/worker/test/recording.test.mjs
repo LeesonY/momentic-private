@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
+import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import { serializeJsonValueChunked } from '../dist/chunked-json.js';
@@ -457,24 +457,34 @@ test('large >10MB synthetic rrweb recording with truncation keeps event loop res
     `expected >10MB raw recording, got ${rawJsonBytes} bytes`,
   );
 
-  // Now measure event loop delay during full pack + binary-search truncation pack!
+  // Sample both clocks. Descheduling inflates wall time without consuming
+  // main-thread CPU. Include the first and last slices even if no timer fires.
   const truncationCap = Math.floor(fullPacked.bytes.byteLength * 0.6);
-  const histogram = monitorEventLoopDelay({ resolution: 1 });
-  let heartbeatTicks = 0;
-  const heartbeat = setInterval(() => {
-    heartbeatTicks += 1;
-  }, 5);
-
+  const cpuGaps = [];
   const startedAt = performance.now();
-  histogram.enable();
+  let lastTick = startedAt;
+  let lastCpu = process.threadCpuUsage();
+  let maxWallMs = 0;
+  function sample() {
+    const now = performance.now();
+    const cpu = process.threadCpuUsage();
+    cpuGaps.push(
+      (cpu.user - lastCpu.user + cpu.system - lastCpu.system) / 1000,
+    );
+    maxWallMs = Math.max(maxWallMs, now - lastTick);
+    lastCpu = cpu;
+    lastTick = now;
+  }
+  const heartbeat = setInterval(sample, 5);
   let truncated;
   try {
     truncated = await packRrwebRecording(events, truncationCap);
   } finally {
-    histogram.disable();
     clearInterval(heartbeat);
+    sample();
   }
-  const elapsedMs = performance.now() - startedAt;
+  const elapsedMs = lastTick - startedAt;
+  const heartbeatTicks = cpuGaps.length - 1;
 
   assert.equal(truncated.status, 'degraded');
   assert.ok(truncated.kept > 0 && truncated.kept < events.length);
@@ -485,13 +495,13 @@ test('large >10MB synthetic rrweb recording with truncation keeps event loop res
   assert.equal(parsed[0].timestamp, 1000);
   assert.equal(parsed[parsed.length - 1].timestamp, truncated.lastTimestamp);
 
-  const p50Ms = histogram.percentile(50) / 1e6;
-  const p99Ms = histogram.percentile(99) / 1e6;
-  const maxMs = histogram.max / 1e6;
+  cpuGaps.sort((a, b) => a - b);
+  const p99Ms = cpuGaps[Math.ceil(cpuGaps.length * 0.99) - 1];
+  const maxMs = cpuGaps.at(-1);
   t.diagnostic(
     `>10MB (${(rawJsonBytes / (1024 * 1024)).toFixed(2)} MiB raw) truncated pack: ` +
       `kept=${truncated.kept}/${events.length}, elapsed=${elapsedMs.toFixed(1)}ms, ` +
-      `heartbeatTicks=${heartbeatTicks}, EL delay p50=${p50Ms.toFixed(2)}ms ` +
+      `heartbeatTicks=${heartbeatTicks}, max wall gap=${maxWallMs.toFixed(2)}ms, CPU ` +
       `p99=${p99Ms.toFixed(2)}ms max=${maxMs.toFixed(2)}ms`,
   );
 
@@ -501,13 +511,17 @@ test('large >10MB synthetic rrweb recording with truncation keeps event loop res
   );
   assert.ok(
     p99Ms < 40,
-    `expected event loop p99 delay < 40ms, got ${p99Ms.toFixed(2)}ms`,
+    `expected main-thread CPU p99 < 40ms, got ${p99Ms.toFixed(2)}ms`,
   );
-  // p99 is the responsiveness bound. The single worst sample also catches
-  // one GC pause, which on a loaded shared host (load ~12 on 12 cores) runs
-  // past 80ms with no code change; keep it only as a gross-stall guard.
   assert.ok(
     maxMs < 150,
-    `expected event loop max delay < 150ms, got ${maxMs.toFixed(2)}ms`,
+    `expected main-thread CPU max < 150ms, got ${maxMs.toFixed(2)}ms`,
+  );
+  // A synchronous wait uses little CPU. Compare with the rest of the pass
+  // so the longest gap cannot inflate its own allowance under load.
+  const otherMs = elapsedMs - maxWallMs;
+  assert.ok(
+    maxWallMs < Math.max(150, otherMs / 4),
+    `longest heartbeat gap ${maxWallMs.toFixed(2)}ms in ${elapsedMs.toFixed(2)}ms`,
   );
 });
