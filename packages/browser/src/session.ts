@@ -976,10 +976,6 @@ export class BrowserSessionImpl implements BrowserSession {
     string,
     Map<string, Request[]>
   >();
-  private readonly pendingActionPollRequestsByPage = new Map<
-    string,
-    Map<string, Request[]>
-  >();
   private toolExecutionInProgress = false;
   private recordingPublicationSynchronized = false;
   private recordingBarrierFailed = false;
@@ -1048,7 +1044,6 @@ export class BrowserSessionImpl implements BrowserSession {
     this.idlePollingSignatures.clear();
     this.idlePollingCountsByPage.clear();
     this.pendingIdleRequestsByPage.clear();
-    this.pendingActionPollRequestsByPage.clear();
   }
 
   public getActionReadFailures(
@@ -1104,7 +1099,6 @@ export class BrowserSessionImpl implements BrowserSession {
           if (oldest !== undefined) {
             this.idlePollingCountsByPage.delete(oldest);
             this.pendingIdleRequestsByPage.delete(oldest);
-            this.pendingActionPollRequestsByPage.delete(oldest);
           }
         }
       }
@@ -1131,19 +1125,10 @@ export class BrowserSessionImpl implements BrowserSession {
           interval >= Math.max(25, expected * 0.5) &&
           interval <= expected * 1.5,
         );
-        if (!matchesCadence) {
-          this.pendingActionPollRequestsByPage.get(pageId)?.delete(signature);
-          return;
-        }
-        const candidatesBySignature =
-          this.pendingActionPollRequestsByPage.get(pageId) ??
-          new Map<string, Request[]>();
-        const candidates = candidatesBySignature.get(signature) ?? [];
-        if (candidates.length >= 2) this.recorder.markIdlePollingRequest(req);
-        candidates.push(req);
-        if (candidates.length > 2) candidates.shift();
-        candidatesBySignature.set(signature, candidates);
-        this.pendingActionPollRequestsByPage.set(pageId, candidatesBySignature);
+        // Only a request on the page's established polling cadence is left
+        // out; a first request to a new endpoint is always reported.
+        if (!matchesCadence) return;
+        this.recorder.markIdlePollingRequest(req);
         if (interval !== undefined && expected !== undefined)
           counts.set(signature, {
             count: previous!.count + 1,
@@ -1183,7 +1168,6 @@ export class BrowserSessionImpl implements BrowserSession {
         if (oldest !== undefined) {
           counts.delete(oldest);
           this.pendingIdleRequestsByPage.delete(oldest);
-          this.pendingActionPollRequestsByPage.get(pageId)?.delete(oldest);
         }
       }
       counts.delete(signature);
@@ -1284,7 +1268,6 @@ export class BrowserSessionImpl implements BrowserSession {
       onPageClosed: (closedPageId) => {
         this.idlePollingCountsByPage.delete(closedPageId);
         this.pendingIdleRequestsByPage.delete(closedPageId);
-        this.pendingActionPollRequestsByPage.delete(closedPageId);
         if (this.currentSnapshot?.pageId === closedPageId)
           this.currentSnapshot = null;
       },
@@ -2100,7 +2083,6 @@ export class BrowserSessionImpl implements BrowserSession {
         : undefined;
       // Subscribed before the first driver command. A watch that cannot start
       // gives no evidence, so the caller keeps its conservative settlement.
-      this.pendingActionPollRequestsByPage.clear();
       this.toolExecutionInProgress = true;
       const evidenceWatch =
         onWriteEvidence && !combinedController.signal.aborted
@@ -2228,7 +2210,6 @@ export class BrowserSessionImpl implements BrowserSession {
         sessionSignal.removeEventListener('abort', sessionAborted);
         callerSignal?.removeEventListener('abort', callerAborted);
         this.toolExecutionInProgress = false;
-        this.pendingActionPollRequestsByPage.clear();
       }
     });
   }

@@ -183,7 +183,7 @@ test('idle poll exclusions require a repeated same-page signature within one min
   }
 });
 
-test('during a tool only a request matching the established polling cadence is marked idle', () => {
+test('during a tool a request on the established polling cadence is marked idle at once; other requests are not', () => {
   const originalNow = Date.now;
   let clock = now;
   Date.now = () => clock;
@@ -215,7 +215,6 @@ test('during a tool only a request matching the established polling cadence is m
         ],
       ]),
       pendingIdleRequestsByPage: new Map(),
-      pendingActionPollRequestsByPage: new Map(),
       idlePollingSignatures: new Set(),
     });
     const request = (url) => ({
@@ -225,22 +224,22 @@ test('during a tool only a request matching the established polling cadence is m
     });
     const pollFirst = request('https://app.example/api/poll?_ts=4');
     session.recordIdlePollingRequest(page, pollFirst);
-    assert.deepEqual(
-      marked,
-      [],
-      'one coincidental same-route request is insufficient',
-    );
+    assert.deepEqual(marked, [pollFirst]);
     clock += 100;
     const pollSecond = request('https://app.example/api/poll?_ts=5');
     session.recordIdlePollingRequest(page, pollSecond);
-    assert.deepEqual(marked, []);
-    clock += 100;
-    const pollThird = request('https://app.example/api/poll?_ts=6');
-    session.recordIdlePollingRequest(page, pollThird);
-    assert.deepEqual(marked, [pollThird]);
+    assert.deepEqual(marked, [pollFirst, pollSecond]);
+    clock += 10;
+    const offCadence = request('https://app.example/api/poll?_ts=6');
+    session.recordIdlePollingRequest(page, offCadence);
+    assert.deepEqual(
+      marked,
+      [pollFirst, pollSecond],
+      'a same-route request off the cadence stays visible',
+    );
     const search = request('https://app.example/api/search');
     session.recordIdlePollingRequest(page, search);
-    assert.deepEqual(marked, [pollThird]);
+    assert.deepEqual(marked, [pollFirst, pollSecond]);
   } finally {
     Date.now = originalNow;
   }
