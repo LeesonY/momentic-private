@@ -1,5 +1,6 @@
 export {
   AGENT_ROLES,
+  CAPABILITY_VERDICT,
   PROMPT_VERSION,
   SESSION_AGENT_PROMPT,
   renderAssertionPrompt,

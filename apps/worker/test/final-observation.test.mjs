@@ -1503,6 +1503,14 @@ test('each case gets a stable unique data-name prefix visible in execution obser
   assert.equal(initialInput.testDataNamePrefix, prefix);
   assert.equal(initialInput.observation.testDataNamePrefix, prefix);
   assert.ok(initialInput.instruction.includes(prefix));
+  assert.match(
+    initialInput.instruction,
+    /只读查询.*真实样本值.*不能用前缀代替/,
+  );
+  assert.match(
+    initialInput.instruction,
+    /按完整带标记名称查询.*不得改动其它记录/,
+  );
   assert.ok(
     initialInput.instruction.includes(
       `LQA-TEST-任务验证 改为 ${prefix}任务验证`,

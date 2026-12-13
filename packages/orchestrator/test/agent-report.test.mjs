@@ -257,6 +257,14 @@ test('new agent report schema requires versioned output and explicit blocker evi
     AGENT_REPORT_SCHEMA.properties.status.description,
     /只因步骤尚未尝试而剩余，且平台确认预算和时间允许继续时，blockerType 用 agent/,
   );
+  assert.match(
+    AGENT_REPORT_SCHEMA.properties.status.description,
+    /user_spec.*缺失.*failed.*issue_found/,
+  );
+  assert.doesNotMatch(
+    AGENT_REPORT_SCHEMA.properties.blockerType.description,
+    /入口确实不存在/,
+  );
   assert.match(AGENT_REPORT_SCHEMA.description, /不得建议提 Bug/);
   const validate = new Ajv({ strict: false }).compile(AGENT_REPORT_SCHEMA);
   assert.equal(

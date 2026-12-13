@@ -129,7 +129,7 @@ test('session planner and execution agents use a per-case test-data name prefix'
   assert.match(executorPrompt, /observation 提供 testDataNamePrefix/u);
   assert.match(
     executorPrompt,
-    /只查询、编辑、删除或清理名称以本用例前缀开头的数据/u,
+    /只编辑、删除或清理本用例新建且名称以本用例前缀开头的数据/u,
   );
   assert.match(executorPrompt, /结案报告写出实际完整名称/u);
 
@@ -263,20 +263,74 @@ test('browser role prompts explain onDialog, promptText, and hover, while non-br
   }
 });
 
-test('prompt version is mo.38 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.38');
+test('planner grounds inferred capabilities in exploration and keeps explicit requirements', () => {
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /sourceKind=inferred.*探索.*交互能力.*未观察到.*不写/,
+  );
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /可点击的排序表头.*行内详情入口.*上传控件.*按钮.*响应/,
+  );
+  assert.match(SESSION_AGENT_PROMPT, /静态表头.*下载链接.*取消.*记录/);
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /原生打印预览.*文件选择对话框.*DOM 结构.*不得.*验收项.*coverageGaps/,
+  );
+  assert.match(SESSION_AGENT_PROMPT, /user_spec.*未观察到.*保留.*验收项/);
+  assert.doesNotMatch(SESSION_AGENT_PROMPT, /最多安排一条确认入口有无/);
+});
+
+test('confirmed missing user requirements have one verdict in actions and reports', () => {
+  for (const prompt of [
+    renderPrompt('executor').text,
+    renderPrompt('reproducer').text,
+    reportPrompt(false),
+    reportPrompt(true),
+  ]) {
+    assert.match(
+      prompt,
+      /user_spec.*完整.*菜单.*确认.*缺失.*failed.*issue_found.*依据/,
+    );
+    assert.match(prompt, /inferred.*未观察到.*unknown/);
+    assert.match(prompt, /清单不完整.*数据不足.*不能.*缺失/);
+    assert.doesNotMatch(prompt, /或重新观察并展开\/滚动后确认入口确实不存在/);
+  }
+});
+
+test('planning and execution use a visible positive sample and actually run the query', () => {
+  for (const prompt of [
+    SESSION_AGENT_PROMPT,
+    renderPrompt('executor').text,
+    renderPrompt('reproducer').text,
+  ]) {
+    assert.match(
+      prompt,
+      /正向查询.*当前列表.*可见记录.*真实值.*组合查询.*同一条.*至少.*命中/,
+    );
+    assert.match(prompt, /实际填写.*回显.*触发查询.*核对.*结果/);
+    assert.match(prompt, /无匹配样本.*数据不足/);
+    assert.match(prompt, /指定值.*空结果/);
+    assert.match(prompt, /不得.*前缀.*替代/);
+  }
+  assert.doesNotMatch(renderPrompt('executor').text, /只查询、编辑/);
+  assert.match(reportPrompt(false), /只读查询.*前缀/);
+});
+
+test('prompt version is mo.39 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.39');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.38', `${role} version is mo.38`);
-    assert.match(rendered.text, /^promptVersion=mo\.38$/m);
+    assert.equal(rendered.version, 'mo.39', `${role} version is mo.39`);
+    assert.match(rendered.text, /^promptVersion=mo\.39$/m);
     assert.match(
       rendered.text,
       /:user-invalid.*invalid=true.*不能单独证明出现了可见提示文字/,
     );
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.38');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.38$/m);
+  assert.equal(assertionPrompt.version, 'mo.39');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.39$/m);
 });
 
 test('executor and reproducer prompts forbid premature blocked completion and repeated evidence', () => {
@@ -325,7 +379,7 @@ test('report prompt requires versioned blocker classification and a completed se
       /passed、issue_found、inconclusive 时 blockerType.*必须为 null/,
     );
     assert.match(prompt, /assignedCase\.criteria\[\]\.sourceKind/);
-    assert.match(prompt, /推测新增\/导出入口未观察到时/);
+    assert.match(prompt, /inferred.*未观察到.*unknown/);
     assert.match(prompt, /status=inconclusive/);
     assert.match(prompt, /没有未尝试步骤时填 \[\]/);
     assert.match(prompt, /操作阶段已经结束，现在只提交报告对象/);
@@ -406,7 +460,7 @@ test('the session planner splits independent pages and budgets individual action
     SESSION_AGENT_PROMPT,
     /若用户明确要求该功能存在，才用 sourceKind=user_spec 验收该入口/,
   );
-  assert.match(SESSION_AGENT_PROMPT, /推测该入口存在.*后续报告按不适用说明/);
+  assert.match(SESSION_AGENT_PROMPT, /推测.*入口.*不写.*验收项/);
 });
 
 test('read-only transient failures get one budgeted retry and clear report language; writes never replay', () => {

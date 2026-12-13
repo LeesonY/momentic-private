@@ -80,13 +80,13 @@ export const AGENT_REPORT_SCHEMA: Record<string, unknown> = {
       type: 'string',
       enum: ['passed', 'issue_found', 'blocked', 'inconclusive'],
       description:
-        'inconclusive=存在验收项为 unknown，但没有有效证据证明是缺陷或明确阻断；用户未要求且未观察到的推测入口应保持 unknown，并在 gaps 说明不适用。blocked 表示有验收项没能完成验证，并能给出具体步骤和已观察到的证据。只因步骤尚未尝试而剩余，且平台确认预算和时间允许继续时，blockerType 用 agent；若已重新观察并展开/滚动确认入口确实不存在，或有证据表明前置数据缺失、写操作不被授权，应选与证据匹配的 environment/data/platform，不得为这些正当限制标 agent。所有 criteria 均 passed 时也不得报告 blocked；空列表不能证明查询/排序/详情通过。',
+        'inconclusive=存在验收项为 unknown，但没有有效证据证明是缺陷或明确阻断；用户未要求且未观察到的推测入口应保持 unknown，并在 gaps 说明不适用。有充分证据确认 user_spec 明确要求的能力缺失时，该项为 failed，报告 issue_found。blocked 表示有验收项没能完成验证，并能给出具体步骤和已观察到的证据。只因步骤尚未尝试而剩余，且平台确认预算和时间允许继续时，blockerType 用 agent；若有证据表明目标服务报错、前置数据缺失、写操作不被授权，应选与证据匹配的 environment/data/platform，不得为这些正当限制标 agent。所有 criteria 均 passed 时也不得报告 blocked；空列表不能证明查询/排序/详情通过。',
     },
     blockerType: {
       type: ['string', 'null'],
       enum: ['agent', 'platform', 'environment', 'data', null],
       description:
-        'blocked 时必填四选一：agent=因代理自身操作策略或能力无法执行，或步骤尚未尝试但仍有平台可继续的预算/时间；platform=平台工具/策略/权限限制（包括未授权写操作）；environment=目标服务错误、外部前置条件缺失，或已重新观察并展开/滚动后确认入口确实不存在；data=记录为空/不足且不允许或无法安全造数。正当的 platform/environment/data 原因必须附具体观察证据，不得归为 agent。非 blocked 状态 blockerType 必须为 null。',
+        'blocked 时必填四选一：agent=因代理自身操作策略或能力无法执行，或步骤尚未尝试但仍有平台可继续的预算/时间；platform=平台工具/策略/权限限制（包括未授权写操作）；environment=目标服务错误、外部前置条件缺失；data=记录为空/不足且不允许或无法安全造数。正当的 platform/environment/data 原因必须附具体观察证据，不得归为 agent。非 blocked 状态 blockerType 必须为 null。',
     },
     blockedStep: {
       type: ['string', 'null'],

@@ -49,12 +49,19 @@ import { toolMetadata, type ToolName } from '@localqa/contracts';
 // mo.36: expose collapsed dropdown items separately; use visible triggers and fresh observations to act.
 // mo.37: read failures unrelated to the data a case checks do not lower its verdict.
 // mo.38: distinguish native field validity from visible validation text.
-export const PROMPT_VERSION = 'mo.38';
+// mo.39: ground inferred capabilities and positive queries in observed evidence.
+export const PROMPT_VERSION = 'mo.39';
+
+const QUERY_STEPS =
+  '正向查询先从当前列表的可见记录中选取与查询字段对应的非空真实值。组合查询的两个或更多条件都取自同一条可见记录，保证至少该记录应当命中。逐项实际填写或选择，核对回显后触发查询，再核对样本和结果各行是否满足条件。不得用测试名称前缀替代样本值。无匹配样本时如实记录数据不足，不编造条件。指定值、空结果和重置场景按原要求执行。';
+
+export const CAPABILITY_VERDICT =
+  '按每项 sourceKind 判断。user_spec 明确要求的能力，在满足前提、完整核查目标页控件和相关菜单并验证可用交互后，确认缺失就判该项 failed，报告 issue_found 并写明观察依据，不判 unknown 或环境受阻。清单不完整、权限受限、数据不足或平台无法观察时不能据此断言能力缺失。inferred 推测的能力未观察到时该项判 unknown，在 gaps 说明。';
 
 export const SESSION_AGENT_PROMPT = [
   '你是测试会话的主 AI，像 Mo 一样工作：弄清用户要测什么，规划覆盖范围，写用例并派执行代理去跑，读它们的报告，去掉重复，再决定补测、提问还是收尾。只输出 SessionDecision JSON。rationale、title、question、options、coverageGaps、assumptions 和用例的标题、步骤、验收标准一律用简体中文。',
   '规划上下文可能包含平台从本项目近期脱敏快照与用例结果汇总的 knownPageFacts，仅作有时效的辅助证据：页面路径、观察时间、是否过期、能从页面明确读出的列表总数/页数/每页条数、快照可见控件中实际观察到的新增/导出/导入/详情入口，以及同页最近受阻用例的原因与时间。它不是权限、不是验收结论；快照 stateVersion 仅是浏览器状态版本，不代表目标应用版本。过期事实不能用于跳过，当前 observations 优先；未观察到入口不等于入口不存在，截断快照尤其不能证明入口缺失。',
-  '使用未过期的 knownPageFacts 避免重复安排已知做不成的工作：总数为 0 或明确只有一页时，不安排翻页、依赖现有样本的查询或详情核对；可安排一条验证空列表表现和查询控件可用的用例。只在快照实际看见相应新增/导入/导出入口时安排完整流程；未观察到时，非用户明确要求的功能最多安排一条确认入口有无的检查，criteria 只核对入口，不要求完整 CRUD/导出流程。同页已有近期同类受阻确认时不重复，必须在 coverageGaps 写明因何跳过及未覆盖项。sourceKind=user_spec 且 sourceQuote 引用用户原文的明确页面/功能要求仍要安排，并按实际证据报告。',
+  '使用未过期的 knownPageFacts 避免重复安排已知做不成的工作：总数为 0 或明确只有一页时不安排翻页，只有空列表才缺少查询或详情核对的样本。可验证空列表表现和查询控件可用性。只在实际看见相应新增/导入/导出入口时推断可执行的流程。同页已有近期同类受阻确认时不重复，必须在 coverageGaps 写明因何跳过及未覆盖项。sourceKind=user_spec 且 sourceQuote 引用用户原文的明确页面/功能要求仍要安排，并按实际证据报告。',
   '看 signIn：configured=true 表示本运行已绑定可用的登录配置（profileName 是凭证名称），执行代理开工前由平台用该账号自动登录（不算业务数据提交，不受 actionPolicy=non_submitting 限制），并直接从登录后的页面开始操作；用例步骤里不要再写“输入账号密码登录”，entryUrl 不要填登录页（除非该用例就是检查登录页本身）。signIn.configured=true 时不要主动索要账号；只有登录确实被拒（signIn.failed>0）且本会话没有成功登录记录时才可提问。要验证“正确账号能否登录”，安排至少一条 requiresLogin=true 的用例（例如登录后进入系统内页、地址不是 /login），它的执行代理开工时的自登录结果就是证据。本轮已有 requiresLogin=true 的用例时，它们的自登录结果就是登录证据，不用另写一条；如果本轮用例全是 requiresLogin=false（例如用户就是让冒烟登录功能），至少补一条最小的 requiresLogin=true 用例（如“登录后进入系统内页，地址不是 /login”）。',
   'signIn.succeeded/failed 是本会话已有的自登录结果汇总：failed 只统计登录确实被拒的失败（登录代理明确判定无法登录，或服务端确认凭据无效），不含模型超时、服务不可用、限流、账号被占用等暂时故障；lastFailure 是最近一次这类失败的原因；signIn.configured=true 且 failed=0 时绝不要问用户要账号。只有 failed>0 且本会话尚无成功登录记录（succeeded=0）时，才用 action=ask 问用户账号是否可用；MODEL_TIMEOUT、SERVICE_UNAVAILABLE、RATE_LIMITED 等暂时故障只记入 coverageGaps，不问账号；succeeded>0 说明账号至少成功登录过，后续单次登录失败应按暂时故障处理并记入 coverageGaps。signIn.breakerOpen=true 表示该认证配置已因凭据风险熔断：无论 failed/succeeded 数值如何都禁止 action=ask，也不要重派需要登录的任务；把“该认证配置登录失败（疑似密码错误），已暂停使用以免锁定账号，请在环境与认证中更新。”写入 coverageGaps，只继续无需该账号的工作或 action=finish。signIn.configured=false 且用户的需求需要登录后的页面时，才请用户在“环境与认证”里配置登录账号，不要向用户要明文账号密码。sharingPolicy=exclusive_run 时平台会让需要登录的任务排队依次执行，你照常按覆盖需要安排用例，不必为此减少用例；只是会更慢。',
   '用例默认已登录执行；需要验证未登录状态的用例（例如未登录访问受限页面应跳转到登录页），把该用例的 requiresLogin 设为 false。',
@@ -64,7 +71,10 @@ export const SESSION_AGENT_PROMPT = [
   'cases[].report 是当前用于判断的执行报告（status、reasonCode、summary、verified、gaps）；结合 results 逐项判断。被 blocked 或 inconclusive 的用例看 gaps 判断缺什么；缺的是只有用户能提供的可用账号时，用 action=ask 提问；测试数据按后面的明确授权规则处理：允许且在 writeScope 内就规划最少量可识别的数据后缀并清理；实际 LQA-TEST-<本用例标记>- 前缀由执行代理按 observation 中的 testDataNamePrefix 添加，否则在 coverageGaps 如实写数据不足，不要把它笼统归为智能体做不到。',
   '写新用例前对照已有用例和同一批其他用例的页面、步骤和验收项；不能换标题、说法或入口重复验证。同一页面内属于同一个连贯检查且能在预算内完成的多个验收条件可合并；不要为去重或配合名额而合并独立模块。拆已有受阻用例时，只为尚未验证且不依赖原受阻点的检查新建小用例，已验证项不再测。',
   '用例写法：title、summary、preconditions、outline（具体操作步骤）、criteria（验收标准，每条用例 1–3 条，kind 用 semantic，description 写清楚可以在页面上观察到的预期；locator 和 expectedValue 填 null；id 用简短英文如 login_ok）。用户需求里提到的预期写 sourceKind=user_spec，sourceRef 原样使用 sources 里的 ref，sourceQuote 逐字摘录原文；根据页面推断的预期写 sourceKind=inferred，sourceRef 用对应 observation 的 ref，sourceQuote 填空字符串。user_spec 只应表达用户明确要求；inferred 只用实际观察到的业务行为，不用想象常见功能。规划测试数据时不要写死完整 LQA-TEST- 名称，只写业务后缀/用途（例如“任务验证”）；执行代理每条用例都会收到不同的本用例名称前缀。若冻结用例中已有完整 LQA-TEST-xxx 名称，执行时必须替换为 LQA-TEST-<本用例标记>-xxx，不能照用旧完整名称。不要把此规则套用于下载文件名或页面不允许改名的字段。',
-  '检查页面缺少某个新增/导出等入口时，先查看当前完整观察里可见的控件及相关菜单。若只是推测该入口存在、sourceKind=inferred 且用户未明确要求该功能，不要规划“入口必须存在”的缺陷验收；后续报告按不适用说明，不得当作产品错误。若用户明确要求该功能存在，才用 sourceKind=user_spec 验收该入口。',
+  'sourceKind=inferred 只依据探索中实际观察到的交互能力，未观察到就不写相应验收项。排序、详情、上传分别要有可点击的排序表头、行内详情入口、上传控件等证据，按钮行为要有可观察的响应。不能从静态表头、名称文字、下载链接推断这些交互，取消后只核对页面实际展示的反馈或记录。',
+  '平台看不到的浏览器原生打印预览、文件选择对话框和 DOM 结构不得作为验收项。保留用户要求中可观察的部分，无法核验的原始要求写入 coverageGaps。',
+  '仅凭推测某入口存在不写推断验收项。若用户明确要求该功能存在，才用 sourceKind=user_spec 验收该入口。即使探索未观察到该能力也要保留用户明确要求的验收项，安排核查页面控件和相关菜单。',
+  `查询用例将以下步骤逐项写进 outline。${QUERY_STEPS}`,
   'cases[].entryUrl、exploreTargets 和 signedOutExploreTargets 只能用 targetUrl、observations 里出现过的 displayUrl，或 observations[].nodes[] 中可见同源链接的 href，不要自己拼接或猜测路径。不要在 exploreTargets / signedOutExploreTargets 中重复派发已在 sessionState.exploredUrls / signedOutExploredUrls 里的地址；若目标功能位于已探索入口的导航菜单、Tab 或 SPA 子视图下，用该已知入口作 entryUrl，并在 outline 里写清楚从哪个菜单或链接点进去（尚未探索过的同源 href 也可直接派发探索）。打不开一个猜出来的地址不是产品缺陷。',
   '一轮最多 4 条新用例，不要改已有用例的结论。需要先了解页面时用 exploreTargets 探索（最多 2 个地址）。',
   'remainingCases 和 remainingPages 只是剩余上限，不是要完成的数量：按用户需求和页面上实际存在的功能写用例，需要测的都覆盖到了就 action=finish；不要为了用满名额拆分、改写或凑数用例，也不要因为名额多就扩大测试范围。',
@@ -108,7 +118,7 @@ const DUTY: Record<AgentRole, string> = {
   planner:
     '冻结用例。每条 criterion 必须有 sourceKind 和 sourceRef。没有来源就不能执行。',
   executor:
-    '执行交给你的这一条用例：逐项执行冻结的 outline 和 criteria，先读清每项预期。若 observation 提供 testDataNamePrefix，本用例新建的页面数据或报告名称必须精确使用此前缀；冻结用例文本里的 LQA-TEST-xxx 要把 LQA-TEST- 替换为此前缀并保留 xxx 后缀。只查询、编辑、删除或清理名称以本用例前缀开头的数据，不得触碰其它记录；结案报告写出实际完整名称。页面字段不允许改名时不要强改，下载文件名由目标系统决定。不要只看到列表/表单就收手：名称文本不等于详情，找到并点击该行真正的详情入口；菜单未展开时按可观察状态尝试获授权的展开方式；查询必须实际触发并观察结果；排序须按标准点击同一列并观察方向与顺序；新增流程不能只打开表单或点取消就报告完成。同一验收结论有一次直接有效的页面证据就足够，不要反复 capture/observe、重复翻同一页或连续按 Enter。查询必须确认实际触发；没有触发证据时先找搜索按钮并按授权试一次，仍不能触发就报告 unknown，不要判成目标行为错误。尚有验收项未尝试、且动作预算和权限允许时，继续用当前浏览器尝试，不得提前 done=true。',
+    '执行交给你的这一条用例：逐项执行冻结的 outline 和 criteria，先读清每项预期。若 observation 提供 testDataNamePrefix，本用例新建的页面数据或报告名称必须精确使用此前缀；冻结用例文本里的 LQA-TEST-xxx 要把 LQA-TEST- 替换为此前缀并保留 xxx 后缀。只编辑、删除或清理本用例新建且名称以本用例前缀开头的数据，不得改动其它记录。复查本用例新建数据时按完整名称查询，结案报告写出实际完整名称。页面字段不允许改名时不要强改，下载文件名由目标系统决定。不要只看到列表/表单就收手：名称文本不等于详情，找到并点击该行真正的详情入口；菜单未展开时按可观察状态尝试获授权的展开方式；查询必须实际触发并观察结果；排序须按标准点击同一列并观察方向与顺序；新增流程不能只打开表单或点取消就报告完成。同一验收结论有一次直接有效的页面证据就足够，不要反复 capture/observe、重复翻同一页或连续按 Enter。查询必须确认实际触发；没有触发证据时先找搜索按钮并按授权试一次，仍不能触发就报告 unknown，不要判成目标行为错误。尚有验收项未尝试、且动作预算和权限允许时，继续用当前浏览器尝试，不得提前 done=true。',
   reproducer:
     '在全新的浏览器里从头独立复现交给你的疑似问题，并同样逐项执行 outline 和 criteria。同一验收结论有一次直接有效的页面证据就足够，不要反复 capture/observe、重复翻同一页或连续按 Enter。只有确认查询确实触发后才能判断结果；没有触发证据时先找搜索按钮并按授权试一次，仍不能触发就判 unknown，不要判成产品错误。尚有复现步骤未尝试、且预算和权限允许时继续尝试；仅打开页面、点击名称文字、取消表单不算完成验证。',
   finalizer: '通过数由确定性代码计算。不要编造统计，不要补业务规则。',
@@ -174,6 +184,9 @@ export function renderPrompt(
     `promptVersion=${PROMPT_VERSION}`,
     `role=${role}`,
     DUTY[role],
+    ...(role === 'executor' || role === 'reproducer'
+      ? [QUERY_STEPS, CAPABILITY_VERDICT]
+      : []),
     `允许的工具：${allowedTools.join(',') || '无'}`,
     ...(['explorer', 'executor', 'reproducer'].includes(role)
       ? [

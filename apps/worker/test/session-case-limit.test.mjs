@@ -531,6 +531,8 @@ test('one continuation reuses the case session and only the final report is comm
     .map((part) => part.text)
     .find((text) => text?.includes('"continuation"'));
   assert.ok(continuationText);
+  assert.match(continuationText, /user_spec.*缺失.*failed/);
+  assert.doesNotMatch(continuationText, /入口不存在用 environment/);
   const continuation = JSON.parse(continuationText).continuation;
   assert.deepEqual(continuation.unattemptedSteps, ['检查菜单']);
   assert.ok(continuation.caseBudget.remainingActions > 0);
