@@ -227,23 +227,17 @@ test('T34 an unapproved cross-origin iframe stays opaque to snapshots and cannot
     const foreignUrl = `http://127.0.0.1:${foreign.address().port}`;
     await withPage(async (page) => {
       await page.goto(mainUrl);
-      await page.locator('#external').evaluate((element, url) => {
-        element.src = url;
-      }, foreignUrl);
-      const external = page
-        .frames()
-        .find((frame) => frame.url().startsWith(foreignUrl));
-      if (!external)
-        await page.waitForFunction(
-          (url) =>
-            [...document.querySelectorAll('iframe')].some((frame) =>
-              frame.src.startsWith(url),
-            ),
-          foreignUrl,
-        );
-      const iframe = page
-        .frames()
-        .find((frame) => frame.url().startsWith(foreignUrl));
+      const [iframe] = await Promise.all([
+        // Subscribe before setting src: the DOM attribute is synchronous, but
+        // the child's committed URL (and Playwright's frame state) is not.
+        page.waitForEvent('framenavigated', {
+          predicate: (frame) => frame.url().startsWith(foreignUrl),
+          timeout: 10_000,
+        }),
+        page.locator('#external').evaluate((element, url) => {
+          element.src = url;
+        }, foreignUrl),
+      ]);
       assert.ok(iframe);
       await iframe.getByTestId('foreign-secret').waitFor();
       const snapshot = await captureBrowserSnapshot(page, {
