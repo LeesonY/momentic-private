@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { reviewSessionProposal } from '../dist/session-planning.js';
 import { sessionOutputSchema } from '../dist/session-schemas.js';
+import { SESSION_AGENT_PROMPT } from '@localqa/agents';
 import { validateBrowserTool } from '@localqa/domain';
 
 const brief = '点击查看明细后，页面应显示订单明细';
@@ -80,6 +81,36 @@ test('session planner turns sourced business proposals into executable immutable
   assert.equal(reviewed.cases[0].criteria[0].sourceKind, 'user_spec');
   assert.equal('sourceQuote' in reviewed.cases[0].criteria[0], false);
 });
+test('the planner example for an observed HTTP 500 keeps the action and freezes a normal expectation', () => {
+  const observation = {
+    kind: 'inferred',
+    ref: 'observation:detail',
+    text: '点击查看明细，接口返回 HTTP 500',
+  };
+  // Exercise the example actually shown to the model through proposal review.
+  const description = SESSION_AGENT_PROMPT.match(
+    /接口返回 HTTP 500 应写“([^”]+)”/u,
+  )?.[1];
+  assert.ok(description);
+  const criterion = {
+    ...candidate.criteria[0],
+    description,
+    sourceKind: observation.kind,
+    sourceRef: observation.ref,
+    sourceQuote: '',
+  };
+  const { cases } = reviewSessionProposal(
+    { ...decision, cases: [{ ...candidate, criteria: [criterion] }] },
+    { ...context, sources: [observation] },
+  );
+  assert.equal(cases.length, 1);
+  const [frozen] = cases[0].criteria;
+  assert.equal(frozen.sourceKind, 'inferred');
+  assert.equal(frozen.sourceRef, observation.ref);
+  assert.match(frozen.description, /显示成功结果或可理解的业务错误提示/u);
+  assert.doesNotMatch(frozen.description, /500|5xx/iu);
+});
+
 test('session planner deduplicates the same flow across rounds without weakening criteria', () => {
   const initial = reviewSessionProposal(decision, context);
   const reviewed = reviewSessionProposal(

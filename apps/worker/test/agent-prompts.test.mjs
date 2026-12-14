@@ -269,11 +269,15 @@ test('browser role prompts explain onDialog, promptText, and hover, while non-br
 test('planner grounds inferred capabilities in exploration and keeps explicit requirements', () => {
   assert.match(
     SESSION_AGENT_PROMPT,
-    /sourceKind=inferred.*探索.*交互能力.*未观察到.*不写/,
+    /sourceKind=inferred[^。]*探索中实见的入口或操作[^。]*用户操作应得的正常结果/u,
   );
   assert.match(
     SESSION_AGENT_PROMPT,
-    /可点击的排序表头.*行内详情入口.*上传控件.*按钮.*响应/,
+    /交互入口[^。]*未观察到[^。]*不写推断验收项/u,
+  );
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /可点击的排序表头、行内详情入口、上传控件/u,
   );
   assert.match(SESSION_AGENT_PROMPT, /静态表头.*下载链接.*取消.*记录/);
   assert.match(
@@ -419,20 +423,20 @@ test('recent coverage guides priorities without skipping named checks or regress
   );
 });
 
-test('prompt version is mo.50 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.50');
+test('prompt version is mo.51 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.51');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.50', `${role} version is mo.50`);
-    assert.match(rendered.text, /^promptVersion=mo\.50$/m);
+    assert.equal(rendered.version, 'mo.51', `${role} version is mo.51`);
+    assert.match(rendered.text, /^promptVersion=mo\.51$/m);
     assert.match(
       rendered.text,
       /:user-invalid.*invalid=true.*不能单独证明出现了可见提示文字/,
     );
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.50');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.50$/m);
+  assert.equal(assertionPrompt.version, 'mo.51');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.51$/m);
 });
 
 test('P57: browser agents verify suggested targets against the latest observation', () => {
@@ -546,7 +550,10 @@ test('report prompt requires versioned blocker classification and a completed se
 
 test('the session planner splits independent pages and budgets individual actions', () => {
   assert.match(SESSION_AGENT_PROMPT, /user_spec 只应表达用户明确要求/);
-  assert.match(SESSION_AGENT_PROMPT, /inferred 只用实际观察到的业务行为/);
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /sourceRef 用 observation 的 ref，sourceQuote 填空字符串/u,
+  );
   assert.match(SESSION_AGENT_PROMPT, /一条用例只验证一个独立模块或页面/);
   assert.match(SESSION_AGENT_PROMPT, /不同模块即使共用入口也应分别写用例/);
   assert.match(SESSION_AGENT_PROMPT, /不能顺带验收其他页面/);
@@ -732,10 +739,27 @@ test('an observed fault is never planned or judged as the expected result', asyn
     reportPrompt(false),
     /把观察到的故障状态本身写成预期.*不能仅因观察结果与该 criterion 字面相符就判 passed/,
   );
-  assert.match(
-    String(SESSION_AGENT_PROMPT),
-    /探索时看到的错误状态.*不能写成验收预期/,
+  assert.doesNotMatch(
+    SESSION_AGENT_PROMPT,
+    /只用实际观察到的业务行为|按钮须有可见响应/u,
   );
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /用户操作触发的导航或接口返回 HTTP ≥400、目标页空白、点击可操作控件后无任何可见响应、未处理异常[^。]*不得写成验收预期/u,
+  );
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /此类入口仍须派例[^。]*打开链接后到达可用页面/u,
+  );
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /由执行代理核实错误后判 failed 并报 issue_found/u,
+  );
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /user_spec 明确要求验证错误处理或负向行为时，按用户要求写预期/u,
+  );
+  assert.doesNotMatch(SESSION_AGENT_PROMPT, /FIX-09|FIX-10|fix-09/u);
   assert.doesNotMatch(reportPrompt(false), /FIX-09|fix-09/);
 });
 
