@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { DomainError } from '@localqa/domain';
+import { hasPartialProviderOutput } from '@localqa/model-gateway';
 
 /**
  * Default short backoff schedule (ms) for transient read-only model failures
@@ -263,8 +264,14 @@ export async function runWithTransientModelRetry<
       record = await options.invoke(attempt, options.signal);
       windowStartedAt = now();
     } else {
-      // The window also bounds the retried attempt itself, whatever its
-      // deadline: past it, the original failure stands.
+      // Keep the original cause at the window deadline. Partial output on
+      // the interrupted retry must still prevent any outer replay.
+      const original = previous;
+      const expired = (partial: boolean): TransientModelRetryOutcome<T> => ({
+        status: 'record',
+        record: partial ? { ...original, receivedContent: true } : original,
+        attempts: attempt + 1,
+      });
       const cap = new AbortController();
       const timer = setTimeout(
         () => cap.abort(),
@@ -281,17 +288,18 @@ export async function runWithTransientModelRetry<
           cap.signal.aborted &&
           isCancellation(error)
         )
-          return { status: 'record', record: previous, attempts: attempt + 1 };
+          return expired(hasPartialProviderOutput(error));
         throw error;
       } finally {
         clearTimeout(timer);
       }
       if (!options.signal.aborted && cap.signal.aborted)
-        return { status: 'record', record: previous, attempts: attempt + 1 };
+        return expired(record.receivedContent === true);
     }
     if (options.signal.aborted) throw new DomainError('CANCELLED');
 
     const attempts = attempt + 1;
+    if (record.receivedContent) return { status: 'record', record, attempts };
     const breakerWait =
       record.requestResult === 'unavailable' &&
       record.errorCode === 'SERVICE_UNAVAILABLE' &&

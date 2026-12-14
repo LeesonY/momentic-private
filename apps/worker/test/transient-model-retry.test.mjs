@@ -12,6 +12,7 @@ import { DomainError } from '@localqa/domain';
 import { createGateway, createOpenAIAdapter } from '@localqa/model-gateway';
 import {
   BoundModel,
+  RuntimeClient,
   compileRegression,
   PLAN_ATTEMPT_LIMIT,
 } from '@localqa/orchestrator';
@@ -19,6 +20,7 @@ import { StorageError } from '@localqa/storage';
 import {
   DEFAULT_TRANSIENT_MODEL_RETRY_DELAYS_MS,
   Worker,
+  failureOutcome,
   isRetryableTransientModelRecord,
   runWithTransientModelRetry,
   testDataNamePrefixForCase,
@@ -947,7 +949,65 @@ test('plain Chat text truncation keeps the bounded decision and report repair bu
   }
 });
 
-async function checkInterruptedTurn(t, profile, label, reply) {
+const partialChatTool =
+  '{"choices":[{"message":{"tool_calls":[{"function":{"name":"click","arguments":"{';
+for (const [label, reply] of [
+  [
+    'Chat SSE length in tool arguments',
+    () => streamReply(chatToolFrame('{', 'length') + 'data: [DONE]\n\n'),
+  ],
+  [
+    'Chat SSE EOF in the first tool frame',
+    () =>
+      streamReply(
+        'data: ' + partialChatTool.replace('message', 'delta') + '\n',
+      ),
+  ],
+  [
+    'Chat JSON EOF in tool arguments',
+    () =>
+      new Response(partialChatTool, {
+        headers: { 'content-type': 'application/json' },
+      }),
+  ],
+  [
+    'Chat JSON timeout in tool arguments',
+    () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode(partialChatTool));
+          },
+          pull() {
+            throw Object.assign(new Error('interrupted'), {
+              code: 'UND_ERR_BODY_TIMEOUT',
+            });
+          },
+        }),
+        { headers: { 'content-type': 'application/json' } },
+      ),
+  ],
+]) {
+  test(`Worker never retries ${label}`, async (t) => {
+    for (const stream of label.includes('JSON') ? [false, true] : [true]) {
+      const record = await checkInterruptedTurn(
+        t,
+        makeGatewayProfile(),
+        label,
+        reply,
+        stream,
+      );
+      assert.equal(record.receivedContent, true);
+      assert.equal(record.data, null);
+      assert.equal(record.repairCount, 0);
+      assert.doesNotMatch(record.rawOutput, /arguments|click/);
+      if (label.includes('timeout'))
+        assert.equal(record.errorCode, 'MODEL_TIMEOUT');
+    }
+  });
+}
+
+async function checkInterruptedTurn(t, profile, label, reply, stream = true) {
   let record;
   for (const stage of ['decide', 'report']) {
     let sent = 0;
@@ -958,7 +1018,7 @@ async function checkInterruptedTurn(t, profile, label, reply) {
           sent++;
           return reply();
         },
-        { stream: true },
+        { stream },
       ),
       decryptKey: () => 'fixture-only',
       rateLimitRetry: { delaysMs: [0, 0] },
@@ -1695,22 +1755,29 @@ function retryBudgetFixture(
       sequence.push('settle');
     },
   };
-  const model = new BoundModel(
-    coordinator,
-    { projectId: run.projectId, workerId: 'retry-worker' },
-    {
-      profile: async () => profile,
-      decryptKey: () => 'fixture-key',
-      adapter: createOpenAIAdapter(
-        async (url, init) => {
-          sequence.push('send');
-          return transport(url, init);
-        },
-        { stream: true },
-      ),
-    },
-  );
+  const scope = { projectId: run.projectId, workerId: 'retry-worker' };
+  const options = {
+    profile: async () => profile,
+    decryptKey: () => 'fixture-key',
+    adapter: createOpenAIAdapter(
+      async (url, init) => {
+        sequence.push('send');
+        return transport(url, init);
+      },
+      { stream: true },
+    ),
+  };
+  const model = new BoundModel(coordinator, scope, options);
+  const runtime = new RuntimeClient(coordinator, scope, {}, options);
   return {
+    invokeRuntime: (_attempt, signal) =>
+      runtime.model(
+        proof,
+        role,
+        { purpose, messages, outputSchema },
+        undefined,
+        signal,
+      ),
     profile,
     reservations,
     settlements,
@@ -1792,6 +1859,68 @@ function mockGatewayTimers(t) {
   t.after(() => {
     t.mock.timers.reset();
     syncBuiltinESMExports();
+  });
+}
+
+for (const route of ['invoke', 'invokeRuntime']) {
+  test(`retry window retains partial Responses output through ${route} and respects external cancellation`, async (t) => {
+    mockGatewayTimers(t);
+    for (const external of [false, true]) {
+      const task = new AbortController();
+      const first = { ...timeoutRecord(), latencyMs: 1 };
+      let cancelled = false;
+      const fixture = retryBudgetFixture(
+        async () =>
+          streamReply(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode(
+                    'data: {"type":"response.function_call_arguments.delta","delta":"partial-fixture-text"}\n\n',
+                  ),
+                );
+              },
+              cancel() {
+                cancelled = true;
+              },
+            }),
+          ),
+        true,
+      );
+      const pending = runWithTransientModelRetry({
+        signal: task.signal,
+        delaysMs: [0, 0],
+        windowMs: 1000,
+        callTimeoutMs: 1,
+        sleep: async () => {},
+        now: () => 0,
+        invoke: (attempt, signal) =>
+          attempt === 0
+            ? Promise.resolve(first)
+            : fixture[route](attempt, signal),
+      });
+      await new Promise(setImmediate);
+      assert.equal(fixture.reservations.length, 1);
+      if (external) task.abort();
+      else t.mock.timers.tick(1000);
+      if (external) {
+        await assert.rejects(pending, { code: 'CANCELLED' });
+      } else {
+        const outcome = await pending;
+        assert.equal(outcome.attempts, 2);
+        assert.equal(outcome.record.errorCode, first.errorCode);
+        assert.equal(outcome.record.receivedContent, true);
+        assert.equal(failureOutcome(outcome.record), 'partial_output');
+        assert.equal(isRetryableTransientModelRecord(outcome.record), false);
+        assert.equal(first.receivedContent, undefined);
+      }
+      assert.equal(cancelled, true);
+      assert.deepEqual(fixture.sequence, ['reserve:model', 'send', 'settle']);
+      assert.doesNotMatch(
+        JSON.stringify(fixture.usage),
+        /partial-fixture-text/,
+      );
+    }
   });
 }
 

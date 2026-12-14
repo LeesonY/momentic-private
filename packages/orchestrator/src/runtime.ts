@@ -218,11 +218,13 @@ export class RuntimeClient {
       criterionId,
       signal,
     );
-    // The gateway reports a caller cancellation as USER_CANCELLED. It is the
-    // task's own cancellation, exactly like CANCELLED: never a model failure,
-    // a breaker count or a retry.
+    // The caller may be the task itself or the Worker's retry-window timer.
+    // Preserve the no-replay flag when converting the gateway record.
     if (record.errorCode === 'USER_CANCELLED')
-      throw new DomainError('CANCELLED');
+      throw Object.assign(
+        new DomainError('CANCELLED'),
+        record.receivedContent ? { receivedContent: true } : {},
+      );
     return record;
   }
   grant(

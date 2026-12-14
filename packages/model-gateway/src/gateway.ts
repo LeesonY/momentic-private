@@ -1195,20 +1195,21 @@ export function createGateway(options: {
         if (callerSignal?.aborted)
           throw Object.assign(new Error('USER_CANCELLED'), {
             code: 'USER_CANCELLED',
+            ...(response.receivedContent ? { receivedContent: true } : {}),
           });
         return response;
       } catch (error) {
-        if (callerSignal?.aborted)
-          throw Object.assign(new Error('USER_CANCELLED'), {
-            code: 'USER_CANCELLED',
-          });
-        if (controller.signal.aborted)
-          throw Object.assign(new Error('MODEL_TIMEOUT'), {
-            code: 'MODEL_TIMEOUT',
+        if (callerSignal?.aborted || controller.signal.aborted) {
+          const code = callerSignal?.aborted
+            ? 'USER_CANCELLED'
+            : 'MODEL_TIMEOUT';
+          throw Object.assign(new Error(code), {
+            code,
             ...(hasPartialProviderOutput(error)
               ? { receivedContent: true }
               : {}),
           });
+        }
         throw error;
       } finally {
         clearTimeout(timer);
