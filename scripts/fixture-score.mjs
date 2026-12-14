@@ -114,12 +114,16 @@ function withTarget(line, alias) {
 }
 
 function httpStatuses(line) {
-  // Ignore durations, labels and route suffixes.
+  // Splitting observations and scoring them must use the same actual statuses.
+  const expected =
+    /(?:(?:预期|预计|(?<!响)应)会?\s*(?:返回)?|\bexpected)\s*$/iu;
   return [
     ...line.matchAll(
       /(?:\bhttp\s*(?:status\s*)?|\bstatus(?: code)?\s*[:=]?\s*|\breturned\s+|\bfailed\s*\(|(?:返回(?:状态码)?|状态码|(?:响应|页面|导航|http|链接后的?)\s*状态|导航至(?=\s*\d{3}\s*状态))\s*(?:为|[:=])?\s*)(\d{3})\b(?!\s*(?:ms\b|msec|milliseconds?|seconds?|s\b|毫秒|秒))/giu,
     ),
-  ].map((match) => Number(match[1]));
+  ]
+    .filter((match) => !expected.test(line.slice(0, match.index)))
+    .map((match) => Number(match[1]));
 }
 
 function clickObserved(line, observation, alias) {
@@ -437,7 +441,7 @@ function defectObserved(defect, defects, statements) {
       return false;
     if (
       defect.id === 'FIX-15.delete_wrong_record' &&
-      /(?:选择|确认|指定)(?:了)?删除(?:的是|目标是|对象是)?(?:记录)?\s*r-002\b/iu.test(
+      /(?:选择|确认|指定)了?删除的?(?:记录|目标|对象)?(?:是|为|:)?(?:记录)?\s*[“「‘"'`]?\s*r-002\b/iu.test(
         line,
       )
     )
@@ -460,18 +464,8 @@ function defectObserved(defect, defects, statements) {
     }
     if (NEGATED_OBSERVATION_RE.test(line)) return false;
     if (observation.httpStatus !== undefined) {
-      if (
-        /标签|说明|\b(?:expected http|[\w-]+\.(?:ico|css|js|png|svg))\b/iu.test(
-          line,
-        )
-      )
-        continue;
-      const statuses = httpStatuses(
-        line.replace(
-          /(?:预期|预计|应)(?:会)?返回\s*(?:http\s*)?\d{3}\b/giu,
-          ' ',
-        ),
-      );
+      if (/标签|说明|\b[\w-]+\.(?:ico|css|js|png|svg)\b/iu.test(line)) continue;
+      const statuses = httpStatuses(line);
       if (!statuses.length) continue;
       // A successful retry is part of the designed transient failure on FIX-11.
       if (statuses.some((code) => code !== observation.httpStatus)) {
