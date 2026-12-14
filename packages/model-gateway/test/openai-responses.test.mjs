@@ -333,7 +333,7 @@ for (const stream of [true, false])
       assert.equal(body.store, false);
       assert.equal(body.stream === true, stream || index === 1);
       assert.equal(body.reasoning.effort, 'medium');
-      assert.equal(body.max_output_tokens, 2000);
+      assert.equal(body.max_output_tokens, 512);
     }
     assert.ok(
       sent.every(({ body }) => body.text?.format?.type === 'json_schema'),

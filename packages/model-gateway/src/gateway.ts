@@ -38,6 +38,7 @@ import {
   redactRequestDiagnostic,
   redactText,
 } from './redact.js';
+import { isResponsesEndpoint } from './openai-responses.js';
 import { combineUsage, estimateTokens, type UsageAttempt } from './usage.js';
 import {
   hasPartialProviderOutput,
@@ -211,11 +212,17 @@ export interface GatewayProfile {
   encryptedApiKey: string | null;
   approvedFallbackIds: readonly string[];
 }
+export function capabilityProbeOutputTokenLimit(
+  profile: GatewayProfile | undefined,
+): number {
+  const limit = outputTokenLimit(profile);
+  return profile?.kind === 'openai_compatible' &&
+    isResponsesEndpoint(profile.endpoint)
+    ? Math.min(limit, 512)
+    : limit;
+}
 
-/**
- * The bound model's output cap for every call, probes included. A caller may
- * ask for less (an explicit request ceiling), never for more.
- */
+/** The bound output cap for business calls; capability probes use a bounded sub-cap. */
 export function outputTokenLimit(profile: GatewayProfile | undefined): number {
   return modelOutputTokenLimit(profile);
 }
@@ -1723,7 +1730,7 @@ export function createGateway(options: {
           },
         },
         timeoutMs,
-        maxOutputTokens: outputTokenLimit(profile),
+        maxOutputTokens: capabilityProbeOutputTokenLimit(profile),
       }).then(async (record) => {
         if (
           record.requestResult !== 'ok' ||
@@ -1824,7 +1831,7 @@ export function createGateway(options: {
                 apiKey,
                 capability,
                 responseFormat: profile.responseFormat ?? 'json_schema',
-                maxOutputTokens: outputTokenLimit(profile),
+                maxOutputTokens: capabilityProbeOutputTokenLimit(profile),
                 ...(profile.reasoningEffort
                   ? { reasoningEffort: profile.reasoningEffort }
                   : {}),
@@ -1833,7 +1840,7 @@ export function createGateway(options: {
                   : {
                       maxInputTokens:
                         modelContextTokenLimit(profile) -
-                        outputTokenLimit(profile),
+                        capabilityProbeOutputTokenLimit(profile),
                     }),
               },
               controller.signal,
