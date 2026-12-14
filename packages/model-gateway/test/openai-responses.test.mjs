@@ -328,10 +328,10 @@ for (const stream of [true, false])
     assert.equal(record.outputTokens, 21);
     assert.deepEqual(record.data.capabilities, profile.capabilities);
     assert.equal(sent.length, 3);
-    for (const { url, body } of sent) {
+    for (const [index, { url, body }] of sent.entries()) {
       assert.equal(url, endpoint);
       assert.equal(body.store, false);
-      assert.equal(body.stream === true, stream);
+      assert.equal(body.stream === true, stream || index === 1);
       assert.equal(body.reasoning.effort, 'medium');
       assert.equal(body.max_output_tokens, 2000);
     }
@@ -339,6 +339,12 @@ for (const stream of [true, false])
       sent.every(({ body }) => body.text?.format?.type === 'json_schema'),
     );
     assert.equal(sent[1].body.tools[0].name, 'localqa_probe_echo');
+    assert.deepEqual(sent[1].body.tool_choice, {
+      type: 'function',
+      name: 'localqa_probe_echo',
+    });
+    assert.equal(sent[0].body.tool_choice, undefined);
+    assert.equal(sent[2].body.tool_choice, undefined);
     assert.equal(sent[2].body.tools[0].name, 'localqa_probe_echo');
     assert.equal(sent[2].body.input[0].content[1].image_url, fixture.dataUrl);
     assert.ok(!JSON.stringify(sent).includes(fixture.code));

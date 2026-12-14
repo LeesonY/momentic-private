@@ -77,7 +77,11 @@ export async function probeProviderCapability(
           : { type: 'image_url', image_url: { url: image.dataUrl } },
       );
     }
-    const adapter = responses ? createOpenAIAdapter(fetchImpl, options) : null;
+    const adapterOptions =
+      responses && native ? { ...options, stream: true } : options;
+    const adapter = responses
+      ? createOpenAIAdapter(fetchImpl, adapterOptions)
+      : null;
     const body = adapter
       ? adapter.build({
           endpoint,
@@ -161,6 +165,14 @@ export async function probeProviderCapability(
               ? {}
               : { response_format: { type: 'json_object' } }),
         };
+    if (responses && native && adapter) {
+      // The Responses provider accepts the inert echo reliably when it is
+      // forced. Scope this wire change to native-tool capability probing only.
+      (body as Record<string, unknown>)['tool_choice'] = {
+        type: 'function',
+        name: toolName,
+      };
+    }
     result.estimatedInputTokens = estimateTokens(JSON.stringify(body)) ?? 1;
     if (
       input.maxInputTokens !== undefined &&
