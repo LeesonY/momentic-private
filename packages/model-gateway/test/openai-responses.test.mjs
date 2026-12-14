@@ -121,6 +121,8 @@ test('only the explicit responses path selects Responses, with existing endpoint
     'https://provider.test/v1',
     'https://provider.test/responses',
     'https://provider.test/v2/responses',
+    'https://provider.test/proxy/v1/responses',
+    'https://provider.test//v1/responses',
     'https://provider.test/v1/responses/extra',
     'https://provider.test/not-responses',
     'https://provider.test/v1/chat/completions',

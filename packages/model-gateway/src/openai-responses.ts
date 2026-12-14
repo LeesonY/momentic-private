@@ -5,7 +5,7 @@ import { embeddedStatus, mapEmbeddedErrorCode } from './openai-stream.js';
 // Only a full Responses endpoint opts in. A base URL keeps Chat Completions,
 // including when a provider rejects a request. Never retry on another route.
 export function isResponsesEndpoint(endpoint: string): boolean {
-  return /\/v1\/responses\/*$/.test(new URL(endpoint).pathname);
+  return new URL(endpoint).pathname.replace(/\/+$/, '') === '/v1/responses';
 }
 
 type Row = Record<string, unknown>;
