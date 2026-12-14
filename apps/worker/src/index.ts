@@ -1816,7 +1816,7 @@ export function reportPrompt(reproducing: boolean): string {
     'status 可为 passed、issue_found、blocked、inconclusive。blocked 须有具体步骤和观察证据证明无法完成验证。',
     PASS_RULE,
     CAPABILITY_VERDICT,
-    '客观错误包括崩溃、数据前后不一致、操作结果与页面自己的提示矛盾。空列表不能证明查询、排序或详情通过。未触发查询不能判结果不符。只打开列表、点名称、悬停表头或取消表单不算完成验证。',
+    '客观错误包括崩溃、数据前后不一致、操作结果与页面自己的提示（包括页面自述的计算规则）矛盾。空列表不能证明查询、排序或详情通过。未触发查询不能判结果不符。只打开列表、点名称、悬停表头或取消表单不算完成验证。',
     'blocked 时 blockerType 必须选 agent、platform、environment、data 之一。blockedStep 必须逐字引用某个未完成 criterion 的 id 或 description，每个未完成 criterion 应为 unknown 或 failed，不能全通过。blockerEvidence 写出已观察到的证据，gaps 非空。passed、issue_found、inconclusive 时 blockerType、blockedStep、blockerEvidence 必须为 null。',
     '平台工具、策略或未授权写入选 platform，目标服务报错或缺第三方配置选 environment，前置数据不足又不能安全造数选 data。正当的 platform/environment/data 原因必须给出具体观察证据，不归为 agent，不报缺陷，不得建议提 Bug。代理安全尝试后仍无法完成，或尚有独立可做的步骤且平台预算和时间允许续做时才选 agent。',
     'unattemptedSteps 必须是数组，逐字列出尚未成功完成或验证的冻结 outline 步骤。没有待完成步骤时填 []。授权阶段拒绝代表未派发，可将对应步骤列入待完成步骤供平台有界续做。grantDenials 是平台记录的授权拒绝摘要（tool、reasonCode），不能证明能力缺失或步骤完成。后续成功完成的步骤排除。actions[].executed=false 本身不能证明动作从未执行或没有副作用，写操作结果未知时不可列为可重放步骤。',

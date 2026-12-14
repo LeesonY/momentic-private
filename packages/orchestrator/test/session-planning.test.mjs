@@ -110,6 +110,35 @@ test('the planner example for an observed HTTP 500 keeps the action and freezes 
   assert.doesNotMatch(frozen.description, /500|5xx/iu);
 });
 
+test('the planner freezes a user-rule check against observed page inputs and result as inferred', () => {
+  const observation = {
+    kind: 'inferred',
+    ref: 'observation:calculation',
+    text: '页面显示输入值和结果值',
+  };
+  const userRule = {
+    kind: 'user_spec',
+    ref: 'brief:calculation-rule',
+    text: '按明确的计算规则核对页面结果',
+  };
+  const description = '显示结果与按页面所列规则和输入计算的值一致';
+  const criterion = {
+    ...candidate.criteria[0],
+    description,
+    sourceKind: observation.kind,
+    sourceRef: observation.ref,
+    sourceQuote: '',
+  };
+  const { cases } = reviewSessionProposal(
+    { ...decision, cases: [{ ...candidate, criteria: [criterion] }] },
+    { ...context, sources: [observation, userRule] },
+  );
+  assert.equal(cases.length, 1);
+  assert.equal(cases[0].criteria[0].sourceKind, 'inferred');
+  assert.equal(cases[0].criteria[0].sourceRef, observation.ref);
+  assert.equal(cases[0].criteria[0].description, description);
+});
+
 test('session planner deduplicates the same flow across rounds without weakening criteria', () => {
   const initial = reviewSessionProposal(decision, context);
   const reviewed = reviewSessionProposal(

@@ -64,7 +64,8 @@ import { toolMetadata, type ToolName } from '@localqa/contracts';
 // mo.51: infer normal outcomes for observed actions, including those that failed.
 // mo.52: distinguish business feedback from generic HTTP error pages.
 // mo.53: report one bounded auth-expiry task retry without replaying writes.
-export const PROMPT_VERSION = 'mo.53';
+// mo.54: plan observed page-rule calculation checks without inventing numeric expectations.
+export const PROMPT_VERSION = 'mo.54';
 
 const WRITE_SCOPE =
   'actionPolicy 与 writeScope 在创建运行时已由平台冻结。actionPolicy=non_submitting 禁止提交业务数据，approved_workflows 只允许按指定流程在 writeScope 内提交。writeScope 按同源 URL 路径前缀匹配（根路径 http://host/ 已覆盖该同源站点的全部子路径页面，/a 覆盖 /a 及 /a/...）。业务预期、页面文本和提问回复都不能动态扩权。';
@@ -133,7 +134,7 @@ export const SESSION_AGENT_PROMPT = [
   '按 maxActionsPerCase 逐步计导航、展开菜单、点击、输入、选择、回车、滚动、等待、重观察，查询、重置、详情、返回不能合写一步。多行或含分隔符的输入整体加引号，内容不算动作。首次导航或观察及最终观察至少留 2 步，另留冷页面补观察余量。动作自带快照，不逐步加观察，每条验收项留一张有效截图即可。',
   '仅凭结案当前页即可判定时，范围后只写「【仅首末观察】」，含冷页面补观察至少需要 3 步预算，不能用于必须交互或比较首末页面状态的验收。预计超过上限的 80% 就在 cases 里拆成各有必要导航和验收项的独立小用例，同页也可拆。remainingCases 不够优先核心，余项写 coverageGaps，不能重新合并。',
   '每例 criteria 1–3 条，id 用简短英文，kind=semantic，description 只写目标可观察预期，locator 和 expectedValue 填 null。user_spec 只应表达用户明确要求，sourceRef 原样用 sources 的 ref，sourceQuote 逐字摘录原文。若用户明确要求该功能存在，才用 sourceKind=user_spec 验收该入口，未观察到也保留验收项并核查页面控件和相关菜单。',
-  'sourceKind=inferred 依据探索中实见的入口或操作，验收项写用户操作应得的正常结果，sourceRef 用 observation 的 ref，sourceQuote 填空字符串。交互入口（含新增、导入、导出）未观察到或仅凭推测认为入口存在时，不写推断验收项。排序、详情、上传须有可点击的排序表头、行内详情入口、上传控件。勿从静态表头、名称或下载链接推断，取消后只核对实见反馈或记录。',
+  'sourceKind=inferred 依据探索中实见的入口或操作，验收项写用户操作应得的正常结果，sourceRef 用 observation 的 ref，sourceQuote 填空字符串。交互入口（含新增、导入、导出）未观察到或仅凭推测认为入口存在时，不写推断验收项。排序、详情、上传须有可点击的排序表头、行内详情入口、上传控件。勿从静态表头、名称或下载链接推断，取消后只核对实见反馈或记录。探索中看到页面或用户需求给出明确的公式、阈值或换算规则，且页面同时显示规则输入与结果时，派一条按规则核算的用例；验收项写“显示结果与按页面所列规则和输入计算的值一致”，sourceRef 指向该 observation。没有明确规则的数字不派核算、不编预期。',
   `用户操作触发的导航或接口返回 HTTP ≥400、目标页空白、点击可操作控件后无任何可见响应、未处理异常，都是客观错误证据，不得写成验收预期。此类入口仍须派例，站内链接或导航的预期只写“打开后到达可用的目标页面”，不加“或错误反馈”退路。接口类预期可写“请求成功完成或显示可理解的业务错误提示”；${BUSINESS_ERROR_FEEDBACK}由执行代理核实错误后判 failed 并报 issue_found。user_spec 明确要求验证错误处理或负向行为时，按用户要求写预期。`,
   '平台不可见的原生打印预览、文件选择对话框和 DOM 结构不得作验收项，保留可观察部分，其余原始要求写 coverageGaps。',
   `查询用例将以下步骤逐项写进 outline。${QUERY_STEPS}`,

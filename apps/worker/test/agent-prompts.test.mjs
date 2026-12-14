@@ -282,6 +282,10 @@ test('planner grounds inferred capabilities in exploration and keeps explicit re
   assert.match(SESSION_AGENT_PROMPT, /静态表头.*下载链接.*取消.*记录/);
   assert.match(
     SESSION_AGENT_PROMPT,
+    /页面或用户需求给出明确的公式、阈值或换算规则.*页面同时显示规则输入与结果.*按规则核算.*显示结果与按页面所列规则和输入计算的值一致.*sourceRef.*observation.*没有明确规则的数字不派核算、不编预期/u,
+  );
+  assert.match(
+    SESSION_AGENT_PROMPT,
     /原生打印预览.*文件选择对话框.*DOM 结构.*不得.*验收项.*coverageGaps/,
   );
   assert.match(SESSION_AGENT_PROMPT, /user_spec.*未观察到.*保留.*验收项/);
@@ -430,20 +434,20 @@ test('recent coverage guides priorities without skipping named checks or regress
   );
 });
 
-test('prompt version is mo.53 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.53');
+test('prompt version is mo.54 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.54');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.53', `${role} version is mo.53`);
-    assert.match(rendered.text, /^promptVersion=mo\.53$/m);
+    assert.equal(rendered.version, 'mo.54', `${role} version is mo.54`);
+    assert.match(rendered.text, /^promptVersion=mo\.54$/m);
     assert.match(
       rendered.text,
       /:user-invalid.*invalid=true.*不能单独证明出现了可见提示文字/,
     );
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.53');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.53$/m);
+  assert.equal(assertionPrompt.version, 'mo.54');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.54$/m);
 });
 
 test('P57: browser agents verify suggested targets against the latest observation', () => {
@@ -742,6 +746,7 @@ test('an inferred or conditional criterion fails only on objective errors', asyn
 
 test('an observed fault is never planned or judged as the expected result', async () => {
   const { reportPrompt } = await import('../dist/index.js');
+  assert.match(reportPrompt(false), /客观错误包括.*页面自述的计算规则.*矛盾/u);
   assert.match(
     reportPrompt(false),
     /把观察到的故障状态本身写成预期.*不能仅因观察结果与该 criterion 字面相符就判 passed/,
