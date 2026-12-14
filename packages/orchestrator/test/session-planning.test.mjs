@@ -88,9 +88,8 @@ test('the planner example for an observed HTTP 500 keeps the action and freezes 
     text: '点击查看明细，接口返回 HTTP 500',
   };
   // Exercise the example actually shown to the model through proposal review.
-  const description = SESSION_AGENT_PROMPT.match(
-    /接口返回 HTTP 500 应写“([^”]+)”/u,
-  )?.[1];
+  const description =
+    SESSION_AGENT_PROMPT.match(/接口类预期可写“([^”]+)”/u)?.[1];
   assert.ok(description);
   const criterion = {
     ...candidate.criteria[0],
@@ -107,7 +106,7 @@ test('the planner example for an observed HTTP 500 keeps the action and freezes 
   const [frozen] = cases[0].criteria;
   assert.equal(frozen.sourceKind, 'inferred');
   assert.equal(frozen.sourceRef, observation.ref);
-  assert.match(frozen.description, /显示成功结果或可理解的业务错误提示/u);
+  assert.match(frozen.description, /显示可理解的业务错误提示/u);
   assert.doesNotMatch(frozen.description, /500|5xx/iu);
 });
 

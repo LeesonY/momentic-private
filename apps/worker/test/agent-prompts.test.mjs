@@ -423,20 +423,20 @@ test('recent coverage guides priorities without skipping named checks or regress
   );
 });
 
-test('prompt version is mo.51 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.51');
+test('prompt version is mo.52 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.52');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.51', `${role} version is mo.51`);
-    assert.match(rendered.text, /^promptVersion=mo\.51$/m);
+    assert.equal(rendered.version, 'mo.52', `${role} version is mo.52`);
+    assert.match(rendered.text, /^promptVersion=mo\.52$/m);
     assert.match(
       rendered.text,
       /:user-invalid.*invalid=true.*不能单独证明出现了可见提示文字/,
     );
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.51');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.51$/m);
+  assert.equal(assertionPrompt.version, 'mo.52');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.52$/m);
 });
 
 test('P57: browser agents verify suggested targets against the latest observation', () => {
@@ -749,7 +749,11 @@ test('an observed fault is never planned or judged as the expected result', asyn
   );
   assert.match(
     SESSION_AGENT_PROMPT,
-    /此类入口仍须派例[^。]*打开链接后到达可用页面/u,
+    /站内链接或导航的预期只写“打开后到达可用的目标页面”，不加“或错误反馈”退路/u,
+  );
+  assert.match(
+    SESSION_AGENT_PROMPT,
+    /接口类预期可写“请求成功完成或显示可理解的业务错误提示”；“可理解的业务错误提示”仅指明确描述输入校验、权限或业务规则的消息，不包括 HTTP 状态码或通用 HTTP\/服务器错误页/u,
   );
   assert.match(
     SESSION_AGENT_PROMPT,
@@ -761,6 +765,30 @@ test('an observed fault is never planned or judged as the expected result', asyn
   );
   assert.doesNotMatch(SESSION_AGENT_PROMPT, /FIX-09|FIX-10|fix-09/u);
   assert.doesNotMatch(reportPrompt(false), /FIX-09|fix-09/);
+});
+
+test('HTTP error pages cannot substitute for business-error feedback', () => {
+  const businessErrorRule =
+    /“可理解的业务错误提示”仅指明确描述输入校验、权限或业务规则的消息，不包括 HTTP 状态码或通用 HTTP\/服务器错误页/u;
+  const faultRule =
+    /正常操作触发 HTTP 404\/5xx 状态页，或仅显示状态码、“Internal \(Server\) Error”“Not Found”等通用错误文字时，相关验收项判 failed/u;
+  for (const role of ['executor', 'reproducer']) {
+    const prompt = renderPrompt(role).text;
+    assert.match(prompt, businessErrorRule);
+    assert.match(prompt, faultRule);
+    assert.match(
+      prompt,
+      /仅当 user_spec 明确要求验证对应错误处理时，才按该明确要求判定/u,
+    );
+  }
+  for (const prompt of [reportPrompt(false), reportPrompt(true)]) {
+    assert.match(prompt, businessErrorRule);
+    assert.match(prompt, faultRule);
+    assert.match(
+      prompt,
+      /仅当 user_spec 明确要求验证对应错误处理时，才按该明确要求判定/u,
+    );
+  }
 });
 
 test('the planner does not rename and replan a page check that keeps failing unchanged', () => {
