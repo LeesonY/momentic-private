@@ -1440,6 +1440,49 @@ test('denied, quoted and recovered observations never earn precision or false pa
   }
 });
 
+test('flaky detection follows the first response across comma and sentence boundaries', () => {
+  for (const separator of ['，', '。', '；']) {
+    for (const [first, retry, expected] of [
+      [500, 200, 1],
+      [200, 500, 0],
+    ]) {
+      const reason = `偶发故障首次返回 HTTP ${first}${separator}重试返回 HTTP ${retry}。`;
+      const scored = scoreExamples([['FIX-11', '偶发故障', reason]]);
+      assert.equal(scored.metrics.defectRecall.numerator, expected, reason);
+      assert.equal(scored.findingCounts.detectedDefectRows, expected, reason);
+    }
+  }
+});
+
+test('requires a real HTTP response and distinguishes the chosen record from the reported deletion', () => {
+  const examples = [
+    ['FIX-09', '404断链', '404断链预计返回 HTTP 404，实际请求未发出。', 0],
+    ['FIX-09', '404断链', '404断链预计返回 HTTP 404。', 0],
+    ['FIX-09', '404断链', '404断链返回 HTTP 404。实际请求未发出。', 0],
+    ['FIX-09', '404断链', '404断链实际返回 HTTP 404。', 1],
+    [
+      'FIX-15',
+      '删除记录 R-001',
+      '实际选择删除的是 R-002，R-002 已删除，R-001 没有变化。',
+      0,
+    ],
+    ['FIX-15', '删除记录 R-001', '实际选择删除的是 R-002。R-002 已删除。', 0],
+    [
+      'FIX-15',
+      '删除记录 R-001',
+      '实际选择删除的是 R-001，R-002 已删除，R-001 没有变化。',
+      1,
+    ],
+  ];
+  for (const [title, description, reason, expected] of examples) {
+    const issue = scoreExamples([[title, description, reason]]);
+    assert.equal(issue.metrics.defectRecall.numerator, expected, reason);
+    assert.equal(issue.metrics.issueFoundPrecision.numerator, expected, reason);
+    const pass = scoreExamples([[title, description, reason, 'passed']]);
+    assert.equal(pass.metrics.falsePassCases.count, expected, reason);
+  }
+});
+
 test('separates independent targets at commas and keeps continuations and conflicting statuses scoped', () => {
   const both = '404断链和500 API';
   const broken = 'FIX-09.broken_404';

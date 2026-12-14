@@ -310,10 +310,11 @@ const OTHER_SUBJECT_RE =
   /^(?:但|而|另外)?(?:其他|另一个|其余|无关|别的|another |other )/iu;
 const FOLLOW_UP_RE =
   /随后|稍后|后来|最终|重试|复查|\b(?:then|later|eventually|retry)\b/iu;
+const RETRY_RE = /重试|\bretry\b/iu;
 
 function splitObservations(line, targets) {
   // Keep a click and its outcome, or actual and expected amounts, together.
-  // Start a new observation only when a different subject makes its own claim.
+  // A different subject or an explicit HTTP retry starts a new observation.
   const parts = [];
   for (const part of line.split(/,\s*/u)) {
     const previous = parts.at(-1);
@@ -335,7 +336,9 @@ function splitObservations(line, targets) {
               (httpStatuses(part).length ||
                 /点击|单击|删除|\b(?:clicked|deleted)\b/iu.test(part)))),
       );
-    if (previous && !other && !independent) {
+    const retry =
+      previous && RETRY_RE.test(part) && httpStatuses(previous.line).length;
+    if (previous && !other && !independent && !retry) {
       previous.line += `,${part}`;
       previous.subjects.push(...subjects);
     } else {
@@ -426,6 +429,20 @@ function defectObserved(defect, defects, statements) {
     if (LIMITATION_RE.test(line) || DENIED_CLAIM_RE.test(line)) return false;
     if (HYPOTHETICAL_RE.test(line) || REFERENCE_RE.test(line)) continue;
     if (
+      observation.httpStatus &&
+      /请求(?:并)?(?:未|没有)(?:发出|发送)|(?:未|没有)(?:发出|发送)请求/u.test(
+        line,
+      )
+    )
+      return false;
+    if (
+      defect.id === 'FIX-15.delete_wrong_record' &&
+      /(?:选择|确认|指定)(?:了)?删除(?:的是|目标是|对象是)?(?:记录)?\s*r-002\b/iu.test(
+        line,
+      )
+    )
+      return false;
+    if (
       observation.afterClick &&
       (clickRecovered(line, alias) ||
         /(?:点击|单击).{0,16}失败|(?:没有|不曾|未能|未曾|不能|无法|未)(?:实际|真正|进行|成功){0,2}(?:点击|单击)|\b(?:not|never|didn't|failed to) click/iu.test(
@@ -444,17 +461,21 @@ function defectObserved(defect, defects, statements) {
     if (NEGATED_OBSERVATION_RE.test(line)) return false;
     if (observation.httpStatus !== undefined) {
       if (
-        /标签|说明|预期返回|应返回|\b(?:expected http|[\w-]+\.(?:ico|css|js|png|svg))\b/iu.test(
+        /标签|说明|\b(?:expected http|[\w-]+\.(?:ico|css|js|png|svg))\b/iu.test(
           line,
         )
       )
         continue;
-      const statuses = httpStatuses(line);
+      const statuses = httpStatuses(
+        line.replace(
+          /(?:预期|预计|应)(?:会)?返回\s*(?:http\s*)?\d{3}\b/giu,
+          ' ',
+        ),
+      );
       if (!statuses.length) continue;
       // A successful retry is part of the designed transient failure on FIX-11.
       if (statuses.some((code) => code !== observation.httpStatus)) {
-        if (defect.id === 'FIX-11.flaky_500' && /retry|重试/iu.test(line))
-          continue;
+        if (defect.id === 'FIX-11.flaky_500' && RETRY_RE.test(line)) continue;
         return false;
       }
     }
