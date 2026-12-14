@@ -587,6 +587,9 @@ export class BoundModel {
         });
         requestIds.push(reservation.requestId);
         const started = Date.now();
+        // Accounting may fail after the provider has already returned a
+        // partial turn. A later error must not make that turn replayable.
+        let receivedContent = false;
         try {
           const response = await delegate
             .send(
@@ -612,6 +615,7 @@ export class BoundModel {
                 );
               throw error;
             });
+          receivedContent = response.receivedContent === true;
           if (observation)
             observeProviderResponse(
               observation,
@@ -684,6 +688,9 @@ export class BoundModel {
           });
           return response;
         } catch (error) {
+          receivedContent ||= hasPartialProviderOutput(error);
+          const retryableTransport =
+            !receivedContent && isRetryableProviderTransportError(error);
           const errorCode = signal?.aborted
             ? 'CANCELLED'
             : providerSignal.aborted
@@ -706,8 +713,7 @@ export class BoundModel {
                   JSON.stringify({
                     errorCode,
                     providerFailureSource: 'transport',
-                    retryableTransport:
-                      isRetryableProviderTransportError(error),
+                    retryableTransport,
                     timeoutMs,
                     latencyMs: Date.now() - started,
                     usageSource: 'unknown',
@@ -719,12 +725,8 @@ export class BoundModel {
             .catch(() => {});
           throw Object.assign(new Error(errorCode), {
             code: errorCode,
-            ...(hasPartialProviderOutput(error)
-              ? { receivedContent: true }
-              : {}),
-            ...(isRetryableProviderTransportError(error)
-              ? { retryableTransport: true }
-              : {}),
+            ...(receivedContent ? { receivedContent: true } : {}),
+            ...(retryableTransport ? { retryableTransport: true } : {}),
           });
         }
       },

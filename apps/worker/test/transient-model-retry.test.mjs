@@ -1689,6 +1689,7 @@ function retryBudgetFixture(
   transport,
   responses = false,
   maxTokens = Infinity,
+  onAccounting = () => {},
 ) {
   const run = makeRun(randomUUID(), randomUUID());
   const profile = {
@@ -1729,6 +1730,7 @@ function retryBudgetFixture(
             });
           }
           if (sql.startsWith('UPDATE model_requests SET status=$4')) {
+            onAccounting('diagnostic');
             usage.push({
               requestId: params[0],
               status: params[3],
@@ -1753,6 +1755,7 @@ function retryBudgetFixture(
     async settle(_scope, _proof, id, amount, source) {
       settlements.push({ id, amount, source });
       sequence.push('settle');
+      if (source !== 'unknown') onAccounting('settlement');
     },
   };
   const scope = { projectId: run.projectId, workerId: 'retry-worker' };
@@ -1859,6 +1862,65 @@ function mockGatewayTimers(t) {
   t.after(() => {
     t.mock.timers.reset();
     syncBuiltinESMExports();
+  });
+}
+
+for (const fault of ['settlement', 'diagnostic']) {
+  test(`partial tool output survives a ${fault} failure across the retry deadline`, async (t) => {
+    mockGatewayTimers(t);
+    for (const interrupted of [true, false]) {
+      const fixture = retryBudgetFixture(
+        async () =>
+          streamReply(
+            (interrupted
+              ? 'data: {"type":"response.function_call_arguments.delta","delta":"partial-fixture-text"}\n\n'
+              : '') + 'data: {"type":"error","status":400}\n\n',
+          ),
+        true,
+        Infinity,
+        (stage) => {
+          if (stage !== fault) return;
+          t.mock.timers.tick(1001);
+          throw new StorageError('SERVICE_UNAVAILABLE');
+        },
+      );
+      const first = { ...timeoutRecord(), latencyMs: 1 };
+      const outcome = await runWithTransientModelRetry({
+        signal: new AbortController().signal,
+        delaysMs: [0, 0],
+        windowMs: 1000,
+        callTimeoutMs: 1,
+        sleep: async () => {},
+        now: () => 0,
+        invoke: (attempt, signal) =>
+          attempt === 0
+            ? Promise.resolve(first)
+            : fixture.invokeRuntime(attempt, signal),
+      });
+      assert.equal(outcome.attempts, 2);
+      assert.equal(outcome.record.errorCode, first.errorCode);
+      assert.equal(
+        failureOutcome(outcome.record),
+        interrupted ? 'partial_output' : 'timeout',
+      );
+      assert.equal(
+        isRetryableTransientModelRecord(outcome.record),
+        !interrupted,
+      );
+      assert.equal(first.receivedContent, undefined);
+      assert.equal(fixture.reservations.length, 1);
+      assert.equal(
+        fixture.sequence.filter((item) => item === 'send').length,
+        1,
+      );
+      assert.equal(fixture.settlements.at(-1).source, 'unknown');
+      assert.equal(fixture.usage.length, 1);
+      assert.equal(fixture.usage[0].retryableTransport, false);
+      assert.doesNotMatch(
+        JSON.stringify(fixture.usage),
+        /partial-fixture-text/,
+      );
+    }
   });
 }
 
