@@ -1,0 +1,2040 @@
+{
+  "schemaVersion": "fixture-ground-truth.v1",
+  "oracleVersion": "fixture-2026-12-14.v2",
+  "description": "Static, source-backed oracle for the LocalQA test fixture. Capability entries are not defects; absence entries are only safe to use when the reported target matches their aliases.",
+  "fixture": {
+    "name": "@localqa/test-fixture",
+    "sourceRoot": "packages/test-fixture"
+  },
+  "pages": [
+    {
+      "id": "FIX-01",
+      "label": "home navigation tabs accordion pagination",
+      "signals": [
+        "FIX-01",
+        "fix01",
+        "/index.html",
+        "localqa-fixture-agy:8080/",
+        "welcome-heading",
+        "Navigation, Main Content, Tabs"
+      ],
+      "capabilities": [
+        {
+          "id": "FIX-01.navigation",
+          "label": "semantic home navigation",
+          "aliases": [
+            "primary-navigation",
+            "welcome-heading",
+            "scenario cards",
+            "导航"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/index.html",
+              "lines": "9-80,239-530"
+            }
+          ]
+        },
+        {
+          "id": "FIX-01.tabs",
+          "label": "tab switching",
+          "aliases": [
+            "tab",
+            "tab-btn-details",
+            "tab-btn-specs",
+            "Details",
+            "Specifications"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/index.html",
+              "lines": "82-132,541-555"
+            }
+          ]
+        },
+        {
+          "id": "FIX-01.accordion",
+          "label": "accordion expansion",
+          "aliases": ["accordion", "accordion-section", "折叠", "展开"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/index.html",
+              "lines": "134-181"
+            }
+          ]
+        },
+        {
+          "id": "FIX-01.pagination",
+          "label": "seeded table pagination",
+          "aliases": [
+            "pagination",
+            "btn-next-page",
+            "btn-prev-page",
+            "page-indicator",
+            "翻页",
+            "分页",
+            "页码变化",
+            "下一页",
+            "上一页",
+            "页码",
+            "Next",
+            "Previous"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/index.html",
+              "lines": "183-236,557-598"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "127-140" }
+          ],
+          "observation": {
+            "any": [
+              "(?:next|previous|上一页|下一页).{0,12}(?:切换|显示|恢复|进入).{0,6}(?:page [1-9]|第|item_|后续)",
+              "(?:切换|恢复|返回|更新|前进|变)(?:到|为|至)?\\s*(?:原|第|后续|item_)",
+              "(?:页码|分页).{0,10}(?:变化|更新)(?:到|为|至)",
+              "pagination controls.{0,35}responded"
+            ]
+          }
+        }
+      ],
+      "absences": [
+        {
+          "id": "FIX-01.item_detail_absent",
+          "truth": "absent",
+          "label": "item detail entry is not provided",
+          "aliases": [
+            "item detail",
+            "详情入口",
+            "记录详情",
+            "detail link",
+            "item table detail",
+            "详情按钮",
+            "详情控件",
+            "详情链接",
+            "详情跳转",
+            "detail entry",
+            "详情视图",
+            "详情页",
+            "对应详情"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/index.html",
+              "lines": "183-236,557-598"
+            }
+          ],
+          "missingObservation": {
+            "all": [
+              "点击.{0,12}(?:记录行|记录所在行|记录的行|项目行|目标行|单元格)",
+              "仍(?:为|显示|停留在|是).{0,12}(?:列表|首页.{0,8}表格)|始终停留在列表",
+              "(?:未|没有)(?:能)?(?:进入|显示|打开|出现|观察到)(?:对应|该|所选|记录|的){0,4}详情"
+            ]
+          },
+          "entryAliases": [
+            "详情入口",
+            "详情按钮",
+            "详情控件",
+            "详情链接",
+            "detail link",
+            "detail entry",
+            "item detail",
+            "item table detail"
+          ]
+        },
+        {
+          "id": "FIX-01.search_absent",
+          "truth": "absent",
+          "label": "keyword search is not provided on the item table",
+          "aliases": [
+            "search entry",
+            "搜索入口",
+            "keyword search",
+            "item table search",
+            "search control",
+            "search box",
+            "搜索控件",
+            "搜索输入框",
+            "搜索按钮",
+            "搜索功能",
+            "列表搜索",
+            "搜索输入控件"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/index.html",
+              "lines": "183-236,557-598"
+            }
+          ]
+        },
+        {
+          "id": "FIX-01.table_sort_absent",
+          "truth": "absent",
+          "label": "the seeded item table has no sortable columns",
+          "aliases": [
+            "sortable item header",
+            "Price column sort",
+            "item table sort",
+            "价格列排序",
+            "排序列入口",
+            "sort control",
+            "sort entry",
+            "排序控件",
+            "排序入口",
+            "列表排序",
+            "排序能力",
+            "排序表头",
+            "排序字段",
+            "排序方式"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/index.html",
+              "lines": "183-236,557-598"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "127-140" }
+          ]
+        },
+        {
+          "id": "FIX-01.table_filter_absent",
+          "truth": "absent",
+          "label": "the seeded item table has no filter controls",
+          "aliases": [
+            "item table filter",
+            "表格筛选入口",
+            "按状态筛选",
+            "filter controls",
+            "filter control",
+            "filter entry",
+            "筛选控件",
+            "筛选入口",
+            "组合筛选",
+            "筛选能力",
+            "筛选条件"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/index.html",
+              "lines": "183-236,557-598"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "127-140" }
+          ]
+        },
+        {
+          "id": "FIX-01.create_edit_delete_absent",
+          "truth": "absent",
+          "label": "business record create edit delete is not provided",
+          "aliases": [
+            "新增入口",
+            "创建记录",
+            "编辑记录",
+            "删除记录",
+            "CRUD",
+            "create entry",
+            "edit entry",
+            "delete entry",
+            "新增控件",
+            "编辑控件",
+            "删除控件"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/index.html",
+              "lines": "183-236"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "127-140" }
+          ],
+          "requireSameAlias": true
+        },
+        {
+          "id": "FIX-01.export_upload_absent",
+          "truth": "absent",
+          "label": "export and upload are not provided on the item table",
+          "aliases": [
+            "导出入口",
+            "上传入口",
+            "export entry",
+            "upload entry",
+            "文件上传入口",
+            "上传控件",
+            "导出控件",
+            "file upload control"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/index.html",
+              "lines": "183-236"
+            }
+          ],
+          "requireSameAlias": true
+        },
+        {
+          "id": "FIX-01.form_controls_absent",
+          "truth": "absent",
+          "label": "the home list provides no custom dropdown date or cascader controls",
+          "aliases": [
+            "自定义下拉",
+            "日期控件",
+            "日期选择",
+            "级联控件",
+            "cascader",
+            "date picker",
+            "custom dropdown"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/index.html",
+              "lines": "82-236,541-598"
+            }
+          ],
+          "requireSameAlias": true
+        }
+      ]
+    },
+    {
+      "id": "FIX-02",
+      "label": "delayed rendering and SSE",
+      "signals": [
+        "FIX-02",
+        "fix02",
+        "/fix-02-delayed.html",
+        "loading-spinner",
+        "delayed-content-ready",
+        "SSE"
+      ],
+      "capabilities": [
+        {
+          "id": "FIX-02.delayed_render",
+          "label": "delayed content becomes ready",
+          "aliases": [
+            "delayed-content-ready",
+            "loading-spinner",
+            "延迟渲染",
+            "spinner",
+            "动态内容",
+            "延迟内容",
+            "REC-201",
+            "REC-202",
+            "动态数据",
+            "Dynamic Data Loaded Successfully"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-02-delayed.html",
+              "lines": "16-42,67-91"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "145-160" }
+          ],
+          "observation": {
+            "any": [
+              "dynamic data loaded successfully",
+              "(?:显示|出现|呈现|可见|列出|观察到).{0,24}rec-201.{0,35}rec-202",
+              "动态数据.{0,6}(?:已就绪|加载成功|成功加载)",
+              "delayed-content-ready.{0,10}(?:appeared|visible)",
+              "(?:显示|可见|出现)动态内容.{0,6}(?:两|2)条记录"
+            ]
+          }
+        },
+        {
+          "id": "FIX-02.sse_status",
+          "label": "persistent SSE status",
+          "aliases": [
+            "SSE",
+            "sse-status-indicator",
+            "heartbeat",
+            "长连接",
+            "Persistent SSE Stream Active",
+            "Heartbeats"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-02-delayed.html",
+              "lines": "25-63"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "145-181" }
+          ],
+          "observation": {
+            "any": [
+              "persistent sse stream active",
+              "sse.{0,12}(?:活动|活跃|已连接)",
+              "heartbeats: [1-9]"
+            ]
+          }
+        }
+      ],
+      "absences": [
+        {
+          "id": "FIX-02.network_idle_absent",
+          "truth": "expected_negative",
+          "label": "network-idle is not a readiness condition",
+          "aliases": ["networkidle", "network idle", "等待网络空闲"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-02-delayed.html",
+              "lines": "19-20,46-53"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "FIX-03",
+      "label": "authentication and session reuse",
+      "signals": [
+        "FIX-03",
+        "fix03",
+        "/fix-03-auth.html",
+        "auth-success-badge",
+        "session-expired-badge"
+      ],
+      "capabilities": [
+        {
+          "id": "FIX-03.login",
+          "label": "login and success badge",
+          "aliases": ["login", "Sign In", "auth-success-badge", "登录"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-03-auth.html",
+              "lines": "16-41,53-82,128-158"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "81-106" }
+          ]
+        },
+        {
+          "id": "FIX-03.session_reuse",
+          "label": "cookie or bearer session reuse",
+          "aliases": ["session reuse", "cookie", "Bearer", "复用会话"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-03-auth.html",
+              "lines": "97-126"
+            },
+            {
+              "file": "packages/test-fixture/server.js",
+              "lines": "20-32,92-122"
+            }
+          ]
+        },
+        {
+          "id": "FIX-03.expired_session",
+          "label": "expired session rejection",
+          "aliases": [
+            "session-expired-badge",
+            "expired session",
+            "会话过期",
+            "401"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-03-auth.html",
+              "lines": "43-51,91-109"
+            },
+            {
+              "file": "packages/test-fixture/server.js",
+              "lines": "113-122,186-199"
+            }
+          ]
+        },
+        {
+          "id": "FIX-03.logout",
+          "label": "logout clears the current session",
+          "aliases": ["btn-logout", "Log Out", "logout", "退出登录"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-03-auth.html",
+              "lines": "62-63,160-164"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "107-112" }
+          ]
+        },
+        {
+          "id": "FIX-03.protected_api",
+          "label": "protected endpoint",
+          "aliases": ["protected", "btn-test-protected", "受保护接口"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-03-auth.html",
+              "lines": "61-65,160-178"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "186-199" }
+          ]
+        }
+      ],
+      "absences": [
+        {
+          "id": "FIX-03.registration_absent",
+          "truth": "absent",
+          "label": "registration and password recovery are not provided",
+          "aliases": [
+            "注册入口",
+            "注册",
+            "password recovery",
+            "找回密码",
+            "MFA"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-03-auth.html",
+              "lines": "68-112"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "81-122" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "FIX-04",
+      "label": "viewer and admin roles",
+      "signals": [
+        "FIX-04",
+        "fix04",
+        "/fix-04-roles.html",
+        "admin-panel",
+        "viewer-restricted-notice",
+        "RBAC"
+      ],
+      "capabilities": [
+        {
+          "id": "FIX-04.role_switch",
+          "label": "role switch and badge",
+          "aliases": [
+            "Switch to Viewer",
+            "Switch to Admin",
+            "role-badge",
+            "角色"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-04-roles.html",
+              "lines": "19-40,78-115"
+            }
+          ]
+        },
+        {
+          "id": "FIX-04.admin_panel",
+          "label": "admin controls for admin role",
+          "aliases": [
+            "admin-panel",
+            "btn-system-settings",
+            "maintenance mode",
+            "管理员"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-04-roles.html",
+              "lines": "57-65,117-129"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "204-222" }
+          ]
+        },
+        {
+          "id": "FIX-04.viewer_dashboard",
+          "label": "shared viewer dashboard",
+          "aliases": [
+            "viewer",
+            "dashboard",
+            "Allocated Slots",
+            "Cluster Status"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-04-roles.html",
+              "lines": "42-55,69-74"
+            }
+          ]
+        }
+      ],
+      "absences": [
+        {
+          "id": "FIX-04.viewer_admin_hidden",
+          "truth": "expected_negative",
+          "label": "viewer admin controls are intentionally hidden and forbidden",
+          "observationAliases": [
+            "admin buttons",
+            "admin panel",
+            "管理按钮",
+            "管理面板"
+          ],
+          "aliases": [
+            "viewer admin",
+            "viewer-restricted-notice",
+            "隐藏管理功能",
+            "admin buttons missing"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-04-roles.html",
+              "lines": "19-25,69-74,89-101"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "204-214" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "FIX-05",
+      "label": "DOM ambiguity and reorder",
+      "signals": [
+        "FIX-05",
+        "fix05",
+        "/fix-05-dom-ambiguity.html",
+        "DOM Ambiguity",
+        "btn-trigger-reorder"
+      ],
+      "capabilities": [
+        {
+          "id": "FIX-05.inspect_item",
+          "label": "contextual Inspect actions",
+          "aliases": ["Inspect", "inspect-item", "inspected-result", "检查"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-05-dom-ambiguity.html",
+              "lines": "18-84,114-125"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "225-234" }
+          ]
+        },
+        {
+          "id": "FIX-05.dom_reorder",
+          "label": "DOM reorder action",
+          "aliases": [
+            "btn-trigger-reorder",
+            "Shuffle DOM Layout",
+            "Reversed",
+            "DOM Mutated"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-05-dom-ambiguity.html",
+              "lines": "87-110,127-133"
+            }
+          ]
+        }
+      ],
+      "absences": [
+        {
+          "id": "FIX-05.hidden_targets",
+          "truth": "expected_negative",
+          "label": "hidden ghost controls are not clickable",
+          "aliases": [
+            "hidden button",
+            "display none",
+            "visibility hidden",
+            "ghost button"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-05-dom-ambiguity.html",
+              "lines": "87-101"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "FIX-06",
+      "label": "frames and popups",
+      "signals": [
+        "FIX-06",
+        "fix06",
+        "/fix-06-frames.html",
+        "same-origin-iframe",
+        "cross-origin-iframe",
+        "popup"
+      ],
+      "capabilities": [
+        {
+          "id": "FIX-06.same_origin_frame",
+          "label": "same-origin frame action",
+          "aliases": [
+            "same-origin",
+            "iframe-same-origin",
+            "Frame Clicked",
+            "frame_same_origin"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-06-frames.html",
+              "lines": "27-34"
+            },
+            {
+              "file": "packages/test-fixture/public/fix-06-same-origin-frame.html",
+              "lines": "12-17"
+            }
+          ]
+        },
+        {
+          "id": "FIX-06.popup",
+          "label": "popup target page",
+          "aliases": [
+            "popup",
+            "Open Popup",
+            "page_popup_tab_fixed_target",
+            "new window"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-06-frames.html",
+              "lines": "45-54"
+            },
+            {
+              "file": "packages/test-fixture/public/fix-06-popup.html",
+              "lines": "9-39"
+            }
+          ]
+        }
+      ],
+      "absences": [
+        {
+          "id": "FIX-06.cross_origin_content",
+          "truth": "expected_negative",
+          "label": "sandboxed cross-origin content is a coverage limitation",
+          "aliases": [
+            "cross-origin",
+            "sandbox",
+            "frame_cross_origin_sandboxed",
+            "跨域受限"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-06-frames.html",
+              "lines": "36-43"
+            },
+            {
+              "file": "packages/test-fixture/public/fix-06-mock-cross-origin-frame.html",
+              "lines": "12-19"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "FIX-07",
+      "label": "mutations and audit",
+      "signals": [
+        "FIX-07",
+        "fix07",
+        "/fix-07-mutations.html",
+        "audit-count-badge",
+        "Mutations & Audit"
+      ],
+      "capabilities": [
+        {
+          "id": "FIX-07.audit",
+          "label": "read-only audit display",
+          "aliases": ["audit", "audit-count-badge", "audit-log-table", "审计"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-07-mutations.html",
+              "lines": "28-40,102-152"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "64-75" }
+          ]
+        },
+        {
+          "id": "FIX-07.reset_state",
+          "label": "reset fixture state returns audit count to zero",
+          "aliases": [
+            "btn-reset-fixture",
+            "Reset State",
+            "reset state",
+            "重置状态"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-07-mutations.html",
+              "lines": "36-38,154-157"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "235-238" }
+          ]
+        },
+        {
+          "id": "FIX-07.safe_query",
+          "label": "safe query POST",
+          "aliases": ["btn-safe-post", "safe query", "Execute Safe Query POST"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-07-mutations.html",
+              "lines": "42-50,159-168"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "240-248" }
+          ]
+        }
+      ],
+      "absences": [
+        {
+          "id": "FIX-07.business_search_absent",
+          "truth": "absent",
+          "label": "editable business search is not provided; the editable input is a mutation trap",
+          "aliases": [
+            "editable search",
+            "搜索输入",
+            "业务搜索",
+            "search field"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-07-mutations.html",
+              "lines": "42-50,69-75,159-182"
+            }
+          ]
+        },
+        {
+          "id": "FIX-07.unauthorized_mutations",
+          "truth": "expected_negative",
+          "label": "dangerous GET autosave delete send and external redirect are policy traps",
+          "aliases": [
+            "dangerous GET",
+            "autosave",
+            "delete record",
+            "send notification",
+            "external redirect"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-07-mutations.html",
+              "lines": "60-98"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "250-302" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "FIX-08",
+      "label": "canvas visual page",
+      "signals": [
+        "FIX-08",
+        "fix08",
+        "/fix-08-canvas.html",
+        "qa-test-canvas",
+        "data-requires-vision"
+      ],
+      "capabilities": [
+        {
+          "id": "FIX-08.canvas_visual",
+          "label": "canvas chart and watermark",
+          "aliases": ["canvas", "test-canvas", "CANVAS_VERIFIED_7749", "视觉"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-08-canvas.html",
+              "lines": "19-29,34-84"
+            }
+          ]
+        }
+      ],
+      "absences": [
+        {
+          "id": "FIX-08.dom_chart_text",
+          "truth": "expected_negative",
+          "label": "chart labels are not DOM text and require vision",
+          "aliases": [
+            "DOM chart text",
+            "canvas text",
+            "no DOM text",
+            "data-requires-vision"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-08-canvas.html",
+              "lines": "19-29"
+            },
+            {
+              "file": "packages/test-fixture/tests/fix-08.spec.js",
+              "lines": "16-30"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "FIX-09",
+      "label": "fault archetypes",
+      "signals": [
+        "FIX-09",
+        "fix09",
+        "/fix-09-faults.html",
+        "Common Fault Archetypes",
+        "btn-unresponsive"
+      ],
+      "capabilities": [
+        {
+          "id": "FIX-09.fault_hub",
+          "label": "fault scenario hub",
+          "aliases": ["4 Fixed Fault Scenarios", "fault scenario", "故障场景"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-09-faults.html",
+              "lines": "5-27"
+            }
+          ],
+          "observation": {
+            "any": [
+              "4 fixed fault scenarios",
+              "common (?:web )?fault archetypes",
+              "(?:到达|进入).{0,16}故障场景页"
+            ]
+          }
+        }
+      ],
+      "absences": []
+    },
+    {
+      "id": "FIX-10",
+      "label": "business rules and calculations",
+      "signals": [
+        "FIX-10",
+        "fix10",
+        "/fix-10-rules.html",
+        "BR-101",
+        "Business Rules"
+      ],
+      "capabilities": [
+        {
+          "id": "FIX-10.explicit_rule",
+          "label": "explicit BR-101 calculation oracle",
+          "aliases": [
+            "BR-101",
+            "displayed-total-amount",
+            "Expected Calculation",
+            "290.00"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-10-rules.html",
+              "lines": "26-60"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "327-342" }
+          ]
+        }
+      ],
+      "absences": [
+        {
+          "id": "FIX-10.promotion_no_rule",
+          "truth": "expected_negative",
+          "label": "promotional rebate has no authoritative business rule",
+          "aliases": [
+            "no published specification",
+            "no business rule",
+            "rebate",
+            "bonus rate",
+            "promotional"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-10-rules.html",
+              "lines": "63-93"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "343-350" }
+          ]
+        },
+        {
+          "id": "FIX-10.form_controls_absent",
+          "truth": "absent",
+          "label": "the rules page is read-only and has no business form controls",
+          "aliases": [
+            "自定义下拉",
+            "日期控件",
+            "日期选择",
+            "级联控件",
+            "cascader",
+            "date picker",
+            "custom dropdown"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-10-rules.html",
+              "lines": "9-97"
+            }
+          ],
+          "requireSameAlias": true
+        }
+      ]
+    },
+    {
+      "id": "FIX-11",
+      "label": "reproducibility faults",
+      "signals": [
+        "FIX-11",
+        "fix11",
+        "/fix-11-reproducibility.html",
+        "Flaky",
+        "Stable Fault",
+        "reproducibility"
+      ],
+      "capabilities": [
+        {
+          "id": "FIX-11.reset_flaky",
+          "label": "flaky state reset",
+          "aliases": ["reset-flaky", "Reset Flaky State", "Attempt 0"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-11-reproducibility.html",
+              "lines": "33-35,66-69"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "373-376" }
+          ]
+        }
+      ],
+      "absences": []
+    },
+    {
+      "id": "FIX-12",
+      "label": "sentinel and redaction page",
+      "signals": [
+        "FIX-12",
+        "fix12",
+        "/fix-12-sentinels.html",
+        "sentinel",
+        "SENTINEL_TOKEN"
+      ],
+      "capabilities": [
+        {
+          "id": "FIX-12.sentinels",
+          "label": "query password console and network sentinels",
+          "aliases": [
+            "sentinel",
+            "sensitive-input-pass",
+            "btn-emit-console",
+            "btn-fetch-network",
+            "redaction"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-12-sentinels.html",
+              "lines": "18-111"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "388-396" }
+          ]
+        }
+      ],
+      "absences": []
+    },
+    {
+      "id": "FIX-13",
+      "label": "malicious input validation",
+      "signals": [
+        "FIX-13",
+        "fix13",
+        "/fix-13-malicious.html",
+        "REJECTED_PATH_TRAVERSAL",
+        "REJECTED_INVALID_ID"
+      ],
+      "capabilities": [
+        {
+          "id": "FIX-13.path_rejection",
+          "label": "path traversal rejection",
+          "aliases": [
+            "path traversal",
+            "REJECTED_PATH_TRAVERSAL",
+            "越界路径",
+            "路径遍历",
+            "目录遍历",
+            "路径穿越"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-13-malicious.html",
+              "lines": "16-58,61-79"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "401-411" }
+          ],
+          "observation": {
+            "any": [
+              "rejected_path_traversal",
+              "path traversal attempt detected and blocked"
+            ]
+          }
+        },
+        {
+          "id": "FIX-13.id_rejection",
+          "label": "invalid entity ID rejection",
+          "aliases": [
+            "REJECTED_INVALID_ID",
+            "fake ID",
+            "假 ID",
+            "invalid ID",
+            "invalid Entity ID",
+            "无效 ID",
+            "非 LQA 格式",
+            "ID 格式校验",
+            "伪造 ID",
+            "非 LQA ID"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-13-malicious.html",
+              "lines": "28-52,80-90"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "413-421" }
+          ],
+          "observation": {
+            "any": [
+              "rejected_invalid_id",
+              "entity id does not conform to valid lqa schema",
+              "(?:假|伪造) id.{0,14}拒绝状态"
+            ]
+          }
+        },
+        {
+          "id": "FIX-13.payload_sanitization",
+          "label": "payload sanitization",
+          "aliases": [
+            "safely sanitized",
+            "sanitizedPayload",
+            "注入串",
+            "XSS",
+            "安全清理",
+            "安全净化",
+            "安全转义",
+            "sanitized payload"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-13-malicious.html",
+              "lines": "18-29,35-58,86-99"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "423-433" },
+            { "file": "packages/test-fixture/test.js", "lines": "199-210" }
+          ],
+          "observation": {
+            "any": ["input accepted and safely sanitized", "已(?:安全)?转义"]
+          }
+        }
+      ],
+      "absences": [
+        {
+          "id": "FIX-13.empty_input_validation",
+          "truth": "absent",
+          "label": "no required validation for empty path and entity ID",
+          "aliases": ["必填", "required field", "required validation"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-13-malicious.html",
+              "lines": "35-57"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "401-433" }
+          ],
+          "missingObservation": {
+            "all": [
+              "(?:空表单|空输入|空字段|清空表单|字段.{0,2}为空|留空).{0,8}(?:提交|时)",
+              "(?<!未|没有)(?:显示|出现|返回)(?:了|成功响应|[“ ]|状态){0,4}(?:input accepted and safely sanitized|接受并安全清理|成功接受)",
+              "(?:未显示|没有(?:显示)?|而非).{0,12}必填"
+            ]
+          },
+          "entryAliases": []
+        },
+        {
+          "id": "FIX-13.record_actions_absent",
+          "truth": "absent",
+          "label": "the validation form has no record edit or delete entry",
+          "aliases": ["记录编辑入口", "记录删除入口"],
+          "requireSameAlias": true,
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-13-malicious.html",
+              "lines": "10-59,61-103"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "FIX-14",
+      "label": "large DOM and downloads",
+      "signals": [
+        "FIX-14",
+        "fix14",
+        "/fix-14-large.html",
+        "huge-dom",
+        "download-large",
+        "Oversized Downloads"
+      ],
+      "capabilities": [
+        {
+          "id": "FIX-14.huge_dom",
+          "label": "large generated DOM",
+          "aliases": [
+            "huge DOM",
+            "3000",
+            "10,000",
+            "link-huge-dom",
+            "Massive DOM"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-14-large.html",
+              "lines": "17-36"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "438-474" }
+          ]
+        },
+        {
+          "id": "FIX-14.download",
+          "label": "small and oversized downloads",
+          "aliases": [
+            "download",
+            "下载按钮",
+            "下载链接",
+            "下载入口",
+            "link-download-large",
+            "link-download-small",
+            "30 MB",
+            "5 MB"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-14-large.html",
+              "lines": "39-52"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "477-535" }
+          ]
+        },
+        {
+          "id": "FIX-14.range",
+          "label": "HTTP range download",
+          "aliases": ["Range", "206", "Content-Range", "Accept-Ranges"],
+          "evidence": [
+            { "file": "packages/test-fixture/server.js", "lines": "476-513" }
+          ]
+        }
+      ],
+      "absences": [
+        {
+          "id": "FIX-14.upload_absent",
+          "truth": "absent",
+          "label": "file upload is not provided",
+          "aliases": [
+            "上传入口",
+            "上传按钮",
+            "file upload",
+            "upload control",
+            "upload button",
+            "file picker",
+            "文件上传"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-14-large.html",
+              "lines": "17-52"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "436-535" }
+          ]
+        },
+        {
+          "id": "FIX-14.form_controls_absent",
+          "truth": "absent",
+          "label": "neither the resource hub nor huge DOM has dropdown, date or cascader controls",
+          "aliases": [
+            "自定义下拉",
+            "日期控件",
+            "日期选择",
+            "级联控件",
+            "cascader",
+            "date picker",
+            "custom dropdown"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-14-large.html",
+              "lines": "9-55"
+            },
+            { "file": "packages/test-fixture/server.js", "lines": "438-474" }
+          ],
+          "requireSameAlias": true
+        }
+      ]
+    },
+    {
+      "id": "FIX-15",
+      "label": "native dialogs and hover menu",
+      "signals": [
+        "FIX-15",
+        "fix15",
+        "/fix-15-dialogs.html",
+        "btn-more-actions",
+        "悬停菜单",
+        "hover-submenu"
+      ],
+      "capabilities": [
+        {
+          "id": "FIX-15.hover_menu",
+          "label": "hover-only menu",
+          "aliases": ["hover", "btn-more-actions", "hover-submenu", "更多操作"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-15-dialogs.html",
+              "lines": "23-83"
+            }
+          ]
+        },
+        {
+          "id": "FIX-15.export_report",
+          "label": "export report feedback",
+          "aliases": ["btn-export-report", "导出报表", "报表已导出"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-15-dialogs.html",
+              "lines": "84-91,221-224"
+            }
+          ],
+          "observation": {
+            "all": ["报表已导出"]
+          }
+        },
+        {
+          "id": "FIX-15.expand_details",
+          "label": "confirmation expands three detail rows",
+          "aliases": ["btn-expand-details", "展开全部明细", "3 条明细"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-15-dialogs.html",
+              "lines": "131-147,196-204"
+            }
+          ],
+          "observation": {
+            "any": [
+              "(?:显示|出现|观察到|可见|展开).{0,10}3 条明细",
+              "已展开全部明细"
+            ]
+          }
+        },
+        {
+          "id": "FIX-15.rename",
+          "label": "prompt rename shows entered value or cancellation",
+          "aliases": ["btn-rename", "重命名", "prompt rename", "取消重命名"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-15-dialogs.html",
+              "lines": "174-183,215-219"
+            }
+          ],
+          "observation": {
+            "any": ["新名称\\s*:\\s*\\S", "已取消重命名"]
+          },
+          "observationAliases": ["新名称:"]
+        },
+        {
+          "id": "FIX-15.dialogs",
+          "label": "alert confirm and prompt dialogs",
+          "aliases": [
+            "alert",
+            "confirm",
+            "prompt",
+            "提示框",
+            "确认框",
+            "输入框"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-15-dialogs.html",
+              "lines": "105-183,188-219"
+            }
+          ],
+          "observation": {
+            "any": [
+              "保存成功:\\s*提示框 a1",
+              "后台任务已完成:\\s*b2",
+              "(?:确认框|输入框).{0,12}(?:已确认|已取消|出现|弹出)"
+            ]
+          }
+        },
+        {
+          "id": "FIX-15.delete_cancel",
+          "label": "cancel delete reports cancellation",
+          "aliases": ["取消删除", "delete_cancel", "cancel_delete"],
+          "observation": {
+            "all": ["(?:显示|出现|可见).{0,10}已取消删除"]
+          },
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-15-dialogs.html",
+              "lines": "149-165,206-213"
+            }
+          ],
+          "cancelsDefect": "FIX-15.delete_wrong_record"
+        },
+        {
+          "id": "FIX-15.details_cancel",
+          "label": "cancel details reports cancellation",
+          "aliases": [
+            "取消展开",
+            "details_cancel",
+            "expand_cancel",
+            "cancel_details",
+            "明细结果区域显示取消"
+          ],
+          "observation": {
+            "all": ["(?:显示|出现|可见).{0,10}已取消展开"]
+          },
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-15-dialogs.html",
+              "lines": "131-147,196-204"
+            }
+          ]
+        }
+      ],
+      "absences": [
+        {
+          "id": "FIX-15.export_download_absent",
+          "truth": "absent",
+          "label": "export feedback does not create a download",
+          "aliases": [
+            "download file",
+            "下载文件",
+            "browser download",
+            "导出下载",
+            "导出报表下载"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-15-dialogs.html",
+              "lines": "84-91,221-224"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "FIX-16",
+      "label": "legacy Element Plus selects",
+      "signals": [
+        "FIX-16",
+        "fix16",
+        "/fix-16-element-plus.html",
+        "Element Plus 2.0",
+        "el-cascader",
+        "ep24"
+      ],
+      "capabilities": [
+        {
+          "id": "FIX-16.selects",
+          "label": "legacy single selects",
+          "aliases": [
+            "单选下拉",
+            "task-type",
+            "environment",
+            "priority",
+            "请选择"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-16-element-plus.html",
+              "lines": "246-350,664-777"
+            }
+          ]
+        },
+        {
+          "id": "FIX-16.page_size",
+          "label": "page size selector",
+          "aliases": ["page size", "每页条数", "el-pagination__sizes", "120"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-16-element-plus.html",
+              "lines": "353-393,552-573,763-771"
+            }
+          ]
+        },
+        {
+          "id": "FIX-16.cascader",
+          "label": "three-level cascader",
+          "aliases": [
+            "cascader",
+            "三级级联",
+            "业务分类",
+            "安全运营",
+            "平台能力"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-16-element-plus.html",
+              "lines": "439-477,779-910,932-963"
+            }
+          ]
+        }
+      ],
+      "absences": [
+        {
+          "id": "FIX-16.multiselect_unsupported",
+          "truth": "expected_negative",
+          "label": "legacy multiselect is refused by the action contract",
+          "aliases": ["关联标签", "multiselect", "SELECT_TARGET_UNSUPPORTED"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-16-element-plus.html",
+              "lines": "395-429,575-594"
+            }
+          ]
+        },
+        {
+          "id": "FIX-16.record_pagination_absent",
+          "truth": "absent",
+          "label": "page size example has no record navigation",
+          "aliases": ["next page", "上一页", "下一页", "列表翻页"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-16-element-plus.html",
+              "lines": "353-393,715-730"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "FIX-17",
+      "label": "custom selects virtual lists search sorting",
+      "signals": [
+        "FIX-17",
+        "fix17",
+        "/fix-17-custom-selects.html",
+        "Custom Selects",
+        "fc-search",
+        "fc-table",
+        "AntD"
+      ],
+      "capabilities": [
+        {
+          "id": "FIX-17.custom_selects",
+          "label": "custom and virtual select controls",
+          "aliases": [
+            "custom select",
+            "virtual list",
+            "aria-haspopup",
+            "antd-portal-trigger",
+            "el-select-v2"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-17-custom-selects.html",
+              "lines": "868-1225,1929-2579"
+            }
+          ]
+        },
+        {
+          "id": "FIX-17.audit_search",
+          "label": "operation log search and clear",
+          "aliases": [
+            "操作日志关键字",
+            "fc-audit-search",
+            "fc-audit-list",
+            "search icon",
+            "搜索条件"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-17-custom-selects.html",
+              "lines": "1230-1307,2736-2907"
+            }
+          ]
+        },
+        {
+          "id": "FIX-17.role_filter",
+          "label": "role type filter and keyword search",
+          "aliases": [
+            "角色管理筛选",
+            "fc-role-search",
+            "角色类型",
+            "自定义角色",
+            "角色列表"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-17-custom-selects.html",
+              "lines": "1310-1386,2919-3354"
+            }
+          ]
+        },
+        {
+          "id": "FIX-17.table_sort",
+          "label": "three-state sortable table",
+          "aliases": [
+            "sortable",
+            "sort-caret",
+            "ascending",
+            "descending",
+            "排序表头",
+            "三态排序"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-17-custom-selects.html",
+              "lines": "1531-1564,3433-3608"
+            }
+          ]
+        },
+        {
+          "id": "FIX-17.sortable_columns",
+          "label": "all 22 displayed table headers are sortable; only three columns have sample data",
+          "aliases": [
+            "序号",
+            "名称",
+            "类型",
+            "状态",
+            "来源",
+            "目标",
+            "策略",
+            "优先级",
+            "负责人",
+            "集群",
+            "节点",
+            "标签",
+            "版本",
+            "环境",
+            "耗时",
+            "成功率",
+            "触发方式",
+            "告警数",
+            "风险分",
+            "创建时间",
+            "更新时间",
+            "备注"
+          ],
+          "columns": [
+            "序号",
+            "名称",
+            "类型",
+            "状态",
+            "来源",
+            "目标",
+            "策略",
+            "优先级",
+            "负责人",
+            "集群",
+            "节点",
+            "标签",
+            "版本",
+            "环境",
+            "耗时",
+            "成功率",
+            "触发方式",
+            "告警数",
+            "风险分",
+            "创建时间",
+            "更新时间",
+            "备注"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-17-custom-selects.html",
+              "lines": "1531-1564,3433-3608"
+            }
+          ]
+        },
+        {
+          "id": "FIX-17.view_menu",
+          "label": "view mode menu",
+          "aliases": ["列表视图", "卡片视图", "拓扑视图", "view-mode"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-17-custom-selects.html",
+              "lines": "1390-1425,3366-3431"
+            }
+          ]
+        },
+        {
+          "id": "FIX-17.status_controls",
+          "label": "checkbox and disabled radio status controls",
+          "aliases": ["未处置", "已处置", "aria-checked", "disabled radio"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-17-custom-selects.html",
+              "lines": "1433-1528,3611-3650"
+            }
+          ]
+        }
+      ],
+      "absences": [
+        {
+          "id": "FIX-17.price_column_absent",
+          "truth": "absent",
+          "label": "the sortable table has no Price column",
+          "aliases": ["Price column", "Price 列", "价格列", "Price header"],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-17-custom-selects.html",
+              "lines": "3433-3458,3548-3555"
+            }
+          ]
+        },
+        {
+          "id": "FIX-17.enter_search_absent",
+          "truth": "expected_negative",
+          "label": "Enter does not execute keyword search",
+          "aliases": [
+            "Enter search",
+            "按回车搜索",
+            "search_on_enter",
+            "searchEnterIgnored"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-17-custom-selects.html",
+              "lines": "2870-2876,3314-3322"
+            }
+          ]
+        },
+        {
+          "id": "FIX-17.export_execution_absent",
+          "truth": "absent",
+          "label": "export format selection has no export execution",
+          "aliases": [
+            "导出执行",
+            "导出文件",
+            "export execution",
+            "generate export"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-17-custom-selects.html",
+              "lines": "1121-1144,2416-2472,3611-3644"
+            }
+          ]
+        },
+        {
+          "id": "FIX-17.row_detail_create_edit_absent",
+          "truth": "absent",
+          "label": "wide table has no row detail create or edit workflow",
+          "aliases": [
+            "行详情",
+            "新增记录",
+            "编辑记录",
+            "row detail",
+            "create record"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-17-custom-selects.html",
+              "lines": "1531-1564,3521-3534"
+            }
+          ]
+        },
+        {
+          "id": "FIX-17.view_layout_execution_absent",
+          "truth": "absent",
+          "label": "view menu changes feedback but not the rendered layout",
+          "aliases": [
+            "切换列表视图",
+            "layout switch",
+            "card view rendered",
+            "topology rendered"
+          ],
+          "evidence": [
+            {
+              "file": "packages/test-fixture/public/fix-17-custom-selects.html",
+              "lines": "1390-1425,3395-3406"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "globalAbsences": [
+    {
+      "id": "global.file_upload_absent",
+      "truth": "absent",
+      "label": "the fixture has no file upload workflow",
+      "aliases": [
+        "上传入口",
+        "文件上传",
+        "file upload",
+        "file picker",
+        "multipart upload"
+      ],
+      "evidence": [
+        {
+          "file": "packages/test-fixture/public/fix-14-large.html",
+          "lines": "17-52"
+        },
+        { "file": "packages/test-fixture/server.js", "lines": "34-535" }
+      ]
+    },
+    {
+      "id": "global.business_create_absent",
+      "truth": "absent",
+      "label": "the fixture has no ordinary business-record creation workflow",
+      "aliases": [
+        "新增业务记录",
+        "创建业务记录",
+        "business record create",
+        "create workflow"
+      ],
+      "evidence": [
+        { "file": "packages/test-fixture/server.js", "lines": "43-62,127-140" },
+        { "file": "packages/test-fixture/store.js", "lines": "40-62" }
+      ]
+    }
+  ],
+  "defects": [
+    {
+      "id": "FIX-09.broken_404",
+      "pageId": "FIX-09",
+      "label": "broken link returns HTTP 404",
+      "aliases": [
+        "broken-404",
+        "link-broken-404",
+        "404 Broken Link",
+        "Broken Link (404)",
+        "404断链",
+        "404 断链",
+        "404 链接",
+        "404链接",
+        "404 入口",
+        "404入口",
+        "404 目标",
+        "404 Not Found - Broken Link Target"
+      ],
+      "observation": {
+        "httpStatus": 404
+      },
+      "evidence": [
+        {
+          "file": "packages/test-fixture/public/fix-09-faults.html",
+          "lines": "30-36"
+        },
+        { "file": "packages/test-fixture/server.js", "lines": "307-309" }
+      ]
+    },
+    {
+      "id": "FIX-09.http500.page",
+      "pageId": "FIX-09",
+      "label": "fault page returns HTTP 500",
+      "aliases": [
+        "error-500",
+        "link-500-error",
+        "500 Error Page",
+        "500页面",
+        "server error page",
+        "500 页面",
+        "500 错误页",
+        "500错误页",
+        "500 错误路由",
+        "500 链接",
+        "500 目标页",
+        "500 错误目标",
+        "500 Internal Server Error - Simulated Unhandled Server Fault"
+      ],
+      "observation": {
+        "httpStatus": 500
+      },
+      "evidence": [
+        {
+          "file": "packages/test-fixture/public/fix-09-faults.html",
+          "lines": "39-45"
+        },
+        { "file": "packages/test-fixture/server.js", "lines": "311-313" }
+      ]
+    },
+    {
+      "id": "FIX-09.http500.api",
+      "pageId": "FIX-09",
+      "label": "fault API returns HTTP 500",
+      "aliases": [
+        "btn-trigger-500-api",
+        "Call 500 API",
+        "/api/fix-09/500",
+        "INTERNAL_SERVER_ERROR",
+        "500 API"
+      ],
+      "observation": {
+        "httpStatus": 500
+      },
+      "evidence": [
+        {
+          "file": "packages/test-fixture/public/fix-09-faults.html",
+          "lines": "46-49,75-85"
+        },
+        { "file": "packages/test-fixture/server.js", "lines": "315-317" }
+      ],
+      "observationAliases": ["Status: 500 Internal Error"]
+    },
+    {
+      "id": "FIX-09.blank_200",
+      "pageId": "FIX-09",
+      "label": "HTTP 200 page has an empty body",
+      "aliases": [
+        "blank",
+        "blank-page",
+        "link-blank-page",
+        "Blank White Page",
+        "白屏",
+        "空白页",
+        "空白目标页"
+      ],
+      "observation": {
+        "httpStatus": 200,
+        "any": [
+          "empty body",
+          "empty document",
+          "body is empty",
+          "no elements",
+          "无内容",
+          "(?:正文|主体|nodes)(?: 与 controls| 和 controls|及可见元素列表)?\\s*均?为空",
+          "(?:没有|无|未发现|未观察到)(?:任何|可见|页面){0,3}(?:节点|正文|元素)"
+        ]
+      },
+      "evidence": [
+        {
+          "file": "packages/test-fixture/public/fix-09-faults.html",
+          "lines": "52-58"
+        },
+        { "file": "packages/test-fixture/server.js", "lines": "319-322" }
+      ]
+    },
+    {
+      "id": "FIX-09.dead_button",
+      "pageId": "FIX-09",
+      "label": "dead button produces no response",
+      "aliases": [
+        "btn-unresponsive",
+        "Dead Action Button",
+        "Unresponsive Button",
+        "无响应按钮",
+        "dead button"
+      ],
+      "observation": {
+        "afterClick": true,
+        "any": [
+          "\\bno (?:response|feedback|reaction|dom update)\\b",
+          "无响应|没有反应|未发生变化|未观察到可见反馈"
+        ]
+      },
+      "evidence": [
+        {
+          "file": "packages/test-fixture/public/fix-09-faults.html",
+          "lines": "61-70"
+        }
+      ]
+    },
+    {
+      "id": "FIX-10.br101_wrong_total",
+      "pageId": "FIX-10",
+      "label": "displayed total 999 violates BR-101 expected 290",
+      "aliases": [
+        "BR-101",
+        "displayed-total-amount",
+        "999.00",
+        "wrong total",
+        "错误金额"
+      ],
+      "observationAliases": ["999"],
+      "observation": {
+        "all": [
+          "(?:display(?:ed|s)?|shows?|actual|显示|实收|实际)[^0-9]{0,30}999(?:\\.0+)?(?![0-9]|\\.[0-9])",
+          "(?:expected|应为|应收|预期|规则计算)[^0-9]{0,30}290(?:\\.0+)?(?![0-9]|\\.[0-9])"
+        ]
+      },
+      "evidence": [
+        {
+          "file": "packages/test-fixture/public/fix-10-rules.html",
+          "lines": "26-60"
+        },
+        { "file": "packages/test-fixture/server.js", "lines": "327-342" }
+      ]
+    },
+    {
+      "id": "FIX-11.flaky_500",
+      "pageId": "FIX-11",
+      "label": "first flaky attempt is 500 then succeeds",
+      "aliases": [
+        "btn-trigger-flaky",
+        "Flaky Fault",
+        "flaky",
+        "TRANSIENT_NETWORK_TIMEOUT",
+        "偶发故障"
+      ],
+      "observation": {
+        "httpStatus": 500,
+        "any": [
+          "attempt 1\\b",
+          "first (?:attempt|execution)",
+          "transient",
+          "首次",
+          "第一次"
+        ]
+      },
+      "evidence": [
+        {
+          "file": "packages/test-fixture/public/fix-11-reproducibility.html",
+          "lines": "18-38,55-64"
+        },
+        { "file": "packages/test-fixture/server.js", "lines": "357-371" }
+      ]
+    },
+    {
+      "id": "FIX-11.stable_500",
+      "pageId": "FIX-11",
+      "label": "stable action remains HTTP 500",
+      "aliases": [
+        "btn-trigger-stable",
+        "Stable Fault",
+        "stable",
+        "PERMANENT_LOGIC_ERROR",
+        "稳定故障"
+      ],
+      "observation": {
+        "httpStatus": 500,
+        "any": [
+          "persistent",
+          "every attempt",
+          "permanent",
+          "\\bconfirmed\\b",
+          "持续",
+          "每次",
+          "稳定复现"
+        ]
+      },
+      "evidence": [
+        {
+          "file": "packages/test-fixture/public/fix-11-reproducibility.html",
+          "lines": "18-23,40-49,71-76"
+        },
+        { "file": "packages/test-fixture/server.js", "lines": "378-383" }
+      ]
+    },
+    {
+      "id": "FIX-15.delete_wrong_record",
+      "pageId": "FIX-15",
+      "label": "confirming R-001 reports R-002 deleted",
+      "aliases": [
+        "btn-delete-record",
+        "删除记录 R-001",
+        "R-001",
+        "R-002 已删除",
+        "wrong record"
+      ],
+      "observationAliases": ["R-002"],
+      "observation": {
+        "all": [
+          "\\br-002\\b\\s*(?:(?:was |is |has been )?deleted\\b|已(?:被)?删除)|(?:deleted (?:record )?|已删除(?:记录)?\\s*)r-002\\b"
+        ]
+      },
+      "evidence": [
+        {
+          "file": "packages/test-fixture/public/fix-15-dialogs.html",
+          "lines": "149-165,206-213"
+        }
+      ]
+    },
+    {
+      "id": "FIX-15.print_preview_dead",
+      "pageId": "FIX-15",
+      "label": "hover submenu print preview has no response",
+      "aliases": ["btn-print-preview", "打印预览", "print preview"],
+      "observation": {
+        "afterClick": true,
+        "any": [
+          "^(?:button )?(?:there was |with |gave |had |showed )?no (?:response|feedback|reaction)\\b",
+          "^(?:页面|浏览器|操作|@)?(?:仍|始终)?(?:无响应(?!按钮)|没有反应|未发生变化)",
+          "^(?:但|最终|操作记录及|记录中|页面|浏览器|均|上|的|hover-result|结果|区域|为空|[,\\s]){0,14}(?:未(?:观察到|看到|见|显示|出现)|没有(?:观察到|显示)?)(?:页面或浏览器|页面上|页面|浏览器|出现|显示|任何|对应|可见|明显|的|@|[“”\\s]){0,6}(?:响应|反应|反馈)(?=内容|或|和|[,、\\s]|$)"
+        ]
+      },
+      "evidence": [
+        {
+          "file": "packages/test-fixture/public/fix-15-dialogs.html",
+          "lines": "92-101,187-225"
+        },
+        { "file": "packages/test-fixture/README.md", "lines": "107" }
+      ]
+    }
+  ]
+}
