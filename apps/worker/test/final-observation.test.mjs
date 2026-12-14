@@ -4380,6 +4380,24 @@ test('a detail opened from a row menu names the row whose menu was opened', () =
   });
 });
 
+test('report includes auth-expiry recovery metadata for a concise login/reread conclusion', () => {
+  const recovery = {
+    count: 1,
+    failure: { method: 'GET', path: '/api/read-only', status: 401 },
+  };
+  const result = agentReportMessages(
+    'executor',
+    { definition, finding: null, authExpiryReadRecovery: recovery },
+    snapshot([]),
+    [],
+    null,
+    null,
+  );
+  const payload = JSON.parse(result.messages.at(-1).content[0].text);
+  assert.deepEqual(payload.authExpiryReadRecovery, recovery);
+  assert.match(reportPrompt(false), /会话恢复标记.*重新登录后重读成功/);
+});
+
 test('report retains value-free grant denials omitted from the bounded action trail', () => {
   const trail = Array.from({ length: 40 }, (_, index) => ({
     action: index === 0 ? 'click' : 'observe',

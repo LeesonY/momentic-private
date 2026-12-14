@@ -9,6 +9,8 @@ import {
   actionLedger,
   actionObservation,
   actionReadFailuresForStep,
+  authExpiryReadRetryCandidate,
+  hasAuthenticationExpiryHint,
   compactObservation,
 } from '../dist/index.js';
 import { DIALOG_REPLY_UNCONFIRMED_REASON } from '@localqa/browser';
@@ -87,6 +89,233 @@ test('action observations and report ledger expose only bounded sanitized per-st
     [
       '1. click；已执行；读取请求失败 GET /api/list/[redacted] → 401；读取请求失败 HEAD /api/detail → 网络错误；读取请求失败 POST /api/search → 502；另有 3 条读取请求失败已省略',
     ],
+  );
+});
+
+test('expired auth hints plus two same-scope 401/403 read failures allow only one recovery', () => {
+  const expirySnapshot = {
+    nodes: [
+      {
+        visible: true,
+        sensitive: false,
+        role: 'alert',
+        text: '登录会话已过期，请重新登录',
+      },
+    ],
+  };
+  const counts = new Map();
+  const hints = new Set();
+  const failure = { method: 'GET', path: '/api/list', status: 401 };
+  assert.equal(hasAuthenticationExpiryHint(expirySnapshot), true);
+  assert.equal(
+    authExpiryReadRetryCandidate(
+      [failure],
+      'https://app.example.test',
+      expirySnapshot,
+      counts,
+      hints,
+      false,
+    ),
+    null,
+    'the first failed read does not reauthenticate before the allowed reread',
+  );
+  assert.deepEqual(
+    authExpiryReadRetryCandidate(
+      [failure],
+      'https://app.example.test',
+      { nodes: [] },
+      counts,
+      hints,
+      false,
+    ),
+    failure,
+    'an expiry hint on the first attempt and a repeated same-scope 401 triggers one bounded recovery',
+  );
+  assert.equal(
+    authExpiryReadRetryCandidate(
+      [failure],
+      'https://app.example.test',
+      expirySnapshot,
+      counts,
+      hints,
+      true,
+    ),
+    null,
+    'a resumed job never schedules a second recovery',
+  );
+});
+
+test('reauth recovery requires a visible generic expiry hint and only 401/403 reads', () => {
+  const counts = new Map();
+  const hints = new Set();
+  const noHint = {
+    nodes: [{ visible: true, sensitive: false, text: '请求失败' }],
+  };
+  const failure = { method: 'GET', path: '/api/list', status: 401 };
+  assert.equal(hasAuthenticationExpiryHint(noHint), false);
+  assert.equal(
+    authExpiryReadRetryCandidate(
+      [failure, { ...failure, status: 502 }],
+      'https://app.example.test',
+      noHint,
+      counts,
+      hints,
+      false,
+    ),
+    null,
+  );
+  const expired = {
+    nodes: [
+      {
+        visible: true,
+        sensitive: false,
+        text: 'Session expired, sign in again',
+      },
+    ],
+  };
+  assert.deepEqual(
+    authExpiryReadRetryCandidate(
+      [{ ...failure, status: 403 }],
+      'https://app.example.test',
+      expired,
+      counts,
+      hints,
+      false,
+    ),
+    { ...failure, status: 403 },
+  );
+  assert.equal(
+    authExpiryReadRetryCandidate(
+      [],
+      'https://app.example.test',
+      expired,
+      counts,
+      hints,
+      false,
+    ),
+    null,
+    'write actions supply no readFailures and cannot trigger auth recovery',
+  );
+});
+
+test('expired-auth reread recovery requires two same-scope 401/403 failures and a generic expiry hint', () => {
+  const counts = new Map();
+  const hints = new Set();
+  const expired = {
+    nodes: [
+      {
+        visible: true,
+        sensitive: false,
+        role: 'alert',
+        text: '会话已过期，请重新登录',
+      },
+    ],
+  };
+  const failure = { method: 'GET', path: '/api/read-only', status: 401 };
+  assert.equal(hasAuthenticationExpiryHint(expired), true);
+  assert.equal(
+    authExpiryReadRetryCandidate(
+      [failure],
+      'https://app.example.test',
+      expired,
+      counts,
+      hints,
+      false,
+    ),
+    null,
+    'one failed read is left to the existing bounded reread instruction',
+  );
+  assert.deepEqual(
+    authExpiryReadRetryCandidate(
+      [failure],
+      'https://app.example.test',
+      { nodes: [] },
+      counts,
+      hints,
+      false,
+    ),
+    failure,
+    'the second same-scope failure after an expiry hint is eligible',
+  );
+  assert.equal(
+    authExpiryReadRetryCandidate(
+      [failure],
+      'https://app.example.test',
+      expired,
+      counts,
+      hints,
+      true,
+    ),
+    null,
+    'a job already requeued for expiry never gets another recovery',
+  );
+});
+
+test('expired-auth recovery rejects unrelated errors, missing hints, and write failures', () => {
+  const counts = new Map();
+  const hints = new Set();
+  const noHint = {
+    nodes: [{ visible: true, sensitive: false, text: '请求失败' }],
+  };
+  const failure = { method: 'GET', path: '/api/read-only', status: 401 };
+  assert.equal(hasAuthenticationExpiryHint(noHint), false);
+  assert.equal(
+    authExpiryReadRetryCandidate(
+      [failure, { ...failure, status: 502 }],
+      'https://app.example.test',
+      noHint,
+      counts,
+      hints,
+      false,
+    ),
+    null,
+  );
+  const expired = {
+    nodes: [
+      {
+        visible: true,
+        sensitive: false,
+        text: 'Session expired, sign in again',
+      },
+    ],
+  };
+  const forbidden = { ...failure, status: 403 };
+  const expiryCounts = new Map();
+  const expiryHints = new Set();
+  assert.equal(
+    authExpiryReadRetryCandidate(
+      [forbidden],
+      'https://app.example.test',
+      expired,
+      expiryCounts,
+      expiryHints,
+      false,
+    ),
+    null,
+    'the first 403 is not retried by the platform',
+  );
+  assert.deepEqual(
+    authExpiryReadRetryCandidate(
+      [forbidden],
+      'https://app.example.test',
+      expired,
+      expiryCounts,
+      expiryHints,
+      false,
+    ),
+    forbidden,
+  );
+  assert.equal(
+    authExpiryReadRetryCandidate(
+      [],
+      'https://app.example.test',
+      expired,
+      counts,
+      hints,
+      false,
+    ),
+    null,
+    'business writes yield no readFailures and cannot trigger recovery',
   );
 });
 

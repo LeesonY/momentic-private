@@ -349,7 +349,14 @@ export class RuntimeClient {
   /** A transient task-local sign-in failure before any submit: retry later. */
   deferSignInRetry(
     proof: LeaseProof,
-    failure: { code: string },
+    failure: {
+      code: string;
+      expiryRead?: {
+        method: 'GET' | 'HEAD' | 'POST';
+        path: string;
+        status: 401 | 403;
+      };
+    },
   ): Promise<boolean> {
     return deferTaskForSignInRetry(
       this.#coordinator,
@@ -364,6 +371,11 @@ export class RuntimeClient {
       sessionId: string;
       authStateId: string;
       reason: 'login_redirect' | 'http_unauthorized' | 'state_superseded';
+      expiryRead?: {
+        method: 'GET' | 'HEAD' | 'POST';
+        path: string;
+        status: 401 | 403;
+      };
     },
   ): Promise<boolean> {
     return deferTaskForInvalidImportedAuth(

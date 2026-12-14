@@ -283,6 +283,15 @@ export interface Work {
   contextId: string;
   /** Server-verified current auth state, never supplied by a model or caller. */
   authStateId: string | null;
+  /** One bounded task requeue after read-only auth-expiry evidence. */
+  authExpiryReadRecovery?: {
+    count: number;
+    failure: {
+      method: 'GET' | 'HEAD' | 'POST';
+      path: string;
+      status: 401 | 403;
+    };
+  };
   attemptId: string | null;
   definition: CaseDefinition | null;
   regressionPlan?: ReturnType<typeof createRegressionPlan>;
@@ -2401,6 +2410,21 @@ export class Coordinator {
         tlsPolicy,
         contextId,
         authStateId,
+        ...(typeof job.result?.['authExpiryReadRetryCount'] === 'number' &&
+        job.result['authExpiryReadRetryCount'] > 0 &&
+        job.result['authExpiryReadFailure'] &&
+        typeof job.result['authExpiryReadFailure'] === 'object'
+          ? {
+              authExpiryReadRecovery: {
+                count: job.result['authExpiryReadRetryCount'],
+                failure: job.result['authExpiryReadFailure'] as {
+                  method: 'GET' | 'HEAD' | 'POST';
+                  path: string;
+                  status: 401 | 403;
+                },
+              },
+            }
+          : {}),
         attemptId,
         definition,
         ...(definition?.regression
@@ -4634,6 +4658,8 @@ export class Coordinator {
         'authContextId',
         'sharedAuthCaptureLeader',
         'sharedAuthStateRetryCount',
+        'authExpiryReadRetryCount',
+        'authExpiryReadFailure',
       ].flatMap((key) =>
         job.result && Object.hasOwn(job.result, key)
           ? [[key, job.result[key]]]

@@ -451,8 +451,12 @@ test('model, success-ending and private-route cleanup exceptions all fail closed
     }
   }
 });
-test('worker signs in once, then executes in that exact context without a live frame or trace', async () => {
+test('auth-expiry recovery work signs in before continuing the task-local case', async () => {
   const fixture = signInFixture();
+  fixture.work.authExpiryReadRecovery = {
+    count: 1,
+    failure: { method: 'GET', path: '/api/read-only', status: 401 },
+  };
   const worker = new Worker({
     runtime: fixture.runtime,
     browser: fixture.browser,
@@ -460,7 +464,13 @@ test('worker signs in once, then executes in that exact context without a live f
     heartbeatMs: 10000,
   });
   let worked;
-  worker.agentReport = async (_proof, _role, _work, snapshot) => {
+  worker.agentReport = async (_proof, _role, work, snapshot) => {
+    assert.equal(work.authExpiryReadRecovery?.count, 1);
+    assert.deepEqual(work.authExpiryReadRecovery.failure, {
+      method: 'GET',
+      path: '/api/read-only',
+      status: 401,
+    });
     worked = worker.browser === fixture.browser && fixture.session;
     assert.equal(fixture.context.routes.size, 0);
     assert.equal(fixture.context.sessionStorage.signedIn, true);
@@ -534,6 +544,29 @@ test('the private login step cap follows the existing login-failure path, not a 
     } finally {
       await fixture.cleanup();
     }
+  }
+});
+
+test('failed reauthentication after an auth-expiry retry is named in the blocked task report', async () => {
+  const fixture = signInFixture({ blockedReason: '登录服务暂时不可用' });
+  fixture.work.authExpiryReadRecovery = {
+    count: 1,
+    failure: { method: 'GET', path: '/api/read-only', status: 401 },
+  };
+  try {
+    const worker = new Worker({
+      runtime: fixture.runtime,
+      browser: fixture.browser,
+      scratch: fixture.scratch,
+      heartbeatMs: 10000,
+    });
+    assert.equal(await worker.once(), true);
+    assert.equal(fixture.finishes.length, 1);
+    const summary = fixture.finishes[0].result.agentReport.summary;
+    assert.match(summary, /会话过期后平台已尝试重新登录，但登录未成功/);
+    assert.ok(!fixture.history.includes('model:work'));
+  } finally {
+    await fixture.cleanup();
   }
 });
 

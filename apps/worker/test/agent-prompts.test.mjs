@@ -357,6 +357,13 @@ test('partial read-only queries remain pending only when the missing work is fea
   }
 });
 
+test('report prompt explains auth-expiry recovery without treating login success as read success', () => {
+  const prompt = reportPrompt(false);
+  assert.match(prompt, /会话恢复标记.*401\/403.*重新登录/);
+  assert.match(prompt, /重读成功.*重读仍失败/);
+  assert.match(prompt, /登录成功本身当作数据读取成功/);
+});
+
 test('report prompt does not turn inferred security acceptance into a defect finding', () => {
   for (const reproducing of [false, true]) {
     const prompt = reportPrompt(reproducing);
@@ -423,20 +430,20 @@ test('recent coverage guides priorities without skipping named checks or regress
   );
 });
 
-test('prompt version is mo.52 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.52');
+test('prompt version is mo.53 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.53');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.52', `${role} version is mo.52`);
-    assert.match(rendered.text, /^promptVersion=mo\.52$/m);
+    assert.equal(rendered.version, 'mo.53', `${role} version is mo.53`);
+    assert.match(rendered.text, /^promptVersion=mo\.53$/m);
     assert.match(
       rendered.text,
       /:user-invalid.*invalid=true.*不能单独证明出现了可见提示文字/,
     );
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.52');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.52$/m);
+  assert.equal(assertionPrompt.version, 'mo.53');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.53$/m);
 });
 
 test('P57: browser agents verify suggested targets against the latest observation', () => {

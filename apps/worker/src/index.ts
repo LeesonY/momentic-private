@@ -676,7 +676,7 @@ function sameLoginEntry(targetUrl: string, loginUrl: URL | null): boolean {
 }
 
 const SIGNED_IN_TASK_INSTRUCTION =
-  '平台已经用测试账号为你登录（已登录），当前页面是登录后的页面。不要再尝试登录，也不要在登录表单里输入账号或密码。如果执行中页面回到了登录页或出现会话过期，说明登录状态失效；停止操作，提交 blocked 并在报告的 summary/gaps 中写明原因。';
+  '平台已经用测试账号为你登录（已登录），当前页面是登录后的页面。不要自行尝试登录，也不要在登录表单里输入账号或密码。若只读请求出现 401/403 且页面有登录、会话、令牌或签名过期提示，按规则对同范围最多重读一次；仍失败时停止并如实报告，不要继续重复请求。平台可能在确认会话过期后排队重新登录并从冻结用例起点重跑一次；写操作结果未知时绝不重放。';
 
 const SIGNED_OUT_TASK_INSTRUCTION =
   '这条用例按未登录状态执行（requiresLogin=false）：可以往密码框或敏感输入框输入明显虚构的测试值（如 WrongPwd_123）来验证错误提示、掩码等；不要使用真实账号或密码，平台会拒绝任何已保存的凭据值。';
@@ -882,6 +882,67 @@ function isSwitchPageCall(call: unknown): boolean {
     typeof call === 'object' &&
     (call as { name?: unknown }).name === 'switch_page'
   );
+}
+
+export function hasAuthenticationExpiryHint(
+  snapshot: BrowserSnapshot | null | undefined,
+): boolean {
+  if (!snapshot || !Array.isArray(snapshot.nodes)) return false;
+  let text = '';
+  for (const node of snapshot.nodes) {
+    if (!node || node.visible !== true || node.sensitive === true) continue;
+    for (const value of [node.name, node.text]) {
+      if (typeof value !== 'string' || text.length >= 4_000) continue;
+      text += `${value.slice(0, 4_000 - text.length)}\n`;
+    }
+  }
+  return /(?:登录|登陆|会话|令牌|token|session|signature|签名).{0,24}(?:已?过期|失效|expired|invalid)|(?:已?过期|失效|expired|invalid).{0,24}(?:登录|登陆|会话|令牌|token|session|signature|签名)|sign\s*in\s*again|please\s+log\s*in\s*again/iu.test(
+    text.slice(0, 4_000),
+  );
+}
+
+export function authExpiryReadScopeKey(
+  origin: string,
+  failure: ActionReadFailure,
+): string {
+  return `${origin}\n${failure.method}\n${failure.path}`;
+}
+
+function isAuthExpiryStatus(status: number | null): status is 401 | 403 {
+  return status === 401 || status === 403;
+}
+
+export function authExpiryReadRetryCandidate(
+  failures: readonly ActionReadFailure[],
+  origin: string,
+  snapshot: BrowserSnapshot | null | undefined,
+  failureCounts: Map<string, number>,
+  hintScopes: Set<string>,
+  alreadyRetried: boolean,
+): { method: 'GET' | 'HEAD' | 'POST'; path: string; status: 401 | 403 } | null {
+  if (alreadyRetried) return null;
+  const hasExpiryHint = hasAuthenticationExpiryHint(snapshot);
+  let candidate: {
+    method: 'GET' | 'HEAD' | 'POST';
+    path: string;
+    status: 401 | 403;
+  } | null = null;
+  for (const failure of failures) {
+    if (!isAuthExpiryStatus(failure.status)) continue;
+    const key = authExpiryReadScopeKey(origin, failure);
+    if (hasExpiryHint) hintScopes.add(key);
+    const count = (failureCounts.get(key) ?? 0) + 1;
+    failureCounts.set(key, count);
+    if (count >= 2 && hintScopes.has(key)) {
+      candidate = {
+        method: failure.method,
+        path: failure.path,
+        status: failure.status,
+      };
+      break;
+    }
+  }
+  return candidate;
 }
 
 export function denialGuidance(
@@ -1762,6 +1823,7 @@ export function reportPrompt(reproducing: boolean): string {
     `${QUERY_COMPLETION}若有可用样本和控件且仍能安全补正，将漏做或做错的只读查询步骤及依赖它的核对步骤逐字列入 unattemptedSteps。缺样本、条件无法并用或仅缺历史证据时写 gaps，不据此重做。`,
     WRITE_RESULT,
     `actions[].${READ_EVIDENCE}`,
+    '会话恢复标记存在时，表示先前只读请求遇到 401/403 与会话过期提示，平台已用原认证配置重新登录并从冻结用例起点重跑。summary 写明“会话过期，已重新登录后重读成功”“会话过期，已重新登录后重读仍失败”或“重读结果未确认”之一；只有动作记录、目标页面观察和匹配查询结果直接支持时才写成功，不可把登录成功本身当作数据读取成功。',
     '只读动作的 actions[].readFailures 影响本案且没有同范围成功重读时，仅在原重试预算尚有余额时列入待完成步骤。重试已用尽时按上述证据结案。',
     CASE_DATA,
     '新建、编辑、删除或清理后在 summary 或 verified 写出每个实际完整名称及清理复查结果，不含不可改名字段及下载文件名。',
@@ -2621,6 +2683,7 @@ type ReportPayload = {
   sinceLastAction?: TextChangeSummary;
   sinceLastActionSelection?: SelectionChangeSummary;
   caseBudget?: ReportCaseBudget;
+  authExpiryReadRecovery?: Work['authExpiryReadRecovery'];
   evidenceScreenshotMissing?: ReportEvidenceScreenshotMissing;
   dialogTrailOmitted?: number;
 };
@@ -2785,6 +2848,9 @@ export function agentReportMessages(
       ? { sinceLastActionSelection: selectionSinceLastAction }
       : {}),
     ...(caseBudget ? { caseBudget } : {}),
+    ...(work.authExpiryReadRecovery
+      ? { authExpiryReadRecovery: work.authExpiryReadRecovery }
+      : {}),
     ...(evidenceScreenshotMissing ? { evidenceScreenshotMissing } : {}),
     ...(dialogTrailOmitted ? { dialogTrailOmitted } : {}),
     ...(downloadTrailOmitted ? { downloadTrailOmitted } : {}),
@@ -2916,6 +2982,9 @@ export function agentReportMessages(
           ? { sinceLastActionSelection: selectionSinceLastAction }
           : {}),
         ...(caseBudget ? { caseBudget } : {}),
+        ...(work.authExpiryReadRecovery
+          ? { authExpiryReadRecovery: work.authExpiryReadRecovery }
+          : {}),
         ...(evidenceScreenshotMissing ? { evidenceScreenshotMissing } : {}),
         ...(dialogTrailOmitted ? { dialogTrailOmitted } : {}),
       };
@@ -3086,6 +3155,9 @@ export function agentReportMessages(
         console: [],
       },
       ...(caseBudget ? { caseBudget } : {}),
+      ...(work.authExpiryReadRecovery
+        ? { authExpiryReadRecovery: work.authExpiryReadRecovery }
+        : {}),
       ...(evidenceScreenshotMissing ? { evidenceScreenshotMissing } : {}),
       ...(dialogTrailOmitted ? { dialogTrailOmitted } : {}),
       ...(downloadTrailOmitted ? { downloadTrailOmitted } : {}),
@@ -3537,7 +3609,14 @@ export class Worker {
     };
     // A transient task-local sign-in failure before any submit: the server
     // requeues the same task behind a bounded backoff instead of a blocked case.
-    const deferSignIn = async (failure: { code: string }): Promise<boolean> => {
+    const deferSignIn = async (failure: {
+      code: string;
+      expiryRead?: {
+        method: 'GET' | 'HEAD' | 'POST';
+        path: string;
+        status: 401 | 403;
+      };
+    }): Promise<boolean> => {
       if (!this.runtime.deferSignInRetry) return false;
       settling = true;
       try {
@@ -3554,6 +3633,11 @@ export class Worker {
       sessionId: string;
       authStateId: string;
       reason: 'login_redirect' | 'http_unauthorized' | 'state_superseded';
+      expiryRead?: {
+        method: 'GET' | 'HEAD' | 'POST';
+        path: string;
+        status: 401 | 403;
+      };
     }): Promise<boolean> => {
       settling = true;
       try {
@@ -4263,6 +4347,8 @@ export class Worker {
           items: [],
           omitted: 0,
         };
+        const authExpiryReadFailureCounts = new Map<string, number>();
+        const authExpiryHintScopes = new Set<string>();
         let lastPressNoEffectHint: PressNoEffectHint | null;
         const recentSnapshots = new Map<string, BrowserSnapshot>();
         const relocatedCalls = new WeakMap<
@@ -5397,6 +5483,9 @@ export class Worker {
                     lastActionReadFailures,
                     testDataNamePrefix,
                   ),
+                  ...(work.authExpiryReadRecovery
+                    ? { authExpiryReadRecovery: work.authExpiryReadRecovery }
+                    : {}),
                   ...(testDataNamePrefix ? { testDataNamePrefix } : {}),
                   ...(work.definition
                     ? {
@@ -5406,6 +5495,10 @@ export class Worker {
                           suspectedBug
                             ? '先核实 suspectedBug 的验收依据和适用前提，再按冻结步骤独立操作，交叉检查能否推翻首次判断。通过页面上的链接、菜单和按钮进入目标页面，不要自己拼接或猜测网址。做完或无法继续时 done=true，之后会单独让你提交报告。'
                             : '按这条用例的前提和步骤在页面上操作并观察结果。通过页面上的链接、菜单和按钮进入目标页面，不要自己拼接或猜测网址。做完、确认了问题或无法继续时 done=true，之后会单独让你提交报告。'
+                        }${
+                          work.authExpiryReadRecovery
+                            ? `平台已在本任务重试额度内重新登录。失败只读请求为 ${work.authExpiryReadRecovery.failure.method} ${work.authExpiryReadRecovery.failure.path}（${work.authExpiryReadRecovery.failure.status}）；从冻结用例起点继续，重新执行并观察对应只读检查。不得重放任何已完成操作或结果未知的写操作。`
+                            : ''
                         }${namingInstruction ? ` ${namingInstruction}` : ''}`,
                       }
                     : {
@@ -6149,6 +6242,51 @@ export class Worker {
             };
             if (executed && !recordedEntry.phase) agentActionsDispatched++;
             trail.push(recordedEntry);
+            if (
+              work.definition &&
+              !work.authExpiryReadRecovery &&
+              dispatchedReadFailures.items.length
+            ) {
+              const origin = (() => {
+                try {
+                  return new URL((after ?? snapshot)!.displayUrl).origin;
+                } catch {
+                  return '';
+                }
+              })();
+              const reauthFailure = authExpiryReadRetryCandidate(
+                dispatchedReadFailures.items,
+                origin,
+                after ?? snapshot,
+                authExpiryReadFailureCounts,
+                authExpiryHintScopes,
+                !!work.authExpiryReadRecovery,
+              );
+              if (reauthFailure) {
+                const deferred =
+                  work.authStateId && importerSessionId
+                    ? await deferInvalidImportedAuth({
+                        sessionId: importerSessionId,
+                        authStateId: work.authStateId,
+                        reason: 'http_unauthorized',
+                        expiryRead: reauthFailure,
+                      })
+                    : work.signIn
+                      ? await deferSignIn({
+                          code: 'AUTH_EXPIRED',
+                          expiryRead: reauthFailure,
+                        })
+                      : false;
+                if (deferred) {
+                  recordAgentContinuationResult(
+                    'deferred',
+                    'AUTH_EXPIRY_READ_REAUTH',
+                  );
+                  reported = true;
+                  return true;
+                }
+              }
+            }
             if (continuationTrailLength !== null && !recordedEntry.phase)
               agentContinuationSteps += 1;
             if (callIndex === 0 && typeof data.note === 'string' && data.note)
@@ -6930,10 +7068,18 @@ export class Worker {
             // reportBlocked already knows how an explore task ends: pages=[]
             // plus a warning, so the session continues and the main AI decides
             // (ask the user, explore elsewhere) instead of losing the run.
-            const reason = loginReportText({
-              reasonCode: outcome.reasonCode,
-              detail: outcome.detail ?? null,
-            });
+            const recoveryNote = work.authExpiryReadRecovery
+              ? '会话过期后平台已尝试重新登录，但登录未成功；本次重读未执行。'
+              : '';
+            const reason = [
+              loginReportText({
+                reasonCode: outcome.reasonCode,
+                detail: outcome.detail ?? null,
+              }),
+              recoveryNote,
+            ]
+              .filter(Boolean)
+              .join(' ');
             const signInBlockedRecording = await recordingForFinish();
             const transientModelFailure =
               outcome.transientModelFailure === true &&
@@ -6998,7 +7144,15 @@ export class Worker {
             return true;
           }
           reported = true;
-          const reason = loginReportText({ reasonCode: code, detail: null });
+          const recoveryNote = work.authExpiryReadRecovery
+            ? '会话过期后平台已尝试重新登录，但登录未成功；本次重读未执行。'
+            : '';
+          const reason = [
+            loginReportText({ reasonCode: code, detail: null }),
+            recoveryNote,
+          ]
+            .filter(Boolean)
+            .join(' ');
           const signInCatchRecording = await recordingForFinish();
           await reportBlockedSettled(
             proof,

@@ -22,6 +22,8 @@ function harness({
   expiredContention = false,
   signInRetry = undefined,
   sessionManaged = true,
+  authExpiryReadRetryCount = 0,
+  businessWrites = false,
 } = {}) {
   const projectId = randomUUID(),
     runId = randomUUID(),
@@ -43,7 +45,10 @@ function harness({
       summary,
       elapsedSeconds: 0,
     },
-    result: signInRetry ? { signInRetry } : {},
+    result: {
+      ...(signInRetry ? { signInRetry } : {}),
+      ...(authExpiryReadRetryCount ? { authExpiryReadRetryCount } : {}),
+    },
   };
   const run = {
     id: runId,
@@ -72,6 +77,13 @@ function harness({
       }
       if (sql.includes('auth_profile_login_breaker_open('))
         return { rows: breaker ? [{}] : [], rowCount: breaker ? 1 : 0 };
+      if (sql.includes('business_write_kind IS NOT NULL'))
+        return {
+          rows: businessWrites ? [{}] : [],
+          rowCount: businessWrites ? 1 : 0,
+        };
+      if (sql.includes("end_reason='signed_in'"))
+        return { rows: session ? [{}] : [], rowCount: session ? 1 : 0 };
       if (sql.includes(' AS expired'))
         return { rows: [{ expired: expiredContention }], rowCount: 1 };
       if (sql.includes('AS now_at') && sql.includes('AS ahead'))
@@ -150,6 +162,13 @@ function harness({
         proof,
         { code },
       ),
+    deferExpiredRead: (expiryRead) =>
+      deferTaskForSignInRetry(
+        coordinator,
+        { projectId, workerId: 'w' },
+        proof,
+        { code: 'AUTH_EXPIRED', expiryRead },
+      ),
     txs,
     params,
     ended,
@@ -190,6 +209,49 @@ test('sign-in retry: only transient codes of a self sign-in executor/explorer ar
   assert.equal(
     await harness({ role: 'explorer' }).defer('MODEL_TIMEOUT'),
     true,
+  );
+});
+
+test('auth-expiry read recovery requeues once only after a successful task-local sign-in', async () => {
+  const failure = {
+    method: 'GET',
+    path: '/api/read-only',
+    status: 401,
+  };
+  assert.equal(await harness().deferExpiredRead(undefined), false);
+  assert.equal(
+    await harness().deferExpiredRead({ ...failure, status: 500 }),
+    false,
+  );
+
+  const retry = harness({ acted: true });
+  assert.equal(await retry.deferExpiredRead(failure), true);
+  const requeue = requeueOf(retry);
+  assert.equal(requeue.values[2], SIGN_IN_CONTENTION_RETRY_SECONDS);
+  const metadata = JSON.parse(requeue.values[5]);
+  assert.equal(metadata.authExpiryReadRetryCount, 1);
+  assert.deepEqual(metadata.authExpiryReadFailure, failure);
+  assert.equal(JSON.parse(requeue.values[1]).lastCode, 'AUTH_EXPIRED');
+
+  assert.equal(
+    await harness({ authExpiryReadRetryCount: 1 }).deferExpiredRead(failure),
+    false,
+    'at most one auth-expiry reread requeue is allowed per job',
+  );
+  assert.equal(
+    await harness({ breaker: true }).deferExpiredRead(failure),
+    false,
+    'an open credential breaker blocks the reauthentication',
+  );
+  assert.equal(
+    await harness({ session: false }).deferExpiredRead(failure),
+    false,
+    'without a prior verified task sign-in there is no expired session to renew',
+  );
+  assert.equal(
+    await harness({ businessWrites: true }).deferExpiredRead(failure),
+    false,
+    'a task with a business write is never replayed for auth recovery',
   );
 });
 

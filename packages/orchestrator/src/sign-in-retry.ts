@@ -18,6 +18,11 @@ export async function deferTaskForInvalidImportedAuth(
     authStateId: string;
     /** state_superseded: AUTH_FAILED after another task already rejected it. */
     reason: 'login_redirect' | 'http_unauthorized' | 'state_superseded';
+    expiryRead?: {
+      method: 'GET' | 'HEAD' | 'POST';
+      path: string;
+      status: 401 | 403;
+    };
   },
 ): Promise<boolean> {
   const deferred = await coordinator.tx(async (client) => {
@@ -44,6 +49,10 @@ export async function deferTaskForInvalidImportedAuth(
       (await signInKind(coordinator, client, job, run)) !== 'self'
     )
       return false;
+    if (input.expiryRead) {
+      const recoveryCount = job.result?.['authExpiryReadRetryCount'];
+      if (typeof recoveryCount === 'number' && recoveryCount >= 1) return false;
+    }
     const prior = job.result?.['sharedAuthStateRetryCount'];
     const retryCount =
       typeof prior === 'number' && Number.isSafeInteger(prior) && prior >= 0
@@ -118,7 +127,15 @@ export async function deferTaskForInvalidImportedAuth(
       [
         scope.projectId,
         job.id,
-        JSON.stringify({ sharedAuthStateRetryCount: retryCount + 1 }),
+        JSON.stringify({
+          sharedAuthStateRetryCount: retryCount + 1,
+          ...(input.expiryRead
+            ? {
+                authExpiryReadRetryCount: 1,
+                authExpiryReadFailure: input.expiryRead,
+              }
+            : {}),
+        }),
       ],
     );
     await coordinator.pulse(client, scope.projectId, run.id);
@@ -218,9 +235,26 @@ export async function deferTaskForSignInRetry(
   coordinator: Coordinator,
   scope: WorkerScope,
   proof: LeaseProof,
-  failure: { code: string },
+  failure: {
+    code: string;
+    expiryRead?: {
+      method: 'GET' | 'HEAD' | 'POST';
+      path: string;
+      status: 401 | 403;
+    };
+  },
 ): Promise<boolean> {
-  if (!SIGN_IN_RETRY_CODES.has(failure.code)) return false;
+  const authExpiryRead = failure.code === 'AUTH_EXPIRED';
+  if (
+    (!SIGN_IN_RETRY_CODES.has(failure.code) && !authExpiryRead) ||
+    (authExpiryRead &&
+      (!failure.expiryRead ||
+        !['GET', 'HEAD', 'POST'].includes(failure.expiryRead.method) ||
+        !failure.expiryRead.path.startsWith('/') ||
+        /[?#\r\n]/u.test(failure.expiryRead.path) ||
+        ![401, 403].includes(failure.expiryRead.status)))
+  )
+    return false;
   const deferred = await coordinator.tx(async (client) => {
     let job;
     let run;
@@ -251,20 +285,39 @@ export async function deferTaskForSignInRetry(
     if ((await signInKind(coordinator, client, job, run)) !== 'self')
       return false;
 
-    // Only a current-fence submit/business action or any unresolved historical
-    // submit makes replay unsafe. Older settled submit intents are harmless to
-    // the contention-only path after P10 requeues the task on a new fence.
-    const acted = await client.query(
-      `SELECT 1 FROM action_intents
-       WHERE project_id=$1 AND run_id=$2 AND task_id=$3
-         AND ((fencing_token=$4
-               AND (auth_session_id IS NULL OR tool_call->>'name'='submit_auth'))
-           OR (tool_call->>'name'='submit_auth'
-               AND outcome IN ('pending','unknown')))
-       LIMIT 1`,
-      [scope.projectId, run.id, job.id, proof.fencingToken],
-    );
-    if ((acted.rowCount ?? acted.rows.length) > 0) return false;
+    if (!authExpiryRead) {
+      // Before initial sign-in, an action or submit means the failure was not
+      // a pure pre-credential transient and must not replay the task.
+      const acted = await client.query(
+        `SELECT 1 FROM action_intents
+         WHERE project_id=$1 AND run_id=$2 AND task_id=$3
+           AND ((fencing_token=$4
+                 AND (auth_session_id IS NULL OR tool_call->>'name'='submit_auth'))
+             OR (tool_call->>'name'='submit_auth'
+                 AND outcome IN ('pending','unknown')))
+         LIMIT 1`,
+        [scope.projectId, run.id, job.id, proof.fencingToken],
+      );
+      if ((acted.rowCount ?? acted.rows.length) > 0) return false;
+    }
+    if (authExpiryRead) {
+      const writes = await client.query(
+        `SELECT 1 FROM action_intents
+         WHERE project_id=$1 AND run_id=$2 AND task_id=$3
+           AND business_write_kind IS NOT NULL
+         LIMIT 1`,
+        [scope.projectId, run.id, job.id],
+      );
+      if ((writes.rowCount ?? writes.rows.length) > 0) return false;
+      const signedIn = await client.query(
+        `SELECT 1 FROM auth_execution_sessions
+         WHERE project_id=$1 AND task_id=$2 AND fencing_token=$3
+           AND purpose='initializer' AND status='ended' AND end_reason='signed_in'
+         LIMIT 1`,
+        [scope.projectId, job.id, proof.fencingToken],
+      );
+      if ((signedIn.rowCount ?? signedIn.rows.length) === 0) return false;
+    }
 
     const breaker = await client.query(
       `SELECT 1 FROM runs r
@@ -285,6 +338,13 @@ export async function deferTaskForSignInRetry(
       [scope.projectId, job.id, proof.fencingToken],
     );
     const prior = retryState(job.result?.['signInRetry']);
+    const authExpiryRetryCount = job.result?.['authExpiryReadRetryCount'];
+    if (
+      authExpiryRead &&
+      typeof authExpiryRetryCount === 'number' &&
+      authExpiryRetryCount >= 1
+    )
+      return false;
     // A LocalQA RATE_LIMITED with a current-fence session is provider-side;
     // only the explicit transactionally persisted contention ticket overrides
     // that row-presence heuristic. Legacy unmarked refusals remain compatible.
@@ -305,7 +365,8 @@ export async function deferTaskForSignInRetry(
           )
         ).rows[0]?.expired === true;
     }
-    if (job.role === 'reproducer' && !contention) return false;
+    if (job.role === 'reproducer' && !contention && !authExpiryRead)
+      return false;
     let delaySeconds: number;
     let queueRank = 0;
     let scheduledAt: string | null = null;
@@ -323,7 +384,6 @@ export async function deferTaskForSignInRetry(
       ) {
         queueRank = prior.queuePosition - 1;
         scheduledAt = prior.contentionAvailableAt;
-        delaySeconds = SIGN_IN_CONTENTION_RETRY_SECONDS;
         next = prior;
       } else {
         const profile = (
@@ -403,7 +463,6 @@ export async function deferTaskForSignInRetry(
           )
         ).rows[0];
         queueRank = Math.max(0, Number(queue?.ahead) || 0);
-        delaySeconds = SIGN_IN_CONTENTION_RETRY_SECONDS;
         next = {
           ...prior,
           contentionSince: window.since,
@@ -432,6 +491,17 @@ export async function deferTaskForSignInRetry(
         admittedAt: null,
       };
       delaySeconds = SIGN_IN_CONTENTION_RETRY_SECONDS;
+    } else if (authExpiryRead) {
+      delaySeconds = SIGN_IN_CONTENTION_RETRY_SECONDS;
+      next = {
+        ...prior,
+        lastCode: failure.code,
+        source: 'provider',
+        contentionSince: null,
+        queuePosition: null,
+        contentionAvailableAt: null,
+        admittedAt: null,
+      };
     } else {
       const delay = SIGN_IN_RETRY_DELAYS_SECONDS[prior.providerRetries];
       if (delay === undefined) return false;
@@ -454,18 +524,31 @@ export async function deferTaskForSignInRetry(
     });
     // Keep any in-progress case_attempt row in status='running' so re-claiming
     // this task_id reuses the attempt without burning attempt_number.
+    const retryMetadata = authExpiryRead
+      ? {
+          authExpiryReadRetryCount: 1,
+          authExpiryReadFailure: failure.expiryRead,
+        }
+      : {};
     const requeued = (
       await client.query<{ available_at: Date | string }>(
         `UPDATE jobs SET status='queued',worker_id=NULL,lease_until=NULL,
            available_at=COALESCE($4::timestamptz,
              clock_timestamp()+$3::integer*interval '1 second'
                +$5::integer*interval '1 microsecond'),
-           result=jsonb_set(COALESCE(result,'{}'::jsonb),'{signInRetry}',
+           result=(jsonb_set(COALESCE(result,'{}'::jsonb),'{signInRetry}',
              (CASE WHEN jsonb_typeof(result->'signInRetry')='object'
                THEN result->'signInRetry' ELSE '{}'::jsonb END)
-             ||$2::jsonb,true)
+             ||$2::jsonb,true)||$6::jsonb)
          WHERE id=$1 RETURNING available_at`,
-        [job.id, JSON.stringify(next), delaySeconds, scheduledAt, queueRank],
+        [
+          job.id,
+          JSON.stringify(next),
+          delaySeconds,
+          scheduledAt,
+          queueRank,
+          JSON.stringify(retryMetadata),
+        ],
       )
     ).rows[0];
     await coordinator.pulse(client, run.projectId, run.id);
