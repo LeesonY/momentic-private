@@ -1194,6 +1194,7 @@ test('first, retried and automatic reproduction skip only held case budgets/jobs
           jobs,
           undefined,
           {
+            sourceTaskId: retry.id,
             findingId: heldFinding.id,
             caseId: a.definition.id,
             probe: true,
@@ -1228,11 +1229,11 @@ test('first, retried and automatic reproduction skip only held case budgets/jobs
 // the SQL below only translates dialect, not the retry/advance decisions.
 function reproductionRetryFixture(
   t,
-  { session = true, maxReproductions = 6 } = {},
+  { session = true, maxReproductions = 6, allowWrites = false } = {},
 ) {
   const f = writeLedger(t);
   const { db, client, run, state } = f;
-  run.effectiveConfig.actionPolicy = 'non_submitting';
+  if (!allowWrites) run.effectiveConfig.actionPolicy = 'non_submitting';
   // By default leave room for an erroneous third attempt to be observable.
   run.effectiveConfig.budget.maxReproductions = maxReproductions;
   state.session.status = 'finalizing';
@@ -1766,6 +1767,7 @@ function reproductionRetryFixture(
     return {
       finding,
       first,
+      originalTaskId: state.findings.get(finding.id).original_task_id,
       proof,
       ...peer,
       stop: async (outcome = 'timeout') => {
@@ -1833,6 +1835,7 @@ function reproductionRetryFixture(
   return {
     addFinding,
     addWorker,
+    insertIntent: f.insertIntent,
     allocateExclusiveAuth,
     arm,
     attempts,
@@ -1997,6 +2000,62 @@ function reproductionRetryFixture(
     },
   };
 }
+
+for (const legacy of [false, true]) {
+  test(`P76: a successful save prevents whole-case replay at ${legacy ? 'receipt recovery' : 'interruption'}`, async (t) => {
+    const f = reproductionRetryFixture(t, { allowWrites: true });
+    const { finding, first, stop } = await f.arm({ hold: false });
+    // Restore the state of an older scheduler by seeding the ledger after
+    // the retry receipt has been created, before the first dispatch tick.
+    if (legacy) await stop();
+    f.insertIntent({
+      taskId: first.id,
+      caseId: first.case_id,
+      kind: 'save',
+      outcome: 'succeeded',
+    });
+    if (!legacy) await stop();
+    assert.equal(
+      f
+        .schedulingReceipts(first.id)
+        .some(({ redacted_summary }) => !!redacted_summary.retry),
+      legacy,
+    );
+    await f.tick();
+    await f.tick();
+    assert.deepEqual(f.snapshot(finding), {
+      finding: 'blocked',
+      attempts: [1],
+      finalizers: 1,
+      budget: [1, 0],
+    });
+    if (legacy)
+      assert.equal(
+        f.schedulingReceipts(first.id).at(-1).redacted_summary.closed,
+        true,
+      );
+  });
+}
+
+test('P76: a read-only reproducer can retry after another task saved the same case', async (t) => {
+  const f = reproductionRetryFixture(t, { allowWrites: true });
+  const { finding, first, originalTaskId, stop } = await f.arm({ hold: false });
+  f.insertIntent({
+    caseId: first.case_id,
+    taskId: originalTaskId,
+    kind: 'save',
+    outcome: 'succeeded',
+  });
+  f.insertIntent({
+    caseId: first.case_id,
+    taskId: first.id,
+    kind: null,
+    outcome: 'succeeded',
+  });
+  await stop();
+  await f.tick();
+  assert.deepEqual(f.attempts(finding), [1, 2]);
+});
 
 test('#10 v3 #1: cleanup of a historical blocked reproduction leaves an independent auth holder untouched', async (t) => {
   const f = reproductionRetryFixture(t);

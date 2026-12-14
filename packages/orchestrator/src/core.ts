@@ -184,6 +184,7 @@ type ReproductionFailure = { code: string; detail: string };
 type ReproductionFinding = { id: string; document: Finding };
 type ReproductionRetry = { deadlineMs?: number };
 type RetryAdmission = ReproductionRetry & {
+  sourceTaskId: string;
   findingId: string;
   caseId: string;
   probe?: true;
@@ -5850,6 +5851,18 @@ export class Coordinator {
             )),
     );
     if (!candidates.length) return 0;
+    // Attempt two starts the whole case again. Check the source task both
+    // when probing and when consuming a receipt issued by an older scheduler.
+    if (retry) {
+      const writes = await client.query(
+        `SELECT 1 FROM action_intents a
+         WHERE a.project_id=$1 AND a.run_id=$2 AND a.task_id=$3
+           AND a.auth_session_id IS NULL AND a.business_write_kind IS NOT NULL
+           AND a.outcome='succeeded' LIMIT 1`,
+        [run.projectId, run.id, retry.sourceTaskId],
+      );
+      if (writes.rows.length) return 0;
+    }
     // This is a new reproduction decision, even when the run cannot write.
     // Only the owning case and exact Finding relations can defer admission.
     const holds = await readCaseWriteHolds(
@@ -6517,7 +6530,7 @@ export class Coordinator {
       job.result?.['interruptionReason'] === 'user_input'
     )
       return undefined;
-    return { findingId, caseId: job.case_id };
+    return { sourceTaskId: job.id, findingId, caseId: job.case_id };
   }
 
   private async prepareReproductionRetry(

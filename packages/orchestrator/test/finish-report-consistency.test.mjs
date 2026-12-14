@@ -553,6 +553,8 @@ async function lateHeldReproductionFinish(mode) {
     unique_key: taskKey(runId, 'reproducer', `reproduce:${findingId}`, 1),
   });
   Object.assign(f.run, runDto);
+  const ownSave = mode === 'completed save';
+  if (ownSave) runDto.effectiveConfig.actionPolicy = 'approved_workflows';
   let hold = 'pending';
   let abandoned;
   let budgetReads = 0;
@@ -564,9 +566,17 @@ async function lateHeldReproductionFinish(mode) {
   const query = client.query.bind(client);
   const rows = (items = []) => ({ rows: items, rowCount: items.length });
   client.query = (sql, params = []) => {
+    if (
+      sql.includes('FROM action_intents') &&
+      sql.includes("outcome='succeeded'")
+    ) {
+      assert.deepEqual(params, [projectId, runId, job.id]);
+      return rows(ownSave ? [{ n: 1 }] : []);
+    }
     // There is no hold at the pre-verdict decision check. The exact peer
     // becomes pending after the verdict write, while retry admission runs.
     if (
+      !ownSave &&
       sql.includes('a.business_write_kind AS kind') &&
       Array.isArray(params[1]) &&
       f.verdicts.length
@@ -757,11 +767,19 @@ async function lateHeldReproductionFinish(mode) {
     'MODEL_TIMEOUT',
   );
   const [initial] = f.findingUpdates;
-  assert.equal(initial.status, 'suspected');
   assert.equal(initial.reproductionId, f.reproductions[0].id);
   assert.equal(f.reproductions[0].outcome, 'blocked');
   assert.equal(job.status, 'succeeded');
   assert.equal(job.result.failure.code, 'MODEL_TIMEOUT');
+  if (ownSave) {
+    assert.equal(initial.status, 'blocked');
+    assert.match(initial.document.actual, /MODEL_TIMEOUT/);
+    assert.deepEqual(receipts, []);
+    await f.coordinator.tick(projectId);
+    assert.equal(scheduled.length, 1);
+    return;
+  }
+  assert.equal(initial.status, 'suspected');
   assert.deepEqual(
     advanceStates,
     ['succeeded'],
@@ -827,6 +845,9 @@ async function lateHeldReproductionFinish(mode) {
   assert.equal(receipts.filter(({ closed }) => closed).length, 1);
   assert.deepEqual(job, terminal, 'abandonment must not rewrite the source');
 }
+
+test('P76: a report timeout after a successful save closes the reproduction without a retry receipt', () =>
+  lateHeldReproductionFinish('completed save'));
 
 test('#10: a blocked reproduction finish preserves its evidence while a late write hold defers retry', () =>
   lateHeldReproductionFinish('unknown'));
