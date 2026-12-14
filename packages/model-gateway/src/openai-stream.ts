@@ -265,6 +265,15 @@ function createSignalReader(reader: ByteReader, signal?: AbortSignal) {
   };
 }
 
+/** Inspect array keys even when a broken envelope cannot be parsed. Ignore
+ * empty arrays and quoted examples inside assistant text so it stays repairable. */
+export function hasChatToolCallPrefix(text: string): boolean {
+  const arrayKeys = /"(?:[a-z_]|\\u[\da-fA-F]{4})+"(?=\s*:\s*\[(?!\s*\]))/gu;
+  for (const [key] of text.matchAll(arrayKeys))
+    if (JSON.parse(key) === 'tool_calls') return true;
+  return false;
+}
+
 function interruptedOutput(cause: unknown): Error {
   return Object.assign(new Error('Interrupted provider stream', { cause }), {
     receivedContent: true,
@@ -306,7 +315,8 @@ async function readRemainingBoundedText(
         if (!append(value)) return limit();
       }
     } catch (cause) {
-      if (responses && text.trim()) throw interruptedOutput(cause);
+      if (responses ? text.trim() : hasChatToolCallPrefix(text))
+        throw interruptedOutput(cause);
       throw cause;
     }
     text += decoder.decode();
@@ -425,6 +435,9 @@ async function consumeSseStream(params: {
       }
     }
     if (totalRawChars > OPENAI_STREAM_MAX_RAW_CHARS) {
+      // The line that crossed the cap hasn't reached handleLine yet.
+      if (!params.responses && hasChatToolCallPrefix(lineBuffer + chunkText))
+        receivedToolCall = true;
       overLimit = true;
       stopped = true;
     }
@@ -1046,21 +1059,26 @@ async function consumeSseStream(params: {
     (choice) => choice.finishReason !== null,
   );
   if (failure || choices.size === 0 || (!doneSeen && !choicesFinished)) {
-    // On a framed error retain the offending data, even after a long prefix.
+    // A first frame can break inside arguments before consumeChunk sees it.
+    const toolFailure =
+      !params.responses &&
+      (receivedToolCall || hasChatToolCallPrefix(terminalRaw || rawSample));
     const sample = params.responses
       ? providerErrorFrame
         ? 'Responses error event'
         : 'Invalid Responses stream'
-      : failure && terminalRaw
-        ? terminalRaw
-        : rawSample;
+      : toolFailure
+        ? 'Invalid Chat tool output'
+        : failure && terminalRaw
+          ? terminalRaw
+          : rawSample;
     return {
       kind: 'sse_error',
       errorCode: failure ?? 'VALIDATION_ERROR',
       rawSample: sample.slice(0, charLimit),
       rawSampleTruncated: rawSampleTruncated || sample.length > charLimit,
       providerError: providerErrorFrame,
-      receivedContent: receivedContent || hasPendingOutput(),
+      receivedContent: receivedContent || toolFailure || hasPendingOutput(),
       ...metadata,
       ...(failureProviderStatus === undefined
         ? {}
@@ -1110,7 +1128,8 @@ async function consumeSseStream(params: {
 }
 
 /**
- * Read a 2xx OpenAI-compatible response when streaming was requested.
+ * Read a 2xx OpenAI-compatible response. Non-streaming Chat is JSON-only.
+ * When streaming was requested or the endpoint uses Responses:
  * - `text/event-stream` is always parsed as SSE.
  * - `application/json` (or `+json`) falls back to bounded non-streaming JSON.
  * - Missing or generic `content-type` (e.g. `text/plain` in test doubles)
@@ -1122,6 +1141,7 @@ export async function readOpenAIStreamOrJsonResponse(params: {
   charLimit: number;
   statusMapper: (status: number) => ProviderErrorCode;
   responses?: boolean;
+  jsonOnly?: boolean;
 }): Promise<OpenAIResponseReadResult> {
   const {
     response,
@@ -1130,12 +1150,13 @@ export async function readOpenAIStreamOrJsonResponse(params: {
     statusMapper,
     responses = false,
   } = params;
-  const contentType =
-    response.headers
-      .get('content-type')
-      ?.split(';', 1)[0]
-      ?.trim()
-      .toLowerCase() ?? '';
+  const contentType = params.jsonOnly
+    ? 'application/json'
+    : (response.headers
+        .get('content-type')
+        ?.split(';', 1)[0]
+        ?.trim()
+        .toLowerCase() ?? '');
   const explicitSse = contentType === 'text/event-stream';
   const explicitJson =
     contentType === 'application/json' || contentType.endsWith('+json');

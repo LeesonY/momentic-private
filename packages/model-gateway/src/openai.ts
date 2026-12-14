@@ -1,5 +1,6 @@
 import {
   embeddedStatus,
+  hasChatToolCallPrefix,
   mapEmbeddedErrorCode,
   OPENAI_STREAM_ENV,
   readOpenAIStreamOrJsonResponse,
@@ -282,18 +283,27 @@ export async function readBoundedBody(
   return boundedText(text);
 }
 
-function completionOutputMetadata(
-  raw: string,
-): ProviderOutputMetadata | undefined {
+type ChatCompletion = {
+  model?: string;
+  usage?: { prompt_tokens?: number; completion_tokens?: number };
+  choices?: unknown;
+  error?: unknown;
+};
+
+function parseChatCompletion(raw: string): ChatCompletion | null {
   let root: unknown;
   try {
-    root = JSON.parse(raw) as unknown;
+    root = JSON.parse(raw);
   } catch {
-    return undefined;
+    return null;
   }
-  if (!root || typeof root !== 'object' || Array.isArray(root))
-    return undefined;
-  const choices = (root as Record<string, unknown>)['choices'];
+  if (!root || typeof root !== 'object' || Array.isArray(root)) return null;
+  return root as ChatCompletion;
+}
+
+function completionOutputMetadata(
+  choices: unknown,
+): ProviderOutputMetadata | undefined {
   const choice =
     Array.isArray(choices) && choices[0] && typeof choices[0] === 'object'
       ? (choices[0] as Record<string, unknown>)
@@ -342,25 +352,52 @@ function completionOutputMetadata(
   return { finishReason, contentChannel, toolCallCount };
 }
 
-function outputMetadataField(raw: string): {
+function outputMetadataField(completion: ChatCompletion | null): {
   outputMetadata?: ProviderOutputMetadata;
 } {
-  const outputMetadata = completionOutputMetadata(raw);
+  const outputMetadata = completionOutputMetadata(completion?.choices);
   return outputMetadata ? { outputMetadata } : {};
 }
 
-function completionFields(text: string): {
+// Validate only after SSE deltas have been joined. A broken argument string
+// would otherwise fall through to the gateway as a repairable envelope.
+function chatToolError(
+  completion: ChatCompletion | null,
+  { text, overLimit }: { text: string; overLimit: boolean },
+): ProviderResponse['errorCode'] {
+  if (!completion) {
+    if (!hasChatToolCallPrefix(text)) return null;
+    return overLimit ? 'MODEL_OUTPUT_TRUNCATED' : 'VALIDATION_ERROR';
+  }
+  const { choices } = completion;
+  if (!Array.isArray(choices)) return null;
+  for (const choice of choices) {
+    const calls = choice?.message?.tool_calls;
+    if (!Array.isArray(calls) || !calls.length) continue;
+    if (choice.finish_reason === 'length') return 'MODEL_OUTPUT_TRUNCATED';
+    for (const call of calls) {
+      const args = call?.function?.arguments;
+      if (typeof args !== 'string') return 'VALIDATION_ERROR';
+      try {
+        const value: unknown = JSON.parse(args);
+        if (!value || typeof value !== 'object' || Array.isArray(value))
+          return 'VALIDATION_ERROR';
+      } catch {
+        return 'VALIDATION_ERROR';
+      }
+    }
+  }
+  return null;
+}
+
+function completionFields(parsed: ChatCompletion | null): {
   reportedModelId: string | null;
   usage: ProviderResponse['usage'];
 } {
-  const parsed = JSON.parse(text) as {
-    model?: string;
-    usage?: { prompt_tokens?: number; completion_tokens?: number };
-  };
   const reportedModelId =
-    typeof parsed.model === 'string' ? parsed.model : null;
+    typeof parsed?.model === 'string' ? parsed.model : null;
   const usage =
-    parsed.usage &&
+    parsed?.usage &&
     typeof parsed.usage.prompt_tokens === 'number' &&
     typeof parsed.usage.completion_tokens === 'number'
       ? {
@@ -385,17 +422,9 @@ type UpstreamErrorEnvelope = {
   errorCode: Exclude<ProviderResponse['errorCode'], null>;
   providerStatus?: number;
 };
-function upstreamErrorEnvelope(text: string): UpstreamErrorEnvelope | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
-    return null;
-  const outer = parsed as Record<string, unknown>;
-  const candidate = outer['error'];
+function upstreamErrorEnvelope(
+  candidate: unknown,
+): UpstreamErrorEnvelope | null {
   if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate))
     return null;
   const providerStatus = embeddedStatus(candidate);
@@ -518,12 +547,13 @@ export function createOpenAIAdapter(
         };
       }
       try {
-        if ((!useStream && !responses) || statusError !== null) {
+        if (statusError !== null) {
           bounded = await readBoundedBody(response);
         } else {
           streamRead = await readOpenAIStreamOrJsonResponse({
             response,
             responses,
+            jsonOnly: !useStream && !responses,
             signal,
             charLimit: OPENAI_RESPONSE_CHAR_LIMIT,
             statusMapper: httpStatusError,
@@ -589,7 +619,7 @@ export function createOpenAIAdapter(
             failureSource: streamRead.providerError
               ? 'upstream_error'
               : 'invalid_stream',
-            ...outputMetadataField(streamRead.rawSample),
+            ...outputMetadataField(parseChatCompletion(streamRead.rawSample)),
           };
         }
         bounded =
@@ -616,6 +646,21 @@ export function createOpenAIAdapter(
           httpStatusError,
         );
       }
+      const completion = resolvedBounded.overLimit
+        ? null
+        : parseChatCompletion(resolvedBounded.text);
+      const toolError = statusError
+        ? null
+        : chatToolError(completion, resolvedBounded);
+      if (toolError)
+        return {
+          raw: '',
+          logSample: 'Invalid Chat tool output',
+          receivedContent: true,
+          httpStatus: response.status,
+          ...completionFields(completion),
+          errorCode: toolError,
+        };
       const logSample = redactThenSample(
         resolvedBounded.text,
         input.apiKey,
@@ -641,10 +686,10 @@ export function createOpenAIAdapter(
           usage: null,
           errorCode: statusError,
           failureSource: 'http',
-          ...outputMetadataField(resolvedBounded.text),
+          ...outputMetadataField(completion),
         };
       }
-      const embedded = upstreamErrorEnvelope(resolvedBounded.text);
+      const embedded = upstreamErrorEnvelope(completion?.error);
       if (embedded) {
         return {
           raw: '',
@@ -658,29 +703,16 @@ export function createOpenAIAdapter(
           errorCode: embedded.errorCode,
           receivedContent: false,
           failureSource: 'upstream_error',
-          ...outputMetadataField(resolvedBounded.text),
+          ...outputMetadataField(completion),
         };
-      }
-      let reportedModelId: string | null = null;
-      let usage: ProviderResponse['usage'];
-      try {
-        const fields = completionFields(resolvedBounded.text);
-        reportedModelId = fields.reportedModelId;
-        // A counted reasoning delta is not reported token usage. Keep null
-        // for non-reported calls until a separate estimator field is wired
-        // through the unchanged Gateway/settlement contract.
-        usage = fields.usage;
-      } catch {
-        usage = null;
       }
       return {
         raw: resolvedBounded.text,
         logSample,
         httpStatus: response.status,
-        reportedModelId,
-        usage,
+        ...completionFields(completion),
         errorCode: null,
-        ...outputMetadataField(resolvedBounded.text),
+        ...outputMetadataField(completion),
       };
     },
   };

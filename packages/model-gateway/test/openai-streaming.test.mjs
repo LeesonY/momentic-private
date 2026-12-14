@@ -1446,6 +1446,147 @@ function decisionGateway(fetchImpl, options) {
   });
 }
 
+const partialTool = {
+  tool_calls: [
+    { function: { name: 'observe', arguments: '{"pageId":"TOOL_FRAGMENT' } },
+  ],
+};
+const cutInArguments = (text) =>
+  text.split('TOOL_FRAGMENT')[0] + 'TOOL_FRAGMENT';
+const partialChatJson = (reason) =>
+  JSON.stringify({
+    choices: [{ message: partialTool, finish_reason: reason }],
+  });
+const cutJson = cutInArguments(partialChatJson('tool_calls'));
+const chatJson = (body) =>
+  new Response(body, { headers: { 'content-type': 'application/json' } });
+
+async function checkToolRefusal(stream, respond, code) {
+  let calls = 0;
+  const fallback = makeProfile({ id: FIXTURE.fallbackProfileId });
+  const gateway = createGateway({
+    profiles: [makeProfile({ approvedFallbackIds: [fallback.id] }), fallback],
+    decryptKey: () => API_KEY,
+    rateLimitRetry: { delaysMs: [0] },
+    adapter: createOpenAIAdapter(
+      async (_url, init) => {
+        calls++;
+        assert.equal(JSON.parse(init.body).stream, stream ? true : undefined);
+        return respond();
+      },
+      { stream },
+    ),
+  });
+  const record = await gateway.generateDecision(
+    makeDecisionInput({ fallbackProfileId: fallback.id, timeoutMs: 30_000 }),
+  );
+  assert.equal(calls, 1);
+  assert.equal(record.providerCalls, 1);
+  assert.equal(record.repairCount, 0);
+  assert.equal(record.fallbackUsed, false);
+  assert.equal(record.data, null);
+  assert.equal(record.errorCode, code);
+  assert.equal(record.receivedContent, true);
+  assert.doesNotMatch(JSON.stringify(record), /TOOL_FRAGMENT/);
+}
+
+test('Chat tool fragments cannot be published by length, [DONE] or EOF', async () => {
+  const delta = sseChunk([{ delta: partialTool }]);
+  const cut = cutInArguments(delta);
+  const padding = 'x'.repeat(OPENAI_RESPONSE_CHAR_LIMIT);
+  for (const [wire, code] of [
+    [
+      delta + sseChunk([{ delta: {}, finish_reason: 'length' }]),
+      'MODEL_OUTPUT_TRUNCATED',
+    ],
+    [delta + 'data: [DONE]\n\n', 'VALIDATION_ERROR'],
+    [delta + 'data: {"error":{"status":502}}\n\n', 'SERVICE_UNAVAILABLE'],
+    [delta, 'VALIDATION_ERROR'],
+    [cut, 'VALIDATION_ERROR'],
+    [cut + '\n', 'VALIDATION_ERROR'],
+    [cut + '\n\n', 'VALIDATION_ERROR'],
+    [delta.replace('TOOL_FRAGMENT', '$&' + padding), 'MODEL_OUTPUT_TRUNCATED'],
+    [cut + padding + padding, 'MODEL_OUTPUT_TRUNCATED'],
+  ]) {
+    await checkToolRefusal(true, () => sseResponseFromStrings([wire]), code);
+  }
+});
+
+for (const stream of [true, false]) {
+  test(`Chat tool JSON refuses broken arguments, EOF and size limits (stream=${stream})`, async () => {
+    for (const [body, code] of [
+      [cutJson, 'VALIDATION_ERROR'],
+      [cutJson.replace('tool_calls', 'tool\\u005fcalls'), 'VALIDATION_ERROR'],
+      [partialChatJson('tool_calls'), 'VALIDATION_ERROR'],
+      [partialChatJson('length'), 'MODEL_OUTPUT_TRUNCATED'],
+      [
+        cutJson + 'x'.repeat(OPENAI_RESPONSE_CHAR_LIMIT),
+        'MODEL_OUTPUT_TRUNCATED',
+      ],
+    ]) {
+      await checkToolRefusal(stream, () => chatJson(body), code);
+    }
+  });
+
+  test(`Chat tool JSON abort cancels a stalled body (stream=${stream})`, async () => {
+    const abort = new AbortController();
+    let cancelled = false;
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode(cutJson));
+        setImmediate(() => abort.abort());
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const adapter = createOpenAIAdapter(async () => chatJson(body), { stream });
+    await assert.rejects(adapter.send(streamSendInput, abort.signal), {
+      code: 'MODEL_TIMEOUT',
+      receivedContent: true,
+    });
+    assert.equal(cancelled, true);
+    assert.equal(body.locked, false);
+  });
+
+  test(`Chat tool JSON read timeout blocks approved fallback (stream=${stream})`, async () => {
+    const respond = () =>
+      chatJson(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode(cutJson));
+          },
+          pull() {
+            throw Object.assign(new Error('read timeout'), {
+              code: 'UND_ERR_BODY_TIMEOUT',
+            });
+          },
+        }),
+      );
+    await checkToolRefusal(stream, respond, 'MODEL_TIMEOUT');
+  });
+}
+
+test('Chat text truncated inside content still gets a format repair', async () => {
+  let calls = 0;
+  const gateway = decisionGateway(
+    async () => {
+      if (++calls === 1)
+        return chatJson(
+          '{"choices":[{"message":{"tool_calls":[],"content":"{\\"tool_calls\\":[',
+        );
+      return Response.json({
+        choices: [{ message: { content: completeDecision } }],
+      });
+    },
+    { stream: false },
+  );
+  const record = await gateway.generateDecision(makeDecisionInput());
+  assert.equal(record.requestResult, 'repaired');
+  assert.equal(record.repairCount, 1);
+  assert.equal(calls, 2);
+});
+
 test('6e. non-streaming OpenAI JSON body over the output cap is MODEL_OUTPUT_TRUNCATED', async () => {
   const body = JSON.stringify({
     choices: [
