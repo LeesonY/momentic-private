@@ -40,10 +40,10 @@ function firstWorkInput(fixture) {
 
 function assertSignedInInstruction(input) {
   assert.match(input.authentication, /平台已经用测试账号为你登录.*已登录/);
-  assert.match(input.authentication, /不要再尝试登录/);
+  assert.match(input.authentication, /不要自行尝试登录/);
   assert.match(input.authentication, /不要在登录表单里输入账号或密码/);
-  assert.match(input.authentication, /会话过期.*登录状态失效/);
-  assert.match(input.authentication, /blocked.*summary\/gaps/);
+  assert.match(input.authentication, /401\/403.*过期提示.*最多重读一次/);
+  assert.match(input.authentication, /写操作结果未知时绝不重放/);
 }
 
 test('self-signed-in executor observes the current page instead of returning to the login entry', async () => {
