@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ReadableStream } from 'node:stream/web';
@@ -9,7 +10,11 @@ import { pathToFileURL } from 'node:url';
 import { parseContract } from '@localqa/contracts';
 import { DomainError } from '@localqa/domain';
 import { createGateway, createOpenAIAdapter } from '@localqa/model-gateway';
-import { compileRegression, PLAN_ATTEMPT_LIMIT } from '@localqa/orchestrator';
+import {
+  BoundModel,
+  compileRegression,
+  PLAN_ATTEMPT_LIMIT,
+} from '@localqa/orchestrator';
 import { StorageError } from '@localqa/storage';
 import {
   DEFAULT_TRANSIENT_MODEL_RETRY_DELAYS_MS,
@@ -294,12 +299,17 @@ function timeoutRecord() {
   };
 }
 
-function sse200UnavailableRecord(providerStatus = undefined) {
+function sse200UnavailableRecord(
+  providerStatus = undefined,
+  providerCalls = 1,
+) {
   return {
     requestResult: 'unavailable',
     errorCode: 'SERVICE_UNAVAILABLE',
     ...(providerStatus === undefined ? {} : { providerStatus }),
-    providerCalls: 1,
+    providerFailureSource: 'upstream_error',
+    providerRetriesExhausted: providerCalls === 3,
+    providerCalls,
     repairCount: 0,
     rawOutput: '{"error":{"message":"upstream temporary overload"}}',
     latencyMs: 850,
@@ -371,6 +381,7 @@ function createTaskHarness(t, config = {}) {
   const run = makeRun(projectId, runId, {
     executionMode: config.executionMode ?? 'smoke',
     phase: stage,
+    writeKind: config.writeKind,
     ...(config.activeSeconds === undefined
       ? {}
       : { activeSeconds: config.activeSeconds }),
@@ -629,13 +640,21 @@ function createTaskHarness(t, config = {}) {
   };
 }
 
-test('a completed business write is not replayed when the next model decision times out and recovers', async (t) => {
-  let clickCount = 0;
+async function checkRetryAfterSave(t, decisionFailure, reportFailure) {
+  const decisions = [];
+  const reports = [];
+  const writes = [];
   const h = createTaskHarness(t, {
     role: 'executor',
     writeKind: 'save',
-    onModel({ isReport, decideCall, currentSnapshot }) {
-      if (isReport) return okReportRecord('passed');
+    includeNameField: true,
+    deferModelOutage: () => true,
+    onModel({ isReport, decideCall, reportCall, payload, currentSnapshot }) {
+      if (isReport) {
+        reports.push(structuredClone(payload.messages));
+        if (reportCall === 1 && reportFailure) return reportFailure;
+        return okReportRecord('passed');
+      }
       if (decideCall === 1) {
         const snap = currentSnapshot();
         return okDecisionRecord(false, [
@@ -652,20 +671,23 @@ test('a completed business write is not replayed when the next model decision ti
           },
         ]);
       }
-      if (decideCall === 2) return timeoutRecord();
+      decisions.push(structuredClone(payload.messages));
+      if (decideCall === 2) return decisionFailure;
       return okDecisionRecord(true, []);
     },
   });
+  h.runtime.record = async (_proof, grant, status) => {
+    if (grant.businessWriteKind) writes.push([grant.businessWriteKind, status]);
+  };
   const createSession = h.browser.createSession;
   h.browser.createSession = async () => {
     const session = await createSession();
     const executeTool = session.executeTool;
     session.executeTool = async (call, options) => {
       if (call.name === 'click') {
-        clickCount++;
-        options.onWritePhase?.('pre_dispatch');
-        options.onWritePhase?.('dispatching');
-        options.onWriteEvidence?.({ mutationObserved: true });
+        options.onWritePhase('pre_dispatch');
+        options.onWritePhase('dispatching');
+        options.onWriteEvidence({ mutationObserved: true });
       }
       return executeTool(call, options);
     };
@@ -673,14 +695,320 @@ test('a completed business write is not replayed when the next model decision ti
   };
   assert.equal(await h.worker.once(), true);
   assert.equal(h.events.decideCalls, 3);
-  assert.equal(clickCount, 1);
-  assert.equal(
-    h.events.toolCalls.filter((call) => call.name === 'click').length,
-    1,
-  );
+  assert.equal(h.events.reportCalls, reportFailure ? 2 : 1);
+  assert.deepEqual(decisions[1], decisions[0]);
+  if (reportFailure) assert.deepEqual(reports[1], reports[0]);
+  assert.deepEqual(writes, [['save', 'succeeded']]);
+  for (const name of ['click', 'capture', 'observe']) {
+    assert.equal(
+      h.events.toolCalls.filter((call) => call.name === name).length,
+      1,
+      name,
+    );
+  }
+  assert.equal(h.events.deferOutageCalls.length, 0);
   assert.equal(h.events.finishes.length, 1);
   assert.equal(h.events.finishes[0].result.agentReport.status, 'passed');
   assert.equal(h.events.stops.length, 0);
+}
+
+test('a completed business write is not replayed when the next model decision times out and recovers', (t) =>
+  checkRetryAfterSave(t, timeoutRecord()));
+
+test('gateway exhaustion on both decision and report retries the same inputs without replaying a completed save', (t) =>
+  checkRetryAfterSave(
+    t,
+    sse200UnavailableRecord(undefined, 3),
+    sse200UnavailableRecord(undefined, 3),
+  ));
+
+test('Worker does not repair, defer or dispatch an interrupted Responses turn', async (t) => {
+  const profile = {
+    ...makeGatewayProfile(),
+    endpoint: 'https://provider.fixture.test/v1/responses',
+    responseFormat: 'json_schema',
+  };
+  const tool = {
+    type: 'function_call',
+    call_id: 'call_1',
+    name: 'click',
+    arguments: '{}',
+    status: 'completed',
+  };
+  const event = (value) => `data: ${JSON.stringify(value)}\n\n`;
+  const delta = event({
+    type: 'response.function_call_arguments.delta',
+    delta: 'partial',
+  });
+  const terminal = event({
+    type: 'response.completed',
+    response: { object: 'response', status: 'completed', output: [tool] },
+  });
+  const cases = [
+    [
+      'unterminated tool',
+      () =>
+        new Response(terminal.trimEnd(), {
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+    ],
+    [
+      'truncated tool',
+      () =>
+        Response.json({
+          object: 'response',
+          status: 'incomplete',
+          incomplete_details: { reason: 'max_output_tokens' },
+          output: [tool],
+        }),
+    ],
+    [
+      'stream failed',
+      () =>
+        new Response(delta + event({ type: 'error', code: 'server_error' }), {
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+    ],
+    [
+      'unsupported schema',
+      () => Response.json({ error: { code: 'invalid_json_schema' } }),
+    ],
+    [
+      'invalid prompt',
+      () =>
+        Response.json({
+          status: 'failed',
+          output: [],
+          error: { code: 'invalid_prompt' },
+        }),
+    ],
+    [
+      'invalid image',
+      () =>
+        new Response(
+          event({
+            type: 'response.failed',
+            response: {
+              status: 'failed',
+              output: [],
+              error: { code: 'invalid_image_format' },
+            },
+          }),
+          { headers: { 'content-type': 'text/event-stream' } },
+        ),
+    ],
+    [
+      'tool delta without terminal',
+      () =>
+        new Response(delta, {
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+    ],
+  ];
+  for (const [label, reply] of cases) {
+    await checkInterruptedTurn(t, profile, label, reply);
+  }
+});
+
+const streamReply = (data) =>
+  new Response(data, { headers: { 'content-type': 'text/event-stream' } });
+const chatFrame = (...deltas) =>
+  `data: ${JSON.stringify({ choices: deltas.map((delta) => ({ delta })) })}\n\n`;
+const toolFragment = {
+  tool_calls: [{ index: 0, function: { arguments: '{' } }],
+};
+const chatToolFrame = (args, finish_reason = null) =>
+  `data: ${JSON.stringify({
+    choices: [
+      {
+        delta: { tool_calls: [{ index: 0, function: { arguments: args } }] },
+        finish_reason,
+      },
+    ],
+  })}\n\n`;
+
+for (const [label, reply, chat = false] of [
+  [
+    'Responses JSON EOF in tool arguments',
+    () =>
+      new Response(
+        '{"status":"in_progress","output":[{"type":"function_call","arguments":"{',
+        {
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
+  ],
+  [
+    'Responses tool delta without a separating blank line',
+    () =>
+      streamReply(
+        'data: {"type":"response.function_call_arguments.delta","delta":"{"}\n' +
+          'data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error"},"output":[]}}\n\n',
+      ),
+  ],
+  [
+    'Responses malformed named tool delta',
+    () =>
+      streamReply(
+        'event: response.function_call_arguments.delta\ndata: {"delta":"{\n\n',
+      ),
+  ],
+  [
+    'Responses mismatched tool event name',
+    () =>
+      streamReply(
+        'event: response.created\ndata: {"type":"response.function_call_arguments.delta","delta":"{"}\n\n',
+      ),
+  ],
+  [
+    'Responses named tool event with a JSON string instead of an object',
+    () =>
+      streamReply(
+        'event: response.function_call_arguments.delta\ndata: "{"\n\n',
+      ),
+  ],
+  [
+    'Chat oversized content and tool call in one delta',
+    () =>
+      streamReply(chatFrame({ content: 'x'.repeat(66000), ...toolFragment })),
+    true,
+  ],
+  [
+    'Chat cumulative text limit with a simultaneous tool call',
+    () =>
+      streamReply(
+        chatFrame({ content: 'x'.repeat(65420) }) +
+          chatFrame({ content: 'x'.repeat(32), ...toolFragment }),
+      ),
+    true,
+  ],
+  [
+    'Chat oversized choice followed by a tool choice in the same frame',
+    () => streamReply(chatFrame({ content: 'x'.repeat(66000) }, toolFragment)),
+    true,
+  ],
+  [
+    'Chat tool stream exceeding the output limit',
+    () => streamReply(chatToolFrame('{') + chatToolFrame('x'.repeat(66000))),
+    true,
+  ],
+  [
+    'Chat tool stream exceeding the limit only after reconstruction',
+    () =>
+      streamReply(
+        chatToolFrame('x'.repeat(65350), 'tool_calls') + 'data: [DONE]\n\n',
+      ),
+    true,
+  ],
+]) {
+  test(`Worker never retries ${label}`, async (t) => {
+    const profile = makeGatewayProfile();
+    if (!chat) profile.endpoint += '/responses';
+    const record = await checkInterruptedTurn(t, profile, label, reply);
+    assert.equal(record.receivedContent, true);
+    assert.equal(
+      record.errorCode,
+      chat ? 'MODEL_OUTPUT_TRUNCATED' : 'VALIDATION_ERROR',
+    );
+    assert.equal(record.data, null);
+    assert.equal(record.repairCount, 0);
+    assert.doesNotMatch(record.rawOutput, /arguments|delta|xxxx/);
+  });
+}
+
+test('plain Chat text truncation keeps the bounded decision and report repair budgets', async (t) => {
+  const profile = makeGatewayProfile();
+  for (const stage of ['decide', 'report']) {
+    let sent = 0;
+    const gateway = createGateway({
+      profiles: [profile],
+      decryptKey: () => 'fixture-only',
+      adapter: createOpenAIAdapter(
+        async () => {
+          sent++;
+          return streamReply(chatFrame({ content: 'x'.repeat(66000) }));
+        },
+        { stream: true },
+      ),
+    });
+    const h = createTaskHarness(t, {
+      onModel({ isReport }) {
+        if (stage === 'report' && !isReport) return okDecisionRecord();
+        return gateway.generateDecision(makeGatewayCallInput(profile.id));
+      },
+    });
+    await h.worker.once();
+    assert.equal(sent, stage === 'decide' ? 3 : 2);
+    assert.equal(h.events.finishes.length, 1);
+    assert.equal(
+      h.events.toolCalls.some((call) => call.name === 'click'),
+      false,
+    );
+  }
+});
+
+async function checkInterruptedTurn(t, profile, label, reply) {
+  let record;
+  for (const stage of ['decide', 'report']) {
+    let sent = 0;
+    const gateway = createGateway({
+      profiles: [profile],
+      adapter: createOpenAIAdapter(
+        async () => {
+          sent++;
+          return reply();
+        },
+        { stream: true },
+      ),
+      decryptKey: () => 'fixture-only',
+      rateLimitRetry: { delaysMs: [0, 0] },
+    });
+    const h = createTaskHarness(t, {
+      deferModelOutage: () => true,
+      async onModel({ isReport }) {
+        if (stage === 'report' && !isReport) return okDecisionRecord();
+        record = await gateway.generateDecision(
+          makeGatewayCallInput(profile.id),
+        );
+        return record;
+      },
+    });
+    assert.equal(await h.worker.once(), true);
+    assert.equal(sent, 1, `${stage}: ${label}`);
+    assert.equal(h.events.deferOutageCalls.length, 0, label);
+    assert.equal(h.events.decideCalls, 1, label);
+    assert.equal(h.events.reportCalls, stage === 'report' ? 1 : 0, label);
+    assert.equal(
+      h.events.toolCalls.some((call) => call.name === 'click'),
+      false,
+      label,
+    );
+    assert.equal(h.events.finishes.length, 1, label);
+    assert.notEqual(h.events.finishes[0]?.result.agentReport?.status, 'passed');
+  }
+  return record;
+}
+
+test('reproducer finishes interrupted decisions and reports with a non-replayable failure', async (t) => {
+  for (const stage of ['decide', 'report']) {
+    const h = createTaskHarness(t, {
+      role: 'reproducer',
+      stage: 'reproduce',
+      deferModelOutage: () => true,
+      onModel({ isReport }) {
+        if (stage === 'report' && !isReport) return okDecisionRecord();
+        return { ...timeoutRecord(), receivedContent: true };
+      },
+    });
+    await h.worker.once();
+    assert.equal(h.events.decideCalls, 1);
+    assert.equal(h.events.reportCalls, stage === 'report' ? 1 : 0);
+    assert.deepEqual(h.events.deferOutageCalls, []);
+    assert.equal(h.events.finishes.length, 1);
+    const failure = h.events.finishes[0].result.failure;
+    assert.equal(failure.code, 'MODEL_TIMEOUT');
+    assert.match(failure.detail, /^partial_output:/);
+  }
 });
 
 test('malformed executor decisions retry from the same snapshot before dispatch and never replay an earlier click', async (t) => {
@@ -997,8 +1325,12 @@ test('isRetryableTransientModelRecord truth table and real OpenAI SSE gateway co
     false,
   );
   assert.equal(
-    isRetryableTransientModelRecord(sse200UnavailableRecord()),
+    isRetryableTransientModelRecord({
+      ...sse200UnavailableRecord(undefined, 3),
+      providerFailureSource: 'upstream_error',
+    }),
     true,
+    'a gateway-exhausted status-less upstream error gets one worker retry',
   );
   assert.equal(
     isRetryableTransientModelRecord(sse200UnavailableRecord(200)),
@@ -1148,7 +1480,7 @@ test('isRetryableTransientModelRecord truth table and real OpenAI SSE gateway co
   assert.equal(sseNoStatus.errorCode, 'SERVICE_UNAVAILABLE');
   assert.equal(sseNoStatus.providerCalls, 3);
   assert.equal(sseNoStatus.providerStatus, undefined);
-  assert.equal(isRetryableTransientModelRecord(sseNoStatus), false);
+  assert.equal(isRetryableTransientModelRecord(sseNoStatus), true);
 
   // B: SSE HTTP 200 embedded SERVICE_UNAVAILABLE with status 503
   const sse503 = await runGateway(
@@ -1230,6 +1562,441 @@ test('isRetryableTransientModelRecord truth table and real OpenAI SSE gateway co
   assert.equal(timedOutRecord.providerCalls, 1);
   assert.equal(isRetryableTransientModelRecord(timedOutRecord), true);
 });
+
+test('worker respects provider completion, partial output and exhausted retries across the real gateway', async () => {
+  const profile = makeGatewayProfile();
+  for (const [scenario, expected, attempts] of [
+    ['partial', 1, 1],
+    ['503 then partial', 2, 1],
+    ['partial on last attempt', 3, 1],
+    ['non-retryable JSON', 1, 1],
+    ['non-retryable SSE', 1, 1],
+    ['persistent', 6, 2],
+  ]) {
+    let calls = 0;
+    const responses = scenario.startsWith('non-retryable');
+    const gateway = createGateway({
+      profiles: [
+        responses
+          ? { ...profile, endpoint: `${profile.endpoint}/responses` }
+          : profile,
+      ],
+      decryptKey: () => 'fixture-key',
+      rateLimitRetry: { delaysMs: [0, 0] },
+      adapter: createOpenAIAdapter(
+        async () => {
+          calls++;
+          if (scenario.includes('partial') && calls < expected)
+            return new Response('', { status: 503 });
+          const error = scenario.startsWith('non-retryable')
+            ? { code: 'context_length_exceeded', type: 'invalid_request_error' }
+            : { message: 'overloaded' };
+          if (scenario.endsWith('JSON')) return Response.json({ error });
+          const frames = scenario.includes('partial')
+            ? ['data: {"choices":[{"delta":{"content":"partial"}}]}\n\n']
+            : [];
+          frames.push(`data: ${JSON.stringify({ error })}\n\n`);
+          return new Response(sseStream(frames), {
+            headers: { 'content-type': 'text/event-stream' },
+          });
+        },
+        { stream: true },
+      ),
+    });
+    const outcome = await runWithTransientModelRetry({
+      signal: new AbortController().signal,
+      delaysMs: [0, 0],
+      invoke: () =>
+        gateway.generateDecision(makeGatewayCallInput(profile.id, 30_000)),
+    });
+    assert.equal(calls, expected, scenario);
+    assert.equal(outcome.attempts, attempts, scenario);
+    assert.equal(
+      outcome.record.receivedContent === true,
+      scenario.includes('partial'),
+      scenario,
+    );
+    if (scenario.startsWith('non-retryable'))
+      assert.equal(outcome.record.errorCode, 'VALIDATION_ERROR');
+  }
+  assert.equal(
+    isRetryableTransientModelRecord(sse200UnavailableRecord(undefined, 2)),
+    false,
+  );
+});
+
+function retryBudgetFixture(
+  transport,
+  responses = false,
+  maxTokens = Infinity,
+) {
+  const run = makeRun(randomUUID(), randomUUID());
+  const profile = {
+    ...makeGatewayProfile(),
+    ...(responses
+      ? {
+          endpoint: 'https://provider.fixture.test/v1/responses',
+          responseFormat: 'json_schema',
+        }
+      : {}),
+    id: run.effectiveConfig.models.executor.profileId,
+    maxOutputTokens: 256,
+  };
+  const { taskId, role, contextVersion, purpose, messages, outputSchema } =
+    makeGatewayCallInput(profile.id);
+  const proof = {
+    taskId,
+    contextVersion,
+    fencingToken: 1,
+    leaseToken: 'lease-tok',
+  };
+  const reservations = [];
+  const settlements = [];
+  const usage = [];
+  const sequence = [];
+  // Exercise BoundModel's budget adapter with an in-memory coordinator and a closed breaker.
+  const coordinator = {
+    async tx(work) {
+      return work({
+        async query(sql, params) {
+          if (sql.includes('FROM model_profile_versions'))
+            return { rows: [{ document: profile }] };
+          if (sql.startsWith("UPDATE model_requests SET status='unknown'")) {
+            usage.push({
+              requestId: params[0],
+              status: 'unknown',
+              ...JSON.parse(params[1]),
+            });
+          }
+          if (sql.startsWith('UPDATE model_requests SET status=$4')) {
+            usage.push({
+              requestId: params[0],
+              status: params[3],
+              ...JSON.parse(params[1]),
+            });
+          }
+          return { rows: [] };
+        },
+      });
+    },
+    async validateLease() {
+      return { job: { id: taskId, run_id: run.id, role }, run };
+    },
+    async reserve(_client, _scope, _proof, kind, amount, requestId) {
+      const reservation = { id: randomUUID(), requestId, amount };
+      reservations.push(reservation);
+      sequence.push(`reserve:${kind}`);
+      if (amount.totalTokens > maxTokens)
+        throw new StorageError('BUDGET_EXCEEDED');
+      return reservation;
+    },
+    async settle(_scope, _proof, id, amount, source) {
+      settlements.push({ id, amount, source });
+      sequence.push('settle');
+    },
+  };
+  const model = new BoundModel(
+    coordinator,
+    { projectId: run.projectId, workerId: 'retry-worker' },
+    {
+      profile: async () => profile,
+      decryptKey: () => 'fixture-key',
+      adapter: createOpenAIAdapter(
+        async (url, init) => {
+          sequence.push('send');
+          return transport(url, init);
+        },
+        { stream: true },
+      ),
+    },
+  );
+  return {
+    profile,
+    reservations,
+    settlements,
+    usage,
+    sequence,
+    invoke: (_attempt, signal, schema = outputSchema) =>
+      model.call(
+        proof,
+        role,
+        { purpose, messages, outputSchema: schema },
+        undefined,
+        signal,
+      ),
+  };
+}
+
+test('Responses reserves expanded schema and streaming fields before sending, then settles unreported input at the same estimate', async () => {
+  const schema = {
+    type: 'object',
+    $defs: { large: { type: 'string', description: 'x'.repeat(1024) } },
+    properties: Object.fromEntries(
+      Array.from({ length: 12 }, (_, i) => [
+        `prop${i}`,
+        { $ref: '#/$defs/large' },
+      ]),
+    ),
+  };
+  const signal = new AbortController().signal;
+  let sent = 0;
+  let wire;
+  const transport = async (_url, init) => {
+    sent++;
+    wire = init.body;
+    return Response.json({
+      object: 'response',
+      status: 'completed',
+      output: [
+        {
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: '{}' }],
+        },
+      ],
+    });
+  };
+  const denied = retryBudgetFixture(transport, true, 3000);
+  await assert.rejects(denied.invoke(0, signal, schema), {
+    code: 'BUDGET_EXCEEDED',
+  });
+  assert.equal(sent, 0);
+  assert.deepEqual(denied.sequence, ['reserve:model']);
+  const accepted = retryBudgetFixture(transport, true);
+  const record = await accepted.invoke(0, signal, schema);
+  assert.equal(record.requestResult, 'ok');
+  assert.equal(sent, 1);
+  assert.equal(JSON.parse(wire).stream, true);
+  const estimate = Math.ceil(wire.length / 4);
+  assert.ok(estimate > 3000);
+  assert.equal(record.inputTokens, estimate);
+  assert.equal(accepted.usage[0].inputTokens, estimate);
+  assert.equal(
+    accepted.reservations[0].amount.totalTokens,
+    estimate + accepted.profile.maxOutputTokens,
+  );
+  assert.deepEqual(
+    denied.reservations[0].amount,
+    accepted.reservations[0].amount,
+  );
+  assert.equal(
+    accepted.settlements[0].amount.totalTokens,
+    estimate + accepted.usage[0].outputTokens,
+  );
+});
+
+function mockGatewayTimers(t) {
+  // The gateway imports setTimeout by name from node:timers/promises.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.timers.reset();
+    syncBuiltinESMExports();
+  });
+}
+
+for (const failure of [
+  'provider timeout',
+  'deadline',
+  '503 then partial then upstream error',
+])
+  test(`Responses tool output prevents Worker replay through BoundModel on ${failure}`, async (t) => {
+    mockGatewayTimers(t);
+    const mixed = failure.startsWith('503');
+    let calls = 0;
+    let cancelled = false;
+    const fixture = retryBudgetFixture(async () => {
+      calls++;
+      if (mixed && calls === 1) return new Response('', { status: 503 });
+      const frame =
+        'data: {"type":"response.function_call_arguments.delta","delta":"partial-tool-content"}\n\n';
+      const stream = mixed
+        ? sseStream([frame, 'data: {"type":"error","code":"server_error"}\n\n'])
+        : new ReadableStream({
+            start(c) {
+              c.enqueue(encoder.encode(frame));
+            },
+            pull() {
+              if (failure === 'provider timeout')
+                throw Object.assign(new Error('deadline'), {
+                  code: 'UND_ERR_BODY_TIMEOUT',
+                });
+            },
+            cancel() {
+              cancelled = true;
+            },
+          });
+      return new Response(stream, {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    }, true);
+    const pending = runWithTransientModelRetry({
+      signal: new AbortController().signal,
+      delaysMs: [0, 0],
+      invoke: fixture.invoke,
+    });
+    await new Promise(setImmediate);
+    if (mixed) t.mock.timers.tick(2000);
+    if (failure === 'deadline') t.mock.timers.tick(60_000);
+    const outcome = await pending;
+    const expected = mixed ? 2 : 1;
+    assert.equal(outcome.attempts, 1);
+    assert.equal(calls, expected);
+    assert.equal(outcome.record.providerCalls, expected);
+    assert.equal(outcome.record.receivedContent, true);
+    assert.equal(
+      outcome.record.errorCode,
+      mixed ? 'SERVICE_UNAVAILABLE' : 'MODEL_TIMEOUT',
+    );
+    assert.equal(outcome.record.data, null);
+    assert.equal(isRetryableTransientModelRecord(outcome.record), false);
+    assert.deepEqual(
+      fixture.sequence,
+      Array(expected).fill(['reserve:model', 'send', 'settle']).flat(),
+    );
+    assert.equal(fixture.usage.length, expected);
+    assert.equal(fixture.usage.at(-1).status, mixed ? 'settled' : 'unknown');
+    assert.doesNotMatch(
+      JSON.stringify([fixture.usage, outcome.record]),
+      /partial-tool-content/,
+    );
+    if (failure === 'deadline') assert.equal(cancelled, true);
+  });
+
+test('two exhausted BoundModel calls reserve and settle all six gateway sends independently', async (t) => {
+  const { profile, reservations, settlements, usage, sequence, invoke } =
+    retryBudgetFixture(
+      async () =>
+        new Response(
+          sseStream(['data: {"error":{"message":"overloaded"}}\n\n']),
+          { headers: { 'content-type': 'text/event-stream' } },
+        ),
+    );
+  const records = [];
+  mockGatewayTimers(t);
+  const pending = runWithTransientModelRetry({
+    signal: new AbortController().signal,
+    delaysMs: [0, 0],
+    async invoke(attempt, signal) {
+      const record = await invoke(attempt, signal);
+      records.push(record);
+      return record;
+    },
+  });
+  // Let each SSE response settle before advancing the gateway backoff.
+  for (const ms of [2_000, 4_000, 2_000, 4_000]) {
+    await new Promise(setImmediate);
+    t.mock.timers.tick(ms);
+  }
+  const outcome = await pending;
+  assert.equal(outcome.status, 'record');
+  assert.equal(outcome.attempts, 2);
+  assert.equal(outcome.record, records[1]);
+  assert.equal(records.length, 2);
+  for (const record of records) {
+    assert.equal(record.errorCode, 'SERVICE_UNAVAILABLE');
+    assert.equal(record.providerFailureSource, 'upstream_error');
+    assert.equal(record.providerStatus, undefined);
+    assert.equal(record.providerRetriesExhausted, true);
+    assert.equal(record.providerCalls, 3);
+    assert.equal(record.requests, 3);
+    assert.equal(record.usageSource, 'estimated');
+    assert.ok(record.inputTokens > 0);
+    assert.equal(record.outputTokens, null);
+  }
+  assert.deepEqual(
+    sequence,
+    Array(6).fill(['reserve:model', 'send', 'settle']).flat(),
+  );
+  assert.equal(new Set(reservations.map((r) => r.requestId)).size, 6);
+  assert.equal(new Set(settlements.map((s) => s.id)).size, 6);
+  assert.equal(usage.length, 6);
+  for (const [i, { id, requestId, amount }] of reservations.entries()) {
+    const diagnostic = usage[i];
+    assert.equal(diagnostic.requestId, requestId);
+    assert.equal(diagnostic.status, 'settled');
+    assert.equal(diagnostic.httpStatus, 200);
+    assert.equal(diagnostic.providerFailureSource, 'upstream_error');
+    assert.equal(diagnostic.usageSource, 'estimated');
+    assert.ok(diagnostic.inputTokens > 0);
+    assert.equal(diagnostic.outputTokens, null);
+    assert.deepEqual(amount, {
+      modelCalls: 1,
+      totalTokens: diagnostic.inputTokens + profile.maxOutputTokens,
+    });
+    assert.deepEqual(settlements[i], {
+      id,
+      amount: { modelCalls: 1, totalTokens: diagnostic.inputTokens },
+      source: 'estimated',
+    });
+  }
+});
+
+test('gateway-exhausted status-less upstream errors get exactly one additional model-call retry', async () => {
+  let calls = 0;
+  const signal = new AbortController().signal;
+  const result = await runWithTransientModelRetry({
+    signal,
+    delaysMs: [0, 0],
+    invoke: async () => {
+      calls++;
+      return sse200UnavailableRecord(undefined, 3);
+    },
+    sleep: async () => {},
+  });
+  assert.equal(calls, 2);
+  assert.equal(result.attempts, 2);
+  assert.equal(result.status, 'record');
+  assert.equal(result.record.errorCode, 'SERVICE_UNAVAILABLE');
+});
+
+test('gateway exhaustion after an ordinary transient failure cannot extend the original retry schedule', async () => {
+  const records = [
+    sse200UnavailableRecord(),
+    sse200UnavailableRecord(undefined, 3),
+    timeoutRecord(),
+  ];
+  for (const delaysMs of [[5_000], [5_000, 15_000]]) {
+    const waits = [];
+    let calls = 0;
+    const outcome = await runWithTransientModelRetry({
+      signal: new AbortController().signal,
+      delaysMs,
+      invoke: async () => records[calls++],
+      sleep: async (ms) => waits.push(ms),
+    });
+    assert.deepEqual(waits, delaysMs);
+    assert.equal(calls, delaysMs.length + 1);
+    assert.equal(outcome.attempts, calls);
+    assert.equal(outcome.status, 'record');
+    assert.equal(outcome.record, records[calls - 1]);
+  }
+});
+
+for (const [label, next, keepProviderFailure] of [
+  ['timeout', timeoutRecord(), false],
+  ['embedded 429', sse200RateLimitedRecord(), false],
+  ['HTTP 429', httpGatewayRetriedRecord(429), false],
+  ['breaker refusal on decision', circuitBlockedMockRecord(), false],
+  ['breaker refusal on report', circuitBlockedMockRecord(), true],
+]) {
+  test(`gateway exhaustion followed by ${label} never schedules a third model call`, async () => {
+    const first = sse200UnavailableRecord(undefined, 3);
+    const waits = [];
+    let calls = 0;
+    const outcome = await runWithTransientModelRetry({
+      signal: new AbortController().signal,
+      keepProviderFailure,
+      invoke: async () => (++calls === 1 ? first : next),
+      sleep: async (ms) => waits.push(ms),
+    });
+    assert.deepEqual(waits, [5_000]);
+    assert.equal(calls, 2);
+    assert.equal(outcome.attempts, 2);
+    assert.equal(outcome.status, 'record');
+    assert.equal(outcome.record, keepProviderFailure ? first : next);
+  });
+}
 
 test('first MODEL_TIMEOUT retries and succeeds across executor, explorer, and reproducer (decide and report)', async (t) => {
   // 1. executor decide
@@ -2102,7 +2869,7 @@ test('cancellation aborts immediately before or during backoff (external AbortSi
 });
 
 test('after executing browser actions, subsequent decide and report retries only re-run read-only model calls and never replay browser actions', async (t) => {
-  // 1. executor: round 0 click -> round 1 decide fails with MODEL_TIMEOUT then succeeds -> capture + final observe -> report fails with SSE 200 SERVICE_UNAVAILABLE then succeeds
+  // 1. executor: round 0 click -> round 1 decide fails with MODEL_TIMEOUT then succeeds -> capture + final observe -> report fails with a gateway-exhausted SSE 200 SERVICE_UNAVAILABLE then succeeds
   {
     const h = createTaskHarness(t, {
       role: 'executor',
@@ -2127,7 +2894,7 @@ test('after executing browser actions, subsequent decide and report retries only
           if (decideCall === 2) return timeoutRecord();
           return okDecisionRecord(true, []);
         }
-        if (reportCall === 1) return sse200UnavailableRecord();
+        if (reportCall === 1) return sse200UnavailableRecord(undefined, 3);
         return okReportRecord('passed');
       },
     });

@@ -124,6 +124,98 @@ function emptySessionContext(targetUrl = 'https://fixture.test/orders') {
   };
 }
 
+test('partial output disables control retries and outage deferral, preserving the original cause', async (t) => {
+  const scratch = mkdtempSync(join(tmpdir(), 'localqa-p76-partial-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  for (const stage of ['plan', 'finalize']) {
+    for (const [errorCode, requestResult] of [
+      ['SERVICE_UNAVAILABLE', 'unavailable'],
+      ['MODEL_TIMEOUT', 'timeout'],
+      ['RATE_LIMITED', 'rate_limited'],
+      ['VALIDATION_ERROR', 'malformed'],
+      ['MODEL_OUTPUT_TRUNCATED', 'malformed'],
+    ]) {
+      const run = makeRun(randomUUID(), randomUUID(), stage);
+      const task = {
+        id: randomUUID(),
+        runId: run.id,
+        role: stage === 'plan' ? 'coordinator' : 'finalizer',
+        attempt: 1,
+      };
+      const events = [];
+      const runtime = {
+        async claim() {
+          return {
+            task,
+            fencingToken: 1,
+            leaseToken: 'tok',
+            contextVersion: 1,
+          };
+        },
+        async heartbeat() {
+          return { cancelRequested: false, contextVersion: 1 };
+        },
+        async work() {
+          return {
+            stage,
+            task,
+            run,
+            targetUrl: run.targetUrl,
+            contextId: randomUUID(),
+            tlsPolicy: 'strict',
+            session: emptySessionContext(run.targetUrl),
+          };
+        },
+        async model() {
+          events.push('model');
+          return {
+            errorCode,
+            requestResult,
+            receivedContent: true,
+            data: null,
+            rawOutput: 'partial-fixture-text',
+          };
+        },
+        async deferModelOutage() {
+          events.push('defer');
+          return true;
+        },
+        async finish(_proof, result) {
+          events.push(result);
+        },
+        async stop(_proof, reason, failure) {
+          events.push({ reason, failure });
+        },
+      };
+      const worker = new Worker({
+        runtime,
+        browser: { async close() {} },
+        scratch,
+        heartbeatMs: 5000,
+      });
+      assert.equal(await worker.once(), true);
+      if (stage === 'plan') {
+        assert.deepEqual(events, [
+          'model',
+          {
+            reason: 'model_failure',
+            failure: {
+              code:
+                errorCode === 'VALIDATION_ERROR' ? 'MODEL_FAILURE' : errorCode,
+              outcome: 'partial_output',
+            },
+          },
+        ]);
+      } else {
+        assert.equal(events.length, 2);
+        assert.equal(events[1].stage, 'finalize');
+        assert.match(events[1].conclusion.overview, /服务端/);
+        assert.doesNotMatch(JSON.stringify(events), /partial-fixture-text/);
+      }
+    }
+  }
+});
+
 test('planner 503 storm opens circuit, pauses/withholds queued runs without burning fatal retries, and resumes to completed after half-open recovery', async (t) => {
   const scratch = mkdtempSync(join(tmpdir(), 'localqa-p10-plan-'));
   t.after(() => rmSync(scratch, { recursive: true, force: true }));

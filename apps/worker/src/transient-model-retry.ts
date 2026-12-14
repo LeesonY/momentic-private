@@ -40,6 +40,10 @@ export interface TransientModelCallRecord {
   readonly requestResult: string;
   readonly errorCode: string | null;
   readonly providerStatus?: number;
+  readonly receivedContent?: boolean;
+  readonly providerRetriesExhausted?: boolean;
+  readonly providerFailureSource?:
+    'upstream_error' | 'http' | 'invalid_stream' | 'transport';
   readonly providerCalls?: number;
   readonly repairCount?: number;
   readonly rawOutput?: string;
@@ -131,20 +135,33 @@ export function runActiveTimeRemainingMs(
 }
 
 /**
- * Identifies transient model failures that the gateway does NOT retry:
+ * Identifies transient model failures that the gateway did not fully recover:
  * - `MODEL_TIMEOUT` (no HTTP error status)
  * - SSE HTTP 200 embedded `SERVICE_UNAVAILABLE` / `RATE_LIMITED`
+ * - one additional bounded retry for a gateway-exhausted upstream error
  *
- * Strictly excludes gateway-retried HTTP 429/502/503/504 (`providerCalls >= repairCount + 2`),
- * slow HTTP 429/502/503/504 (`latencyMs >= 48_000`), HTTP 500/524, pre-response
- * connection errors and mid-stream disconnects (`rawOutput` empty), and
- * circuit-blocked or preflight records (`providerCalls === 0`).
+ * Strictly excludes gateway-retried HTTP 429/502/503/504, slow HTTP
+ * 429/502/503/504, HTTP 500/524, pre-response connection errors and
+ * mid-stream disconnects (`rawOutput` empty), and circuit-blocked or preflight
+ * records (`providerCalls === 0`).
  */
+function isGatewayExhaustedUpstreamFailure(
+  record: TransientModelCallRecord,
+): boolean {
+  return (
+    record.errorCode === 'SERVICE_UNAVAILABLE' &&
+    record.providerFailureSource === 'upstream_error' &&
+    record.providerStatus === undefined &&
+    record.providerRetriesExhausted === true &&
+    !record.receivedContent &&
+    (record.providerCalls ?? 0) > (record.repairCount ?? 0) + 1
+  );
+}
+
 export function isRetryableTransientModelRecord(
   record: TransientModelCallRecord,
 ): boolean {
-  if (record.requestResult === 'ok' || record.requestResult === 'repaired')
-    return false;
+  if (record.receivedContent || !failed(record)) return false;
   const { errorCode, providerStatus } = record;
   if (errorCode === 'MODEL_TIMEOUT') return providerStatus === undefined;
   if (errorCode !== 'SERVICE_UNAVAILABLE' && errorCode !== 'RATE_LIMITED')
@@ -155,7 +172,9 @@ export function isRetryableTransientModelRecord(
     record.repairCount >= 0
       ? record.repairCount
       : 0;
-  if (record.providerCalls !== repairCount + 1) return false;
+  const gatewayExhaustedUpstream = isGatewayExhaustedUpstreamFailure(record);
+  if (!gatewayExhaustedUpstream && record.providerCalls !== repairCount + 1)
+    return false;
   if (
     typeof record.rawOutput !== 'string' ||
     record.rawOutput.trim().length === 0
@@ -234,6 +253,7 @@ export async function runWithTransientModelRetry<
   let attempt = 0;
   let timeoutRetries = 0;
   let windowStartedAt = 0;
+  let gatewayExhaustedRecoveryUsed = false;
   let previous: T | null = null;
 
   while (true) {
@@ -284,10 +304,12 @@ export async function runWithTransientModelRetry<
     )
       record = previous;
     if (
+      gatewayExhaustedRecoveryUsed ||
       attempt >= delays.length ||
       (!breakerWait && !isRetryableTransientModelRecord(record))
     )
       return { status: 'record', record, attempts };
+    gatewayExhaustedRecoveryUsed = isGatewayExhaustedUpstreamFailure(record);
 
     const code = record.errorCode!;
     const timedOut = code === 'MODEL_TIMEOUT';

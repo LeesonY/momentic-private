@@ -16,6 +16,7 @@ export const TRANSIENT_REPRODUCTION_FAILURES = new Set([
 ]);
 
 const outcomes: Record<string, string> = {
+  partial_output: '模型返回了不完整的内容，已停止自动重试。',
   malformed: '模型输出不合规（修复后仍不符合 Schema）',
   refused: '模型拒绝了请求',
   timeout: '模型请求超时',

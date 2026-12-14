@@ -1069,7 +1069,9 @@ function breakerSuppressedDecision(decision: SessionDecision): SessionDecision {
 export function failureOutcome(record: {
   requestResult: string;
   providerStatus?: number;
+  receivedContent?: boolean;
 }): string {
+  if (record.receivedContent) return 'partial_output';
   if (record.requestResult === 'budget_exceeded') return 'context_exceeded';
   return record.requestResult === 'malformed' &&
     record.providerStatus !== undefined &&
@@ -1099,6 +1101,8 @@ class ModelTaskFailure extends DomainError {
     code: string,
     readonly outcome: string,
     readonly retryCount = 0,
+    readonly receivedContent = false,
+    readonly upstreamError = false,
   ) {
     super(code);
   }
@@ -1110,6 +1114,8 @@ class TaskOutageDeferred extends Error {}
 function isMalformedOutputFailure(error: unknown): error is ModelTaskFailure {
   return (
     error instanceof ModelTaskFailure &&
+    !error.receivedContent &&
+    !error.upstreamError &&
     error.outcome === 'malformed' &&
     (error.code === 'MODEL_FAILURE' || error.code === 'MODEL_OUTPUT_TRUNCATED')
   );
@@ -3770,6 +3776,7 @@ export class Worker {
             throw new DomainError('CANCELLED');
           if (
             !signal.aborted &&
+            !outcome.receivedContent &&
             MODEL_OUTAGE_DEFER_CODES.has(code) &&
             (await deferOutage({ code }))
           ) {
@@ -3850,6 +3857,14 @@ export class Worker {
             }
           }
           if (!['ok', 'repaired'].includes(record.requestResult)) {
+            // A partial turn cannot start a retry or a new exploration round.
+            if (record.receivedContent)
+              throw new ModelTaskFailure(
+                modelFailureCode(record),
+                failureOutcome(record),
+                0,
+                true,
+              );
             // No model-generated business criteria are trusted when the
             // planner's structured response is truncated or malformed.
             if (
@@ -4079,6 +4094,16 @@ export class Worker {
                 ? 'MODEL_CONTEXT_EXCEEDED'
                 : (record.errorCode ?? 'MODEL_FAILURE');
             if (signal.aborted) throw new DomainError(code);
+            if (
+              record.receivedContent &&
+              MODEL_RETRYABLE_PLATFORM_CODES.has(code)
+            ) {
+              await finishTask(proof, {
+                stage: 'finalize',
+                conclusion: deterministicSessionConclusion(work.session, code),
+              });
+              return true;
+            }
             if (code === 'MODEL_TIMEOUT') {
               if ((work.task.attempt ?? 1) < PLAN_ATTEMPT_LIMIT)
                 throw new DomainError(code);
@@ -5245,6 +5270,7 @@ export class Worker {
                         'regression_ai_action',
                       );
                       const malformed =
+                        !response.receivedContent &&
                         response.requestResult === 'malformed' &&
                         response.providerStatus === undefined &&
                         (response.errorCode === 'MODEL_OUTPUT_TRUNCATED' ||
@@ -5884,6 +5910,7 @@ export class Worker {
                 // Before any action, a confirmed outage still pauses the task.
                 if (
                   agentActionsDispatched === 0 &&
+                  !error.receivedContent &&
                   MODEL_OUTAGE_DEFER_CODES.has(error.code) &&
                   (await deferOutage({
                     code: error.code,
@@ -6820,6 +6847,7 @@ export class Worker {
             if (
               !reported &&
               !signal.aborted &&
+              !(error instanceof ModelTaskFailure && error.receivedContent) &&
               MODEL_OUTAGE_DEFER_CODES.has(code) &&
               (await deferOutage({
                 code,
@@ -7045,6 +7073,7 @@ export class Worker {
               throw new DomainError(outcome.reasonCode);
             if (
               !outcome.transientModelFailure &&
+              !outcome.receivedContent &&
               !signal.aborted &&
               MODEL_OUTAGE_DEFER_CODES.has(outcome.reasonCode) &&
               (await deferOutage({
@@ -7082,15 +7111,15 @@ export class Worker {
               .filter(Boolean)
               .join(' ');
             const signInBlockedRecording = await recordingForFinish();
-            const transientModelFailure =
-              outcome.transientModelFailure === true &&
-              (outcome.reasonCode === 'MODEL_TIMEOUT' ||
-                outcome.reasonCode === 'SERVICE_UNAVAILABLE');
-            const reportedCode =
-              transientModelFailure ||
+            const modelFailure =
+              outcome.transientModelFailure === true ||
+              outcome.receivedContent === true ||
               SIGN_IN_RETRY_CODES.has(outcome.reasonCode) ||
               (work.task.role === 'reproducer' &&
-                TRANSIENT_REPRODUCTION_FAILURES.has(outcome.reasonCode))
+                TRANSIENT_REPRODUCTION_FAILURES.has(outcome.reasonCode));
+            const reportedCode = outcome.receivedContent
+              ? modelFailureCode({ errorCode: outcome.reasonCode })
+              : modelFailure
                 ? outcome.reasonCode
                 : 'AUTH_FAILED';
             await reportBlockedSettled(
@@ -7104,11 +7133,11 @@ export class Worker {
                 ...(outcome.credentialRisk ? { credentialRisk: true } : {}),
               },
               signInBlockedRecording,
-              transientModelFailure ||
-                SIGN_IN_RETRY_CODES.has(outcome.reasonCode) ||
-                (work.task.role === 'reproducer' &&
-                  TRANSIENT_REPRODUCTION_FAILURES.has(outcome.reasonCode))
-                ? taskFailure(outcome.reasonCode)
+              modelFailure
+                ? taskFailure(
+                    reportedCode,
+                    outcome.receivedContent ? 'partial_output' : undefined,
+                  )
                 : undefined,
             );
             return true;
@@ -7301,8 +7330,9 @@ export class Worker {
         MODEL_OUTAGE_DEFER_CODES.has(code) &&
         !(
           error instanceof ModelTaskFailure &&
-          agentActionsDispatched > 0 &&
-          MODEL_RETRYABLE_PLATFORM_CODES.has(error.code)
+          (error.receivedContent ||
+            (agentActionsDispatched > 0 &&
+              MODEL_RETRYABLE_PLATFORM_CODES.has(error.code)))
         ) &&
         (await deferOutage({
           code,
@@ -7590,7 +7620,8 @@ export class Worker {
           status: 'blocked',
           blockerType:
             signInFailure &&
-            (MODEL_REPORT_INFRA_ERRORS.has(signInFailure.reasonCode) ||
+            (failure?.detail.startsWith('partial_output:') ||
+              MODEL_REPORT_INFRA_ERRORS.has(signInFailure.reasonCode) ||
               TRANSIENT_REPRODUCTION_FAILURES.has(signInFailure.reasonCode))
               ? 'platform'
               : signInFailure ||
@@ -7753,6 +7784,7 @@ export class Worker {
         if (retryOutcome.status === 'deferred') throw new TaskOutageDeferred();
         if (
           role === 'executor' &&
+          !retryOutcome.record.receivedContent &&
           modelFailureCode(retryOutcome.record) === 'SERVICE_UNAVAILABLE' &&
           (await transientRetry.deferOutage({
             code: 'SERVICE_UNAVAILABLE',
@@ -7796,6 +7828,7 @@ export class Worker {
           break;
         }
         const malformedRecord =
+          !record.receivedContent &&
           record.requestResult === 'malformed' &&
           record.providerStatus === undefined &&
           (record.errorCode === 'MODEL_OUTPUT_TRUNCATED' ||
@@ -7874,7 +7907,13 @@ export class Worker {
     if (!['ok', 'repaired'].includes(record.requestResult)) {
       const code = modelFailureCode(record);
       const outcome = failureOutcome(record);
-      if (role === 'reproducer') throw new ModelTaskFailure(code, outcome);
+      if (role === 'reproducer')
+        throw new ModelTaskFailure(
+          code,
+          outcome,
+          modelRetryCount,
+          record.receivedContent,
+        );
       if (role === 'executor' && MODEL_RETRYABLE_PLATFORM_CODES.has(code))
         return {
           report: transientModelInconclusiveReport(
@@ -8020,6 +8059,8 @@ export class Worker {
         modelFailureCode(record),
         failureOutcome(record),
         retryCount,
+        record.receivedContent,
+        record.providerFailureSource === 'upstream_error',
       );
     return record;
   }

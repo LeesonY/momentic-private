@@ -580,6 +580,19 @@ test('three bounded planner retries exhaust on the fourth transient failure', as
   );
 });
 
+test('partial model output does not schedule another planning attempt', async () => {
+  for (const code of ['MODEL_TIMEOUT', 'SERVICE_UNAVAILABLE', 'RATE_LIMITED']) {
+    const { coordinator, manager, run, state, scope, proof } = stopFixture();
+    await coordinator.stopTask(scope, proof(manager), 'model_failure', {
+      code,
+      outcome: 'partial_output',
+    });
+    assert.deepEqual(state.enqueued, [], code);
+    assert.deepEqual(state.controlRetryAudits, [], code);
+    assert.equal(run.terminationReason, 'model_failure', code);
+  }
+});
+
 test('deterministic model failures and cancellation do not schedule control retries', async () => {
   for (const code of [
     'MODEL_CONTEXT_EXCEEDED',

@@ -345,6 +345,72 @@ test('form-mode post-submit credential evidence ends the initializer as credenti
   }
 });
 
+test('a partial model reply during sign-in is terminal before and after submit', async () => {
+  for (const [role, afterSubmit, errorCode] of [
+    ['executor', false, 'SERVICE_UNAVAILABLE'],
+    ['executor', false, 'RATE_LIMITED'],
+    ['reproducer', false, 'VALIDATION_ERROR'],
+    ['reproducer', true, 'MODEL_TIMEOUT'],
+    ['executor', true, 'SERVICE_UNAVAILABLE'],
+    ['executor', true, 'VALIDATION_ERROR'],
+  ]) {
+    const fixture = signInFixture({ role });
+    try {
+      const original = fixture.runtime.model;
+      let calls = 0,
+        deferrals = 0;
+      fixture.runtime.model = async (...args) => {
+        calls++;
+        if (afterSubmit && calls <= 3) return original(...args);
+        return {
+          requestResult:
+            errorCode === 'VALIDATION_ERROR' ? 'malformed' : 'unavailable',
+          errorCode,
+          receivedContent: true,
+          data: null,
+          rawOutput: 'partial-fixture-text',
+        };
+      };
+      fixture.runtime.deferModelOutage = fixture.runtime.deferSignInRetry =
+        async () => {
+          deferrals++;
+          return true;
+        };
+      const worker = new Worker({
+        runtime: fixture.runtime,
+        browser: fixture.browser,
+        scratch: fixture.scratch,
+        heartbeatMs: 10000,
+      });
+      await worker.once();
+      assert.equal(calls, afterSubmit ? 4 : 1, errorCode);
+      assert.equal(deferrals, 0, errorCode);
+      assert.deepEqual(fixture.ends, [
+        afterSubmit && errorCode !== 'VALIDATION_ERROR'
+          ? 'model_transient'
+          : 'failed',
+      ]);
+      assert.equal(
+        fixture.history.filter((op) => op === 'submit').length,
+        afterSubmit ? 1 : 0,
+      );
+      assert.equal(fixture.finishes.length, 1);
+      const { result, code } = fixture.finishes[0];
+      assert.equal(result.agentReport.status, 'blocked');
+      assert.equal(
+        code,
+        errorCode === 'VALIDATION_ERROR' ? 'MODEL_FAILURE' : errorCode,
+      );
+      assert.equal(result.failure.code, code);
+      assert.match(result.failure.detail, /^partial_output:/);
+      assert.doesNotMatch(JSON.stringify(result), /partial-fixture-text/);
+      assertPrivate(result);
+    } finally {
+      await fixture.cleanup();
+    }
+  }
+});
+
 test('post-submit transient model failure keeps its code and ends as model_transient', async () => {
   const fixture = signInFixture({
     modelErrorsAfterSubmit: [

@@ -6526,6 +6526,7 @@ export class Coordinator {
       graceEligibleRun(run) ||
       !TRANSIENT_REPRODUCTION_FAILURES.has(failure.code) ||
       failure.detail.startsWith('refused:') ||
+      failure.detail.startsWith('partial_output:') ||
       job.status === 'waiting' ||
       job.result?.['interruptionReason'] === 'user_input'
     )
@@ -7019,6 +7020,7 @@ export class Coordinator {
         roundValid &&
         reason === 'model_failure' &&
         TRANSIENT_CONTROL_FAILURES.has(reasonCode) &&
+        failure?.outcome !== 'partial_output' &&
         current.status === 'running' &&
         current.terminationReason === null &&
         retryContextValid

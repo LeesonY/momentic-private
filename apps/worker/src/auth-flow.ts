@@ -13,6 +13,7 @@ import type {
   NodeTarget,
 } from '@localqa/contracts';
 import { STABLE_REASON_CODES } from '@localqa/browser';
+import { hasPartialProviderOutput } from '@localqa/model-gateway';
 import { AUTH_PROFILE_BREAKER_MESSAGE } from '@localqa/orchestrator';
 import type {
   ApprovedAuthState,
@@ -259,6 +260,8 @@ export interface AuthFlowOutcome {
   credentialRisk?: true;
   /** Trusted transient provider failure after submit; used to end as model_transient. */
   transientModelFailure?: true;
+  /** A partial model reply must end this turn without retry or requeue. */
+  receivedContent?: true;
   /** Server-classified refusal because this auth profile version is breaker-open. */
   breakerBlocked?: true;
   /** The sign-in agent's own short account, shown to the user/session AI. */
@@ -273,6 +276,7 @@ class Stop extends Error {
     readonly credentialRisk = false,
     readonly transientModelFailure = false,
     readonly breakerBlocked = false,
+    readonly receivedContent = false,
   ) {
     super(code);
   }
@@ -348,7 +352,15 @@ function failure(error: unknown, fallback: string): Stop {
   if (code === 'CANCELLED' || code === 'USER_CANCELLED') {
     return new Stop('cancelled', 'CANCELLED');
   }
-  return new Stop('blocked', code ?? fallback, technicalDetail(error));
+  return new Stop(
+    'blocked',
+    code ?? fallback,
+    technicalDetail(error),
+    false,
+    false,
+    false,
+    hasPartialProviderOutput(error),
+  );
 }
 
 /** Bounded label of the request a trusted primitive refused or could not reach. */
@@ -501,6 +513,7 @@ export async function runAuthFlow(
     credentialRisk = false,
     transientModelFailure = false,
     breakerBlocked = false,
+    receivedContent = false,
   ): AuthFlowOutcome => {
     let frozen: readonly AuthFlowStep[];
     try {
@@ -518,6 +531,7 @@ export async function runAuthFlow(
         ? { transientModelFailure: true as const }
         : {}),
       ...(breakerBlocked ? { breakerBlocked: true as const } : {}),
+      ...(receivedContent ? { receivedContent: true as const } : {}),
       ...(detail ? { detail } : {}),
     });
   };
@@ -1238,7 +1252,12 @@ export async function runAuthFlow(
           const transient =
             stopped.code === 'MODEL_TIMEOUT' ||
             stopped.code === 'SERVICE_UNAVAILABLE';
-          if (afterSubmit && transient && retries < 2) {
+          if (
+            afterSubmit &&
+            transient &&
+            !stopped.receivedContent &&
+            retries < 2
+          ) {
             const backoffMs = retries === 0 ? 300 : 900;
             retries += 1;
             try {
@@ -1256,6 +1275,8 @@ export async function runAuthFlow(
               stopped.detail,
               false,
               true,
+              false,
+              stopped.receivedContent,
             );
           throw stopped;
         }
@@ -1468,6 +1489,7 @@ export async function runAuthFlow(
       stop.credentialRisk,
       stop.transientModelFailure,
       stop.breakerBlocked,
+      stop.receivedContent,
     );
   } finally {
     // The private authority ends on every path; task-local browser state stays

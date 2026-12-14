@@ -545,10 +545,13 @@ export class RuntimeClient {
       record.errorCode ||
       !record.data
     )
-      throw new StorageError(
-        record.errorCode && isErrorCode(record.errorCode)
-          ? record.errorCode
-          : 'SERVICE_UNAVAILABLE',
+      throw Object.assign(
+        new StorageError(
+          record.errorCode && isErrorCode(record.errorCode)
+            ? record.errorCode
+            : 'SERVICE_UNAVAILABLE',
+        ),
+        record.receivedContent ? { receivedContent: true } : {},
       );
     return this.#coordinator.tx((client) =>
       this.#coordinator.authStateService.recordAuthRecognition(

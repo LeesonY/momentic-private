@@ -50,12 +50,18 @@ function codeOf(error: unknown): string | null {
 export function signInRetryable(
   outcome: Pick<
     AuthFlowOutcome,
-    'status' | 'reasonCode' | 'steps' | 'credentialRisk' | 'detail'
+    | 'status'
+    | 'reasonCode'
+    | 'steps'
+    | 'credentialRisk'
+    | 'detail'
+    | 'receivedContent'
   >,
 ): boolean {
   return (
     outcome.status === 'blocked' &&
     SIGN_IN_RETRY_CODES.has(outcome.reasonCode) &&
+    !outcome.receivedContent &&
     outcome.credentialRisk !== true &&
     outcome.detail !== AUTH_PROFILE_BREAKER_MESSAGE &&
     !outcome.steps.some((step) => step.action === 'submit_auth')

@@ -275,6 +275,11 @@ export function createAgentLoginDriver(options: {
         signal,
       );
       if (!['ok', 'repaired'].includes(record.requestResult)) {
+        if (record.receivedContent)
+          throw Object.assign(
+            new DomainError(record.errorCode ?? 'VALIDATION_ERROR'),
+            { receivedContent: true },
+          );
         if (record.errorCode && PROVIDER_STOPS.has(record.errorCode))
           throw new DomainError(record.errorCode);
         if (record.requestResult === 'malformed')

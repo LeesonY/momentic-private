@@ -2404,6 +2404,17 @@ test('#10: recovering an expired reproducer keeps the retry through an unrelated
   assert.equal(f.interruptions(first.id), 1);
 });
 
+test('partial model output blocks reproduction retries even without an outstanding write', async (t) => {
+  const f = reproductionRetryFixture(t);
+  const { finding, first, stop } = await f.arm({ hold: false });
+  const terminal = await stop('partial_output');
+  assert.equal(terminal.result.failure.code, 'MODEL_TIMEOUT');
+  assert.equal(f.snapshot(finding).finding, 'blocked');
+  await f.tick();
+  assert.deepEqual(f.snapshot(finding).attempts, [1]);
+  assert.deepEqual(f.job(first.id), terminal);
+});
+
 test('#10: a refused model failure is ineligible even when the exact peer is pending', async (t) => {
   const f = reproductionRetryFixture(t);
   const { finding, first, settle, stop } = await f.arm();
