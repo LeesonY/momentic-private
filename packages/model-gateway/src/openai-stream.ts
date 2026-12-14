@@ -51,6 +51,7 @@ export type OpenAIResponseReadResult =
       readonly kind: 'json';
       readonly text: string;
       readonly overLimit: boolean;
+      readonly receivedContent?: boolean;
     }
   | {
       readonly kind: 'responses';
@@ -265,13 +266,41 @@ function createSignalReader(reader: ByteReader, signal?: AbortSignal) {
   };
 }
 
-/** Inspect array keys even when a broken envelope cannot be parsed. Ignore
- * empty arrays and quoted examples inside assistant text so it stays repairable. */
+export function hasChatToolOutput(part: unknown): boolean {
+  if (!isPlainObject(part)) return false;
+  const calls = part['tool_calls'];
+  return (
+    (Array.isArray(calls) && calls.length > 0) || part['function_call'] != null
+  );
+}
+
+/** A broken envelope may end inside the first call. Ignore empty tool arrays
+ * and escaped examples in assistant text so text-only repairs still work. */
 export function hasChatToolCallPrefix(text: string): boolean {
-  const arrayKeys = /"(?:[a-z_]|\\u[\da-fA-F]{4})+"(?=\s*:\s*\[(?!\s*\]))/gu;
-  for (const [key] of text.matchAll(arrayKeys))
-    if (JSON.parse(key) === 'tool_calls') return true;
+  const keys =
+    /"((?:[a-z_]|\\u[\da-fA-F]{4}){10,13})"\s*:\s*(\[(?!\s*\])|\{)/gu;
+  for (const [, encoded, opener] of text.matchAll(keys)) {
+    const key: unknown = JSON.parse(`"${encoded}"`);
+    if (key === (opener === '[' ? 'tool_calls' : 'function_call')) return true;
+  }
   return false;
+}
+
+function boundedJson(
+  text: string,
+  charLimit: number,
+  responses: boolean,
+): Extract<OpenAIResponseReadResult, { kind: 'json' }> {
+  if (text.length <= charLimit) return { kind: 'json', text, overLimit: false };
+  // Inspect the already decoded chunk before discarding its overflow. Never
+  // read another chunk merely to decide whether a retry is safe.
+  const receivedContent = responses || hasChatToolCallPrefix(text);
+  return {
+    kind: 'json',
+    text: text.slice(0, charLimit),
+    overLimit: true,
+    receivedContent,
+  };
 }
 
 function interruptedOutput(cause: unknown): Error {
@@ -289,7 +318,7 @@ async function readRemainingBoundedText(
   decoder: Utf8Decoder,
   charLimit: number,
   initialBytes?: Uint8Array,
-): Promise<{ text: string; overLimit: boolean }> {
+): Promise<Extract<OpenAIResponseReadResult, { kind: 'json' }>> {
   let text = initialText;
   const append = (value: Uint8Array): boolean => {
     for (let start = 0; start < value.length; start += DECODE_CHUNK_BYTES) {
@@ -303,7 +332,7 @@ async function readRemainingBoundedText(
   };
   const limit = () => {
     if (!streamDone) cancel();
-    return { text: text.slice(0, charLimit), overLimit: true };
+    return boundedJson(text, charLimit, responses);
   };
   if (text.length > charLimit || (initialBytes && !append(initialBytes)))
     return limit();
@@ -321,9 +350,7 @@ async function readRemainingBoundedText(
     }
     text += decoder.decode();
   }
-  return text.length > charLimit
-    ? { text: text.slice(0, charLimit), overLimit: true }
-    : { text, overLimit: false };
+  return boundedJson(text, charLimit, responses);
 }
 
 function serializeCompletion(input: {
@@ -505,11 +532,12 @@ async function consumeSseStream(params: {
     const rawChoices = parsed['choices'];
     if (
       Array.isArray(rawChoices) &&
-      rawChoices.some((choice: unknown) => {
-        const delta = isPlainObject(choice) ? choice['delta'] : null;
-        const calls = isPlainObject(delta) ? delta['tool_calls'] : null;
-        return Array.isArray(calls) && calls.length > 0;
-      })
+      rawChoices.some(
+        (choice: unknown) =>
+          isPlainObject(choice) &&
+          (hasChatToolOutput(choice['delta']) ||
+            hasChatToolOutput(choice['message'])),
+      )
     ) {
       receivedToolCall = true;
       receivedContent = true;
@@ -607,6 +635,19 @@ async function consumeSseStream(params: {
         }
 
         const delta = rawChoice['delta'];
+        // The SSE accumulator can only join delta.tool_calls. Never drop
+        // unsupported call data and then publish a text-only completion.
+        if (
+          hasChatToolOutput(rawChoice['message']) ||
+          (isPlainObject(delta) && delta['function_call'] != null)
+        ) {
+          failure =
+            finishReason === 'length'
+              ? 'MODEL_OUTPUT_TRUNCATED'
+              : 'VALIDATION_ERROR';
+          stopped = true;
+          return;
+        }
         if (delta !== undefined && delta !== null) {
           if (!isPlainObject(delta)) {
             failure = 'VALIDATION_ERROR';
@@ -1179,14 +1220,7 @@ export async function readOpenAIStreamOrJsonResponse(params: {
         statusMapper,
       });
     }
-    if (fullText.length > charLimit) {
-      return {
-        kind: 'json',
-        text: fullText.slice(0, charLimit),
-        overLimit: true,
-      };
-    }
-    return { kind: 'json', text: fullText, overLimit: false };
+    return boundedJson(fullText, charLimit, responses);
   }
 
   const decoder = new TextDecoder();
@@ -1206,7 +1240,7 @@ export async function readOpenAIStreamOrJsonResponse(params: {
       });
     }
     if (explicitJson) {
-      const bounded = await readRemainingBoundedText(
+      return await readRemainingBoundedText(
         '',
         responses,
         false,
@@ -1215,11 +1249,6 @@ export async function readOpenAIStreamOrJsonResponse(params: {
         decoder,
         charLimit,
       );
-      return {
-        kind: 'json',
-        text: bounded.text,
-        overLimit: bounded.overLimit,
-      };
     }
 
     // Bound the ambiguous prelude independent of transport chunk size.
@@ -1275,7 +1304,7 @@ export async function readOpenAIStreamOrJsonResponse(params: {
       });
     }
 
-    const bounded = await readRemainingBoundedText(
+    return await readRemainingBoundedText(
       initialText,
       responses,
       initialDone,
@@ -1285,11 +1314,6 @@ export async function readOpenAIStreamOrJsonResponse(params: {
       charLimit,
       initialBytes,
     );
-    return {
-      kind: 'json',
-      text: bounded.text,
-      overLimit: bounded.overLimit,
-    };
   } catch (error) {
     guarded.cancel();
     throw error;

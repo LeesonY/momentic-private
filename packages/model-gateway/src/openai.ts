@@ -1,6 +1,7 @@
 import {
   embeddedStatus,
   hasChatToolCallPrefix,
+  hasChatToolOutput,
   mapEmbeddedErrorCode,
   OPENAI_STREAM_ENV,
   readOpenAIStreamOrJsonResponse,
@@ -363,19 +364,31 @@ function outputMetadataField(completion: ChatCompletion | null): {
 // would otherwise fall through to the gateway as a repairable envelope.
 function chatToolError(
   completion: ChatCompletion | null,
-  { text, overLimit }: { text: string; overLimit: boolean },
+  {
+    text,
+    overLimit,
+    receivedContent,
+  }: { text: string; overLimit: boolean; receivedContent?: boolean },
 ): ProviderResponse['errorCode'] {
   if (!completion) {
-    if (!hasChatToolCallPrefix(text)) return null;
+    if (!receivedContent && !hasChatToolCallPrefix(text)) return null;
     return overLimit ? 'MODEL_OUTPUT_TRUNCATED' : 'VALIDATION_ERROR';
   }
   const { choices } = completion;
   if (!Array.isArray(choices)) return null;
   for (const choice of choices) {
-    const calls = choice?.message?.tool_calls;
-    if (!Array.isArray(calls) || !calls.length) continue;
-    if (choice.finish_reason === 'length') return 'MODEL_OUTPUT_TRUNCATED';
-    for (const call of calls) {
+    const { message, delta, finish_reason } = choice ?? {};
+    if (!hasChatToolOutput(message) && !hasChatToolOutput(delta)) continue;
+    if (finish_reason === 'length') return 'MODEL_OUTPUT_TRUNCATED';
+    // A lone chunk isn't a completion. Legacy function_call is not a
+    // supported execution channel, and must not fall into schema repair.
+    if (
+      hasChatToolOutput(delta) ||
+      message?.function_call != null ||
+      completion.error != null
+    )
+      return 'VALIDATION_ERROR';
+    for (const call of message.tool_calls) {
       const args = call?.function?.arguments;
       if (typeof args !== 'string') return 'VALIDATION_ERROR';
       try {
@@ -513,7 +526,11 @@ export function createOpenAIAdapter(
             }
           : input.body;
       let response: Response;
-      let bounded: { text: string; overLimit: boolean } | null = null;
+      let bounded: {
+        text: string;
+        overLimit: boolean;
+        receivedContent?: boolean;
+      } | null = null;
       let streamRead: OpenAIResponseReadResult | null = null;
       try {
         response = await fetchImpl(input.endpoint, {
@@ -625,7 +642,7 @@ export function createOpenAIAdapter(
         bounded =
           streamRead.kind === 'sse_ok'
             ? { text: streamRead.text, overLimit: false }
-            : { text: streamRead.text, overLimit: streamRead.overLimit };
+            : streamRead;
       }
       const resolvedBounded = bounded!;
       if (responses && !statusError) {
@@ -652,7 +669,8 @@ export function createOpenAIAdapter(
       const toolError = statusError
         ? null
         : chatToolError(completion, resolvedBounded);
-      if (toolError)
+      const embedded = upstreamErrorEnvelope(completion?.error);
+      if (toolError && !embedded)
         return {
           raw: '',
           logSample: 'Invalid Chat tool output',
@@ -689,11 +707,10 @@ export function createOpenAIAdapter(
           ...outputMetadataField(completion),
         };
       }
-      const embedded = upstreamErrorEnvelope(completion?.error);
       if (embedded) {
         return {
           raw: '',
-          logSample,
+          logSample: toolError ? 'Invalid Chat tool output' : logSample,
           httpStatus: response.status,
           ...(embedded.providerStatus === undefined
             ? {}
@@ -701,7 +718,7 @@ export function createOpenAIAdapter(
           reportedModelId: null,
           usage: null,
           errorCode: embedded.errorCode,
-          receivedContent: false,
+          receivedContent: !!toolError,
           failureSource: 'upstream_error',
           ...outputMetadataField(completion),
         };

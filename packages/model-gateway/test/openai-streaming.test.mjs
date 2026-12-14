@@ -1567,6 +1567,95 @@ for (const stream of [true, false]) {
   });
 }
 
+const legacyTool = { function_call: partialTool.tool_calls[0].function };
+for (const stream of [true, false]) {
+  test(`Chat checks tool markers before clipping a JSON chunk (stream=${stream})`, async () => {
+    for (const contentType of ['application/json', 'text/plain']) {
+      await checkToolRefusal(
+        stream,
+        () =>
+          sseResponseFromStrings(
+            [' '.repeat(OPENAI_RESPONSE_CHAR_LIMIT), cutJson],
+            { contentType },
+          ),
+        'MODEL_OUTPUT_TRUNCATED',
+      );
+    }
+  });
+
+  test(`Chat single JSON deltas and legacy function arguments cannot be replayed (stream=${stream})`, async () => {
+    for (const key of ['message', 'delta']) {
+      const choice = { [key]: legacyTool, finish_reason: 'length' };
+      const text = JSON.stringify({ choices: [choice] });
+      await checkToolRefusal(
+        stream,
+        () => chatJson(text),
+        'MODEL_OUTPUT_TRUNCATED',
+      );
+      await checkToolRefusal(
+        stream,
+        () => chatJson(cutInArguments(text)),
+        'VALIDATION_ERROR',
+      );
+    }
+    await checkToolRefusal(
+      stream,
+      () =>
+        Response.json({
+          object: 'chat.completion.chunk',
+          choices: [{ delta: partialTool, finish_reason: null }],
+        }),
+      'VALIDATION_ERROR',
+    );
+  });
+
+  test(`Chat preserves embedded errors alongside tool output (stream=${stream})`, async () => {
+    const completeTool = {
+      tool_calls: [
+        {
+          function: {
+            name: 'observe',
+            arguments: '{"pageId":"TOOL_FRAGMENT"}',
+          },
+        },
+      ],
+    };
+    for (const message of [completeTool, partialTool]) {
+      const payload = {
+        choices: [{ message, finish_reason: null }],
+        error: { code: 'server_error', status: 502 },
+      };
+      await checkToolRefusal(
+        stream,
+        () => Response.json(payload),
+        'SERVICE_UNAVAILABLE',
+      );
+      const adapter = createOpenAIAdapter(async () => Response.json(payload), {
+        stream,
+      });
+      const result = await adapter.send(
+        streamSendInput,
+        new AbortController().signal,
+      );
+      assert.equal(result.providerStatus, 502);
+      assert.equal(result.failureSource, 'upstream_error');
+      assert.equal(result.raw, '');
+      assert.doesNotMatch(JSON.stringify(result), /TOOL_FRAGMENT/);
+    }
+  });
+}
+
+test('Chat SSE rejects unsupported tool channels even at EOF or [DONE]', async () => {
+  for (const choice of [{ delta: legacyTool }, { message: partialTool }]) {
+    for (const end of ['', 'data: [DONE]\n\n'])
+      await checkToolRefusal(
+        true,
+        () => sseResponseFromStrings([sseChunk([choice]), end]),
+        'VALIDATION_ERROR',
+      );
+  }
+});
+
 test('Chat text truncated inside content still gets a format repair', async () => {
   let calls = 0;
   const gateway = decisionGateway(
