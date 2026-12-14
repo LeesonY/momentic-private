@@ -403,16 +403,6 @@ function chatToolError(
   return null;
 }
 
-function chatStreamEnabled(
-  options: OpenAIAdapterOptions | undefined,
-  mode: { responseFormat: string | undefined; hasImages: boolean },
-): boolean {
-  const allowed =
-    options?.stream === true ||
-    (mode.responseFormat !== 'native_tools' && !mode.hasImages);
-  return allowed && resolveOpenAIStreamEnabled(options);
-}
-
 function completionFields(parsed: ChatCompletion | null): {
   reportedModelId: string | null;
   usage: ProviderResponse['usage'];
@@ -469,11 +459,7 @@ export function createOpenAIAdapter(
 ): ProviderAdapter {
   const requestModes = new WeakMap<
     object,
-    {
-      responseFormat: string | undefined;
-      hasImages: boolean;
-      useStream: boolean;
-    }
+    { responseFormat: string | undefined; hasImages: boolean }
   >();
   return {
     kind: 'openai_compatible',
@@ -493,33 +479,26 @@ export function createOpenAIAdapter(
       const base = input.endpoint.replace(/\/+$/, '');
       const responses = isResponsesEndpoint(base);
       const built = buildOpenAIRequest(input, responses);
-      const requestMode = {
-        responseFormat: input.responseFormat,
-        hasImages: Object.keys(input.imageUrls ?? {}).length > 0,
-      };
-      const useStream = !responses && chatStreamEnabled(options, requestMode);
-      if (!responses)
-        requestModes.set(built.body, { ...requestMode, useStream });
-      // Count the exact wire payload at admission: Chat adds these streaming
-      // fields in send(), so omitting them can exceed the declared context.
+      // Include the final wire fields in the context-window and probe estimates.
       if (responses && resolveOpenAIStreamEnabled(options))
         built.body['stream'] = true;
-      const estimatedBody = useStream
-        ? {
-            ...built.body,
-            stream: true,
-            stream_options: { include_usage: true },
-          }
-        : built.body;
-      const estimatedInputTokens =
-        estimateTokens(JSON.stringify(estimatedBody)) ?? 1;
+      if (!responses)
+        requestModes.set(built.body, {
+          responseFormat: input.responseFormat,
+          hasImages: Object.keys(input.imageUrls ?? {}).length > 0,
+        });
       return {
         endpoint:
           responses || base.endsWith('/chat/completions')
             ? base
             : `${base}/chat/completions`,
         ...built,
-        estimatedInputTokens,
+        ...(responses
+          ? {
+              estimatedInputTokens:
+                estimateTokens(JSON.stringify(built.body)) ?? 1,
+            }
+          : {}),
       };
     },
     async send(input, signal): Promise<ProviderResponse> {
@@ -528,13 +507,13 @@ export function createOpenAIAdapter(
           ? requestModes.get(input.body as object)
           : undefined;
       const responses = isResponsesEndpoint(input.endpoint);
+      const streamAllowedForCall =
+        options?.stream === true ||
+        (mode?.responseFormat !== 'native_tools' && !mode?.hasImages);
       const useStream =
         !responses &&
-        (mode?.useStream ??
-          chatStreamEnabled(options, {
-            responseFormat: mode?.responseFormat,
-            hasImages: mode?.hasImages ?? false,
-          }));
+        streamAllowedForCall &&
+        resolveOpenAIStreamEnabled(options);
       const requestBody =
         useStream &&
         input.body !== null &&

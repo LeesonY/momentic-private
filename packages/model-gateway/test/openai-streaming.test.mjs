@@ -13,7 +13,6 @@ import {
   resolveOpenAIStreamEnabled,
 } from '../dist/index.js';
 import { probeProviderCapability } from '../dist/capability-probe.js';
-import { estimateTokens } from '../dist/usage.js';
 import { createProbeImage } from '../dist/probe-image.js';
 
 const encoder = new TextEncoder();
@@ -1568,69 +1567,6 @@ for (const stream of [true, false]) {
   });
 }
 
-test('Chat admission estimate covers stream fields and refuses a body that only exceeds context after streaming projection', async () => {
-  const normalized = {
-    endpoint: 'https://aigw.fixture.test/v1',
-    model: 'kimi-for-coding',
-    purpose: 'decide',
-    messages: makeDecisionInput().messages,
-    maxOutputTokens: 1024,
-    responseFormat: 'json_schema',
-    tools: [],
-    outputSchema: DECISION_SCHEMA,
-  };
-  const plain = rawCreateOpenAIAdapter(async () => Response.json({}), {
-    stream: false,
-  }).build(normalized);
-  const plainTokens = estimateTokens(JSON.stringify(plain.body));
-  assert.equal(plain.estimatedInputTokens, plainTokens);
-
-  let wire;
-  const streaming = rawCreateOpenAIAdapter(
-    async (_url, init) => {
-      wire = JSON.parse(init.body);
-      return Response.json({
-        choices: [
-          { message: { content: completeDecision }, finish_reason: 'stop' },
-        ],
-      });
-    },
-    { stream: true },
-  );
-  const built = streaming.build(normalized);
-  assert.equal(Object.hasOwn(built.body, 'stream'), false);
-  assert.ok(built.estimatedInputTokens > plainTokens);
-  await streaming.send(
-    { ...built, model: normalized.model, apiKey: API_KEY },
-    new AbortController().signal,
-  );
-  assert.equal(wire.stream, true);
-  assert.deepEqual(wire.stream_options, { include_usage: true });
-  assert.equal(
-    built.estimatedInputTokens,
-    estimateTokens(JSON.stringify(wire)),
-  );
-
-  let sent = 0;
-  const gateway = decisionGateway(
-    async () => {
-      sent++;
-      return Response.json({
-        choices: [
-          { message: { content: completeDecision }, finish_reason: 'stop' },
-        ],
-      });
-    },
-    { stream: true },
-  );
-  const denied = await gateway.generateDecision(
-    makeDecisionInput({ maxInputTokens: plainTokens }),
-  );
-  assert.equal(denied.requestResult, 'budget_exceeded');
-  assert.equal(denied.errorCode, 'BUDGET_EXCEEDED');
-  assert.equal(denied.providerCalls, 0);
-  assert.equal(sent, 0);
-});
 const legacyTool = { function_call: partialTool.tool_calls[0].function };
 for (const stream of [true, false]) {
   test(`Chat checks tool markers before clipping a JSON chunk (stream=${stream})`, async () => {
