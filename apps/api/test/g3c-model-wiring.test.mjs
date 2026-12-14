@@ -376,7 +376,8 @@ test('an old frozen profile stays on json_schema and a mismatched id is not sent
   assert.equal(ok.body.configuredModelId, 'deepseek-chat');
   assert.equal(seen.length, 1);
   assert.equal(seen[0].response_format.type, 'json_schema');
-  assert.equal(seen[0].response_format.json_schema.strict, true);
+  // The frozen Chat wire uses local validation with strict mode off.
+  assert.equal(seen[0].response_format.json_schema.strict, false);
   assert.equal(seen[0].model, 'deepseek-chat');
 
   seen.length = 0;
@@ -473,6 +474,88 @@ test('untested, disabled, and missing transport do not call out', async () => {
   assert.equal(quietReads.length, 0);
 });
 
+test('Responses probe rejection never persists partial capabilities or an echoed error body', async () => {
+  const document = profileDocument({
+    endpoint: 'https://example.test/v1/responses',
+    responseFormat: 'json_schema',
+  });
+  for (const rejectedStage of [1, 2, 3]) {
+    const sent = [];
+    const writes = [];
+    const { ctx } = context({
+      document,
+      reads: [],
+      recordProbe: async (...args) => {
+        writes.push(args);
+        return document;
+      },
+      transport: async (url, init) => {
+        const body = JSON.parse(init.body);
+        sent.push({ url, body });
+        if (sent.length === rejectedStage)
+          return Response.json(
+            { error: { message: 'DO_NOT_RETAIN_PROVIDER_TEXT' } },
+            { status: 400 },
+          );
+        const token = /token 必须是 "([0-9a-f]+)"/.exec(
+          body.input[0].content[0].text,
+        )?.[1];
+        const output = token
+          ? {
+              type: 'function_call',
+              name: 'localqa_probe_echo',
+              call_id: 'probe',
+              arguments: JSON.stringify({ token }),
+            }
+          : {
+              type: 'message',
+              role: 'assistant',
+              content: [
+                {
+                  type: 'output_text',
+                  text: JSON.stringify(document.capabilities),
+                },
+              ],
+            };
+        return Response.json({
+          object: 'response',
+          model: body.model,
+          status: 'completed',
+          output: [output],
+        });
+      },
+    });
+    const result = await withServer(ctx, (port) =>
+      request(port, `/api/v1/model-profiles/${profileId}/probe`, {
+        headers: {
+          'content-type': 'application/json',
+          cookie: 'session=g3c-admin',
+        },
+      }),
+    );
+    assert.equal(result.status, 422);
+    assert.equal(result.body.code, 'VALIDATION_ERROR');
+    assert.doesNotMatch(
+      JSON.stringify(result.body),
+      /DO_NOT_RETAIN_PROVIDER_TEXT/,
+    );
+    assert.equal(writes.length, 0);
+    assert.equal(sent.length, rejectedStage);
+    assert.ok(
+      sent.every(
+        ({ url, body }) =>
+          url === document.endpoint &&
+          body.text.format.type === 'json_schema' &&
+          body.store === false,
+      ),
+    );
+    if (rejectedStage >= 2)
+      assert.equal(sent[1].body.tools[0].name, 'localqa_probe_echo');
+    if (rejectedStage === 3)
+      assert.equal(sent[2].body.input[0].content[1].type, 'input_image');
+  }
+});
+
 test('probe uses the frozen untested profile and does not invent ready', async () => {
   const writes = [];
   const seen = [];
@@ -520,8 +603,11 @@ test('probe uses the frozen untested profile and does not invent ready', async (
   assert.equal(ok.body.capabilities.structuredOutput, true);
   assert.equal(ok.body.capabilities.nativeTools, false);
   assert.equal(ok.body.capabilities.imageInput, false);
-  assert.match(ok.body.notes.join(''), /未实测/);
-  assert.equal(seen.length, 1);
+  assert.match(ok.body.notes.join(''), /原生工具调用探测未通过/);
+  assert.match(ok.body.notes.join(''), /图片输入探测未通过/);
+  assert.equal(seen.length, 3);
+  assert.equal(seen[1].tools[0].function.name, 'localqa_probe_echo');
+  assert.equal(seen[2].messages[0].content[1].type, 'image_url');
   assert.equal(seen[0].response_format.type, 'json_object');
   assert.equal(seen[0].model, 'deepseek-chat');
   assert.equal(writes.length, 1);

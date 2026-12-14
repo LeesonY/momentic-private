@@ -1,4 +1,6 @@
 import {
+  embeddedStatus,
+  mapEmbeddedErrorCode,
   OPENAI_STREAM_ENV,
   readOpenAIStreamOrJsonResponse,
   resolveOpenAIStreamEnabled,
@@ -15,7 +17,12 @@ import type {
 } from './adapter.js';
 import { redactText } from './redact.js';
 import { providerTransportError } from './transport-error.js';
+import { estimateTokens } from './usage.js';
 import { probeProviderCapability } from './capability-probe.js';
+import {
+  decodeResponsesOutput,
+  isResponsesEndpoint,
+} from './openai-responses.js';
 import {
   OPENAI_INLINE_SCHEMA_MAX_BYTES,
   prepareOpenAIWireSchema,
@@ -75,15 +82,19 @@ export function imageDataUrl(
 function partToOpenAI(
   part: ModelMessage['content'][number],
   imageUrls: Readonly<Record<string, string>>,
+  responses: boolean,
 ): Record<string, unknown> {
-  if (part.type === 'text') return { type: 'text', text: part.text };
+  if (part.type === 'text')
+    return { type: responses ? 'input_text' : 'text', text: part.text };
   const url = imageUrls[part.artifactId];
   if (!url || !legalImageUrl(url)) {
     throw Object.assign(new Error('MODEL_NOT_CONFIGURED'), {
       code: 'MODEL_NOT_CONFIGURED',
     });
   }
-  return { type: 'image_url', image_url: { url } };
+  return responses
+    ? { type: 'input_image', image_url: url, detail: 'auto' }
+    : { type: 'image_url', image_url: { url } };
 }
 
 /**
@@ -94,10 +105,10 @@ function partToOpenAI(
 export function toOpenAIChatRequest(
   input: OpenAICallShape,
 ): Record<string, unknown> {
-  return buildOpenAIChatRequest(input).body;
+  return buildOpenAIRequest(input, false).body;
 }
 
-function buildOpenAIChatRequest(input: OpenAICallShape) {
+function buildOpenAIRequest(input: OpenAICallShape, responses: boolean) {
   const mode = input.responseFormat ?? 'json_schema';
   const imageUrls = input.imageUrls ?? {};
   const wireSchemaDiagnostics: WireSchemaDiagnostic[] = [];
@@ -116,41 +127,57 @@ function buildOpenAIChatRequest(input: OpenAICallShape) {
       });
     return schema;
   }
-  const body: Record<string, unknown> = {
-    model: input.model,
-    messages: input.messages.map((message) => ({
-      role: message.role === 'tool' ? 'user' : message.role,
-      content: message.content.map((part) => partToOpenAI(part, imageUrls)),
-    })),
-    max_completion_tokens: input.maxOutputTokens,
-  };
-  if (input.reasoningEffort) body['reasoning_effort'] = input.reasoningEffort;
-  if (mode === 'json_schema') {
-    body['response_format'] = {
-      type: 'json_schema',
-      json_schema: {
-        name: 'localqa_output',
-        // Not strict: OpenAI strict mode requires every property to be
-        // required and rejects keywords such as format/maxLength, which our
-        // contract schemas use (optional fields, uri/uuid formats). Strict
-        // requests were refused outright (HTTP 400/502 via apikey.casa); the
-        // gateway validates every response against the schema itself.
-        strict: false,
-        // Projection/inlining apply to the provider envelope only.
-        schema: toWireSchema(input.outputSchema, 'response_format'),
-      },
-    };
-  } else if (mode === 'json_object') {
-    body['response_format'] = { type: 'json_object' };
+  const messages = input.messages.map((message) => ({
+    // A tool receipt is untrusted observation text, not a provider call ID.
+    role: message.role === 'tool' ? 'user' : message.role,
+    content: message.content.map((part) =>
+      partToOpenAI(part, imageUrls, responses),
+    ),
+  }));
+  const body: Record<string, unknown> = responses
+    ? {
+        model: input.model,
+        input: messages,
+        store: false,
+        max_output_tokens: input.maxOutputTokens,
+      }
+    : {
+        model: input.model,
+        messages,
+        max_completion_tokens: input.maxOutputTokens,
+      };
+  if (input.reasoningEffort) {
+    if (responses) body['reasoning'] = { effort: input.reasoningEffort };
+    else body['reasoning_effort'] = input.reasoningEffort;
+  }
+  if (mode !== 'native_tools') {
+    // The local validator checks the original schema. Provider strict mode
+    // rejects optional fields and formats used by our contracts.
+    const schema =
+      mode === 'json_schema'
+        ? {
+            name: 'localqa_output',
+            strict: false,
+            schema: toWireSchema(input.outputSchema, 'response_format'),
+          }
+        : undefined;
+    if (responses) body['text'] = { format: { type: mode, ...schema } };
+    else
+      body['response_format'] = {
+        type: mode,
+        ...(schema ? { json_schema: schema } : {}),
+      };
   }
   if (mode !== 'json_object' && input.tools.length > 0) {
-    body['tools'] = input.tools.map((tool, index) => ({
-      type: 'function',
-      function: {
+    body['tools'] = input.tools.map((tool, index) => {
+      const fn = {
         name: tool.name,
         parameters: toWireSchema(tool.parameters, 'tool_parameters', index),
-      },
-    }));
+      };
+      return responses
+        ? { type: 'function', ...fn, strict: false }
+        : { type: 'function', function: fn };
+    });
   }
   return {
     body,
@@ -371,29 +398,11 @@ function upstreamErrorEnvelope(text: string): UpstreamErrorEnvelope | null {
   const candidate = outer['error'];
   if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate))
     return null;
-  const error = candidate as Record<string, unknown>;
-  const rawStatus = error['status'] ?? error['http_status'];
-  const providerStatus =
-    typeof rawStatus === 'number' &&
-    Number.isInteger(rawStatus) &&
-    rawStatus >= 400 &&
-    rawStatus < 600
-      ? rawStatus
-      : undefined;
-  if (providerStatus !== undefined)
-    return {
-      errorCode: httpStatusError(providerStatus) ?? 'SERVICE_UNAVAILABLE',
-      providerStatus,
-    };
-  const code =
-    typeof error['code'] === 'string' ? error['code'].toLowerCase() : '';
-  if (
-    ['rate_limit_exceeded', 'rate_limited', 'too_many_requests'].includes(code)
-  )
-    return { errorCode: 'RATE_LIMITED' };
-  if (['timeout', 'model_timeout', 'request_timeout'].includes(code))
-    return { errorCode: 'MODEL_TIMEOUT' };
-  return { errorCode: 'SERVICE_UNAVAILABLE' };
+  const providerStatus = embeddedStatus(candidate);
+  return {
+    errorCode: mapEmbeddedErrorCode(candidate, httpStatusError),
+    ...(providerStatus === undefined ? {} : { providerStatus }),
+  };
 }
 
 export {
@@ -419,22 +428,35 @@ export function createOpenAIAdapter(
         'openai_compatible',
         input,
         signal,
+        undefined,
+        options,
       );
     },
     build(input) {
       assertHttpsEndpoint(input.endpoint, input.dataBoundary);
-      const base = input.endpoint.replace(/\/$/, '');
-      const built = buildOpenAIChatRequest(input);
-      if (built.body && typeof built.body === 'object')
+      const base = input.endpoint.replace(/\/+$/, '');
+      const responses = isResponsesEndpoint(base);
+      const built = buildOpenAIRequest(input, responses);
+      // Include the final wire fields in the context-window and probe estimates.
+      if (responses && resolveOpenAIStreamEnabled(options))
+        built.body['stream'] = true;
+      if (!responses)
         requestModes.set(built.body, {
           responseFormat: input.responseFormat,
           hasImages: Object.keys(input.imageUrls ?? {}).length > 0,
         });
       return {
-        endpoint: base.endsWith('/chat/completions')
-          ? base
-          : `${base}/chat/completions`,
+        endpoint:
+          responses || base.endsWith('/chat/completions')
+            ? base
+            : `${base}/chat/completions`,
         ...built,
+        ...(responses
+          ? {
+              estimatedInputTokens:
+                estimateTokens(JSON.stringify(built.body)) ?? 1,
+            }
+          : {}),
       };
     },
     async send(input, signal): Promise<ProviderResponse> {
@@ -442,11 +464,14 @@ export function createOpenAIAdapter(
         input.body && typeof input.body === 'object'
           ? requestModes.get(input.body as object)
           : undefined;
+      const responses = isResponsesEndpoint(input.endpoint);
       const streamAllowedForCall =
         options?.stream === true ||
         (mode?.responseFormat !== 'native_tools' && !mode?.hasImages);
       const useStream =
-        streamAllowedForCall && resolveOpenAIStreamEnabled(options);
+        !responses &&
+        streamAllowedForCall &&
+        resolveOpenAIStreamEnabled(options);
       const requestBody =
         useStream &&
         input.body !== null &&
@@ -465,6 +490,7 @@ export function createOpenAIAdapter(
         response = await fetchImpl(input.endpoint, {
           method: 'POST',
           signal,
+          ...(responses ? { redirect: 'error' as const } : {}),
           headers: {
             authorization: `Bearer ${input.apiKey}`,
             'content-type': 'application/json',
@@ -477,12 +503,27 @@ export function createOpenAIAdapter(
         throw providerTransportError(error, signal, false);
       }
       const statusError = httpStatusError(response.status);
+      if (responses && statusError) {
+        // The provider may echo requests and reasoning in an error body.
+        // Only the status is needed and cleanup must not hold the deadline.
+        void response.body?.cancel().catch(() => undefined);
+        return {
+          raw: '',
+          logSample: `Responses HTTP ${response.status}`,
+          httpStatus: response.status,
+          reportedModelId: null,
+          usage: null,
+          errorCode: statusError,
+          failureSource: 'http',
+        };
+      }
       try {
-        if (!useStream || statusError !== null) {
+        if ((!useStream && !responses) || statusError !== null) {
           bounded = await readBoundedBody(response);
         } else {
           streamRead = await readOpenAIStreamOrJsonResponse({
             response,
+            responses,
             signal,
             charLimit: OPENAI_RESPONSE_CHAR_LIMIT,
             statusMapper: httpStatusError,
@@ -500,12 +541,23 @@ export function createOpenAIAdapter(
         }
       }
       if (streamRead) {
+        if (streamRead.kind === 'responses') {
+          return decodeResponsesOutput(
+            streamRead.response,
+            input.apiKey,
+            response.status,
+            httpStatusError,
+            streamRead.receivedContent,
+            streamRead.overLimit,
+          );
+        }
         if (streamRead.kind === 'sse_over_limit') {
           // Partial SSE/JSON can split a secret between frames, not just at
           // the sample boundary. Do not log partial completion text.
           return {
             raw: '',
             logSample: 'OpenAI SSE response exceeded the size limit',
+            ...(streamRead.receivedContent ? { receivedContent: true } : {}),
             httpStatus: response.status,
             reportedModelId:
               streamRead.reportedModelId === null
@@ -546,6 +598,24 @@ export function createOpenAIAdapter(
             : { text: streamRead.text, overLimit: streamRead.overLimit };
       }
       const resolvedBounded = bounded!;
+      if (responses && !statusError) {
+        if (resolvedBounded.overLimit)
+          return {
+            raw: '',
+            logSample: 'Responses output exceeded the size limit',
+            receivedContent: true,
+            httpStatus: response.status,
+            reportedModelId: null,
+            usage: null,
+            errorCode: 'MODEL_OUTPUT_TRUNCATED',
+          };
+        return decodeResponsesOutput(
+          resolvedBounded.text,
+          input.apiKey,
+          response.status,
+          httpStatusError,
+        );
+      }
       const logSample = redactThenSample(
         resolvedBounded.text,
         input.apiKey,

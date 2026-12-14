@@ -51,9 +51,12 @@ export const validateContextBudget = (
   maxOutputTokens: number | undefined,
 ) => validModelTokenBudget({ contextWindowTokens, maxOutputTokens });
 
+export const openAIEndpointHint =
+  'Chat Completions 填基础地址（如 /v1），Responses 填完整地址（如 /v1/responses）。内网模型可用 HTTP，外部服务必须使用 HTTPS。';
+
 export const adapterLabels: Record<ModelProfile['adapter'], string> = {
   anthropic_messages: 'Anthropic Messages',
-  openai_compatible: 'OpenAI 兼容',
+  openai_compatible: 'OpenAI 兼容（Chat Completions / Responses）',
 };
 
 export const statusMeta: Record<

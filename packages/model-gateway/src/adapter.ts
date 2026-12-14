@@ -60,7 +60,7 @@ export interface ProviderResponse {
   reportedModelId: string | null;
   usage: ProviderUsage | null;
   errorCode: ProviderErrorCode;
-  /** A streamed provider response began returning generated content. */
+  /** A failed response may contain partial output. Never replay this turn. */
   receivedContent?: boolean;
   /** Finite, content-free metadata extracted from a completion envelope. */
   outputMetadata?: ProviderOutputMetadata;
@@ -106,6 +106,8 @@ export interface ProviderAdapter {
   build(input: NormalizedCall): {
     endpoint: string;
     body: unknown;
+    /** Estimate after request projection, including expanded schemas and images. */
+    estimatedInputTokens?: number;
     wireSchemaDiagnostics?: readonly WireSchemaDiagnostic[];
   };
   send(
@@ -126,6 +128,8 @@ export interface CapabilityProbeInput {
   model: string;
   apiKey: string;
   capability: 'nativeTools' | 'imageInput';
+  /** Responses probes must exercise the profile's actual wire combinations. */
+  responseFormat?: StructuredOutputMode;
   maxOutputTokens: number;
   maxInputTokens?: number;
   /** Probes use the profile's reasoning_effort so they test the real call. */

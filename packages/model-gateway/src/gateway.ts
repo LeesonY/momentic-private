@@ -39,7 +39,10 @@ import {
   redactText,
 } from './redact.js';
 import { combineUsage, estimateTokens, type UsageAttempt } from './usage.js';
-import { isRetryableProviderTransportError } from './transport-error.js';
+import {
+  hasPartialProviderOutput,
+  isRetryableProviderTransportError,
+} from './transport-error.js';
 
 const UPSTREAM_TIMEOUT_RETRY_CEILING_MS = 100_000;
 /** A retry needs at least this much of the shared deadline left after its
@@ -312,6 +315,10 @@ export interface CallRecord {
    * instead of "the model output was malformed".
    */
   providerStatus?: number;
+  /** Partial model output must never trigger another automatic attempt. */
+  receivedContent?: boolean;
+  /** The configured provider retry slots were consumed before this error. */
+  providerRetriesExhausted?: boolean;
   /** Safe source classification for explicit upstream error envelopes. */
   providerFailureSource?:
     'http' | 'upstream_error' | 'invalid_stream' | 'transport';
@@ -684,10 +691,30 @@ export function createGateway(options: {
       record.attemptedModelIds = queue
         .slice(0, index + 1)
         .map((item) => item.configuredModelId);
+      if (last && last.requests > 0) {
+        // An approved fallback shares the original deadline and cost record.
+        if (record.requests === 0) {
+          record.inputTokens = last.inputTokens;
+          record.outputTokens = last.outputTokens;
+          record.usageSource = last.usageSource;
+        } else {
+          for (const key of ['inputTokens', 'outputTokens'] as const) {
+            const previous = last[key];
+            const current = record[key];
+            record[key] =
+              previous === null || current === null ? null : previous + current;
+          }
+          if (record.usageSource !== last.usageSource)
+            record.usageSource = 'mixed';
+        }
+        record.requests += last.requests;
+        record.providerCalls += last.providerCalls;
+      }
       last = record;
       const retryable =
-        record.requestResult === 'rate_limited' ||
-        record.requestResult === 'timeout';
+        !record.receivedContent &&
+        (record.requestResult === 'rate_limited' ||
+          record.requestResult === 'timeout');
       if (!retryable || index === queue.length - 1) break;
     }
     if (last && schemaDiagnostics?.size) {
@@ -1067,7 +1094,9 @@ export function createGateway(options: {
     const outbound: string[] = [];
     let wireSchemaDiagnostics: readonly WireSchemaDiagnostic[] | undefined;
     let providerCalls = 0;
+    let attemptInputTokens = inputEstimate;
     let repairCount = 0;
+    const delays = (options.rateLimitRetry?.delaysMs ?? []).slice(0, 2);
     let rateLimitRetries = 0;
     const outputShapeTrace: NonNullable<CallRecord['outputShapeTrace']> = [];
     const outputShapeDiagnostics: OutputShapeDiagnostic[] = [];
@@ -1098,11 +1127,18 @@ export function createGateway(options: {
       // retries. Keep the first build's notes for this profile.
       if (!wireSchemaDiagnostics && built.wireSchemaDiagnostics?.length)
         wireSchemaDiagnostics = built.wireSchemaDiagnostics;
-      if (profile.contextWindowTokens !== undefined) {
+      if (
+        profile.contextWindowTokens !== undefined ||
+        built.estimatedInputTokens !== undefined
+      ) {
         let currentMessages = [...current];
         // The wire payload includes schema/tool definitions and resolved images.
         // Check every provider request, including repair and rate-limit retries.
-        while ((estimateTokens(JSON.stringify(built.body)) ?? 1) > maxInput) {
+        while (
+          (built.estimatedInputTokens ??
+            estimateTokens(JSON.stringify(built.body)) ??
+            1) > maxInput
+        ) {
           const next = dropHistory(currentMessages);
           if (!next)
             throw Object.assign(new Error('MODEL_CONTEXT_EXCEEDED'), {
@@ -1140,6 +1176,10 @@ export function createGateway(options: {
           ...(input.sensitiveValues ?? []),
         ]),
       );
+      attemptInputTokens =
+        built.estimatedInputTokens ??
+        estimateTokens(JSON.stringify(current)) ??
+        inputEstimate;
       providerCalls += 1;
       const timer = setTimeout(() => controller.abort(), timeout);
       try {
@@ -1165,6 +1205,9 @@ export function createGateway(options: {
         if (controller.signal.aborted)
           throw Object.assign(new Error('MODEL_TIMEOUT'), {
             code: 'MODEL_TIMEOUT',
+            ...(hasPartialProviderOutput(error)
+              ? { receivedContent: true }
+              : {}),
           });
         throw error;
       } finally {
@@ -1222,11 +1265,7 @@ export function createGateway(options: {
       };
     };
 
-    const noteUsage = (
-      response: ProviderResponse,
-      requestText: string,
-      rawEnvelope: string,
-    ) => {
+    const noteUsage = (response: ProviderResponse, rawEnvelope: string) => {
       // Redact a complete upstream error before sampling; a success adapter
       // may explicitly supply a safe summary or opt out with an empty one.
       // The raw envelope is the default, not a replacement for that choice.
@@ -1249,7 +1288,7 @@ export function createGateway(options: {
       if (response.httpStatus >= 400 || response.errorCode) {
         attempts.push({
           source: 'estimated',
-          inputTokens: estimateTokens(requestText) ?? inputEstimate,
+          inputTokens: attemptInputTokens,
           // An upstream error envelope is diagnostic, not generated output.
           outputTokens: null,
         });
@@ -1257,7 +1296,7 @@ export function createGateway(options: {
       }
       attempts.push({
         source: 'estimated',
-        inputTokens: estimateTokens(requestText) ?? inputEstimate,
+        inputTokens: attemptInputTokens,
         outputTokens: estimateTokens(hideSecret(response.raw, apiKey)),
       });
     };
@@ -1295,6 +1334,10 @@ export function createGateway(options: {
       return {
         ...record,
         ...(providerStatus === undefined ? {} : { providerStatus }),
+        ...(response.receivedContent ? { receivedContent: true } : {}),
+        ...(rateLimitRetries > 0 && rateLimitRetries === delays.length
+          ? { providerRetriesExhausted: true }
+          : {}),
         ...(response.failureSource
           ? { providerFailureSource: response.failureSource }
           : {}),
@@ -1306,7 +1349,6 @@ export function createGateway(options: {
         ? response
         : { ...response, raw: unwrapProviderOutput(response.raw) };
     const sendWithUsage = async (current: readonly ModelMessage[]) => {
-      const delays = (options.rateLimitRetry?.delaysMs ?? []).slice(0, 2);
       type SendOutcome =
         | { response: ProviderResponse; elapsedMs: number }
         | { transportError: unknown; elapsedMs: number };
@@ -1315,14 +1357,13 @@ export function createGateway(options: {
         try {
           const received = await sendOnce(current);
           const response = present(received);
-          noteUsage(response, JSON.stringify(current), received.raw);
+          noteUsage(response, received.raw);
           return { response, elapsedMs: Date.now() - attemptStarted };
         } catch (error) {
           if (!isRetryableProviderTransportError(error)) throw error;
           attempts.push({
             source: 'estimated',
-            inputTokens:
-              estimateTokens(JSON.stringify(current)) ?? inputEstimate,
+            inputTokens: attemptInputTokens,
             // No response means output usage cannot be known or estimated.
             outputTokens: null,
           });
@@ -1423,6 +1464,8 @@ export function createGateway(options: {
       if (stopped) return stopped;
       if (input.purpose === 'probe') {
         const parsed = parseJson(response.raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+          return finish('malformed', 'VALIDATION_ERROR', null, null);
         return finish('ok', null, parsed, null);
       }
       if (response.outputMetadata?.finishReason === 'length') {
@@ -1589,14 +1632,20 @@ export function createGateway(options: {
           ? String(error.code)
           : '';
       const outcome = mapProviderCode(code);
-      const requestText = JSON.stringify(messages);
       if (providerCalls > attempts.length)
         attempts.push({
           source: 'estimated',
-          inputTokens: estimateTokens(requestText) ?? inputEstimate,
+          inputTokens: attemptInputTokens,
           outputTokens: null,
         });
-      return finish(outcome.requestResult, outcome.errorCode, null, null);
+      const record = finish(
+        outcome.requestResult,
+        outcome.errorCode,
+        null,
+        null,
+      );
+      if (hasPartialProviderOutput(error)) record.receivedContent = true;
+      return record;
     }
   }
 
@@ -1773,6 +1822,7 @@ export function createGateway(options: {
                 model: profile.configuredModelId,
                 apiKey,
                 capability,
+                responseFormat: profile.responseFormat ?? 'json_schema',
                 maxOutputTokens: outputTokenLimit(profile),
                 ...(profile.reasoningEffort
                   ? { reasoningEffort: profile.reasoningEffort }
@@ -1810,8 +1860,8 @@ export function createGateway(options: {
               record.data = null;
               return record;
             }
+            record.reportedModelId ??= tested.reportedModelId;
             const modelChanged =
-              record.reportedModelId !== null &&
               tested.reportedModelId !== null &&
               record.reportedModelId !== tested.reportedModelId;
             capabilities[capability] = tested.supported && !modelChanged;
@@ -1860,6 +1910,10 @@ export function createGateway(options: {
         contextVersion: request.contextVersion,
         purpose: request.purpose,
         messages: request.messages,
+        sensitiveValues: [
+          ...(request.sensitiveValues ?? []),
+          ...(extra.sensitiveValues ?? []),
+        ],
         outputSchema: request.outputSchema as Record<string, unknown>,
         ...(request.maxOutputTokens !== undefined
           ? { maxOutputTokens: request.maxOutputTokens }
@@ -1882,10 +1936,7 @@ export function createGateway(options: {
           ? { criterion: extra.criterion }
           : {}),
       };
-      const record =
-        request.purpose === 'assert'
-          ? await run('complete', input)
-          : await run('complete', input);
+      const record = await run('complete', input);
       if (
         request.purpose === 'assert' &&
         record.data !== null &&

@@ -15,6 +15,8 @@ import {
   MAX_OUTPUT_TOKENS,
   MIN_OUTPUT_TOKENS,
   OUTPUT_TOKENS_RANGE_ERROR,
+  adapterLabels,
+  openAIEndpointHint,
   parseOutputTokens,
   parseContextTokens,
   validateContextBudget,
@@ -68,7 +70,9 @@ export const CreateModelModal: React.FC<{
     }
     const endpoint = draft.endpoint.trim();
     if (/^http:\/\//i.test(endpoint) && draft.dataBoundary !== 'internal') {
-      setError('HTTP 模型接口只支持内网服务，请将「服务部署位置」选择为「内网／本地」；外部服务必须使用 HTTPS。');
+      setError(
+        'HTTP 模型接口只支持内网服务，请将「服务部署位置」选择为「内网／本地」；外部服务必须使用 HTTPS。',
+      );
       return;
     }
     setSaving(true);
@@ -157,8 +161,12 @@ export const CreateModelModal: React.FC<{
               }))
             }
           >
-            <option value="anthropic_messages">Anthropic Messages</option>
-            <option value="openai_compatible">OpenAI Chat Completions</option>
+            <option value="anthropic_messages">
+              {adapterLabels.anthropic_messages}
+            </option>
+            <option value="openai_compatible">
+              {adapterLabels.openai_compatible}
+            </option>
           </select>
         </Field>
         <Field label="服务部署位置" required htmlFor="new-model-boundary">
@@ -167,10 +175,13 @@ export const CreateModelModal: React.FC<{
             data-testid="new-model-data-boundary"
             className="form-select"
             value={draft.dataBoundary}
-            onChange={(e) => setDraft((m) => ({
-              ...m,
-              dataBoundary: e.target.value as ModelProfileCreate['dataBoundary'],
-            }))}
+            onChange={(e) =>
+              setDraft((m) => ({
+                ...m,
+                dataBoundary: e.target
+                  .value as ModelProfileCreate['dataBoundary'],
+              }))
+            }
           >
             <option value="external">外部服务（仅 HTTPS）</option>
             <option value="internal">内网／本地服务（支持 HTTP）</option>
@@ -180,7 +191,11 @@ export const CreateModelModal: React.FC<{
           label="服务地址"
           required
           htmlFor="new-model-endpoint"
-          hint="填写 API 基础地址；内网／本地服务可使用 HTTP，外部服务必须使用 HTTPS"
+          hint={
+            draft.adapter === 'openai_compatible'
+              ? openAIEndpointHint
+              : '填写 API 基础地址；内网／本地服务可使用 HTTP，外部服务必须使用 HTTPS'
+          }
           className="is-wide"
         >
           <input
@@ -190,7 +205,11 @@ export const CreateModelModal: React.FC<{
             type="url"
             pattern="https?://.*"
             data-testid="new-model-endpoint"
-            placeholder={draft.dataBoundary === 'internal' ? 'http://192.168.1.10:11434/v1' : 'https://provider.example/v1'}
+            placeholder={
+              draft.dataBoundary === 'internal'
+                ? 'http://192.168.1.10:11434/v1'
+                : 'https://provider.example/v1'
+            }
             value={draft.endpoint}
             onChange={(e) =>
               setDraft((m) => ({ ...m, endpoint: e.target.value }))
@@ -199,7 +218,9 @@ export const CreateModelModal: React.FC<{
         </Field>
         {/^http:\/\//i.test(draft.endpoint.trim()) && (
           <Alert tone="warning" role="alert" className="is-wide">
-            HTTP 不加密传输 API Key、模型输入和输出。仅在可信内网或本机使用；若经过公网，请启用 HTTPS。
+            HTTP 不加密传输 API
+            Key、模型输入和输出。仅在可信内网或本机使用；若经过公网，请启用
+            HTTPS。
           </Alert>
         )}
         <Field label="模型 ID" required htmlFor="new-model-id">

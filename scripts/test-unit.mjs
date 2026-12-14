@@ -131,6 +131,7 @@ const files = [
   'packages/model-gateway/test/g3e-image-assert.test.mjs',
   'packages/model-gateway/test/g3f-output-format.test.mjs',
   'packages/model-gateway/test/openai-streaming.test.mjs',
+  'packages/model-gateway/test/openai-responses.test.mjs',
   'packages/model-gateway/test/probe-budget.test.mjs',
   'packages/model-gateway/test/t26-billing-http.test.mjs',
   'packages/model-gateway/test/t30-structured-diagnostics.test.mjs',
@@ -196,6 +197,7 @@ const files = [
   'apps/api/test/sse-poll-concurrency.test.mjs',
   'apps/api/test/repair-suggestions-route.test.mjs',
   'apps/api/test/t10-policy-error-controller.test.mjs',
+  'apps/api/test/g3c-model-wiring.test.mjs',
   'apps/api/test/t14-anthropic-probe.test.mjs',
   'apps/api/test/t39-run-model-selection.test.mjs',
   'apps/api/test/budget-defaults.test.mjs',
@@ -248,7 +250,7 @@ const files = [
 
 const result = spawnSync(
   process.execPath,
-  ['--test', '--test-concurrency=1', ...files, ...process.argv.slice(2)],
+  ['--test', '--test-concurrency=1', ...process.argv.slice(2), ...files],
   { cwd: fileURLToPath(new URL('..', import.meta.url)), stdio: 'inherit' },
 );
 if (result.error) throw result.error;

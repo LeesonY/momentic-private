@@ -6,9 +6,12 @@ import type {
 } from './adapter.js';
 import {
   assertHttpsEndpoint,
+  createOpenAIAdapter,
   httpStatusError,
+  type OpenAIAdapterOptions,
   readBoundedBody,
 } from './openai.js';
+import { isResponsesEndpoint } from './openai-responses.js';
 import { createProbeImage } from './probe-image.js';
 import { estimateTokens } from './usage.js';
 
@@ -21,6 +24,7 @@ export async function probeProviderCapability(
   input: CapabilityProbeInput,
   signal: AbortSignal,
   imageFactory: typeof createProbeImage = createProbeImage,
+  options?: OpenAIAdapterOptions,
 ): Promise<CapabilityProbeResponse> {
   const native = input.capability === 'nativeTools';
   const label = native ? '原生工具调用' : '图片输入';
@@ -48,13 +52,14 @@ export async function probeProviderCapability(
     };
     const anthropic = kind === 'anthropic_messages';
     const base = input.endpoint.replace(/\/+$/, '');
+    const responses = !anthropic && isResponsesEndpoint(base);
     const endpoint = anthropic
       ? base.endsWith('/v1/messages')
         ? base
         : base.endsWith('/v1')
           ? `${base}/messages`
           : `${base}/v1/messages`
-      : base.endsWith('/chat/completions')
+      : responses || base.endsWith('/chat/completions')
         ? base
         : `${base}/chat/completions`;
     const content: unknown[] = [{ type: 'text', text: prompt }];
@@ -72,46 +77,90 @@ export async function probeProviderCapability(
           : { type: 'image_url', image_url: { url: image.dataUrl } },
       );
     }
-    const body = {
-      model: input.model,
-      ...(anthropic
-        ? { max_tokens: input.maxOutputTokens }
-        : { max_completion_tokens: input.maxOutputTokens }),
-      // Anthropic Messages has no reasoning_effort; the profile value is
-      // OpenAI-compatible only.
-      ...(!anthropic && input.reasoningEffort
-        ? { reasoning_effort: input.reasoningEffort }
-        : {}),
-      messages: [{ role: 'user', content }],
-      ...(native
-        ? anthropic
-          ? {
-              tools: [
-                {
-                  name: toolName,
-                  description: 'Echo a probe token. Never executed.',
-                  input_schema: schema,
-                },
+    const adapter = responses ? createOpenAIAdapter(fetchImpl, options) : null;
+    const body = adapter
+      ? adapter.build({
+          endpoint,
+          dataBoundary: input.dataBoundary ?? 'external',
+          purpose: 'probe',
+          model: input.model,
+          maxOutputTokens: input.maxOutputTokens,
+          ...(input.reasoningEffort
+            ? { reasoningEffort: input.reasoningEffort }
+            : {}),
+          // A schema profile combines text.format with function tools on decide
+          // and with an image on visual assertions. Probe those combinations too.
+          responseFormat:
+            native && input.responseFormat === 'json_object'
+              ? 'native_tools'
+              : (input.responseFormat ?? 'json_schema'),
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: prompt },
+                ...(image
+                  ? [{ type: 'image' as const, artifactId: 'probe' }]
+                  : []),
               ],
-              tool_choice: { type: 'auto' },
-            }
-          : {
-              tools: [
-                {
-                  type: 'function',
-                  function: {
-                    name: toolName,
-                    description: 'Echo a probe token. Never executed.',
-                    parameters: schema,
-                  },
-                },
-              ],
-              tool_choice: 'auto',
-            }
-        : anthropic
-          ? {}
-          : { response_format: { type: 'json_object' } }),
-    };
+            },
+          ],
+          ...(image ? { imageUrls: { probe: image.dataUrl } } : {}),
+          // Executor observations can carry images and tools in the same turn.
+          // The image challenge still requires a text answer, never a tool call.
+          tools:
+            native || input.responseFormat !== 'json_object'
+              ? [{ name: toolName, parameters: schema }]
+              : [],
+          outputSchema: native
+            ? schema
+            : {
+                type: 'object',
+                additionalProperties: false,
+                required: ['code'],
+                properties: { code: { type: ['string', 'null'] } },
+              },
+        }).body
+      : {
+          model: input.model,
+          ...(anthropic
+            ? { max_tokens: input.maxOutputTokens }
+            : { max_completion_tokens: input.maxOutputTokens }),
+          // Anthropic Messages has no reasoning_effort; the profile value is
+          // OpenAI-compatible only.
+          ...(!anthropic && input.reasoningEffort
+            ? { reasoning_effort: input.reasoningEffort }
+            : {}),
+          messages: [{ role: 'user', content }],
+          ...(native
+            ? anthropic
+              ? {
+                  tools: [
+                    {
+                      name: toolName,
+                      description: 'Echo a probe token. Never executed.',
+                      input_schema: schema,
+                    },
+                  ],
+                  tool_choice: { type: 'auto' },
+                }
+              : {
+                  tools: [
+                    {
+                      type: 'function',
+                      function: {
+                        name: toolName,
+                        description: 'Echo a probe token. Never executed.',
+                        parameters: schema,
+                      },
+                    },
+                  ],
+                  tool_choice: 'auto',
+                }
+            : anthropic
+              ? {}
+              : { response_format: { type: 'json_object' } }),
+        };
     result.estimatedInputTokens = estimateTokens(JSON.stringify(body)) ?? 1;
     if (
       input.maxInputTokens !== undefined &&
@@ -122,50 +171,70 @@ export async function probeProviderCapability(
       return result;
     }
     result.providerCalls = 1;
-    const response = await fetchImpl(endpoint, {
-      method: 'POST',
-      signal,
-      headers: anthropic
-        ? {
-            'x-api-key': input.apiKey,
-            'anthropic-version': '2023-06-01',
-            'content-type': 'application/json',
-          }
-        : {
-            authorization: `Bearer ${input.apiKey}`,
-            'content-type': 'application/json',
-          },
-      body: JSON.stringify(body),
-    });
-    const bounded = await readBoundedBody(response);
-    const statusError = httpStatusError(response.status);
-    if (statusError) {
-      result.note = `${label}探测请求被拒绝（HTTP ${response.status}）。`;
-      // A capability-specific 400 is a failed capability test; auth,
-      // billing, rate limits and service failures must not overwrite caps.
-      result.errorCode =
-        statusError === 'VALIDATION_ERROR' ? null : statusError;
-      return result;
+    let raw: string;
+    if (adapter) {
+      const response = await adapter.send(
+        { endpoint, model: input.model, body, apiKey: input.apiKey },
+        signal,
+      );
+      result.usage = response.usage;
+      result.reportedModelId = response.reportedModelId;
+      if (response.errorCode) {
+        // An HTTP rejection is not a completed capability measurement.
+        // Propagate it so the API leaves the existing profile untouched.
+        result.errorCode = response.errorCode;
+        return result;
+      }
+      raw = response.raw;
+    } else {
+      const response = await fetchImpl(endpoint, {
+        method: 'POST',
+        signal,
+        headers: anthropic
+          ? {
+              'x-api-key': input.apiKey,
+              'anthropic-version': '2023-06-01',
+              'content-type': 'application/json',
+            }
+          : {
+              authorization: `Bearer ${input.apiKey}`,
+              'content-type': 'application/json',
+            },
+        body: JSON.stringify(body),
+      });
+      const bounded = await readBoundedBody(response);
+      const statusError = httpStatusError(response.status);
+      if (statusError) {
+        result.note = `${label}探测请求被拒绝（HTTP ${response.status}）。`;
+        // A capability-specific 400 is a failed capability test; auth,
+        // billing, rate limits and service failures must not overwrite caps.
+        result.errorCode =
+          statusError === 'VALIDATION_ERROR' ? null : statusError;
+        return result;
+      }
+      if (bounded.overLimit) {
+        result.errorCode = 'BUDGET_EXCEEDED';
+        return result;
+      }
+      raw = bounded.text;
     }
-    if (bounded.overLimit) {
-      result.errorCode = 'BUDGET_EXCEEDED';
-      return result;
+    const envelope = JSON.parse(raw);
+    if (!adapter) {
+      result.reportedModelId =
+        typeof envelope.model === 'string' ? envelope.model : null;
+      const usage = envelope.usage;
+      const inTokens = anthropic ? usage?.input_tokens : usage?.prompt_tokens;
+      const outTokens = anthropic
+        ? usage?.output_tokens
+        : usage?.completion_tokens;
+      if (
+        Number.isSafeInteger(inTokens) &&
+        inTokens >= 0 &&
+        Number.isSafeInteger(outTokens) &&
+        outTokens >= 0
+      )
+        result.usage = { inputTokens: inTokens, outputTokens: outTokens };
     }
-    const envelope = JSON.parse(bounded.text);
-    result.reportedModelId =
-      typeof envelope.model === 'string' ? envelope.model : null;
-    const usage = envelope.usage;
-    const inTokens = anthropic ? usage?.input_tokens : usage?.prompt_tokens;
-    const outTokens = anthropic
-      ? usage?.output_tokens
-      : usage?.completion_tokens;
-    if (
-      Number.isSafeInteger(inTokens) &&
-      inTokens >= 0 &&
-      Number.isSafeInteger(outTokens) &&
-      outTokens >= 0
-    )
-      result.usage = { inputTokens: inTokens, outputTokens: outTokens };
     const choice = envelope.choices?.[0];
     if (
       anthropic
@@ -236,7 +305,10 @@ export async function probeProviderCapability(
     }
   } catch (error) {
     result.errorCode =
-      signal.aborted || (error instanceof Error && error.name === 'AbortError')
+      signal.aborted ||
+      (error instanceof Error &&
+        (error.name === 'AbortError' ||
+          ('code' in error && error.code === 'MODEL_TIMEOUT')))
         ? 'MODEL_TIMEOUT'
         : error instanceof SyntaxError
           ? null

@@ -90,17 +90,23 @@ export function providerTransportError(
   signal: AbortSignal,
   responseReceived: boolean,
 ): Error {
+  const partial = responseReceived && hasPartialProviderOutput(error);
+  const cause = partial && error instanceof Error ? error.cause : undefined;
   const aborted =
-    signal.aborted || (error instanceof Error && error.name === 'AbortError');
+    signal.aborted ||
+    (error instanceof Error && error.name === 'AbortError') ||
+    (cause instanceof Error && cause.name === 'AbortError');
   const connectTimeout =
     !responseReceived && hasCauseCode(error, TRANSIENT_CONNECT_TIMEOUT_CODES);
   const timeout =
     aborted ||
     codeOf(error) === 'MODEL_TIMEOUT' ||
+    codeOf(cause) === 'MODEL_TIMEOUT' ||
     (hasCauseCode(error, TRANSIENT_TIMEOUT_CODES) && !connectTimeout);
   const mapped = Object.assign(
     new Error(timeout ? 'MODEL_TIMEOUT' : 'SERVICE_UNAVAILABLE'),
     { code: timeout ? 'MODEL_TIMEOUT' : 'SERVICE_UNAVAILABLE' },
+    partial ? { receivedContent: true } : {},
   );
   if (
     !timeout &&
@@ -109,6 +115,14 @@ export function providerTransportError(
   )
     Object.assign(mapped, { retryableTransport: true });
   return mapped;
+}
+
+export function hasPartialProviderOutput(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    'receivedContent' in error &&
+    error.receivedContent === true
+  );
 }
 
 export function isRetryableProviderTransportError(error: unknown): boolean {

@@ -43,6 +43,7 @@ export {
 export type { ResolvedArtifact } from './gateway.js';
 export { imageDataUrl, legalImageUrl } from './openai.js';
 export {
+  hasPartialProviderOutput,
   isRetryableProviderTransportError,
   providerTransportError,
 } from './transport-error.js';

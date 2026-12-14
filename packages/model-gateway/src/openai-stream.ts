@@ -53,11 +53,20 @@ export type OpenAIResponseReadResult =
       readonly overLimit: boolean;
     }
   | {
+      readonly kind: 'responses';
+      readonly response: Record<string, unknown>;
+      readonly overLimit: boolean;
+      readonly receivedContent: boolean;
+    }
+  | {
       readonly kind: 'sse_ok';
       readonly text: string;
       readonly outputMetadata: ProviderOutputMetadata;
     }
-  | ({ readonly kind: 'sse_over_limit' } & StreamMetadata)
+  | ({
+      readonly kind: 'sse_over_limit';
+      readonly receivedContent: boolean;
+    } & StreamMetadata)
   | ({
       readonly kind: 'sse_error';
       readonly errorCode: Exclude<ProviderErrorCode, null>;
@@ -114,7 +123,7 @@ function extractUsage(
   return null;
 }
 
-function embeddedStatus(errorValue: unknown): number | undefined {
+export function embeddedStatus(errorValue: unknown): number | undefined {
   if (!isPlainObject(errorValue)) return undefined;
   const status = errorValue['status'] ?? errorValue['http_status'];
   return typeof status === 'number' &&
@@ -125,17 +134,21 @@ function embeddedStatus(errorValue: unknown): number | undefined {
     : undefined;
 }
 
-function mapEmbeddedErrorCode(
+export function mapEmbeddedErrorCode(
   errorValue: unknown,
   statusMapper: (status: number) => ProviderErrorCode,
+  responses = false,
 ): Exclude<ProviderErrorCode, null> {
   const status = embeddedStatus(errorValue);
   if (status !== undefined) {
     const mapped = statusMapper(status);
     if (mapped) return mapped;
   }
-  if (isPlainObject(errorValue) && typeof errorValue['code'] === 'string') {
-    const code = errorValue['code'].toLowerCase();
+  if (isPlainObject(errorValue)) {
+    const code =
+      typeof errorValue['code'] === 'string'
+        ? errorValue['code'].toLowerCase()
+        : '';
     if (
       ['rate_limit_exceeded', 'rate_limited', 'too_many_requests'].includes(
         code,
@@ -144,6 +157,51 @@ function mapEmbeddedErrorCode(
       return 'RATE_LIMITED';
     if (['timeout', 'model_timeout', 'request_timeout'].includes(code))
       return 'MODEL_TIMEOUT';
+    // Chat Completions historically maps all other status-less errors to
+    // SERVICE_UNAVAILABLE. Only the explicit Responses route opts in here.
+    if (!responses) return 'SERVICE_UNAVAILABLE';
+    const type =
+      typeof errorValue['type'] === 'string'
+        ? errorValue['type'].toLowerCase()
+        : '';
+    if (
+      [
+        'invalid_api_key',
+        'client_not_allowed',
+        'model_not_found',
+        'permission_denied',
+      ].includes(code) ||
+      ['authentication_error', 'permission_error', 'model_not_found'].includes(
+        type,
+      )
+    )
+      return 'MODEL_NOT_CONFIGURED';
+    if (['insufficient_quota', 'billing_hard_limit_reached'].includes(code))
+      return 'MODEL_BILLING_REQUIRED';
+    if (
+      type === 'invalid_request_error' ||
+      code.startsWith('invalid_image') ||
+      [
+        'invalid_request_error',
+        'invalid_prompt',
+        'invalid_base64_image',
+        'image_too_large',
+        'image_too_small',
+        'image_parse_error',
+        'image_content_policy_violation',
+        'image_file_too_large',
+        'image_file_not_found',
+        'unsupported_image_media_type',
+        'empty_image_file',
+        'failed_to_download_image',
+        'content_filter',
+        'invalid_json_schema',
+        'context_length_exceeded',
+        'unsupported_parameter',
+        'chat_completions_disabled',
+      ].includes(code)
+    )
+      return 'VALIDATION_ERROR';
   }
   return 'SERVICE_UNAVAILABLE';
 }
@@ -207,8 +265,15 @@ function createSignalReader(reader: ByteReader, signal?: AbortSignal) {
   };
 }
 
+function interruptedOutput(cause: unknown): Error {
+  return Object.assign(new Error('Interrupted provider stream', { cause }), {
+    receivedContent: true,
+  });
+}
+
 async function readRemainingBoundedText(
   initialText: string,
+  responses: boolean,
   streamDone: boolean,
   cancel: () => void,
   readChunk: () => Promise<ByteReadResult>,
@@ -234,10 +299,15 @@ async function readRemainingBoundedText(
   if (text.length > charLimit || (initialBytes && !append(initialBytes)))
     return limit();
   if (!streamDone) {
-    for (;;) {
-      const { done, value } = await readChunk();
-      if (done) break;
-      if (!append(value)) return limit();
+    try {
+      for (;;) {
+        const { done, value } = await readChunk();
+        if (done) break;
+        if (!append(value)) return limit();
+      }
+    } catch (cause) {
+      if (responses && text.trim()) throw interruptedOutput(cause);
+      throw cause;
     }
     text += decoder.decode();
   }
@@ -307,8 +377,11 @@ async function consumeSseStream(params: {
   signal: AbortSignal | undefined;
   charLimit: number;
   statusMapper: (status: number) => ProviderErrorCode;
+  responses: boolean;
 }): Promise<OpenAIResponseReadResult> {
   const { charLimit, statusMapper } = params;
+  let terminalResponse: Record<string, unknown> | undefined;
+  let responseId: string | undefined;
   const maxLineChars = charLimit * 2;
 
   let rawSample = '';
@@ -330,6 +403,7 @@ async function consumeSseStream(params: {
   let failureProviderStatus: number | undefined;
   let providerErrorFrame = false;
   let receivedContent = false;
+  let receivedToolCall = false;
 
   let id: string | null = null;
   let created: number | null = null;
@@ -413,14 +487,31 @@ async function consumeSseStream(params: {
       stopped = true;
       return;
     }
+    // Mark every tool-bearing choice before validating or counting output.
+    // An earlier oversized text field can stop the loop within the same frame.
+    const rawChoices = parsed['choices'];
+    if (
+      Array.isArray(rawChoices) &&
+      rawChoices.some((choice: unknown) => {
+        const delta = isPlainObject(choice) ? choice['delta'] : null;
+        const calls = isPlainObject(delta) ? delta['tool_calls'] : null;
+        return Array.isArray(calls) && calls.length > 0;
+      })
+    ) {
+      receivedToolCall = true;
+      receivedContent = true;
+    }
     if (parsed['error'] !== undefined && parsed['error'] !== null) {
       providerErrorFrame = true;
       failureProviderStatus = embeddedStatus(parsed['error']);
-      failure = mapEmbeddedErrorCode(parsed['error'], statusMapper);
+      failure = mapEmbeddedErrorCode(
+        parsed['error'],
+        statusMapper,
+        params.responses,
+      );
       stopped = true;
       return;
     }
-    const rawChoices = parsed['choices'];
     const rawUsage = parsed['usage'];
     if (
       rawChoices !== undefined &&
@@ -604,7 +695,6 @@ async function consumeSseStream(params: {
 
               const tcId = rawTc['id'];
               if (typeof tcId === 'string' && tcId.length > 0) {
-                receivedContent = true;
                 if (tcAcc.id !== tcId) {
                   if (!addOutput(escapedLength(tcId))) return;
                   tcAcc.id += tcId;
@@ -624,7 +714,6 @@ async function consumeSseStream(params: {
                 }
                 const fnName = fn['name'];
                 if (typeof fnName === 'string' && fnName.length > 0) {
-                  receivedContent = true;
                   if (!addOutput(escapedLength(fnName))) return;
                   tcAcc.name += fnName;
                 } else if (
@@ -639,7 +728,6 @@ async function consumeSseStream(params: {
 
                 const fnArgs = fn['arguments'];
                 if (typeof fnArgs === 'string') {
-                  if (fnArgs.length) receivedContent = true;
                   if (!addOutput(escapedLength(fnArgs))) return;
                   tcAcc.arguments += fnArgs;
                 } else if (fnArgs !== undefined && fnArgs !== null) {
@@ -655,31 +743,115 @@ async function consumeSseStream(params: {
     }
   };
 
+  const isOutputEvent = (type: unknown): boolean =>
+    typeof type === 'string' &&
+    (type.endsWith('.delta') ||
+      type.endsWith('.done') ||
+      type === 'response.output_item.added' ||
+      type === 'response.content_part.added');
+
   const flushPendingData = (): void => {
     if (!pendingData.length) return;
     const joined = pendingData.join('\n');
     terminalRaw = joined;
     pendingData = [];
     pendingDataChars = 0;
+    if (params.responses && isOutputEvent(currentEvent)) receivedContent = true;
     let parsed: unknown;
     try {
       parsed = JSON.parse(joined);
     } catch {
+      // A broken frame may contain a partial tool call, including when two
+      // data lines were joined because the event delimiter was missing.
+      if (params.responses && joined.trim()) receivedContent = true;
       if (currentEvent !== 'error') {
         failure = 'VALIDATION_ERROR';
         stopped = true;
         return;
       }
     }
+    if (params.responses && !isPlainObject(parsed) && joined.trim()) {
+      receivedContent = true;
+      failure = 'VALIDATION_ERROR';
+      stopped = true;
+      return;
+    }
+    if (params.responses && isPlainObject(parsed)) {
+      // Record output before checking the event name, identity or errors.
+      const snapshot = parsed['response'];
+      if (
+        isOutputEvent(parsed['type']) ||
+        (isPlainObject(snapshot) &&
+          Array.isArray(snapshot['output']) &&
+          snapshot['output'].length > 0)
+      )
+        receivedContent = true;
+    }
     // Event fields apply to the whole frame regardless of line order.
-    if (currentEvent === 'error') {
+    if (
+      currentEvent === 'error' ||
+      (params.responses && isPlainObject(parsed) && parsed['type'] === 'error')
+    ) {
       providerErrorFrame = true;
       const inner = isPlainObject(parsed)
         ? (parsed['error'] ?? parsed)
         : parsed;
       failureProviderStatus = embeddedStatus(inner);
-      failure = mapEmbeddedErrorCode(inner, statusMapper);
+      failure = mapEmbeddedErrorCode(inner, statusMapper, params.responses);
       stopped = true;
+      return;
+    }
+    if (params.responses && isPlainObject(parsed)) {
+      // Responses repeats the complete output in its terminal event. Never
+      // execute a delta, a partial tool argument or an item from a failed turn.
+      const type = parsed['type'] ?? currentEvent;
+      if (parsed['error'] != null) {
+        consumeChunk(parsed);
+        return;
+      }
+      if (
+        typeof type !== 'string' ||
+        !type.startsWith('response.') ||
+        (currentEvent && currentEvent !== 'message' && type !== currentEvent)
+      ) {
+        failure = 'VALIDATION_ERROR';
+        stopped = true;
+        return;
+      }
+      const response = parsed['response'];
+      const currentId = isPlainObject(response) ? response['id'] : undefined;
+      if (currentId !== undefined) {
+        if (
+          typeof currentId !== 'string' ||
+          !currentId ||
+          (responseId !== undefined && responseId !== currentId)
+        ) {
+          failure = 'VALIDATION_ERROR';
+          stopped = true;
+          return;
+        }
+        responseId = currentId;
+      }
+      if (
+        [
+          'response.completed',
+          'response.failed',
+          'response.incomplete',
+          'response.cancelled',
+        ].includes(type)
+      ) {
+        stopped = true;
+        if (
+          !isPlainObject(response) ||
+          type !== `response.${response['status']}` ||
+          (responseId !== undefined && currentId !== responseId)
+        ) {
+          failure = 'VALIDATION_ERROR';
+          return;
+        }
+        terminalResponse = response;
+        return;
+      }
       return;
     }
     consumeChunk(parsed);
@@ -702,6 +874,14 @@ async function consumeSseStream(params: {
     if (line.startsWith('event:')) {
       const value = line.startsWith('event: ') ? line.slice(7) : line.slice(6);
       currentEvent = value.trim();
+      // Named Responses deltas repeat the event name for every token. Their
+      // framing is already bounded by maxLineChars and the raw stream cap.
+      if (
+        params.responses &&
+        line.length <= 128 &&
+        /^response\.[a-z_.]+$/.test(currentEvent)
+      )
+        return;
       metadataChars += line.length + 1;
       if (metadataChars > charLimit) {
         overLimit = true;
@@ -722,6 +902,13 @@ async function consumeSseStream(params: {
         ? line.slice(6)
         : line.slice(5);
       if (currentEvent !== 'error' && dataValue.trim() === '[DONE]') {
+        if (params.responses) {
+          // Only a blank line commits a Responses event. A [DONE] marker
+          // cannot complete a missing or unterminated response.completed.
+          failure = 'VALIDATION_ERROR';
+          stopped = true;
+          return;
+        }
         flushPendingData();
         if (stopped) return;
         doneSeen = true;
@@ -749,7 +936,16 @@ async function consumeSseStream(params: {
     for (let i = 0; i < text.length && !stopped; i++) {
       if (i > 0 && i % 16_384 === 0) {
         await yieldToTimers();
-        if (params.signal?.aborted) throw createAbortError();
+        if (params.signal?.aborted) {
+          // The current chunk has not yet been appended to lineBuffer.
+          if (
+            (
+              lineBuffer.slice(0, 5) + text.slice(start, i).slice(0, 5)
+            ).startsWith('data:')
+          )
+            receivedContent = true;
+          throw createAbortError();
+        }
       }
       const ch = text[i];
       if (skipLf) {
@@ -797,42 +993,74 @@ async function consumeSseStream(params: {
         }),
       );
   };
+  const hasPendingOutput = () =>
+    pendingDataChars > 0 || lineBuffer.startsWith('data:');
   let streamDone = params.initialDone;
-  await consumeText(params.initialText);
-  if (params.initialBytes) await consumeBytes(params.initialBytes);
-  while (!stopped && !streamDone && params.readChunk && params.decoder) {
-    const { done, value } = await params.readChunk();
-    if (done) {
-      streamDone = true;
-      await consumeText(params.decoder.decode());
-      break;
+  try {
+    await consumeText(params.initialText);
+    if (params.initialBytes) await consumeBytes(params.initialBytes);
+    while (!stopped && !streamDone && params.readChunk && params.decoder) {
+      const { done, value } = await params.readChunk();
+      if (done) {
+        streamDone = true;
+        await consumeText(params.decoder.decode());
+        break;
+      }
+      await consumeBytes(value);
     }
-    await consumeBytes(value);
+    if (params.signal?.aborted) throw createAbortError();
+  } catch (cause) {
+    // A read can fail between the data line and its delimiter (or halfway
+    // through the data line). Never replay an unclassified partial output.
+    if (!receivedContent && !hasPendingOutput()) throw cause;
+    throw interruptedOutput(cause);
+  } finally {
+    if (!streamDone) params.cancel?.();
   }
-  if (!streamDone) params.cancel?.();
-  if (params.signal?.aborted) throw createAbortError();
-  if (!stopped && lineBuffer.length) handleLine(lineBuffer);
-  if (!stopped) flushPendingData();
+  if (!params.responses) {
+    if (!stopped && lineBuffer.length) handleLine(lineBuffer);
+    if (!stopped) flushPendingData();
+  }
 
   const metadata: StreamMetadata = {
     reportedModelId: model,
     usage: extractUsage(usage),
   };
-  if (overLimit) return { kind: 'sse_over_limit', ...metadata };
+  // Keep the existing Chat text-only truncation repair. A tool fragment or
+  // an unclassified pending frame must never trigger another dispatch.
+  const truncated = () => ({
+    kind: 'sse_over_limit' as const,
+    receivedContent: params.responses || receivedToolCall || hasPendingOutput(),
+    ...metadata,
+  });
+  if (overLimit) return truncated();
+  if (terminalResponse !== undefined)
+    return {
+      kind: 'responses',
+      response: terminalResponse,
+      overLimit: JSON.stringify(terminalResponse).length > charLimit,
+      receivedContent,
+    };
 
   const choicesFinished = [...choices.values()].every(
     (choice) => choice.finishReason !== null,
   );
   if (failure || choices.size === 0 || (!doneSeen && !choicesFinished)) {
     // On a framed error retain the offending data, even after a long prefix.
-    const sample = failure && terminalRaw ? terminalRaw : rawSample;
+    const sample = params.responses
+      ? providerErrorFrame
+        ? 'Responses error event'
+        : 'Invalid Responses stream'
+      : failure && terminalRaw
+        ? terminalRaw
+        : rawSample;
     return {
       kind: 'sse_error',
       errorCode: failure ?? 'VALIDATION_ERROR',
       rawSample: sample.slice(0, charLimit),
       rawSampleTruncated: rawSampleTruncated || sample.length > charLimit,
       providerError: providerErrorFrame,
-      receivedContent,
+      receivedContent: receivedContent || hasPendingOutput(),
       ...metadata,
       ...(failureProviderStatus === undefined
         ? {}
@@ -848,8 +1076,7 @@ async function consumeSseStream(params: {
     choices,
     usage,
   });
-  if (reconstructed.length > charLimit)
-    return { kind: 'sse_over_limit', ...metadata };
+  if (reconstructed.length > charLimit) return truncated();
   const firstChoice = [...choices.entries()]
     .sort(([left], [right]) => left - right)
     .map(([, choice]) => choice)[0];
@@ -894,8 +1121,15 @@ export async function readOpenAIStreamOrJsonResponse(params: {
   signal?: AbortSignal;
   charLimit: number;
   statusMapper: (status: number) => ProviderErrorCode;
+  responses?: boolean;
 }): Promise<OpenAIResponseReadResult> {
-  const { response, signal, charLimit, statusMapper } = params;
+  const {
+    response,
+    signal,
+    charLimit,
+    statusMapper,
+    responses = false,
+  } = params;
   const contentType =
     response.headers
       .get('content-type')
@@ -914,6 +1148,7 @@ export async function readOpenAIStreamOrJsonResponse(params: {
     if (explicitSse || (!explicitJson && looksLikeSsePrefix(fullText))) {
       return consumeSseStream({
         initialText: fullText,
+        responses,
         initialDone: true,
         cancel: null,
         readChunk: null,
@@ -939,6 +1174,7 @@ export async function readOpenAIStreamOrJsonResponse(params: {
     if (explicitSse) {
       return await consumeSseStream({
         initialText: '',
+        responses,
         initialDone: false,
         cancel: guarded.cancel,
         readChunk: guarded.read,
@@ -951,6 +1187,7 @@ export async function readOpenAIStreamOrJsonResponse(params: {
     if (explicitJson) {
       const bounded = await readRemainingBoundedText(
         '',
+        responses,
         false,
         guarded.cancel,
         guarded.read,
@@ -1005,6 +1242,7 @@ export async function readOpenAIStreamOrJsonResponse(params: {
     if (looksLikeSsePrefix(initialText.slice(0, prefixLimit))) {
       return await consumeSseStream({
         initialText,
+        responses,
         initialDone,
         ...(initialBytes ? { initialBytes } : {}),
         cancel: guarded.cancel,
@@ -1018,6 +1256,7 @@ export async function readOpenAIStreamOrJsonResponse(params: {
 
     const bounded = await readRemainingBoundedText(
       initialText,
+      responses,
       initialDone,
       guarded.cancel,
       guarded.read,

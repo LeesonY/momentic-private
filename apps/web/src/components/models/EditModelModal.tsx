@@ -16,6 +16,7 @@ import {
   MIN_OUTPUT_TOKENS,
   OUTPUT_TOKENS_RANGE_ERROR,
   adapterLabels,
+  openAIEndpointHint,
   parseOutputTokens,
   parseContextTokens,
   validateContextBudget,
@@ -30,7 +31,9 @@ export const EditModelModal: React.FC<{
 }> = ({ model, onClose, onSaved }) => {
   const [name, setName] = useState(model.name);
   const [modelId, setModelId] = useState(model.configuredModelId);
-  const [adapter, setAdapter] = useState<ModelProfile['adapter']>(model.adapter);
+  const [adapter, setAdapter] = useState<ModelProfile['adapter']>(
+    model.adapter,
+  );
   const [endpoint, setEndpoint] = useState(model.endpoint);
   const [apiKey, setApiKey] = useState('');
   const [outputTokens, setOutputTokens] = useState(
@@ -65,7 +68,14 @@ export const EditModelModal: React.FC<{
     adapter === 'openai_compatible' &&
     reasoningEffort !== (model.reasoningEffort ?? '');
   const changed =
-    nameChanged || modelIdChanged || adapterChanged || endpointChanged || keyChanged || capChanged || contextChanged || effortChanged;
+    nameChanged ||
+    modelIdChanged ||
+    adapterChanged ||
+    endpointChanged ||
+    keyChanged ||
+    capChanged ||
+    contextChanged ||
+    effortChanged;
 
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -74,8 +84,12 @@ export const EditModelModal: React.FC<{
       setError('模型 ID 不能为空');
       return;
     }
-    if (endpointChanged && (!/^https?:\/\//i.test(endpoint.trim()) ||
-      (/^http:\/\//i.test(endpoint.trim()) && model.dataBoundary !== 'internal'))) {
+    if (
+      endpointChanged &&
+      (!/^https?:\/\//i.test(endpoint.trim()) ||
+        (/^http:\/\//i.test(endpoint.trim()) &&
+          model.dataBoundary !== 'internal'))
+    ) {
       setError('请输入合法的 HTTP(S) 接口地址；HTTP 仅允许内网／本地模型。');
       return;
     }
@@ -168,17 +182,32 @@ export const EditModelModal: React.FC<{
             className="form-select"
             value={adapter}
             disabled={saving}
-            onChange={(e) => setAdapter(e.target.value as ModelProfile['adapter'])}
+            onChange={(e) =>
+              setAdapter(e.target.value as ModelProfile['adapter'])
+            }
           >
-            <option value="anthropic_messages">{adapterLabels.anthropic_messages}</option>
-            <option value="openai_compatible">{adapterLabels.openai_compatible}</option>
+            <option value="anthropic_messages">
+              {adapterLabels.anthropic_messages}
+            </option>
+            <option value="openai_compatible">
+              {adapterLabels.openai_compatible}
+            </option>
           </select>
         </Field>
         <dl className="kv lqa-model-edit-summary">
           <dt>服务部署位置</dt>
           <dd>{model.dataBoundary === 'internal' ? '内网／本地' : '外部'}</dd>
         </dl>
-        <Field label="服务地址" required htmlFor="edit-model-endpoint" hint="内网模型可使用 HTTP（如 http://wb-proxy:8788）；外部模型仅支持 HTTPS">
+        <Field
+          label="服务地址"
+          required
+          htmlFor="edit-model-endpoint"
+          hint={
+            adapter === 'openai_compatible'
+              ? openAIEndpointHint
+              : '内网模型可使用 HTTP（如 http://wb-proxy:8788）；外部模型仅支持 HTTPS'
+          }
+        >
           <input
             id="edit-model-endpoint"
             data-testid="edit-model-endpoint"
@@ -193,7 +222,9 @@ export const EditModelModal: React.FC<{
           />
         </Field>
         {/^http:\/\//i.test(endpoint.trim()) && (
-          <Alert tone="warning" role="alert">HTTP 不加密 API Key、模型输入和输出；请只用于可信内网。</Alert>
+          <Alert tone="warning" role="alert">
+            HTTP 不加密 API Key、模型输入和输出；请只用于可信内网。
+          </Alert>
         )}
         <Field label="名称" required htmlFor="edit-model-name">
           <input
@@ -235,8 +266,14 @@ export const EditModelModal: React.FC<{
             onChange={(e) => setApiKey(e.target.value)}
           />
         </Field>
-        {(modelIdChanged || keyChanged || adapterChanged || endpointChanged) && (
-          <Alert tone="info">修改接口协议、模型 ID、服务地址或 Key 后，模型能力将重置为未探测，需要重新探测；原有 Key 留空即保留。</Alert>
+        {(modelIdChanged ||
+          keyChanged ||
+          adapterChanged ||
+          endpointChanged) && (
+          <Alert tone="info">
+            修改接口协议、模型 ID、服务地址或 Key
+            后，模型能力将重置为未探测，需要重新探测；原有 Key 留空即保留。
+          </Alert>
         )}
         <Field
           label="单次输出上限（token）"

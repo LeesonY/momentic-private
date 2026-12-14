@@ -3,6 +3,7 @@ import { validateContract, isErrorCode } from '@localqa/contracts';
 import {
   createGateway,
   estimateTokens,
+  hasPartialProviderOutput,
   isRetryableProviderTransportError,
   type ProviderAdapter,
   type GatewayProfile,
@@ -497,7 +498,11 @@ export class BoundModel {
         if (!built.body || typeof built.body !== 'object')
           throw new StorageError('VALIDATION_ERROR');
         metadata.set(built.body, {
-          inputTokens: (estimateTokens(JSON.stringify(input)) ?? 1) + 128,
+          // Responses projects and inlines the schema before sending. Use
+          // that same estimate for admission and unreported input usage.
+          inputTokens:
+            built.estimatedInputTokens ??
+            (estimateTokens(JSON.stringify(input)) ?? 1) + 128,
           maxOutputTokens: input.maxOutputTokens,
         });
         return built;
@@ -714,6 +719,9 @@ export class BoundModel {
             .catch(() => {});
           throw Object.assign(new Error(errorCode), {
             code: errorCode,
+            ...(hasPartialProviderOutput(error)
+              ? { receivedContent: true }
+              : {}),
             ...(isRetryableProviderTransportError(error)
               ? { retryableTransport: true }
               : {}),
