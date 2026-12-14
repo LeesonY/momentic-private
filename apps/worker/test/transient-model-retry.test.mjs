@@ -1007,10 +1007,170 @@ for (const [label, reply] of [
   });
 }
 
-async function checkInterruptedTurn(t, profile, label, reply, stream = true) {
-  let record;
+const partialJsonChunkWithToolDelta = JSON.stringify({
+  id: 'fixture-chunk',
+  object: 'chat.completion.chunk',
+  choices: [
+    {
+      index: 0,
+      delta: {
+        tool_calls: [
+          {
+            index: 0,
+            id: 'call_1',
+            type: 'function',
+            function: {
+              name: 'click',
+              arguments: '{"partial_tool_body_marker":',
+            },
+          },
+        ],
+      },
+      finish_reason: null,
+    },
+  ],
+});
+const chatMessageToolWithServerError = JSON.stringify({
+  id: 'fixture-error-with-tool',
+  object: 'chat.completion',
+  error: { code: 'server_error', message: 'temporary upstream error' },
+  choices: [
+    {
+      index: 0,
+      message: {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            id: 'call_1',
+            type: 'function',
+            function: {
+              name: 'click',
+              arguments: JSON.stringify({ query: 'partial_tool_body_marker' }),
+            },
+          },
+        ],
+      },
+      finish_reason: null,
+    },
+  ],
+});
+const truncatedLegacyFunctionCall = JSON.stringify({
+  id: 'fixture-legacy-length',
+  object: 'chat.completion',
+  choices: [
+    {
+      index: 0,
+      message: {
+        role: 'assistant',
+        content: null,
+        function_call: {
+          name: 'click',
+          arguments: '{"partial_tool_body_marker":',
+        },
+      },
+      finish_reason: 'length',
+    },
+  ],
+});
+const legacyFunctionCallDelta =
+  'data: ' +
+  JSON.stringify({
+    choices: [
+      {
+        index: 0,
+        delta: {
+          function_call: {
+            name: 'click',
+            arguments: '{"partial_tool_body_marker":',
+          },
+        },
+        finish_reason: null,
+      },
+    ],
+  }) +
+  '\n\n';
+
+for (const [label, reply, streams, expectedErrorCode] of [
+  [
+    'Chat JSON 65536 whitespace prefix then partial tool arguments',
+    () =>
+      new Response(sseStream([' '.repeat(65536), partialChatTool]), {
+        headers: { 'content-type': 'application/json' },
+      }),
+    [false, true],
+    'MODEL_OUTPUT_TRUNCATED',
+  ],
+  [
+    'Chat application/json completion.chunk with partial delta.tool_calls',
+    () =>
+      new Response(partialJsonChunkWithToolDelta, {
+        headers: { 'content-type': 'application/json' },
+      }),
+    [false, true],
+    'VALIDATION_ERROR',
+  ],
+  [
+    'Chat message.tool_calls plus server_error and null finish_reason',
+    () =>
+      new Response(chatMessageToolWithServerError, {
+        headers: { 'content-type': 'application/json' },
+      }),
+    [false, true],
+    'SERVICE_UNAVAILABLE',
+  ],
+  [
+    'Chat legacy message.function_call truncated with length',
+    () =>
+      new Response(truncatedLegacyFunctionCall, {
+        headers: { 'content-type': 'application/json' },
+      }),
+    [false, true],
+    'MODEL_OUTPUT_TRUNCATED',
+  ],
+  [
+    'Chat SSE delta.function_call followed by EOF',
+    () => streamReply(legacyFunctionCallDelta),
+    [true],
+    'VALIDATION_ERROR',
+  ],
+]) {
+  test(`Worker never retries ${label}`, async (t) => {
+    const failures = [];
+    for (const stream of streams) {
+      try {
+        await checkInterruptedTurn(
+          t,
+          makeGatewayProfile(),
+          label,
+          reply,
+          stream,
+          {
+            expectedErrorCode,
+            assertNoPartialOutput: true,
+          },
+        );
+      } catch (error) {
+        failures.push({ stream, message: error.message });
+      }
+    }
+    assert.deepEqual(failures, [], label);
+  });
+}
+
+async function checkInterruptedTurn(
+  t,
+  profile,
+  label,
+  reply,
+  stream = true,
+  expectations = {},
+) {
+  const stageResults = [];
+  const { expectedErrorCode, assertNoPartialOutput } = expectations;
   for (const stage of ['decide', 'report']) {
     let sent = 0;
+    let record;
     const gateway = createGateway({
       profiles: [profile],
       adapter: createOpenAIAdapter(
@@ -1034,7 +1194,17 @@ async function checkInterruptedTurn(t, profile, label, reply, stream = true) {
       },
     });
     assert.equal(await h.worker.once(), true);
-    assert.equal(sent, 1, `${stage}: ${label}`);
+    stageResults.push({ stage, sent, record, h });
+  }
+  assert.deepEqual(
+    stageResults.map(({ stage, sent }) => ({ stage, sent })),
+    [
+      { stage: 'decide', sent: 1 },
+      { stage: 'report', sent: 1 },
+    ],
+    label,
+  );
+  for (const { stage, record, h } of stageResults) {
     assert.equal(h.events.deferOutageCalls.length, 0, label);
     assert.equal(h.events.decideCalls, 1, label);
     assert.equal(h.events.reportCalls, stage === 'report' ? 1 : 0, label);
@@ -1045,8 +1215,21 @@ async function checkInterruptedTurn(t, profile, label, reply, stream = true) {
     );
     assert.equal(h.events.finishes.length, 1, label);
     assert.notEqual(h.events.finishes[0]?.result.agentReport?.status, 'passed');
+    if (expectedErrorCode)
+      assert.equal(record.errorCode, expectedErrorCode, `${stage}: ${label}`);
+    if (assertNoPartialOutput) {
+      assert.equal(record.receivedContent, true, `${stage}: ${label}`);
+      assert.equal(record.data, null, `${stage}: ${label}`);
+      assert.equal(record.outputTokens, null, `${stage}: ${label}`);
+      assert.equal(record.repairCount, 0, `${stage}: ${label}`);
+      assert.doesNotMatch(
+        record.rawOutput,
+        /arguments|click|partial_tool_body_marker/u,
+        `${stage}: ${label}`,
+      );
+    }
   }
-  return record;
+  return stageResults.at(-1)?.record;
 }
 
 test('reproducer finishes interrupted decisions and reports with a non-replayable failure', async (t) => {
