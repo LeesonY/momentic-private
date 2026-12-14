@@ -77,6 +77,10 @@ async function runCase({
   runActionsRemaining = 100,
   reservedRunActions = 0,
   role = 'executor',
+  actionPolicy = 'non_submitting',
+  writeScope = [],
+  writeOutcomeUnknown = false,
+  menuFixture = false,
 }) {
   const ids = {
     project: randomUUID(),
@@ -92,6 +96,8 @@ async function runCase({
   const finishes = [];
   const modelPayloads = [];
   const uploads = [];
+  const executeCalls = [];
+  let menuOpen = false;
   let grants = 0;
   let finishCalls = 0;
   let stopped = false;
@@ -150,8 +156,9 @@ async function runCase({
           executionMode: 'smoke',
           effectiveConfig: {
             authProfileVersion: null,
-            actionPolicy: 'non_submitting',
+            actionPolicy,
             allowedOrigins: ['http://fixture.local'],
+            writeScope,
             budget: {
               maxActionsPerCase,
               maxActions: runActionsRemaining,
@@ -196,7 +203,13 @@ async function runCase({
       }
       const decision = decisions[round] ?? { done: true, toolCalls: [] };
       round += 1;
-      return { requestResult: 'ok', data: decision };
+      return {
+        requestResult: 'ok',
+        data:
+          typeof decision === 'function'
+            ? decision(snapshots.at(-1))
+            : decision,
+      };
     },
     async grant(_proof, call) {
       if (grant) return grant(call);
@@ -254,7 +267,8 @@ async function runCase({
           if (recordingThrows) throw new Error('recording unavailable');
           return recording;
         },
-        async executeTool(call) {
+        async executeTool(call, options) {
+          executeCalls.push(call.name);
           if (call.name === 'capture') {
             mkdirSync(directory, { recursive: true });
             const file = join(directory, `shot-${randomUUID()}.png`);
@@ -282,7 +296,44 @@ async function runCase({
             };
           }
           const next = snapshot(snapshots.length + 1);
+          if (menuFixture) {
+            if (call.name === 'click') {
+              assert.deepEqual(call.args.target, target(snapshots.at(-1)));
+              menuOpen = true;
+            }
+            const trigger = {
+              ...next.nodes[0],
+              role: 'button',
+              name: '更多操作',
+              text: '更多操作',
+            };
+            next.nodes = [trigger];
+            if (menuOpen)
+              next.nodes.push({
+                ...trigger,
+                nodeId: 'menu_detail',
+                role: 'menuitem',
+                name: '查看详情',
+                text: '查看详情',
+              });
+            next.dropdownInventory = {
+              collapsedItems: [],
+              collapsedItemsOmitted: 0,
+              unexpandedTriggers: menuOpen ? [] : ['更多操作'],
+              unexpandedTriggersOmitted: 0,
+              scanIncomplete: false,
+            };
+            parseContract('BrowserSnapshot', next);
+          }
           snapshots.push(next);
+          if (writeOutcomeUnknown && call.name === 'click') {
+            options?.onWritePhase?.('unconfirmed');
+            return {
+              status: 'failed',
+              reasonCode: 'BROWSER_FAILED',
+              data: next,
+            };
+          }
           return { status: 'succeeded', reasonCode: null, data: next };
         },
         async close() {},
@@ -302,6 +353,7 @@ async function runCase({
       finishes,
       records,
       uploads,
+      executeCalls,
       stopped,
       maxActionsPerCase,
     };
@@ -479,6 +531,164 @@ test('continuation gate requires an explicit pending frozen step and has two bou
     }),
     true,
     'a reported done state does not override a pending frozen step',
+  );
+});
+
+const clickReadOnly = (current) => ({
+  done: false,
+  toolCalls: [{ name: 'click', args: { target: target(current) } }],
+});
+
+test('P73: a pending menu outline step is continued as one safe read-only action', async () => {
+  const final = continuationReport({
+    status: 'passed',
+    blockerType: null,
+    blockedStep: null,
+    blockerEvidence: null,
+    unattemptedSteps: [],
+    summary: '菜单已核验。',
+    verified: ['首页可见', '菜单可打开'],
+    gaps: [],
+    criteria: [
+      { criterionId: 'home_visible', result: 'passed', reason: '首页可见' },
+      {
+        criterionId: 'menus_checked',
+        result: 'passed',
+        reason: '菜单已打开并核对',
+      },
+    ],
+  });
+  const result = await runCase({
+    allowedActions: 8,
+    maxActionsPerCase: 8,
+    menuFixture: true,
+    decisions: [
+      { done: true, toolCalls: [] },
+      clickReadOnly,
+      { done: true, toolCalls: [] },
+    ],
+    reports: [continuationReport(), final],
+  });
+  const reports = result.modelPayloads.filter((payload) =>
+    isReportSchema(payload.outputSchema),
+  );
+  assert.equal(reports.length, 2);
+  const [before, after] = reports.map(({ messages }) =>
+    JSON.parse(messages.at(-1).content[0].text),
+  );
+  assert.deepEqual(before.finalObservation.unexpandedDropdownTriggers, [
+    '更多操作',
+  ]);
+  assert.deepEqual(after.finalObservation.unexpandedDropdownTriggers, []);
+  assert.deepEqual(
+    after.actions.find((action) => action.action === 'click').visibilityChanges
+      .appeared,
+    ['menuitem 查看详情'],
+  );
+  assert.equal(result.finishes.length, 1);
+  assert.equal(result.finishes[0].result.agentReport.summary, final.summary);
+  assert.equal(
+    result.executeCalls.filter((name) => name === 'click').length,
+    1,
+    'the continuation performs one browser click and does not duplicate it',
+  );
+  assert.deepEqual(result.finishes[0].result.agentContinuation, {
+    attempts: 1,
+    maxAttempts: MAX_CASE_CONTINUATIONS_PER_CASE,
+    reasonCode: 'AGENT_BLOCKED_UNATTEMPTED_STEPS',
+    stepsTaken: 1,
+    outcome: 'passed',
+  });
+  const continuationPayload = result.modelPayloads.find((payload) =>
+    payload.messages.some((message) =>
+      message.content?.some((part) => part.text?.includes('"continuation"')),
+    ),
+  );
+  assert.ok(continuationPayload);
+  const continuation = JSON.parse(
+    continuationPayload.messages.at(-1).content[0].text,
+  ).continuation;
+  assert.deepEqual(continuation.unattemptedSteps, ['检查菜单']);
+  assert.deepEqual(continuation.observation.unexpandedDropdownTriggers, [
+    '更多操作',
+  ]);
+  const serialized = JSON.stringify(continuationPayload.messages);
+  assert.match(serialized, /actionPolicy.*non_submitting/u);
+  assert.match(serialized, /writeScope/u);
+});
+
+test('P73: unknown writes and exhausted budgets cannot enter continuation', async () => {
+  const report = continuationReport();
+  const base = {
+    report,
+    role: 'executor',
+    continuationCount: 0,
+    remainingActions: 4,
+    remainingRunActions: 8,
+    remainingActiveTimeMs: CASE_CONTINUATION_MIN_ACTIVE_TIME_MS,
+    hardStop: false,
+  };
+  assert.equal(
+    shouldContinueAgentCase({
+      ...base,
+      hardStop: hasCaseContinuationHardStop({
+        caseLimitReached: false,
+        repeatedActionStalled: false,
+        exploreWriteNoProgress: false,
+        cancelled: false,
+        authDenied: false,
+        browserGone: false,
+        environmentBlocked: false,
+        hardStopReasonCode: null,
+        actionReasonCodes: ['ACTION_OUTCOME_UNKNOWN'],
+      }),
+    }),
+    false,
+    'a write with unknown outcome is never followed by a continuation',
+  );
+  assert.equal(
+    shouldContinueAgentCase({ ...base, remainingActions: 0 }),
+    false,
+    'case budget exhaustion blocks continuation',
+  );
+  assert.equal(
+    shouldContinueAgentCase({ ...base, remainingRunActions: 2 }),
+    false,
+    'run budget must leave room for continuation closeout',
+  );
+
+  const writeResult = await runCase({
+    allowedActions: 8,
+    maxActionsPerCase: 8,
+    actionPolicy: 'approved_workflows',
+    writeScope: ['http://fixture.local/'],
+    writeOutcomeUnknown: true,
+    decisions: [
+      {
+        done: false,
+        toolCalls: [{ name: 'click', args: { target: target(snapshot(1)) } }],
+      },
+      { done: true, toolCalls: [] },
+    ],
+    reports: [continuationReport()],
+    grant: (call) => ({
+      step: { id: randomUUID() },
+      ...(call.name === 'click' ? { businessWriteKind: 'save' } : {}),
+    }),
+  });
+  assert.equal(writeResult.finishes.length, 1);
+  assert.equal(writeResult.stopped, false);
+  assert.equal(writeResult.finishes[0].result.agentContinuation, undefined);
+  assert.equal(
+    writeResult.modelPayloads.filter((payload) =>
+      isReportSchema(payload.outputSchema),
+    ).length,
+    0,
+  );
+  assert.equal(
+    writeResult.executeCalls.filter((name) => name === 'click').length,
+    1,
+    'an unknown-outcome write is never re-executed for continuation',
   );
 });
 

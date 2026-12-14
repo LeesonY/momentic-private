@@ -1841,6 +1841,7 @@ export function reportPrompt(reproducing: boolean): string {
     '校验看提交后 milestoneObservations[].highlights 和最终控件状态。用户要求可见提示时须有直接证据。',
     OPEN_PAGES,
     CONTROL_INVENTORY,
+    '核查入口时对照目标视图的动作和 actions[].visibilityChanges，不能用其他视图的 finalObservation 代替。若有证据表明相关 unexpandedDropdownTriggers 未核验，且在原授权和预算内能安全补查，将冻结 outline 中对应的只读核查步骤逐字列入 unattemptedSteps，不填触发器名或自拟步骤。已核验的不重做，无可操作目标或仅缺历史证据时只记 gaps。',
     'finalObservation 是提交报告前重新采集的当前页面，不是最后一个动作那一刻的状态；sinceLastAction 是最后一个动作之后到现在新出现/消失的文字（「文字（所属控件）」）。判断页面现在是否有提示、提示是否已经消失，以 finalObservation 和 sinceLastAction 为准，不要用 actions[] 里更早的观察。',
     '看 actions[].textChanges 里的文字增减判断动作当时的提示。断言无提示或回显前检查文字、value 和变化，placeholder 或节点裁剪不能证明没有。带 phase 的入口、恢复目标或结案观察单独归因。dialogs 记录本步首次采集的弹窗和答复，「答复未确认」不能算确定或取消。',
     DIALOG_EVIDENCE,

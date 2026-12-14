@@ -434,20 +434,20 @@ test('recent coverage guides priorities without skipping named checks or regress
   );
 });
 
-test('prompt version is mo.54 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
-  assert.equal(PROMPT_VERSION, 'mo.54');
+test('prompt version is mo.55 across PROMPT_VERSION, role prompts, and assertion prompt', () => {
+  assert.equal(PROMPT_VERSION, 'mo.55');
   for (const role of AGENT_ROLES) {
     const rendered = renderPrompt(role);
-    assert.equal(rendered.version, 'mo.54', `${role} version is mo.54`);
-    assert.match(rendered.text, /^promptVersion=mo\.54$/m);
+    assert.equal(rendered.version, 'mo.55', `${role} version is mo.55`);
+    assert.match(rendered.text, /^promptVersion=mo\.55$/m);
     assert.match(
       rendered.text,
       /:user-invalid.*invalid=true.*不能单独证明出现了可见提示文字/,
     );
   }
   const assertionPrompt = renderAssertionPrompt();
-  assert.equal(assertionPrompt.version, 'mo.54');
-  assert.match(assertionPrompt.text, /^promptVersion=mo\.54$/m);
+  assert.equal(assertionPrompt.version, 'mo.55');
+  assert.match(assertionPrompt.text, /^promptVersion=mo\.55$/m);
 });
 
 test('P57: browser agents verify suggested targets against the latest observation', () => {
@@ -490,6 +490,36 @@ test('executor and reproducer prompts forbid premature blocked completion and re
     assert.doesNotMatch(prompt, /visible=true|enabled=true/);
     assert.match(prompt, /新增流程不能只打开表单或点取消就报告完成/);
     assert.match(prompt, /详情要点真正入口，名称文字不算/);
+  }
+});
+
+test('pending menu checks stay on the target view and resume by frozen step', () => {
+  for (const role of ['executor', 'reproducer']) {
+    const action = renderPrompt(role).text;
+    assert.match(action, /目标视图.*nodes.*controls.*collapsedMenuItems/u);
+    assert.match(
+      action,
+      /离开该视图或 done=true 前.*授权和预算.*逐个展开 unexpandedDropdownTriggers.*相关.*可见可用.*尚未核验/u,
+    );
+    assert.match(
+      action,
+      /hover 或 click 后立即核对.*菜单项.*visibilityChanges.*提示不算展开/u,
+    );
+    assert.match(action, /已离开.*能安全返回.*回到原视图补查/u);
+    assert.doesNotMatch(
+      renderPrompt(role, 'regression_ai_action').text,
+      /逐个展开 unexpandedDropdownTriggers/u,
+    );
+    const report = reportPrompt(role === 'reproducer');
+    assert.match(
+      report,
+      /目标视图.*actions\[\]\.visibilityChanges.*其他视图的 finalObservation/u,
+    );
+    assert.match(
+      report,
+      /相关 unexpandedDropdownTriggers 未核验.*安全补查.*冻结 outline.*只读核查步骤逐字列入 unattemptedSteps.*不填触发器名/u,
+    );
+    assert.match(report, /已核验的不重做.*无可操作目标.*仅缺历史证据.*gaps/u);
   }
 });
 
